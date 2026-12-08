@@ -132,7 +132,15 @@ public class LinuxLiveCdBootTest {
         String neoOut = env.allPrintedText();
         assertTrue("Expected Alpine neofetch output: " + neoOut, neoOut.contains("Alpine-RV"));
 
-        // Step 4: burn /hello.txt hi -> verifies real OpticalDiscArchive write + NBT persistence
+        // Step 4: isolist -> verifies optical_burner.listServerIsos() via RISC-V Linux CLI
+        env.clearGpuLog();
+        env.typeLine("isolist");
+        res = runUntilSleepingForSignal(arch, 400);
+        assertTrue("Expected Sleep after isolist, got: " + describe(res), res instanceof ExecutionResult.Sleep);
+        String isoOut = env.allPrintedText();
+        assertTrue("Expected server ISO entry in isolist output: " + isoOut, isoOut.contains("alpine-riscv64.iso"));
+
+        // Step 5: burn /hello.txt hi -> verifies real OpticalDiscArchive write + NBT persistence via optical_burner
         env.clearGpuLog();
         env.typeLine("burn /hello.txt hi");
         res = runUntilSleepingForSignal(arch, 400);
@@ -158,7 +166,7 @@ public class LinuxLiveCdBootTest {
         reopened.close();
         assertEquals("hi", new String(baos.toByteArray(), StandardCharsets.UTF_8));
 
-        // Step 5: poweroff
+        // Step 6: poweroff
         env.typeLine("poweroff");
         res = runUntilNonZeroStep(arch, 400);
         assertTrue("Expected Shutdown after poweroff, got: " + describe(res), res instanceof ExecutionResult.Shutdown);
@@ -340,8 +348,8 @@ public class LinuxLiveCdBootTest {
             components.put("screen-1", "screen");
             components.put("fs-livecd", "filesystem");
             if (burnerDisc != null && burnerArchive != null) {
-                components.put("opt-1", "optical_drive");
-                compNodes.put("opt-1", makeComponent("opt-1", opticalHost));
+                components.put("burn-1", "optical_burner");
+                compNodes.put("burn-1", makeComponent("burn-1", opticalHost));
             }
 
             compNodes.put("gpu-1", makeComponent("gpu-1", gpuHost));
@@ -491,11 +499,17 @@ public class LinuxLiveCdBootTest {
                 m.put("isEmpty", makeCb(true));
                 m.put("getMediaType", makeCb(true));
                 m.put("getLabel", makeCb(true));
+                m.put("getIsoName", makeCb(true));
                 m.put("isReadOnly", makeCb(true));
                 m.put("isFinalized", makeCb(true));
                 m.put("getUsed", makeCb(true));
                 m.put("getCapacity", makeCb(true));
                 m.put("getFilesystemAddress", makeCb(true));
+                m.put("getEnergy", makeCb(true));
+                m.put("isBurning", makeCb(true));
+                m.put("getBurnProgress", makeCb(true));
+                m.put("listServerIsos", makeCb(true));
+                m.put("burnServerIso", makeCb(false));
                 m.put("burnFile", makeCb(false));
                 m.put("erase", makeCb(false));
                 m.put("finalizeDisc", makeCb(false));
@@ -560,7 +574,7 @@ public class LinuxLiveCdBootTest {
                     return new Object[] { Long.valueOf(65536L) };
                 }
             }
-            if ("opt-1".equals(addr) && burnerDisc != null && burnerArchive != null) {
+            if ("burn-1".equals(addr) && burnerDisc != null && burnerArchive != null) {
                 if ("isEmpty".equals(method)) {
                     return new Object[] { Boolean.FALSE };
                 }
@@ -570,6 +584,9 @@ public class LinuxLiveCdBootTest {
                 }
                 if ("getLabel".equals(method)) {
                     return new Object[] { ItemOpticalDisc.getLabel(burnerDisc) };
+                }
+                if ("getIsoName".equals(method)) {
+                    return new Object[] { ItemOpticalDisc.getIsoName(burnerDisc) };
                 }
                 if ("isReadOnly".equals(method)) {
                     return new Object[] { Boolean.valueOf(ItemOpticalDisc.isReadOnly(burnerDisc)) };
@@ -585,6 +602,23 @@ public class LinuxLiveCdBootTest {
                 }
                 if ("getFilesystemAddress".equals(method)) {
                     return new Object[] { "fs-burn" };
+                }
+                if ("getEnergy".equals(method)) {
+                    return new Object[] { Double.valueOf(4000.0D), Double.valueOf(4000.0D), Double.valueOf(4000.0D) };
+                }
+                if ("isBurning".equals(method)) {
+                    return new Object[] { Boolean.FALSE };
+                }
+                if ("getBurnProgress".equals(method)) {
+                    return new Object[] { Integer.valueOf(0) };
+                }
+                if ("listServerIsos".equals(method)) {
+                    Map<String, Long> isos = new LinkedHashMap<String, Long>();
+                    isos.put("alpine-riscv64.iso", Long.valueOf(48L * 1024L * 1024L));
+                    return new Object[] { isos };
+                }
+                if ("burnServerIso".equals(method)) {
+                    return new Object[] { Boolean.TRUE, "burning " + String.valueOf(args[0]) };
                 }
                 if ("burnFile".equals(method)) {
                     String path = String.valueOf(args[0]);

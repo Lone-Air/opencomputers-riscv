@@ -17,11 +17,15 @@ System Commands:
   neofetch    Debian-RV system summary
   memtest     Quick RAM pattern test
 
-Optical Drive Tools:
-  cdinfo             Show disc media & capacity
-  burn <path> <txt>  Burn file to CD-R / CD-RW
+Optical Drive & Powered Burner Tools:
+  (optical_drive is read-only; burning requires
+   a powered optical_burner component.)
+  cdinfo             Inspect drives & burners
+  isolist            List server .iso images
+  burniso <file>     Burn server ISO to disc
+  burn <path> <txt>  Burn file to -R/-RW disc
   burnclone          Clone bootable Debian-RV
-                     onto a writable CD-R/CD-RW
-  erase              Erase a CD-RW disc
-  finalize           Finalize a CD-R read-only
-  eject [idx]        Eject disc from drive
+                     onto a writable disc
+  erase              Erase a CD/DVD/EVD-RW disc
+  finalize           Finalize a -R disc RO
+  eject [srN|brN]    Eject disc from drive/brn

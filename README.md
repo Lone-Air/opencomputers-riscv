@@ -14,19 +14,25 @@
 - **内置 RISC-V BIOS 与默认 RiscOS 系统软盘**：
   - `EEPROM (RISC-V BIOS)`：内置 < 4 KiB 的原生 RV64IMAC 引导程序，自动绑定显卡与屏幕输出 POST 信息，扫描已挂载磁盘/光盘上的 `/boot/kernel.elf`、`/boot/kernel.bin`、`/init.elf`、`/init.bin` 加载启动；无启动盘时等待插盘或按键重试。支持创造/NEI 获取或使用 **空 EEPROM + 红石火把** 合成。
   - `RiscOS (RISC-V)` 可启动软盘：默认可选的原生 RV64IMAC 交互式微型操作系统（`/boot/kernel.bin`），支持 `help`、`info`（读取真实 `misa/mcycle/minstret` CSR）、`ls`、`cat`、`lsdev`、`beep`、`echo`、`clear`、`reboot`、`shutdown`。支持创造/NEI、软盘循环合成或使用 **空软盘 + 红石火把** 合成。
-- **光驱（Optical Disc Drive）与光盘刻录/迁移**：
-  - 独立方块 `光驱`（`optical_drive` 组件），支持自动化漏斗/管道存取（`ISidedInventory`）、比较器信号输出（插盘为 15，空盘为 0）、右键插盘、空手或潜行右键弹出。
-  - 插盘后自动将光盘挂载为全网络可见（`Visibility.Network`）的 OpenComputers `filesystem` 组件，可直接作为 RISC-V BIOS 的启动介质。
-  - 支持三种用户光盘介质：
-    - **CD-ROM**：只读压制光盘。
-    - **CD-R**（512 KiB）：可刻录光盘，支持通过 `optical_drive.burnFile(path, data)` 写入文件，并可通过 `finalizeDisc()` 封盘永久锁定为只读。
-    - **CD-RW**（512 KiB）：可擦写光盘，支持反复 `burnFile` 与 `erase()` 擦除。
-  - **便携式 NBT 归档**：CD-R / CD-RW 刻录的文件以 zlib 压缩格式直接存储在光盘物品自身的 NBT（`ocDiscArchive`）中，取出光盘带到另一台计算机、箱子或跨存档迁移时数据完整随行。
+- **光驱（只读）与通电光盘刻录机（CD / DVD / EVD + 服务端 ISO 9660 镜像）**：
+  - **`光驱`（`optical_drive` 组件，严格只读）**：支持漏斗/管道自动化（`ISidedInventory`）、比较器输出（插盘为 15，空盘为 0）、右键插盘、空手或潜行右键弹出。插盘后将光盘以只读方式挂载为全网络可见（`Visibility.Network`）的 OpenComputers `filesystem` 组件，用于读取数据与引导启动，**不允许刻录或修改**。
+  - **`光盘刻录机`（`optical_burner` 组件，需接入 OC 电力）**：内置 `4000` OC 能量缓存（通过 OC 线缆 / 电源转换器 / 电容供电），拥有三种前面板状态灯（空置 / 已插盘 / 激光刻录中）与交互式 GUI：
+    - **GUI 直接通电刻录服务端 `.iso` 镜像**：将任意标准 ISO 9660（支持 Joliet UTF-16BE / Rock Ridge 长文件名 / 多 Extent）镜像文件放入服务端 `config/ocriscv/isos/` 目录，右键打开刻录机 GUI 选择镜像并点击 `Burn ISO` 即可耗电刻录（自动校验光盘容量，支持 `Erase RW` 擦除与 `Finalize` 封盘），也可通过任意 OC 电脑调用 `optical_burner.burnServerIso(name)` 触发。
+    - **RISC-V 专属自定义内容刻录**：`burnFile`、`appendFile`、`deleteFile`、`mkdir`、`setLabel`、`erase`、`finalizeDisc` 等自定义刻录接口**仅允许运行 `RISC-V (RV64IMAC)` 架构的计算机调用**且消耗 OC 能量。
+  - **9 种真实容量光盘介质与存档级 UUID 持久化**：
+    - 写入存档的自定义光盘文件采用流式持久化存储于 `<世界存档>/ocriscv_discs/<uuid>/` 目录（光盘物品 NBT 仅保存元数据与 UUID，杜绝大文件撑爆物品 NBT；测试/无存档上下文自动回退 512 KiB 压缩 NBT 并自动迁移旧存档）。
+
+| 介质系列 | 只读压制盘（ROM） | 一次性刻录盘（-R，可封盘） | 可擦写光盘（-RW，可反复擦除） | 真实容量 |
+|---|---|---|---|---|
+| **CD** | `CD-ROM` | `CD-R` | `CD-RW` | **700 MB** (`734,003,200 B`) |
+| **DVD** | `DVD-ROM` | `DVD-R` | `DVD-RW` | **4.7 GB** (`4,700,000,000 B`) |
+| **EVD** | `EVD-ROM` | `EVD-R` | `EVD-RW` | **8.5 GB** (`8,500,000,000 B`) |
+
 - **三款预制可启动 RISC-V Linux Live CD**：
   - **Alpine-RV 3.20 Live CD**（`CD-ROM + 青色染料`）：青白配色终端（`alpine-rv:~# `），精简 Alpine 风格 Live 环境。
   - **TinyCore-RV 15 Rescue CD**（`CD-ROM + 仙人掌绿`）：绿白配色救援光盘（`tc@tinycore-rv:~$ `），适合快速维护与光盘刻录。
   - **Debian-RV 12 Minimal Live CD**（`CD-ROM + 玫瑰红`）：红白配色 Debian 精简终端（`root@debian-rv:~# `）。
-  - 全部三款 Live CD 均为真实编译的 RV64IMAC+Zicsr 原生内核（<= 24 KiB，兼容 192 KiB 内存与 T1/T2/T3 显卡），内置命令：`help`、`uname [-a]`、`dmesg`、`free`、`uptime`、`ls`、`cat`、`lsblk`/`lsdev`、`cdinfo`、`burn <path> <text>`、`burnclone`（将当前启动的 Live CD 内核与配置文件一键克隆刻录到另一张可写 CD-R/CD-RW 上以制作可迁移启动盘）、`erase`、`finalize`、`eject`、`neofetch`、`memtest`、`clear`、`echo`、`beep`、`reboot`、`poweroff`。
+  - 全部三款 Live CD 均为真实编译的 RV64IMAC+Zicsr 原生内核（<= 28 KiB，兼容 192 KiB 内存与 T1/T2/T3 显卡），内置命令：`help`、`uname [-a]`、`dmesg`、`free`、`uptime`、`ls`、`cat`、`lsblk`/`lsdev`、`cdinfo`（同时展示只读 `optical_drive` 与通电 `optical_burner` 状态/能量/进度/ISO 名）、`isolist`（列出服务端 `config/ocriscv/isos/` 可刻录镜像及大小）、`burniso <filename>`（命令行触发通电 ISO 刻录）、`burn <path> <text>`、`burnclone`（将当前启动的 Live CD 内核与配置克隆到刻录机中的可写 CD/DVD/EVD 光盘）、`erase`、`finalize`、`eject`、`neofetch`、`memtest`、`clear`、`echo`、`beep`、`reboot`、`poweroff`。
 - **大容量 OpenComputers 硬盘（128 MB ～ 4 GB）**：
   - 提供 **128 MB**（Tier 1）、**256 MB / 512 MB**（Tier 2）、**1 GB / 4 GB**（Tier 3）五档硬盘，直接插入原版 OC 机箱、服务器、机器人、平板与 RAID 的 `Slot.HDD` 槽位。
   - 全链路使用 64 位 `long` 容量计算（`4 GB = 4,294,967,296 B` 无 32 位溢出），支持持久化 UUID 与卷标。
@@ -44,30 +50,55 @@
 
 构建产物位于 `build/libs/`。将其放入 GTNH 客户端/服务端的 `mods/` 目录（需要安装 GTNH 版 `OpenComputers`）。
 
-## 光驱组件 API（`optical_drive`）
+## 光驱（`optical_drive`）与刻录机（`optical_burner`）组件 API
+
+### 只读光驱（`optical_drive`）
+
+普通光驱仅用于读取与引导光盘；所有写入方法均返回 `(false, "optical drive is read-only; use an Optical Burner")`。
 
 | 方法 | 类型 | 说明 |
 |---|---|---|
 | `isEmpty(): boolean` | direct | 是否未插入光盘 |
-| `getMediaType(): string\|nil` | direct | 返回 `"cdrom"`、`"cdr"`、`"cdrw"` 或 `nil` |
+| `getMediaType(): string\|nil` | direct | 返回 `"cdrom"`/`"cdr"`/`"cdrw"`/`"dvdrom"`/`"dvdr"`/`"dvdrw"`/`"evdrom"`/`"evdr"`/`"evdrw"` 或 `nil` |
 | `getLabel(): string\|nil` | direct | 返回当前光盘卷标 |
-| `setLabel(label: string): string` | sync | 设置可写光盘的卷标 |
-| `isReadOnly(): boolean` | direct | 当前光盘是否只读（含已封盘 CD-R） |
+| `getIsoName(): string\|nil` | direct | 返回已刻录的服务端 `.iso` 文件名，若无则返回 `nil` |
+| `isReadOnly(): boolean` | direct | 恒为 `true`（只读光驱） |
 | `isFinalized(): boolean` | direct | 当前光盘是否已封盘 |
-| `getCapacity(): number` | direct | 返回总容量（字节） |
+| `getCapacity(): number` | direct | 返回总容量（64 位字节，700 MB / 4.7 GB / 8.5 GB） |
 | `getUsed(): number` | direct | 返回已用空间（字节） |
-| `getFilesystemAddress(): string\|nil` | direct | 返回挂载的 `filesystem` 组件地址 |
-| `burnFile(path: string, data: string): boolean[, string]` | sync | 向可写 CD-R / CD-RW 刻录文件（自动创建父目录并写入物品 NBT） |
-| `erase(): boolean[, string]` | sync | 擦除 CD-RW 上的全部文件 |
-| `finalizeDisc(): boolean[, string]` | sync | 封盘 CD-R，将其永久锁定为只读 |
+| `getFilesystemAddress(): string\|nil` | direct | 返回挂载的只读 `filesystem` 组件地址 |
 | `eject(): boolean` | sync | 从光驱正面弹出当前光盘 |
 
-### 刻录与迁移示例
+### 通电光盘刻录机（`optical_burner`）
 
-1. 将 **光驱 A** 放入 `Alpine-RV 3.20 Live CD`，**光驱 B** 放入空白 `CD-R` 或 `CD-RW`，与 RISC-V 计算机连入同一 OC 网络。
-2. 开机自动从 Live CD 启动后，输入 `cdinfo` 查看光驱状态。
-3. 输入 `burn /notes.txt hello risc-v` 刻录单个文件，或输入 `burnclone` 将当前可启动系统内核与配置直接克隆到空白光盘。
-4. 若为 CD-R 且希望防止后续误修改，可执行 `finalize` 封盘；随后执行 `eject` 或右键取出光盘，插入另一台 RISC-V 计算机即可直接读取或引导启动！
+需连接 OC 电网（4000 能量缓存）。服务端 ISO 刻录可通过 GUI 或任意 OC 电脑调用；自定义文件刻录/擦除/封盘仅允许 **RISC-V (`RiscVArchitecture`)** 系统调用。
+
+| 方法 | 类型 | 权限 / 耗电 | 说明 |
+|---|---|---|---|
+| `isEmpty()` / `getMediaType()` / `getLabel()` / `getIsoName()` | direct | 无限制 | 查询光盘介质、卷标与服务端 ISO 文件名 |
+| `isReadOnly()` / `isFinalized()` / `getCapacity()` / `getUsed()` / `getFilesystemAddress()` | direct | 无限制 | 查询光盘只读状态、容量与挂载的只读文件系统地址 |
+| `getEnergy(): number, number, number` | direct | 无限制 | 返回 `localBuffer, localBufferSize, globalBuffer` |
+| `isBurning(): boolean` / `getBurnProgress(): number` | direct | 无限制 | 查询当前是否正在刻录 ISO 及百分比进度（0～100） |
+| `listServerIsos(): table` | direct | 无限制 | 返回服务端 `config/ocriscv/isos/` 中可用镜像映射 `filename -> sizeBytes` |
+| `burnServerIso(name: string): boolean, string` | sync | 需通电（启动检查 200，40 tick 共 1000） | 启动服务端 `.iso` 刻录（自动校验容量，`-R` 完成后自动封盘） |
+| `burnFile(path: string, data: string): boolean[, string]` | sync | **仅 RISC-V** + 耗电 | 向可写 CD/DVD/EVD 刻录文件（持久化至存档 UUID 目录） |
+| `appendFile(path: string, data: string): boolean[, string]` | sync | **仅 RISC-V** + 耗电 | 向可写光盘上的文件追加内容 |
+| `deleteFile(path: string): boolean[, string]` | sync | **仅 RISC-V** + 耗电 | 删除可写光盘上的文件或目录 |
+| `mkdir(path: string): boolean[, string]` | sync | **仅 RISC-V** + 耗电 | 创建目录 |
+| `setLabel(label: string): boolean[, string]` | sync | **仅 RISC-V** + 耗电 | 设置可写光盘卷标 |
+| `erase(): boolean[, string]` | sync | **仅 RISC-V** + 耗电（GUI 可直接擦除） | 擦除 CD-RW / DVD-RW / EVD-RW 上的全部文件与 ISO 引用 |
+| `finalizeDisc(): boolean[, string]` | sync | **仅 RISC-V** + 耗电（GUI 可直接封盘） | 封盘 CD-R / DVD-R / EVD-R，永久锁定为只读 |
+| `eject(): boolean[, string]` | sync | 刻录中禁用 | 从刻录机正面弹出当前光盘 |
+
+### 服务端 ISO 刻录与自定义刻录示例
+
+1. **服务端 ISO 镜像刻录（GUI 或命令行）**：
+   - 将 `.iso` 镜像（例如 `alpine-riscv64.iso` 或自定义 ISO 9660 镜像）放入服务端目录 `config/ocriscv/isos/`。
+   - 将 **光盘刻录机** 接入 OC 电网，右键打开 GUI，放入容量匹配的空白 `CD-R/RW`（700 MB）、`DVD-R/RW`（4.7 GB）或 `EVD-R/RW`（8.5 GB），选中 ISO 点击 `Burn ISO`；或在 RISC-V Linux 终端执行 `isolist` 与 `burniso <filename>`。
+   - 刻录完成后取出光盘放入任意只读 **光驱**，即可挂载并通过纯 Java ISO 9660/Joliet/Rock Ridge 驱动零内存压力直接读取或启动！
+2. **RISC-V 自定义内容刻录与克隆**：
+   - 将 **光驱** 放入 `Alpine-RV 3.20 Live CD`，**光盘刻录机** 接入电源并放入空白 `CD-R`/`DVD-R`/`EVD-RW`，连入同一 RISC-V 计算机的 OC 网络。
+   - 开机后执行 `cdinfo` 查看光驱与刻录机能量/状态，输入 `burn /notes.txt hello risc-v` 刻录单个文件，或输入 `burnclone` 将当前可启动系统克隆到空白光盘；随后 `finalize` 封盘并 `eject` 取出即可带到其他 RISC-V 计算机启动。
 
 ## 启动约定（Guest ABI）
 

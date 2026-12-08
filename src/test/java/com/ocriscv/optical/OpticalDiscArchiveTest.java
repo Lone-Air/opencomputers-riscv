@@ -9,9 +9,11 @@ import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -19,6 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 
+import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
@@ -29,63 +32,133 @@ import li.cil.oc.api.fs.Mode;
 public class OpticalDiscArchiveTest {
 
     private static ItemOpticalDisc discItem;
+    private File tempStorageDir;
 
     @BeforeClass
     public static void setUpClass() {
         discItem = new ItemOpticalDisc();
     }
 
+    @After
+    public void tearDown() {
+        OpticalDiscArchive.setStorageRootOverride(null);
+        if (this.tempStorageDir != null) {
+            deleteDir(this.tempStorageDir);
+            this.tempStorageDir = null;
+        }
+    }
+
     @Test
     public void testDiscMediaTypeProperties() {
+        long cdCap = 700L * 1024L * 1024L;
+        long dvdCap = 4700L * 1000L * 1000L;
+        long evdCap = 8500L * 1000L * 1000L;
+
         assertEquals("cdrom", DiscMediaType.CDROM.getId());
         assertTrue(DiscMediaType.CDROM.isAlwaysReadOnly());
         assertFalse(DiscMediaType.CDROM.isErasable());
         assertFalse(DiscMediaType.CDROM.isFinalizable());
-        assertEquals(0, DiscMediaType.CDROM.getDefaultCapacity());
+        assertEquals(cdCap, DiscMediaType.CDROM.getDefaultCapacity());
+        assertEquals("700 MB", DiscMediaType.CDROM.getDisplayCapacity());
 
         assertEquals("cdr", DiscMediaType.CDR.getId());
         assertFalse(DiscMediaType.CDR.isAlwaysReadOnly());
         assertFalse(DiscMediaType.CDR.isErasable());
         assertTrue(DiscMediaType.CDR.isFinalizable());
-        assertEquals(512 * 1024, DiscMediaType.CDR.getDefaultCapacity());
+        assertEquals(cdCap, DiscMediaType.CDR.getDefaultCapacity());
+        assertEquals("700 MB", DiscMediaType.CDR.getDisplayCapacity());
 
         assertEquals("cdrw", DiscMediaType.CDRW.getId());
         assertFalse(DiscMediaType.CDRW.isAlwaysReadOnly());
         assertTrue(DiscMediaType.CDRW.isErasable());
         assertFalse(DiscMediaType.CDRW.isFinalizable());
-        assertEquals(512 * 1024, DiscMediaType.CDRW.getDefaultCapacity());
+        assertEquals(cdCap, DiscMediaType.CDRW.getDefaultCapacity());
+        assertEquals("700 MB", DiscMediaType.CDRW.getDisplayCapacity());
+
+        assertEquals("dvdrom", DiscMediaType.DVDROM.getId());
+        assertTrue(DiscMediaType.DVDROM.isAlwaysReadOnly());
+        assertFalse(DiscMediaType.DVDROM.isErasable());
+        assertFalse(DiscMediaType.DVDROM.isFinalizable());
+        assertEquals(dvdCap, DiscMediaType.DVDROM.getDefaultCapacity());
+        assertEquals("4.7 GB", DiscMediaType.DVDROM.getDisplayCapacity());
+
+        assertEquals("dvdr", DiscMediaType.DVDR.getId());
+        assertFalse(DiscMediaType.DVDR.isAlwaysReadOnly());
+        assertFalse(DiscMediaType.DVDR.isErasable());
+        assertTrue(DiscMediaType.DVDR.isFinalizable());
+        assertEquals(dvdCap, DiscMediaType.DVDR.getDefaultCapacity());
+        assertEquals("4.7 GB", DiscMediaType.DVDR.getDisplayCapacity());
+
+        assertEquals("dvdrw", DiscMediaType.DVDRW.getId());
+        assertFalse(DiscMediaType.DVDRW.isAlwaysReadOnly());
+        assertTrue(DiscMediaType.DVDRW.isErasable());
+        assertFalse(DiscMediaType.DVDRW.isFinalizable());
+        assertEquals(dvdCap, DiscMediaType.DVDRW.getDefaultCapacity());
+        assertEquals("4.7 GB", DiscMediaType.DVDRW.getDisplayCapacity());
+
+        assertEquals("evdrom", DiscMediaType.EVDROM.getId());
+        assertTrue(DiscMediaType.EVDROM.isAlwaysReadOnly());
+        assertFalse(DiscMediaType.EVDROM.isErasable());
+        assertFalse(DiscMediaType.EVDROM.isFinalizable());
+        assertEquals(evdCap, DiscMediaType.EVDROM.getDefaultCapacity());
+        assertEquals("8.5 GB", DiscMediaType.EVDROM.getDisplayCapacity());
+
+        assertEquals("evdr", DiscMediaType.EVDR.getId());
+        assertFalse(DiscMediaType.EVDR.isAlwaysReadOnly());
+        assertFalse(DiscMediaType.EVDR.isErasable());
+        assertTrue(DiscMediaType.EVDR.isFinalizable());
+        assertEquals(evdCap, DiscMediaType.EVDR.getDefaultCapacity());
+        assertEquals("8.5 GB", DiscMediaType.EVDR.getDisplayCapacity());
+
+        assertEquals("evdrw", DiscMediaType.EVDRW.getId());
+        assertFalse(DiscMediaType.EVDRW.isAlwaysReadOnly());
+        assertTrue(DiscMediaType.EVDRW.isErasable());
+        assertFalse(DiscMediaType.EVDRW.isFinalizable());
+        assertEquals(evdCap, DiscMediaType.EVDRW.getDefaultCapacity());
+        assertEquals("8.5 GB", DiscMediaType.EVDRW.getDisplayCapacity());
 
         assertEquals(DiscMediaType.CDROM, DiscMediaType.fromId("cdrom"));
         assertEquals(DiscMediaType.CDR, DiscMediaType.fromId("CDR"));
-        assertEquals(DiscMediaType.CDRW, DiscMediaType.fromId("cdrw"));
+        assertEquals(DiscMediaType.DVDR, DiscMediaType.fromId("dvdr"));
+        assertEquals(DiscMediaType.EVDRW, DiscMediaType.fromId("EVDRW"));
         assertNull(DiscMediaType.fromId("unknown"));
         assertNull(DiscMediaType.fromId(null));
     }
 
     @Test
-    public void testCdRomIsAlwaysReadOnly() {
-        ItemStack stack = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_CDROM);
-        assertTrue(ItemOpticalDisc.isDisc(stack));
-        assertEquals(DiscMediaType.CDROM, ItemOpticalDisc.getMediaType(stack));
-        assertTrue(ItemOpticalDisc.isReadOnly(stack));
-        assertEquals(0, ItemOpticalDisc.getCapacity(stack));
+    public void testRomDiscsAreAlwaysReadOnly() {
+        int[] romMetas = new int[] { ItemOpticalDisc.META_CDROM, ItemOpticalDisc.META_DVDROM,
+            ItemOpticalDisc.META_EVDROM };
+        DiscMediaType[] expectedTypes = new DiscMediaType[] { DiscMediaType.CDROM, DiscMediaType.DVDROM,
+            DiscMediaType.EVDROM };
 
-        OpticalDiscArchive archive = ItemOpticalDisc.openArchive(stack, null);
-        assertNotNull(archive);
-        assertTrue(archive.isReadOnly());
-        assertEquals(0L, archive.spaceTotal());
-        assertEquals(0L, archive.spaceUsed());
+        for (int i = 0; i < romMetas.length; i++) {
+            ItemStack stack = ItemOpticalDisc.createDisc(discItem, romMetas[i]);
+            assertTrue(ItemOpticalDisc.isDisc(stack));
+            assertEquals(expectedTypes[i], ItemOpticalDisc.getMediaType(stack));
+            assertTrue(ItemOpticalDisc.isReadOnly(stack));
+            assertEquals(expectedTypes[i].getDefaultCapacity(), ItemOpticalDisc.getCapacity(stack));
 
-        assertFalse(archive.burnFile("/hello.txt", "data".getBytes(StandardCharsets.UTF_8)));
-        assertFalse(archive.makeDirectory("/boot"));
-        assertFalse(archive.delete("/hello.txt"));
-        assertFalse(archive.erase());
-        assertFalse(archive.finalizeDisc());
+            OpticalDiscArchive archive = ItemOpticalDisc.openArchive(stack, null);
+            assertNotNull(archive);
+            assertTrue(archive.isReadOnly());
+            assertEquals(expectedTypes[i].getDefaultCapacity(), archive.spaceTotal());
+            assertEquals(0L, archive.spaceUsed());
 
-        try {
-            archive.open("/hello.txt", Mode.Write);
-            fail("Expected FileNotFoundException when opening CD-ROM for write");
-        } catch (FileNotFoundException expected) {}
+            assertFalse(archive.burnFile("/hello.txt", "data".getBytes(StandardCharsets.UTF_8)));
+            assertFalse(archive.appendFile("/hello.txt", "data".getBytes(StandardCharsets.UTF_8)));
+            assertFalse(archive.makeDir("/boot"));
+            assertFalse(archive.makeDirectory("/boot"));
+            assertFalse(archive.delete("/hello.txt"));
+            assertFalse(archive.deleteFile("/hello.txt"));
+            assertFalse(archive.erase());
+            assertFalse(archive.finalizeDisc());
+
+            try {
+                archive.open("/hello.txt", Mode.Write);
+                fail("Expected FileNotFoundException when opening ROM disc for write");
+            } catch (FileNotFoundException expected) {}
+        }
     }
 
     @Test
@@ -101,7 +174,7 @@ public class OpticalDiscArchiveTest {
         });
 
         assertFalse(archive.isReadOnly());
-        assertEquals(512 * 1024L, archive.spaceTotal());
+        assertEquals(700L * 1024L * 1024L, archive.spaceTotal());
         assertFalse(archive.erase());
 
         byte[] kernelBytes = new byte[] { 0x13, 0x00, 0x00, 0x00, 0x73, 0x00, 0x00, 0x00 };
@@ -142,7 +215,9 @@ public class OpticalDiscArchiveTest {
         assertTrue(archive.isReadOnly());
 
         assertFalse(archive.burnFile("/after.txt", "nope".getBytes(StandardCharsets.UTF_8)));
+        assertFalse(archive.appendFile("/after.txt", "nope".getBytes(StandardCharsets.UTF_8)));
         assertFalse(archive.makeDirectory("/afterdir"));
+        assertFalse(archive.makeDir("/afterdir/nested"));
         assertFalse(archive.delete("/boot/kernel.bin"));
         assertFalse(archive.rename("/boot/kernel.bin", "/boot/kernel2.bin"));
         assertFalse(archive.erase());
@@ -162,7 +237,7 @@ public class OpticalDiscArchiveTest {
     }
 
     @Test
-    public void testCdRwWriteEraseAndRewrite() throws Exception {
+    public void testCdRwWriteEraseIsoAndRewrite() throws Exception {
         ItemStack stack = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_CDRW);
         OpticalDiscArchive archive = new OpticalDiscArchive(stack, null);
 
@@ -174,26 +249,37 @@ public class OpticalDiscArchiveTest {
         assertEquals(firstPayload.length, archive.spaceUsed());
         assertEquals(firstPayload.length, ItemOpticalDisc.getUsedBytes(stack));
 
+        // NBT fallback caps in-memory NBT writes at 512 KiB.
         byte[] oversized = new byte[512 * 1024 + 1];
         assertFalse(archive.burnFile("/too_big.bin", oversized));
 
+        // Simulate burning an ISO onto the RW disc, then erasing it clean.
+        ItemOpticalDisc.setIsoName(stack, "alpine-riscv64.iso", 64L * 1024L * 1024L);
+        assertEquals("alpine-riscv64.iso", ItemOpticalDisc.getIsoName(stack));
+        assertTrue(ItemOpticalDisc.isReadOnly(stack));
+        assertFalse(ItemOpticalDisc.isFinalized(stack));
+
         assertTrue(archive.erase());
+        assertNull(ItemOpticalDisc.getIsoName(stack));
+        assertFalse(ItemOpticalDisc.isReadOnly(stack));
         assertEquals(0L, archive.spaceUsed());
-        assertEquals(0, ItemOpticalDisc.getUsedBytes(stack));
+        assertEquals(0L, ItemOpticalDisc.getUsedBytes(stack));
         assertFalse(archive.exists("/session1/data.txt"));
         assertFalse(archive.exists("/session1"));
         assertEquals(0, archive.list("/").length);
 
-        assertTrue(archive.makeDirectory("/session2"));
-        int fd = archive.open("/session2/rewritten.txt", Mode.Write);
-        Handle handle = archive.getHandle(fd);
-        byte[] secondPayload = "Second session after erase".getBytes(StandardCharsets.UTF_8);
-        handle.write(secondPayload);
-        handle.close();
+        assertTrue(archive.makeDir("/session2/sub"));
+        assertTrue(archive.isDirectory("/session2/sub"));
+        assertTrue(archive.appendFile("/session2/rewritten.txt", "Part 1 - ".getBytes(StandardCharsets.UTF_8)));
+        assertTrue(archive.appendFile("/session2/rewritten.txt", "Part 2".getBytes(StandardCharsets.UTF_8)));
 
+        byte[] expected = "Part 1 - Part 2".getBytes(StandardCharsets.UTF_8);
         assertTrue(archive.exists("/session2/rewritten.txt"));
-        assertArrayEquals(secondPayload, readAll(archive, "/session2/rewritten.txt"));
-        assertEquals(secondPayload.length, ItemOpticalDisc.getUsedBytes(stack));
+        assertArrayEquals(expected, readAll(archive, "/session2/rewritten.txt"));
+        assertEquals(expected.length, ItemOpticalDisc.getUsedBytes(stack));
+        assertTrue(archive.deleteFile("/session2/rewritten.txt"));
+        assertFalse(archive.exists("/session2/rewritten.txt"));
+        assertEquals(0L, ItemOpticalDisc.getUsedBytes(stack));
     }
 
     @Test
@@ -246,21 +332,141 @@ public class OpticalDiscArchiveTest {
     }
 
     @Test
-    public void testDistroDiscMetadataHelpers() {
+    public void testDiskBackedStorageAndLargeCapacities() throws Exception {
+        this.tempStorageDir = Files.createTempDirectory("ocriscv_disc_test")
+            .toFile();
+        OpticalDiscArchive.setStorageRootOverride(this.tempStorageDir);
+
+        ItemStack dvdR = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_DVDR);
+        assertEquals(4700L * 1000L * 1000L, ItemOpticalDisc.getCapacity(dvdR));
+
+        ItemStack evdRw = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_EVDRW);
+        assertEquals(8500L * 1000L * 1000L, ItemOpticalDisc.getCapacity(evdRw));
+
+        OpticalDiscArchive archive = new OpticalDiscArchive(evdRw, null);
+        assertEquals(8500L * 1000L * 1000L, archive.spaceTotal());
+
+        // Write a 1 MiB file in two 512 KiB chunks — well beyond the 512 KiB NBT fallback cap!
+        byte[] chunk1 = new byte[512 * 1024];
+        byte[] chunk2 = new byte[512 * 1024];
+        Arrays.fill(chunk1, (byte) 0x5A);
+        Arrays.fill(chunk2, (byte) 0xA5);
+
+        assertTrue(archive.burnFile("/images/rootfs.img", chunk1));
+        assertTrue(archive.appendFile("/images/rootfs.img", chunk2));
+        assertEquals(1024L * 1024L, archive.spaceUsed());
+        assertEquals(1024L * 1024L, ItemOpticalDisc.getUsedBytes(evdRw));
+
+        // Verify files live under <saveRoot>/ocriscv_discs/<uuid>/ and NBT is NOT bloated with TAG_ARCHIVE.
+        String uuid = ItemOpticalDisc.getUuid(evdRw);
+        assertNotNull(uuid);
+        File diskFile = new File(new File(new File(this.tempStorageDir, "ocriscv_discs"), uuid), "images/rootfs.img");
+        assertTrue(diskFile.isFile());
+        assertEquals(1024L * 1024L, diskFile.length());
+        assertFalse(
+            evdRw.getTagCompound()
+                .hasKey(ItemOpticalDisc.TAG_ARCHIVE));
+
+        // Reopen on a cloned ItemStack carrying only metadata + UUID.
+        ItemStack reopened = evdRw.copy();
+        OpticalDiscArchive reader = new OpticalDiscArchive(reopened, null);
+        assertEquals(1024L * 1024L, reader.spaceUsed());
+        assertTrue(reader.exists("/images/rootfs.img"));
+        assertEquals(1024L * 1024L, reader.size("/images/rootfs.img"));
+
+        int fd = reader.open("/images/rootfs.img", Mode.Read);
+        Handle h = reader.getHandle(fd);
+        assertEquals(512L * 1024L, h.seek(512L * 1024L));
+        byte[] sample = new byte[16];
+        assertEquals(16, h.read(sample));
+        h.close();
+        for (byte b : sample) {
+            assertEquals((byte) 0xA5, b);
+        }
+
+        // Rename, delete, and erase on disk-backed RW disc.
+        assertTrue(reader.rename("/images/rootfs.img", "/images/rootfs2.img"));
+        assertFalse(reader.exists("/images/rootfs.img"));
+        assertTrue(reader.exists("/images/rootfs2.img"));
+        assertTrue(reader.erase());
+        assertEquals(0L, reader.spaceUsed());
+        assertEquals(0L, ItemOpticalDisc.getUsedBytes(reopened));
+        assertFalse(diskFile.exists());
+        assertEquals(0, reader.list("/").length);
+    }
+
+    @Test
+    public void testReadOnlyFileSystemWrapper() throws Exception {
+        ItemStack cdrw = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_CDRW);
+        OpticalDiscArchive writer = new OpticalDiscArchive(cdrw, null);
+        byte[] data = "Read-only wrapper check".getBytes(StandardCharsets.UTF_8);
+        assertTrue(writer.burnFile("/docs/info.txt", data));
+
+        FileSystem roFs = ItemOpticalDisc.createReadOnlyFileSystem(cdrw, null);
+        assertNotNull(roFs);
+        assertTrue(roFs instanceof ReadOnlyFileSystem);
+        assertTrue(roFs.isReadOnly());
+        assertTrue(roFs.exists("/docs/info.txt"));
+        assertTrue(roFs.isDirectory("/docs"));
+        assertEquals(data.length, roFs.size("/docs/info.txt"));
+        assertArrayEquals(data, readAll(roFs, "/docs/info.txt"));
+
+        assertFalse(roFs.makeDirectory("/newdir"));
+        assertFalse(roFs.delete("/docs/info.txt"));
+        assertFalse(roFs.rename("/docs/info.txt", "/docs/info2.txt"));
+        assertFalse(roFs.setLastModified("/docs/info.txt", 12345L));
+
+        try {
+            roFs.open("/docs/new.txt", Mode.Write);
+            fail("Expected FileNotFoundException on ReadOnlyFileSystem Write");
+        } catch (FileNotFoundException expected) {}
+
+        try {
+            roFs.open("/docs/info.txt", Mode.Append);
+            fail("Expected FileNotFoundException on ReadOnlyFileSystem Append");
+        } catch (FileNotFoundException expected) {}
+
+        int fd = roFs.open("/docs/info.txt", Mode.Read);
+        Handle h = roFs.getHandle(fd);
+        try {
+            h.write(new byte[] { 1, 2, 3 });
+            fail("Expected IOException when writing to ReadOnlyHandle");
+        } catch (IOException expected) {} finally {
+            h.close();
+        }
+    }
+
+    @Test
+    public void testMetadataFormattingAndSubtypes() {
+        assertEquals("0 B", ItemOpticalDisc.formatBytes(0L));
+        assertEquals("512 B", ItemOpticalDisc.formatBytes(512L));
+        assertEquals("512 KiB", ItemOpticalDisc.formatBytes(512L * 1024L));
+        assertEquals("700.0 MB", ItemOpticalDisc.formatBytes(700L * 1024L * 1024L));
+        assertEquals("4.70 GB", ItemOpticalDisc.formatBytes(4700L * 1000L * 1000L));
+        assertEquals("8.50 GB", ItemOpticalDisc.formatBytes(8500L * 1000L * 1000L));
+
+        String[] expectedKeys = new String[] { "cdrom", "cdr", "cdrw", "alpine_rv", "tinycore_rv", "debian_rv",
+            "dvdrom", "dvdr", "dvdrw", "evdrom", "evdr", "evdrw" };
+        for (int meta = 0; meta < expectedKeys.length; meta++) {
+            ItemStack disc = ItemOpticalDisc.createDisc(discItem, meta);
+            assertEquals("item.ocriscv.disc." + expectedKeys[meta], discItem.getUnlocalizedName(disc));
+        }
+
+        // Burning an ISO onto a recordable DVD-R auto-finalizes it.
+        ItemStack dvdR = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_DVDR);
+        assertFalse(ItemOpticalDisc.isFinalized(dvdR));
+        ItemOpticalDisc.setIsoName(dvdR, "debian-riscv64.iso", 3200L * 1000L * 1000L);
+        assertEquals("debian-riscv64.iso", ItemOpticalDisc.getIsoName(dvdR));
+        assertEquals(3200L * 1000L * 1000L, ItemOpticalDisc.getUsedBytes(dvdR));
+        assertTrue(ItemOpticalDisc.isFinalized(dvdR));
+        assertTrue(ItemOpticalDisc.isReadOnly(dvdR));
+
+        // Distro discs remain read-only and do not open as OpticalDiscArchive.
         ItemStack alpine = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_ALPINE);
         assertEquals(ItemOpticalDisc.DISTRO_ALPINE, ItemOpticalDisc.getDistroId(alpine));
         assertEquals(DiscMediaType.CDROM, ItemOpticalDisc.getMediaType(alpine));
         assertTrue(ItemOpticalDisc.isReadOnly(alpine));
         assertNull(ItemOpticalDisc.openArchive(alpine, null));
-        assertEquals("item.ocriscv.disc.alpine_rv", discItem.getUnlocalizedName(alpine));
-
-        ItemStack tinycore = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_TINYCORE);
-        assertEquals(ItemOpticalDisc.DISTRO_TINYCORE, ItemOpticalDisc.getDistroId(tinycore));
-        assertEquals("item.ocriscv.disc.tinycore_rv", discItem.getUnlocalizedName(tinycore));
-
-        ItemStack debian = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_DEBIAN);
-        assertEquals(ItemOpticalDisc.DISTRO_DEBIAN, ItemOpticalDisc.getDistroId(debian));
-        assertEquals("item.ocriscv.disc.debian_rv", discItem.getUnlocalizedName(debian));
     }
 
     private static byte[] readAll(FileSystem fs, String path) throws IOException {
@@ -280,5 +486,20 @@ public class OpticalDiscArchiveTest {
         } finally {
             handle.close();
         }
+    }
+
+    private static void deleteDir(File file) {
+        if (file == null || !file.exists()) {
+            return;
+        }
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteDir(child);
+                }
+            }
+        }
+        file.delete();
     }
 }

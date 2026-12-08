@@ -4,8 +4,11 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.File;
 import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -20,18 +23,22 @@ import java.util.zip.InflaterInputStream;
 
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraftforge.common.DimensionManager;
 
 import li.cil.oc.api.fs.FileSystem;
 import li.cil.oc.api.fs.Handle;
 import li.cil.oc.api.fs.Mode;
 
 /**
- * Portable zlib-compressed NBT-backed {@link FileSystem} stored directly inside an optical disc {@link ItemStack}'s
- * NBT compound ({@value ItemOpticalDisc#TAG_ARCHIVE}).
+ * Optical disc {@link FileSystem} supporting realistic 64-bit capacities (700 MB CD, 4.7 GB DVD, 8.5 GB EVD).
  *
  * <p>
- * Because all burned files and directories live inside the item stack's NBT, moving a burned CD-R or CD-RW between
- * optical drives, chests, players, or worlds automatically migrates its complete filesystem contents.
+ * When a world save directory is available (via {@link DimensionManager#getCurrentSaveRootDirectory()} or
+ * {@link #setStorageRootOverride(File)}), each disc is assigned a persistent UUID ({@value ItemOpticalDisc#TAG_UUID})
+ * and stores its burned files directly under {@code <saveRoot>/ocriscv_discs/<uuid>/} so large images never bloat
+ * {@link ItemStack} NBT. When no save directory is available (such as standalone unit tests without a storage override
+ * or legacy discs), it falls back transparently to zlib-compressed NBT ({@value ItemOpticalDisc#TAG_ARCHIVE}), capped
+ * at 512 KiB.
  */
 public class OpticalDiscArchive implements FileSystem {
 
@@ -39,12 +46,18 @@ public class OpticalDiscArchive implements FileSystem {
     private static final short ARCHIVE_VERSION = 1;
     private static final int MAX_ENTRIES = 65536;
     private static final int MAX_FILE_BYTES = 16 * 1024 * 1024;
+    private static final long MAX_NBT_FALLBACK_BYTES = 512L * 1024L;
+    private static final String DISCS_DIR_NAME = "ocriscv_discs";
+
+    private static volatile File storageRootOverride;
 
     private final ItemStack stack;
     private final Runnable onDirty;
     private final DiscMediaType mediaType;
     private final long capacity;
+    private final File diskRoot;
 
+    // In-memory store used only when diskRoot == null (NBT fallback mode).
     private final Map<String, Long> directories = new TreeMap<String, Long>();
     private final Map<String, FileEntry> files = new TreeMap<String, FileEntry>();
     private final Map<Integer, Handle> handles = new HashMap<Integer, Handle>();
@@ -53,14 +66,111 @@ public class OpticalDiscArchive implements FileSystem {
     private long usedBytes;
     private int nextHandleId = 1;
 
+    public static void setStorageRootOverride(File dir) {
+        storageRootOverride = dir;
+    }
+
+    public static File getStorageRootOverride() {
+        return storageRootOverride;
+    }
+
     public OpticalDiscArchive(ItemStack stack, Runnable onDirty) {
         this.stack = stack;
         this.onDirty = onDirty;
         this.mediaType = ItemOpticalDisc.getMediaType(stack);
         this.capacity = ItemOpticalDisc.getCapacity(stack);
         this.rootLastModified = System.currentTimeMillis();
-        loadFromStack();
+
+        File saveRoot = resolveSaveRoot();
+        if (saveRoot != null && stack != null) {
+            String uuid = ItemOpticalDisc.getOrCreateUuid(stack);
+            if (uuid != null) {
+                this.diskRoot = new File(new File(saveRoot, DISCS_DIR_NAME), uuid);
+            } else {
+                this.diskRoot = null;
+            }
+        } else {
+            this.diskRoot = null;
+        }
+
+        if (this.diskRoot != null) {
+            initDiskBackend();
+        } else {
+            loadFromStack();
+        }
     }
+
+    private static File resolveSaveRoot() {
+        File override = storageRootOverride;
+        if (override != null) {
+            return override;
+        }
+        try {
+            return DimensionManager.getCurrentSaveRootDirectory();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void initDiskBackend() {
+        // Migrate any legacy NBT archive bytes into the disk directory if the directory does not yet exist.
+        if (!this.diskRoot.exists() && this.stack != null
+            && this.stack.hasTagCompound()
+            && this.stack.getTagCompound()
+                .hasKey(ItemOpticalDisc.TAG_ARCHIVE)) {
+            loadFromBytes(
+                this.stack.getTagCompound()
+                    .getByteArray(ItemOpticalDisc.TAG_ARCHIVE));
+            if (!this.directories.isEmpty() || !this.files.isEmpty()) {
+                this.diskRoot.mkdirs();
+                for (Map.Entry<String, Long> dir : this.directories.entrySet()) {
+                    File d = resolveDiskFile(dir.getKey());
+                    if (d != null) {
+                        d.mkdirs();
+                        d.setLastModified(
+                            dir.getValue()
+                                .longValue());
+                    }
+                }
+                for (Map.Entry<String, FileEntry> entry : this.files.entrySet()) {
+                    File f = resolveDiskFile(entry.getKey());
+                    if (f != null) {
+                        File parent = f.getParentFile();
+                        if (parent != null) {
+                            parent.mkdirs();
+                        }
+                        if (writeBytesToFile(f, entry.getValue().data, false)) {
+                            f.setLastModified(entry.getValue().lastModified);
+                        }
+                    }
+                }
+                this.directories.clear();
+                this.files.clear();
+                this.stack.getTagCompound()
+                    .removeTag(ItemOpticalDisc.TAG_ARCHIVE);
+            }
+        }
+
+        if (this.diskRoot.isDirectory()) {
+            this.usedBytes = computeDirectoryUsedBytes(this.diskRoot);
+            this.rootLastModified = this.diskRoot.lastModified();
+        } else if (ItemOpticalDisc.getIsoName(this.stack) != null) {
+            this.usedBytes = ItemOpticalDisc.getUsedBytes(this.stack);
+        } else {
+            this.usedBytes = 0L;
+        }
+    }
+
+    private long effectiveWriteLimit() {
+        if (this.diskRoot != null) {
+            return this.capacity;
+        }
+        return Math.min(this.capacity, MAX_NBT_FALLBACK_BYTES);
+    }
+
+    // -------------------------------------------------------------------------
+    // li.cil.oc.api.fs.FileSystem
+    // -------------------------------------------------------------------------
 
     @Override
     public synchronized boolean isReadOnly() {
@@ -86,6 +196,10 @@ public class OpticalDiscArchive implements FileSystem {
         if (norm.isEmpty()) {
             return true;
         }
+        if (this.diskRoot != null) {
+            File target = resolveDiskFile(norm);
+            return target != null && target.exists();
+        }
         return this.directories.containsKey(norm) || this.files.containsKey(norm);
     }
 
@@ -98,6 +212,10 @@ public class OpticalDiscArchive implements FileSystem {
         if (norm.isEmpty()) {
             return true;
         }
+        if (this.diskRoot != null) {
+            File target = resolveDiskFile(norm);
+            return target != null && target.isDirectory();
+        }
         return this.directories.containsKey(norm);
     }
 
@@ -106,6 +224,10 @@ public class OpticalDiscArchive implements FileSystem {
         String norm = normalizePath(path);
         if (norm == null || norm.isEmpty()) {
             return 0L;
+        }
+        if (this.diskRoot != null) {
+            File target = resolveDiskFile(norm);
+            return target != null && target.isFile() ? target.length() : 0L;
         }
         FileEntry entry = this.files.get(norm);
         return entry != null ? entry.data.length : 0L;
@@ -116,6 +238,13 @@ public class OpticalDiscArchive implements FileSystem {
         String norm = normalizePath(path);
         if (norm == null) {
             return 0L;
+        }
+        if (this.diskRoot != null) {
+            if (norm.isEmpty()) {
+                return this.diskRoot.isDirectory() ? this.diskRoot.lastModified() : this.rootLastModified;
+            }
+            File target = resolveDiskFile(norm);
+            return target != null && target.exists() ? target.lastModified() : 0L;
         }
         if (norm.isEmpty()) {
             return this.rootLastModified;
@@ -136,6 +265,23 @@ public class OpticalDiscArchive implements FileSystem {
         String norm = normalizePath(path);
         if (norm == null || !isDirectoryInternal(norm)) {
             return null;
+        }
+
+        if (this.diskRoot != null) {
+            File dir = norm.isEmpty() ? this.diskRoot : resolveDiskFile(norm);
+            if (dir == null || !dir.isDirectory()) {
+                return new String[0];
+            }
+            File[] children = dir.listFiles();
+            if (children == null || children.length == 0) {
+                return new String[0];
+            }
+            List<String> entries = new ArrayList<String>(children.length);
+            for (File child : children) {
+                entries.add(child.isDirectory() ? child.getName() + "/" : child.getName());
+            }
+            Collections.sort(entries);
+            return entries.toArray(new String[entries.size()]);
         }
 
         String prefix = norm.isEmpty() ? "" : norm + "/";
@@ -167,6 +313,25 @@ public class OpticalDiscArchive implements FileSystem {
         if (norm == null || norm.isEmpty()) {
             return false;
         }
+        if (this.diskRoot != null) {
+            File target = resolveDiskFile(norm);
+            if (target == null || target.exists()) {
+                return false;
+            }
+            String parentNorm = parentPath(norm);
+            if (!isDirectoryInternal(parentNorm)) {
+                return false;
+            }
+            if (parentNorm.isEmpty() && !this.diskRoot.exists() && !this.diskRoot.mkdirs()) {
+                return false;
+            }
+            if (!target.mkdir()) {
+                return false;
+            }
+            flushToStack();
+            return true;
+        }
+
         if (this.directories.containsKey(norm) || this.files.containsKey(norm)) {
             return false;
         }
@@ -189,6 +354,31 @@ public class OpticalDiscArchive implements FileSystem {
         String norm = normalizePath(path);
         if (norm == null || norm.isEmpty()) {
             return false;
+        }
+
+        if (this.diskRoot != null) {
+            File target = resolveDiskFile(norm);
+            if (target == null || !target.exists()) {
+                return false;
+            }
+            if (target.isDirectory()) {
+                File[] children = target.listFiles();
+                if (children != null && children.length > 0) {
+                    return false;
+                }
+                if (!target.delete()) {
+                    return false;
+                }
+                flushToStack();
+                return true;
+            }
+            long removedLen = target.length();
+            if (!target.delete()) {
+                return false;
+            }
+            this.usedBytes = Math.max(0L, this.usedBytes - removedLen);
+            flushToStack();
+            return true;
         }
 
         FileEntry removedFile = this.files.remove(norm);
@@ -239,6 +429,40 @@ public class OpticalDiscArchive implements FileSystem {
         String targetParent = parentPath(normTo);
         if (!isDirectoryInternal(targetParent)) {
             return false;
+        }
+
+        if (this.diskRoot != null) {
+            File src = resolveDiskFile(normFrom);
+            File dst = resolveDiskFile(normTo);
+            if (src == null || dst == null || !src.exists()) {
+                throw new FileNotFoundException(from != null ? from : "");
+            }
+            if (src.isDirectory()) {
+                if (dst.exists() || normTo.startsWith(normFrom + "/")) {
+                    return false;
+                }
+                if (!src.renameTo(dst)) {
+                    return false;
+                }
+                flushToStack();
+                return true;
+            }
+            if (dst.isDirectory()) {
+                return false;
+            }
+            long overwrittenLen = 0L;
+            if (dst.isFile()) {
+                overwrittenLen = dst.length();
+                if (!dst.delete()) {
+                    return false;
+                }
+            }
+            if (!src.renameTo(dst)) {
+                return false;
+            }
+            this.usedBytes = Math.max(0L, this.usedBytes - overwrittenLen);
+            flushToStack();
+            return true;
         }
 
         long now = System.currentTimeMillis();
@@ -314,6 +538,26 @@ public class OpticalDiscArchive implements FileSystem {
         if (norm == null) {
             return false;
         }
+        if (this.diskRoot != null) {
+            if (norm.isEmpty()) {
+                this.rootLastModified = time;
+                if (this.diskRoot.isDirectory()) {
+                    this.diskRoot.setLastModified(time);
+                }
+                flushToStack();
+                return true;
+            }
+            File target = resolveDiskFile(norm);
+            if (target == null || !target.exists()) {
+                return false;
+            }
+            boolean ok = target.setLastModified(time);
+            if (ok) {
+                flushToStack();
+            }
+            return ok;
+        }
+
         if (norm.isEmpty()) {
             this.rootLastModified = time;
             flushToStack();
@@ -338,6 +582,10 @@ public class OpticalDiscArchive implements FileSystem {
         String norm = normalizePath(path);
         if (norm == null || norm.isEmpty() || mode == null) {
             throw new FileNotFoundException(path != null ? path : "");
+        }
+
+        if (this.diskRoot != null) {
+            return openDisk(path, norm, mode);
         }
 
         if (mode == Mode.Read) {
@@ -390,6 +638,69 @@ public class OpticalDiscArchive implements FileSystem {
         return id;
     }
 
+    private int openDisk(String rawPath, String norm, Mode mode) throws FileNotFoundException {
+        File target = resolveDiskFile(norm);
+        if (target == null) {
+            throw new FileNotFoundException(rawPath != null ? rawPath : "");
+        }
+
+        if (mode == Mode.Read) {
+            if (!target.isFile()) {
+                throw new FileNotFoundException(rawPath);
+            }
+            try {
+                RandomAccessFile raf = new RandomAccessFile(target, "r");
+                int id = allocateHandleId();
+                this.handles.put(Integer.valueOf(id), new DiskReadHandle(id, raf));
+                return id;
+            } catch (IOException e) {
+                throw new FileNotFoundException(rawPath);
+            }
+        }
+
+        if (isReadOnly()) {
+            throw new FileNotFoundException("read-only filesystem");
+        }
+        if (target.isDirectory()) {
+            throw new FileNotFoundException("is a directory: " + rawPath);
+        }
+        String parentNorm = parentPath(norm);
+        if (!isDirectoryInternal(parentNorm)) {
+            throw new FileNotFoundException("parent directory does not exist: " + rawPath);
+        }
+        if (parentNorm.isEmpty() && !this.diskRoot.exists() && !this.diskRoot.mkdirs()) {
+            throw new FileNotFoundException("failed to create disc storage root");
+        }
+
+        try {
+            boolean existed = target.isFile();
+            long oldLen = existed ? target.length() : 0L;
+            RandomAccessFile raf = new RandomAccessFile(target, "rw");
+            boolean modifiedOnOpen = false;
+            if (mode == Mode.Write) {
+                raf.setLength(0L);
+                raf.seek(0L);
+                this.usedBytes = Math.max(0L, this.usedBytes - oldLen);
+                modifiedOnOpen = true;
+            } else if (mode == Mode.Append) {
+                raf.seek(raf.length());
+                if (!existed) {
+                    modifiedOnOpen = true;
+                }
+            } else {
+                raf.close();
+                throw new FileNotFoundException("unsupported mode");
+            }
+            int id = allocateHandleId();
+            this.handles.put(Integer.valueOf(id), new DiskWriteHandle(id, raf, modifiedOnOpen));
+            return id;
+        } catch (FileNotFoundException e) {
+            throw e;
+        } catch (IOException e) {
+            throw new FileNotFoundException(rawPath);
+        }
+    }
+
     @Override
     public synchronized Handle getHandle(int id) {
         return this.handles.get(Integer.valueOf(id));
@@ -406,9 +717,7 @@ public class OpticalDiscArchive implements FileSystem {
 
     @Override
     public synchronized void load(NBTTagCompound nbt) {
-        // The disc ItemStack NBT is the canonical portable backing store; only fall back to component NBT
-        // if the archive is empty and the supplied compound carries an archive payload.
-        if (!this.files.isEmpty() || !this.directories.isEmpty() || nbt == null) {
+        if (this.diskRoot != null || !this.files.isEmpty() || !this.directories.isEmpty() || nbt == null) {
             return;
         }
         if (nbt.hasKey(ItemOpticalDisc.TAG_ARCHIVE)) {
@@ -421,9 +730,13 @@ public class OpticalDiscArchive implements FileSystem {
         flushToStack();
     }
 
+    // -------------------------------------------------------------------------
+    // Burner operations
+    // -------------------------------------------------------------------------
+
     /**
      * Burns a file at {@code path}, automatically creating any missing parent directories, enforcing read-only state
-     * and media capacity, and flushing the compressed archive to the disc {@link ItemStack} NBT.
+     * and media capacity, and updating disc metadata.
      */
     public synchronized boolean burnFile(String path, byte[] data) {
         if (isReadOnly()) {
@@ -433,20 +746,301 @@ public class OpticalDiscArchive implements FileSystem {
         if (norm == null || norm.isEmpty()) {
             return false;
         }
+
+        byte[] payload = data != null ? data : new byte[0];
+
+        if (this.diskRoot != null) {
+            File target = resolveDiskFile(norm);
+            if (target == null || target.isDirectory()) {
+                return false;
+            }
+            if (!checkDiskAncestorsNotFiles(norm)) {
+                return false;
+            }
+            long oldLength = target.isFile() ? target.length() : 0L;
+            long projectedUsed = this.usedBytes - oldLength + payload.length;
+            if (projectedUsed > effectiveWriteLimit()) {
+                return false;
+            }
+            File parent = target.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                return false;
+            }
+            if (!writeBytesToFile(target, payload, false)) {
+                return false;
+            }
+            this.usedBytes = projectedUsed;
+            flushToStack();
+            return true;
+        }
+
         if (this.directories.containsKey(norm)) {
             return false;
         }
 
-        byte[] payload = data != null ? Arrays.copyOf(data, data.length) : new byte[0];
+        byte[] copy = Arrays.copyOf(payload, payload.length);
         FileEntry existing = this.files.get(norm);
         long oldLength = existing != null ? existing.data.length : 0L;
-        long projectedUsed = this.usedBytes - oldLength + payload.length;
-        if (projectedUsed > this.capacity) {
+        long projectedUsed = this.usedBytes - oldLength + copy.length;
+        if (projectedUsed > effectiveWriteLimit()) {
             return false;
         }
 
-        // Verify no ancestor component is an existing file before creating missing parent directories.
-        String[] parts = norm.split("/");
+        if (!ensureMemoryAncestors(norm)) {
+            return false;
+        }
+
+        long now = System.currentTimeMillis();
+        this.files.put(norm, new FileEntry(copy, now));
+        this.usedBytes = projectedUsed;
+        touchDirectory(parentPath(norm), now);
+        flushToStack();
+        return true;
+    }
+
+    /**
+     * Appends a chunk of bytes to {@code path} (creating the file and any missing parent directories if needed) for
+     * large multi-chunk burns from a RISC-V system.
+     */
+    public synchronized boolean appendFile(String path, byte[] data) {
+        if (isReadOnly()) {
+            return false;
+        }
+        String norm = normalizePath(path);
+        if (norm == null || norm.isEmpty()) {
+            return false;
+        }
+
+        byte[] chunk = data != null ? data : new byte[0];
+
+        if (this.diskRoot != null) {
+            File target = resolveDiskFile(norm);
+            if (target == null || target.isDirectory()) {
+                return false;
+            }
+            if (!checkDiskAncestorsNotFiles(norm)) {
+                return false;
+            }
+            long projectedUsed = this.usedBytes + chunk.length;
+            if (projectedUsed > effectiveWriteLimit()) {
+                return false;
+            }
+            File parent = target.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                return false;
+            }
+            if (!writeBytesToFile(target, chunk, true)) {
+                return false;
+            }
+            this.usedBytes = projectedUsed;
+            flushToStack();
+            return true;
+        }
+
+        if (this.directories.containsKey(norm)) {
+            return false;
+        }
+
+        long projectedUsed = this.usedBytes + chunk.length;
+        if (projectedUsed > effectiveWriteLimit()) {
+            return false;
+        }
+        if (!ensureMemoryAncestors(norm)) {
+            return false;
+        }
+
+        long now = System.currentTimeMillis();
+        FileEntry existing = this.files.get(norm);
+        byte[] merged;
+        if (existing != null) {
+            merged = new byte[existing.data.length + chunk.length];
+            System.arraycopy(existing.data, 0, merged, 0, existing.data.length);
+            System.arraycopy(chunk, 0, merged, existing.data.length, chunk.length);
+        } else {
+            merged = Arrays.copyOf(chunk, chunk.length);
+        }
+        this.files.put(norm, new FileEntry(merged, now));
+        this.usedBytes = projectedUsed;
+        touchDirectory(parentPath(norm), now);
+        flushToStack();
+        return true;
+    }
+
+    /**
+     * Deletes a file or empty directory at {@code path}.
+     */
+    public synchronized boolean deleteFile(String path) {
+        return delete(path);
+    }
+
+    /**
+     * Creates a directory at {@code path}, automatically creating any missing parent directories.
+     */
+    public synchronized boolean makeDir(String path) {
+        if (isReadOnly()) {
+            return false;
+        }
+        String norm = normalizePath(path);
+        if (norm == null || norm.isEmpty()) {
+            return false;
+        }
+
+        if (this.diskRoot != null) {
+            File target = resolveDiskFile(norm);
+            if (target == null || target.exists()) {
+                return false;
+            }
+            if (!checkDiskAncestorsNotFiles(norm)) {
+                return false;
+            }
+            if (!target.mkdirs()) {
+                return false;
+            }
+            flushToStack();
+            return true;
+        }
+
+        if (this.directories.containsKey(norm) || this.files.containsKey(norm)) {
+            return false;
+        }
+        if (!ensureMemoryAncestors(norm)) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
+        this.directories.put(norm, Long.valueOf(now));
+        touchDirectory(parentPath(norm), now);
+        flushToStack();
+        return true;
+    }
+
+    /**
+     * Wipes all files, directories, and any burned ISO reference on an erasable disc ({@link DiscMediaType#CDRW},
+     * {@link DiscMediaType#DVDRW}, or {@link DiscMediaType#EVDRW}), closing all open handles and resetting usage to 0.
+     */
+    public synchronized boolean erase() {
+        if (this.mediaType == null || !this.mediaType.isErasable()
+            || ItemOpticalDisc.getDistroId(this.stack) != null
+            || ItemOpticalDisc.isFinalized(this.stack)) {
+            return false;
+        }
+
+        List<Handle> openHandles = new ArrayList<Handle>(this.handles.values());
+        this.handles.clear();
+        for (Handle handle : openHandles) {
+            if (handle instanceof WriteHandle) {
+                ((WriteHandle) handle).discardAndClose();
+            } else if (handle instanceof DiskWriteHandle) {
+                ((DiskWriteHandle) handle).discardAndClose();
+            } else {
+                handle.close();
+            }
+        }
+
+        if (this.diskRoot != null && this.diskRoot.exists()) {
+            deleteRecursively(this.diskRoot);
+        }
+        this.files.clear();
+        this.directories.clear();
+
+        if (this.stack != null) {
+            ItemOpticalDisc.clearIsoName(this.stack);
+            if (this.stack.hasTagCompound()) {
+                this.stack.getTagCompound()
+                    .removeTag(ItemOpticalDisc.TAG_ARCHIVE);
+            }
+        }
+
+        this.usedBytes = 0L;
+        this.rootLastModified = System.currentTimeMillis();
+        flushToStack();
+        return true;
+    }
+
+    /**
+     * Finalizes a writable recordable disc ({@link DiscMediaType#CDR}, {@link DiscMediaType#DVDR},
+     * {@link DiscMediaType#EVDR}) so it becomes permanently read-only.
+     */
+    public synchronized boolean finalizeDisc() {
+        if (this.mediaType == null || !this.mediaType.isFinalizable()
+            || ItemOpticalDisc.isFinalized(this.stack)
+            || ItemOpticalDisc.getDistroId(this.stack) != null) {
+            return false;
+        }
+        close();
+        ItemOpticalDisc.setFinalized(this.stack, true);
+        flushToStack();
+        return true;
+    }
+
+    /**
+     * Persists disc metadata ({@value ItemOpticalDisc#TAG_USED}, plus {@value ItemOpticalDisc#TAG_ARCHIVE} in NBT
+     * fallback mode) to the {@link ItemStack} NBT and invokes {@code onDirty}.
+     */
+    public synchronized void flushToStack() {
+        if (this.stack == null) {
+            return;
+        }
+        NBTTagCompound tag = ItemOpticalDisc.getOrCreateTag(this.stack);
+        if (this.diskRoot != null) {
+            ItemOpticalDisc.getOrCreateUuid(this.stack);
+            if (tag.hasKey(ItemOpticalDisc.TAG_ARCHIVE)) {
+                tag.removeTag(ItemOpticalDisc.TAG_ARCHIVE);
+            }
+        } else {
+            byte[] compressed = encodeToBytes();
+            if (compressed.length <= MAX_NBT_FALLBACK_BYTES) {
+                tag.setByteArray(ItemOpticalDisc.TAG_ARCHIVE, compressed);
+            }
+        }
+        ItemOpticalDisc.setUsedBytes(this.stack, this.usedBytes);
+        if (this.onDirty != null) {
+            this.onDirty.run();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Disk & NBT internal helpers
+    // -------------------------------------------------------------------------
+
+    private File resolveDiskFile(String normPath) {
+        if (this.diskRoot == null || normPath == null) {
+            return null;
+        }
+        if (normPath.isEmpty()) {
+            return this.diskRoot;
+        }
+        File candidate = new File(this.diskRoot, normPath.replace('/', File.separatorChar));
+        try {
+            String rootCanon = this.diskRoot.getCanonicalPath();
+            String candCanon = candidate.getCanonicalPath();
+            String prefix = rootCanon.endsWith(File.separator) ? rootCanon : rootCanon + File.separator;
+            if (!candCanon.equals(rootCanon) && !candCanon.startsWith(prefix)) {
+                return null;
+            }
+        } catch (IOException ignored) {
+            return null;
+        }
+        return candidate;
+    }
+
+    private boolean checkDiskAncestorsNotFiles(String normPath) {
+        String[] parts = normPath.split("/");
+        StringBuilder ancestor = new StringBuilder();
+        for (int i = 0; i < parts.length - 1; i++) {
+            if (i > 0) {
+                ancestor.append('/');
+            }
+            ancestor.append(parts[i]);
+            File f = resolveDiskFile(ancestor.toString());
+            if (f == null || (f.exists() && !f.isDirectory())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean ensureMemoryAncestors(String normPath) {
+        String[] parts = normPath.split("/");
         StringBuilder ancestor = new StringBuilder();
         for (int i = 0; i < parts.length - 1; i++) {
             if (i > 0) {
@@ -457,7 +1051,6 @@ public class OpticalDiscArchive implements FileSystem {
                 return false;
             }
         }
-
         long now = System.currentTimeMillis();
         ancestor.setLength(0);
         for (int i = 0; i < parts.length - 1; i++) {
@@ -470,68 +1063,61 @@ public class OpticalDiscArchive implements FileSystem {
                 this.directories.put(dirPath, Long.valueOf(now));
             }
         }
-
-        this.files.put(norm, new FileEntry(payload, now));
-        this.usedBytes = projectedUsed;
-        touchDirectory(parentPath(norm), now);
-        flushToStack();
         return true;
     }
 
-    /**
-     * Wipes all files and directories on an erasable disc ({@link DiscMediaType#CDRW}), closing all open handles and
-     * persisting the cleared archive to the disc {@link ItemStack} NBT.
-     */
-    public synchronized boolean erase() {
-        if (this.mediaType == null || !this.mediaType.isErasable() || isReadOnly()) {
+    private static boolean writeBytesToFile(File file, byte[] data, boolean append) {
+        FileOutputStream fos = null;
+        try {
+            fos = new FileOutputStream(file, append);
+            if (data != null && data.length > 0) {
+                fos.write(data);
+            }
+            fos.flush();
+            return true;
+        } catch (IOException ignored) {
             return false;
-        }
-        List<Handle> openHandles = new ArrayList<Handle>(this.handles.values());
-        this.handles.clear();
-        for (Handle handle : openHandles) {
-            if (handle instanceof WriteHandle) {
-                ((WriteHandle) handle).discardAndClose();
-            } else {
-                handle.close();
+        } finally {
+            if (fos != null) {
+                try {
+                    fos.close();
+                } catch (IOException ignored) {}
             }
         }
-        this.files.clear();
-        this.directories.clear();
-        this.usedBytes = 0L;
-        this.rootLastModified = System.currentTimeMillis();
-        flushToStack();
-        return true;
     }
 
-    /**
-     * Finalizes a writable {@link DiscMediaType#CDR} disc so it becomes permanently read-only.
-     */
-    public synchronized boolean finalizeDisc() {
-        if (this.mediaType == null || !this.mediaType.isFinalizable() || ItemOpticalDisc.isFinalized(this.stack)) {
-            return false;
+    private static long computeDirectoryUsedBytes(File dir) {
+        if (dir == null || !dir.isDirectory()) {
+            return 0L;
         }
-        close();
-        ItemOpticalDisc.setFinalized(this.stack, true);
-        flushToStack();
-        return true;
+        File[] children = dir.listFiles();
+        if (children == null) {
+            return 0L;
+        }
+        long total = 0L;
+        for (File child : children) {
+            if (child.isDirectory()) {
+                total += computeDirectoryUsedBytes(child);
+            } else if (child.isFile()) {
+                total += child.length();
+            }
+        }
+        return total;
     }
 
-    /**
-     * Serializes and zlib-compresses the in-memory filesystem into the disc {@link ItemStack}'s NBT
-     * ({@value ItemOpticalDisc#TAG_ARCHIVE}), updates {@value ItemOpticalDisc#TAG_USED} for fast tooltip rendering, and
-     * notifies {@code onDirty}.
-     */
-    public synchronized void flushToStack() {
-        if (this.stack == null) {
+    private static void deleteRecursively(File file) {
+        if (file == null || !file.exists()) {
             return;
         }
-        byte[] compressed = encodeToBytes();
-        NBTTagCompound tag = ItemOpticalDisc.getOrCreateTag(this.stack);
-        tag.setByteArray(ItemOpticalDisc.TAG_ARCHIVE, compressed);
-        tag.setInteger(ItemOpticalDisc.TAG_USED, (int) Math.min(Integer.MAX_VALUE, this.usedBytes));
-        if (this.onDirty != null) {
-            this.onDirty.run();
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteRecursively(child);
+                }
+            }
         }
+        file.delete();
     }
 
     private void loadFromStack() {
@@ -541,6 +1127,8 @@ public class OpticalDiscArchive implements FileSystem {
         NBTTagCompound tag = this.stack.getTagCompound();
         if (tag.hasKey(ItemOpticalDisc.TAG_ARCHIVE)) {
             loadFromBytes(tag.getByteArray(ItemOpticalDisc.TAG_ARCHIVE));
+        } else if (ItemOpticalDisc.getIsoName(this.stack) != null) {
+            this.usedBytes = ItemOpticalDisc.getUsedBytes(this.stack);
         }
     }
 
@@ -655,11 +1243,25 @@ public class OpticalDiscArchive implements FileSystem {
     }
 
     private boolean existsInternal(String norm) {
-        return norm.isEmpty() || this.directories.containsKey(norm) || this.files.containsKey(norm);
+        if (norm.isEmpty()) {
+            return true;
+        }
+        if (this.diskRoot != null) {
+            File f = resolveDiskFile(norm);
+            return f != null && f.exists();
+        }
+        return this.directories.containsKey(norm) || this.files.containsKey(norm);
     }
 
     private boolean isDirectoryInternal(String norm) {
-        return norm.isEmpty() || this.directories.containsKey(norm);
+        if (norm.isEmpty()) {
+            return true;
+        }
+        if (this.diskRoot != null) {
+            File f = resolveDiskFile(norm);
+            return f != null && f.isDirectory();
+        }
+        return this.directories.containsKey(norm);
     }
 
     private void touchDirectory(String normDir, long now) {
@@ -695,7 +1297,7 @@ public class OpticalDiscArchive implements FileSystem {
     }
 
     private static String normalizePath(String rawPath) {
-        if (rawPath == null) {
+        if (rawPath == null || rawPath.indexOf('\0') >= 0) {
             return null;
         }
         String replaced = rawPath.replace('\\', '/');
@@ -726,6 +1328,10 @@ public class OpticalDiscArchive implements FileSystem {
         }
         return sb.toString();
     }
+
+    // -------------------------------------------------------------------------
+    // Handles (in-memory NBT fallback + disk-backed streaming)
+    // -------------------------------------------------------------------------
 
     private static final class FileEntry {
 
@@ -892,12 +1498,202 @@ public class OpticalDiscArchive implements FileSystem {
                 long currentLen = existing != null ? existing.data.length : 0L;
                 long newLen = (long) this.buffer.size() + value.length;
                 long projectedUsed = OpticalDiscArchive.this.usedBytes - currentLen + newLen;
-                if (projectedUsed > OpticalDiscArchive.this.capacity) {
+                if (projectedUsed > effectiveWriteLimit()) {
                     throw new IOException("not enough space");
                 }
                 this.buffer.write(value);
                 byte[] updated = this.buffer.toByteArray();
                 OpticalDiscArchive.this.files.put(this.path, new FileEntry(updated, System.currentTimeMillis()));
+                OpticalDiscArchive.this.usedBytes = projectedUsed;
+                this.dirty = true;
+            }
+        }
+    }
+
+    private final class DiskReadHandle implements Handle {
+
+        private final int id;
+        private final RandomAccessFile raf;
+        private boolean closed;
+
+        DiskReadHandle(int id, RandomAccessFile raf) {
+            this.id = id;
+            this.raf = raf;
+        }
+
+        @Override
+        public long position() {
+            synchronized (OpticalDiscArchive.this) {
+                if (this.closed) {
+                    return 0L;
+                }
+                try {
+                    return this.raf.getFilePointer();
+                } catch (IOException ignored) {
+                    return 0L;
+                }
+            }
+        }
+
+        @Override
+        public long length() {
+            synchronized (OpticalDiscArchive.this) {
+                if (this.closed) {
+                    return 0L;
+                }
+                try {
+                    return this.raf.length();
+                } catch (IOException ignored) {
+                    return 0L;
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            synchronized (OpticalDiscArchive.this) {
+                if (this.closed) {
+                    return;
+                }
+                this.closed = true;
+                OpticalDiscArchive.this.handles.remove(Integer.valueOf(this.id));
+                try {
+                    this.raf.close();
+                } catch (IOException ignored) {}
+            }
+        }
+
+        @Override
+        public int read(byte[] into) throws IOException {
+            synchronized (OpticalDiscArchive.this) {
+                if (this.closed) {
+                    throw new IOException("handle is closed");
+                }
+                if (into == null || into.length == 0) {
+                    return 0;
+                }
+                return this.raf.read(into);
+            }
+        }
+
+        @Override
+        public long seek(long to) throws IOException {
+            synchronized (OpticalDiscArchive.this) {
+                if (this.closed) {
+                    throw new IOException("handle is closed");
+                }
+                if (to < 0L) {
+                    throw new IOException("invalid seek offset");
+                }
+                long clamped = Math.min(to, this.raf.length());
+                this.raf.seek(clamped);
+                return clamped;
+            }
+        }
+
+        @Override
+        public void write(byte[] value) throws IOException {
+            throw new IOException("bad file descriptor");
+        }
+    }
+
+    private final class DiskWriteHandle implements Handle {
+
+        private final int id;
+        private final RandomAccessFile raf;
+        private boolean dirty;
+        private boolean closed;
+
+        DiskWriteHandle(int id, RandomAccessFile raf, boolean dirty) {
+            this.id = id;
+            this.raf = raf;
+            this.dirty = dirty;
+        }
+
+        @Override
+        public long position() {
+            synchronized (OpticalDiscArchive.this) {
+                if (this.closed) {
+                    return 0L;
+                }
+                try {
+                    return this.raf.getFilePointer();
+                } catch (IOException ignored) {
+                    return 0L;
+                }
+            }
+        }
+
+        @Override
+        public long length() {
+            synchronized (OpticalDiscArchive.this) {
+                if (this.closed) {
+                    return 0L;
+                }
+                try {
+                    return this.raf.length();
+                } catch (IOException ignored) {
+                    return 0L;
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            synchronized (OpticalDiscArchive.this) {
+                if (this.closed) {
+                    return;
+                }
+                this.closed = true;
+                OpticalDiscArchive.this.handles.remove(Integer.valueOf(this.id));
+                try {
+                    this.raf.close();
+                } catch (IOException ignored) {}
+                if (this.dirty) {
+                    this.dirty = false;
+                    flushToStack();
+                }
+            }
+        }
+
+        void discardAndClose() {
+            synchronized (OpticalDiscArchive.this) {
+                this.dirty = false;
+                this.closed = true;
+                OpticalDiscArchive.this.handles.remove(Integer.valueOf(this.id));
+                try {
+                    this.raf.close();
+                } catch (IOException ignored) {}
+            }
+        }
+
+        @Override
+        public int read(byte[] into) throws IOException {
+            throw new IOException("bad file descriptor");
+        }
+
+        @Override
+        public long seek(long to) throws IOException {
+            throw new IOException("bad file descriptor");
+        }
+
+        @Override
+        public void write(byte[] value) throws IOException {
+            synchronized (OpticalDiscArchive.this) {
+                if (this.closed) {
+                    throw new IOException("handle is closed");
+                }
+                if (isReadOnly()) {
+                    throw new IOException("read-only filesystem");
+                }
+                if (value == null || value.length == 0) {
+                    return;
+                }
+                long projectedUsed = OpticalDiscArchive.this.usedBytes + value.length;
+                if (projectedUsed > effectiveWriteLimit()) {
+                    throw new IOException("not enough space");
+                }
+                this.raf.write(value);
                 OpticalDiscArchive.this.usedBytes = projectedUsed;
                 this.dirty = true;
             }

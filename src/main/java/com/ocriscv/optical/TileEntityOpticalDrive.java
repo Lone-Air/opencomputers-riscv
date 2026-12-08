@@ -30,10 +30,11 @@ import li.cil.oc.api.network.Visibility;
  * TileEntity for {@link BlockOpticalDrive}.
  *
  * <p>
- * Exposes the OpenComputers {@code optical_drive} component for media inspection, burning, erasing,
- * finalizing, and ejecting, and dynamically mounts the inserted disc's {@link li.cil.oc.api.fs.FileSystem}
- * as a network-visible {@code filesystem} component so RISC-V BIOS and OS kernels can boot and read
- * directly from optical discs.
+ * Strictly read-only optical disc reader: exposes the OpenComputers {@code optical_drive} component for media
+ * inspection and ejection, and dynamically mounts the inserted disc via
+ * {@link ItemOpticalDisc#createReadOnlyFileSystem(ItemStack, Runnable)} as a read-only network-visible
+ * {@code filesystem} component so RISC-V BIOS and OS kernels can boot and read from optical discs. Burning, erasing,
+ * finalizing, and relabeling require an {@link BlockOpticalBurner}.
  */
 public class TileEntityOpticalDrive extends TileEntity implements Environment, ISidedInventory {
 
@@ -42,13 +43,14 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
     private static final String NBT_NODE = "oc:node";
     private static final String NBT_DISC_NODE = "oc:discNode";
     private static final String NBT_LOADED = "loaded";
+    private static final String READ_ONLY_ERROR = "optical drive is read-only; use an Optical Burner";
 
     private final Component driveNode;
     private boolean addedToNetwork;
     private ItemStack discStack;
     private boolean clientLoaded;
+    private li.cil.oc.api.fs.FileSystem discFs;
     private ManagedEnvironment discEnv;
-    private OpticalDiscArchive discArchive;
     private NBTTagCompound pendingDiscNodeNbt;
 
     public TileEntityOpticalDrive() {
@@ -75,8 +77,7 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
     }
 
     /**
-     * Removes and returns the inserted disc, flushing any buffered archive changes and unmounting
-     * its OpenComputers filesystem component.
+     * Removes and returns the inserted disc, unmounting its OpenComputers filesystem component.
      */
     public ItemStack removeDisc() {
         if (discStack == null) {
@@ -211,17 +212,7 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
             }
         };
 
-        li.cil.oc.api.fs.FileSystem fs;
-        if (discArchive != null) {
-            fs = discArchive;
-        } else {
-            fs = ItemOpticalDisc.createFileSystem(mountedStack, onDirty);
-            if (fs instanceof OpticalDiscArchive) {
-                discArchive = (OpticalDiscArchive) fs;
-            } else {
-                discArchive = null;
-            }
-        }
+        li.cil.oc.api.fs.FileSystem fs = ItemOpticalDisc.createReadOnlyFileSystem(mountedStack, onDirty);
         if (fs == null) {
             return;
         }
@@ -235,11 +226,7 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
 
             @Override
             public void setLabel(String value) {
-                if (ItemOpticalDisc.isReadOnly(mountedStack)) {
-                    throw new IllegalArgumentException("label is read only");
-                }
-                ItemOpticalDisc.setLabel(mountedStack, value);
-                markDirty();
+                throw new IllegalArgumentException(READ_ONLY_ERROR);
             }
 
             @Override
@@ -255,12 +242,10 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
 
         discEnv = FileSystem.asManagedEnvironment(fs, discLabel, null, null, 2);
         if (discEnv == null) {
-            if (discArchive != null) {
-                discArchive.close();
-                discArchive = null;
-            }
+            fs.close();
             return;
         }
+        discFs = fs;
 
         Node envNode = discEnv.node();
         if (envNode != null) {
@@ -276,10 +261,9 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
     }
 
     private void unmountDisc() {
-        if (discArchive != null) {
-            discArchive.flushToStack();
-            discArchive.close();
-            discArchive = null;
+        if (discFs != null) {
+            discFs.close();
+            discFs = null;
         }
         if (discEnv != null) {
             Node envNode = discEnv.node();
@@ -338,9 +322,6 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
     @Override
     public void writeToNBT(NBTTagCompound nbt) {
         super.writeToNBT(nbt);
-        if (discArchive != null) {
-            discArchive.flushToStack();
-        }
         if (discStack != null) {
             NBTTagCompound discTag = new NBTTagCompound();
             discStack.writeToNBT(discTag);
@@ -381,17 +362,17 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
     }
 
     // -------------------------------------------------------------------------
-    // OpenComputers component callbacks
+    // OpenComputers component callbacks (strictly read-only drive)
     // -------------------------------------------------------------------------
 
     @Callback(direct = true, doc = "function():boolean -- Returns whether the optical drive is empty.")
     public Object[] isEmpty(Context context, Arguments args) {
-        return new Object[] { discStack == null };
+        return new Object[] { Boolean.valueOf(discStack == null) };
     }
 
     @Callback(
         direct = true,
-        doc = "function():string -- Returns the media type ('cdrom', 'cdr', 'cdrw') of the inserted disc, or nil if empty.")
+        doc = "function():string -- Returns the media type (e.g. 'cdrom', 'cdr', 'dvdrw', 'evdr') of the inserted disc, or nil if empty.")
     public Object[] getMediaType(Context context, Arguments args) {
         if (discStack == null) {
             return new Object[] { null };
@@ -409,62 +390,50 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
     }
 
     @Callback(
-        direct = false,
-        doc = "function(label:string):string -- Sets the label of a writable optical disc and returns the new label.")
-    public Object[] setLabel(Context context, Arguments args) {
+        direct = true,
+        doc = "function():string -- Returns the burned server ISO filename on the inserted disc, or nil if none.")
+    public Object[] getIsoName(Context context, Arguments args) {
         if (discStack == null) {
-            return new Object[] { null, "no disc inserted" };
+            return new Object[] { null };
         }
-        if (ItemOpticalDisc.isReadOnly(discStack)) {
-            return new Object[] { null, "disc is read-only" };
-        }
-        String label = args.checkString(0);
-        ItemOpticalDisc.setLabel(discStack, label);
-        markDirty();
-        return new Object[] { ItemOpticalDisc.getLabel(discStack) };
+        String isoName = ItemOpticalDisc.getIsoName(discStack);
+        return new Object[] { (isoName != null && !isoName.isEmpty()) ? isoName : null };
     }
 
-    @Callback(direct = true, doc = "function():boolean -- Returns whether the inserted disc is read-only.")
+    @Callback(
+        direct = true,
+        doc = "function():boolean -- Always returns true; the Optical Drive is strictly read-only.")
     public Object[] isReadOnly(Context context, Arguments args) {
-        if (discStack == null) {
-            return new Object[] { true };
-        }
-        return new Object[] { ItemOpticalDisc.isReadOnly(discStack) };
+        return new Object[] { Boolean.TRUE };
     }
 
     @Callback(direct = true, doc = "function():boolean -- Returns whether the inserted disc has been finalized.")
     public Object[] isFinalized(Context context, Arguments args) {
         if (discStack == null) {
-            return new Object[] { false };
+            return new Object[] { Boolean.FALSE };
         }
-        return new Object[] { ItemOpticalDisc.isFinalized(discStack) };
+        return new Object[] { Boolean.valueOf(ItemOpticalDisc.isFinalized(discStack)) };
     }
 
     @Callback(direct = true, doc = "function():number -- Returns the total capacity of the inserted disc in bytes.")
     public Object[] getCapacity(Context context, Arguments args) {
         if (discStack == null) {
-            return new Object[] { 0L };
+            return new Object[] { Long.valueOf(0L) };
         }
-        if (discArchive != null) {
-            return new Object[] { discArchive.spaceTotal() };
-        }
-        return new Object[] { ItemOpticalDisc.getCapacity(discStack) };
+        return new Object[] { Long.valueOf(ItemOpticalDisc.getCapacity(discStack)) };
     }
 
     @Callback(direct = true, doc = "function():number -- Returns the used space on the inserted disc in bytes.")
     public Object[] getUsed(Context context, Arguments args) {
         if (discStack == null) {
-            return new Object[] { 0L };
+            return new Object[] { Long.valueOf(0L) };
         }
-        if (discArchive != null) {
-            return new Object[] { discArchive.spaceUsed() };
-        }
-        return new Object[] { ItemOpticalDisc.getUsedBytes(discStack) };
+        return new Object[] { Long.valueOf(ItemOpticalDisc.getUsedBytes(discStack)) };
     }
 
     @Callback(
         direct = true,
-        doc = "function():string -- Returns the component address of the mounted disc filesystem, or nil if none.")
+        doc = "function():string -- Returns the component address of the mounted read-only disc filesystem, or nil if none.")
     public Object[] getFilesystemAddress(Context context, Arguments args) {
         if (discEnv != null && discEnv.node() != null) {
             return new Object[] { discEnv.node()
@@ -473,89 +442,32 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
         return new Object[] { null };
     }
 
-    private OpticalDiscArchive getOrOpenArchive() {
-        if (discArchive != null) {
-            return discArchive;
-        }
-        if (discStack == null || discEnv != null) {
-            return null;
-        }
-        discArchive = ItemOpticalDisc.openArchive(discStack, new Runnable() {
-
-            @Override
-            public void run() {
-                markDirty();
-            }
-        });
-        return discArchive;
+    @Callback(
+        direct = false,
+        doc = "function(label:string):boolean, string -- Unsupported on read-only Optical Drive; use an Optical Burner.")
+    public Object[] setLabel(Context context, Arguments args) {
+        return new Object[] { Boolean.FALSE, READ_ONLY_ERROR };
     }
 
     @Callback(
         direct = false,
-        doc = "function(path:string, data:string):boolean[, string] -- Burns a file onto a writable CD-R or CD-RW disc.")
+        doc = "function(path:string, data:string):boolean, string -- Unsupported on read-only Optical Drive; use an Optical Burner.")
     public Object[] burnFile(Context context, Arguments args) {
-        String path = args.checkString(0);
-        byte[] data = args.checkByteArray(1);
-        if (discStack == null) {
-            return new Object[] { false, "no disc inserted" };
-        }
-        if (ItemOpticalDisc.isReadOnly(discStack)) {
-            return new Object[] { false, "disc is read-only" };
-        }
-        OpticalDiscArchive archive = getOrOpenArchive();
-        if (archive == null) {
-            return new Object[] { false, "disc does not support burning" };
-        }
-        if (!archive.burnFile(path, data)) {
-            return new Object[] { false, "burn failed (invalid path, read-only, or insufficient space)" };
-        }
-        markDirty();
-        return new Object[] { true };
-    }
-
-    @Callback(direct = false, doc = "function():boolean[, string] -- Erases all files on an inserted CD-RW disc.")
-    public Object[] erase(Context context, Arguments args) {
-        if (discStack == null) {
-            return new Object[] { false, "no disc inserted" };
-        }
-        DiscMediaType type = ItemOpticalDisc.getMediaType(discStack);
-        if (type == null || !type.isErasable()) {
-            return new Object[] { false, "disc is not erasable (CD-RW required)" };
-        }
-        OpticalDiscArchive archive = getOrOpenArchive();
-        if (archive == null) {
-            return new Object[] { false, "disc archive unavailable" };
-        }
-        if (!archive.erase()) {
-            return new Object[] { false, "erase failed" };
-        }
-        markDirty();
-        return new Object[] { true };
+        return new Object[] { Boolean.FALSE, READ_ONLY_ERROR };
     }
 
     @Callback(
         direct = false,
-        doc = "function():boolean[, string] -- Finalizes a CD-R disc, locking it permanently read-only.")
+        doc = "function():boolean, string -- Unsupported on read-only Optical Drive; use an Optical Burner.")
+    public Object[] erase(Context context, Arguments args) {
+        return new Object[] { Boolean.FALSE, READ_ONLY_ERROR };
+    }
+
+    @Callback(
+        direct = false,
+        doc = "function():boolean, string -- Unsupported on read-only Optical Drive; use an Optical Burner.")
     public Object[] finalizeDisc(Context context, Arguments args) {
-        if (discStack == null) {
-            return new Object[] { false, "no disc inserted" };
-        }
-        DiscMediaType type = ItemOpticalDisc.getMediaType(discStack);
-        if (type == null || !type.isFinalizable()) {
-            return new Object[] { false, "disc is not finalizable (CD-R required)" };
-        }
-        if (ItemOpticalDisc.isFinalized(discStack)) {
-            return new Object[] { false, "disc is already finalized" };
-        }
-        OpticalDiscArchive archive = getOrOpenArchive();
-        if (archive == null) {
-            return new Object[] { false, "disc archive unavailable" };
-        }
-        if (!archive.finalizeDisc()) {
-            return new Object[] { false, "finalize failed" };
-        }
-        markDirty();
-        return new Object[] { true };
+        return new Object[] { Boolean.FALSE, READ_ONLY_ERROR };
     }
 
     @Callback(
@@ -563,7 +475,7 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
         doc = "function():boolean -- Ejects the inserted disc into the world in front of the drive.")
     public Object[] eject(Context context, Arguments args) {
         if (discStack == null) {
-            return new Object[] { false };
+            return new Object[] { Boolean.FALSE };
         }
         ItemStack ejected = removeDisc();
         if (ejected != null) {
@@ -571,9 +483,9 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
             if (worldObj != null) {
                 worldObj.playSoundEffect(xCoord + 0.5D, yCoord + 0.5D, zCoord + 0.5D, "random.click", 0.6F, 0.85F);
             }
-            return new Object[] { true };
+            return new Object[] { Boolean.TRUE };
         }
-        return new Object[] { false };
+        return new Object[] { Boolean.FALSE };
     }
 
     // -------------------------------------------------------------------------

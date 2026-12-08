@@ -4,12 +4,13 @@
 /*
  * Mini-Linux Live CD Kernel for OpenComputers RISC-V (RV64IMAC + Zicsr).
  * Linked at OC_KERNEL_BASE (0x80004000) and booted directly by 'EEPROM (RISC-V BIOS)'.
- * Supports Tier 1/2/3 GPU, 192 KiB RAM, and full Optical Drive (CD-ROM/CD-R/CD-RW) tools.
+ * Supports Tier 1/2/3 GPU, 192 KiB RAM, read-only Optical Drives, and powered Optical Burners
+ * (CD/DVD/EVD + server ISO burning).
  */
 
 #define MAX_OPT_DRIVES 8
 #define MAX_FS_DEVS    12
-#define SCRATCH_OFFSET 0x6800ULL /* 26 KiB past OC_KERNEL_BASE (strictly above <=24 KiB image+bss) */
+#define SCRATCH_OFFSET 0x7400ULL /* 29 KiB past OC_KERNEL_BASE (strictly above <=28 KiB image+bss) */
 #define STACK_GUARD    0x2000ULL /* 8 KiB stack safety margin */
 
 static uint64_t g_ram_base;
@@ -25,6 +26,7 @@ static int64_t g_col = 1;
 static int64_t g_row = 1;
 
 static uint32_t g_boot_drives;
+static uint32_t g_boot_burners;
 static uint8_t g_args[512];
 static uint8_t g_out[2304];
 
@@ -322,19 +324,34 @@ static void con_put_short_addr(const char *addr) {
     con_write(addr, n);
 }
 
-static void con_put_size(uint64_t bytes) {
-    if (bytes >= (1ULL << 30)) {
-        con_put_u64(bytes >> 30);
-        con_puts("G");
+__attribute__((noinline))
+static void con_put_size(uint64_t bytes, int verbose) {
+    if (bytes >= 1000000000ULL) {
+        if ((bytes & ((1ULL << 30) - 1ULL)) == 0) {
+            con_put_u64(bytes >> 30);
+        } else {
+            uint64_t t = (bytes + 50000000ULL) / 100000000ULL;
+            con_put_u64(t / 10ULL);
+            if (t % 10ULL) {
+                con_puts(".");
+                con_put_u64(t % 10ULL);
+            }
+        }
+        con_puts(verbose ? " GB" : "G");
     } else if (bytes >= (1ULL << 20)) {
-        con_put_u64(bytes >> 20);
-        con_puts("M");
+        uint64_t t = (bytes * 10ULL + (1ULL << 19)) / (1ULL << 20);
+        con_put_u64(t / 10ULL);
+        if (t % 10ULL) {
+            con_puts(".");
+            con_put_u64(t % 10ULL);
+        }
+        con_puts(verbose ? " MB" : "M");
     } else if (bytes >= 1024ULL) {
         con_put_u64(bytes >> 10);
-        con_puts("K");
+        con_puts(verbose ? " KB" : "K");
     } else {
         con_put_u64(bytes);
-        con_puts("B");
+        con_puts(verbose ? " B" : "B");
     }
 }
 
@@ -441,7 +458,7 @@ static int parse_bool_err(int64_t n, int *ok_out, char *err_buf, size_t err_cap)
     int b = 0;
     if (oc_r_bool(&r, &b)) {
         *ok_out = b;
-        if (!b && cnt >= 2) {
+        if (cnt >= 2) {
             ml_r_cstr(&r, err_buf, err_cap);
         }
         return 1;
@@ -454,19 +471,33 @@ static int parse_bool_err(int64_t n, int *ok_out, char *err_buf, size_t err_cap)
     return 0;
 }
 
-/* --- Optical Drive Subsystem --- */
+/* --- Optical Drive & Burner Subsystem --- */
 
 typedef struct {
     char addr[40];
+    int is_burner;
     int empty;
     int read_only;
     int finalized;
+    int burning;
+    int64_t burn_pct;
+    int64_t energy;
+    int64_t energy_max;
     int64_t used;
     int64_t cap;
     char media[16];
     char label[48];
+    char iso[64];
     char fs_addr[40];
 } opt_drive_t;
+
+static int is_media_rw(const char *m) {
+    return k_streq(m, "cdrw") || k_streq(m, "dvdrw") || k_streq(m, "evdrw");
+}
+
+static int is_media_r(const char *m) {
+    return k_streq(m, "cdr") || k_streq(m, "dvdr") || k_streq(m, "evdr");
+}
 
 static int list_components_by_type(const char *type, char addrs[][40], int max_items) {
     int64_t n = oc_component_list(type, k_strlen(type), 1, g_out, sizeof(g_out));
@@ -483,65 +514,121 @@ static int list_components_by_type(const char *type, char addrs[][40], int max_i
     return count;
 }
 
-static void query_optical_drive(const char *addr, opt_drive_t *d) {
+static int64_t comp_get_progress(const char *addr) {
+    int64_t n = ml_invoke(addr, "getBurnProgress", 0, 0, g_out, 32);
+    if (n < 3) return 0;
+    oc_reader_t r;
+    oc_r_init(&r, g_out, (size_t)n);
+    if (oc_r_peek(&r) == OC_TAG_DOUBLE && r.pos + 9 <= r.len) {
+        uint64_t bits = rd_u64(r.buf + r.pos + 1);
+        int exp = (int)((bits >> 52) & 0x7FF) - 1023;
+        if (exp < 0) {
+            if (exp < -10) return 0;
+            uint64_t frac = (bits & 0x000FFFFFFFFFFFFFULL) | 0x0010000000000000ULL;
+            return (int64_t)((frac * 100ULL) >> (52 - exp));
+        }
+    }
+    int64_t v = 0;
+    ml_r_int(&r, &v);
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    return v;
+}
+
+__attribute__((noinline))
+static void query_optical_dev(const char *addr, int is_burner, opt_drive_t *d) {
+    k_memset(d, 0, sizeof(*d));
     k_copy_cstr(d->addr, sizeof(d->addr), addr);
+    d->is_burner = is_burner;
     d->empty = comp_get_bool(addr, "isEmpty", 0);
     comp_get_str(addr, "getMediaType", d->media, sizeof(d->media));
     comp_get_str(addr, "getLabel", d->label, sizeof(d->label));
+    comp_get_str(addr, "getIsoName", d->iso, sizeof(d->iso));
     d->read_only = comp_get_bool(addr, "isReadOnly", 1);
     d->finalized = comp_get_bool(addr, "isFinalized", 0);
     d->used = comp_get_i64(addr, "getUsed", 0);
     d->cap = comp_get_i64(addr, "getCapacity", 0);
     comp_get_str(addr, "getFilesystemAddress", d->fs_addr, sizeof(d->fs_addr));
-    if (!d->media[0]) d->empty = 1;
+    if (!d->media[0] || k_streq(d->media, "none")) d->empty = 1;
+    if (is_burner) {
+        int64_t en = ml_invoke(addr, "getEnergy", 0, 0, g_out, 64);
+        if (en >= 11) {
+            oc_reader_t r;
+            if (oc_r_init(&r, g_out, (size_t)en) >= 2) {
+                ml_r_int(&r, &d->energy);
+                ml_r_int(&r, &d->energy_max);
+            }
+        }
+        d->burning = comp_get_bool(addr, "isBurning", 0);
+        if (d->burning) d->burn_pct = comp_get_progress(addr);
+    }
 }
 
-/* mode: 0 = writable (burn/burnclone), 1 = erasable (cdrw), 2 = finalizable (unfinalized cdr) */
-static int find_target_drive(int mode, char *out_addr) {
+/*
+ * Find an optical_burner for a write/burn/iso operation.
+ * mode: 0 = burn, 1 = erase, 2 = finalize, 3 = isolist (any burner), 4 = burniso, 5 = burnclone
+ */
+__attribute__((noinline))
+static int find_target_burner(int mode, char *out_addr) {
     char addrs[MAX_OPT_DRIVES][40];
-    int n = list_components_by_type("optical_drive", addrs, MAX_OPT_DRIVES);
+    int n = list_components_by_type("optical_burner", addrs, MAX_OPT_DRIVES);
     if (n == 0) {
-        con_println("Error: no optical_drive connected.");
+        char drv_addrs[MAX_OPT_DRIVES][40];
+        if (list_components_by_type("optical_drive", drv_addrs, MAX_OPT_DRIVES) > 0) {
+            con_println("No optical_burner found (optical_drive is read-only; attach a powered Optical Burner)");
+        } else {
+            con_println("Error: no optical_burner found (attach a powered Optical Burner).");
+        }
         return 0;
     }
 
-    int loaded = 0;
-    int ro_cnt = 0;
+    if (mode == 3) {
+        k_copy_cstr(out_addr, 40, addrs[0]);
+        return 1;
+    }
+
+    int first_loaded = -1;
+    int any_burning = 0;
     for (int i = 0; i < n; i++) {
         opt_drive_t d;
-        query_optical_drive(addrs[i], &d);
+        query_optical_dev(addrs[i], 1, &d);
         if (d.empty) continue;
-        loaded++;
-        if (d.read_only) {
-            ro_cnt++;
+        if (first_loaded < 0) first_loaded = i;
+        if (d.burning) {
+            any_burning = 1;
             continue;
         }
-        if (mode == 0) {
+        if ((mode == 0 || mode == 5) && !d.read_only) {
             k_copy_cstr(out_addr, 40, d.addr);
             return 1;
         }
-        if (mode == 1 && k_streq(d.media, "cdrw")) {
+        if (mode == 1 && is_media_rw(d.media)) {
             k_copy_cstr(out_addr, 40, d.addr);
             return 1;
         }
-        if (mode == 2 && k_streq(d.media, "cdr") && !d.finalized) {
+        if (mode == 2 && is_media_r(d.media) && !d.finalized) {
+            k_copy_cstr(out_addr, 40, d.addr);
+            return 1;
+        }
+        if (mode == 4 && (!d.read_only || is_media_rw(d.media))) {
             k_copy_cstr(out_addr, 40, d.addr);
             return 1;
         }
     }
 
-    if (loaded == 0) {
-        con_println("Error: all optical drives are empty.");
-    } else if (mode == 1) {
-        con_println("Error: no writable CD-RW disc found.");
-    } else if (mode == 2) {
-        con_println("Error: no unfinalized CD-R disc found.");
-    } else if (ro_cnt == loaded) {
-        con_println("Error: no writable disc (CD-R/CD-RW) found; inserted disc(s) are read-only.");
-    } else {
-        con_println("Error: no compatible writable disc found.");
+    if (first_loaded < 0) {
+        con_println("Error: no disc inserted in optical_burner.");
+        return 0;
     }
-    return 0;
+    if (mode == 5) {
+        con_println(any_burning
+            ? "Error: optical_burner is busy burning."
+            : "Error: no writable disc in optical_burner (disc is read-only).");
+        return 0;
+    }
+    /* Fall back to loaded burner so optical_burner reports its exact reason (e.g. disc is read-only / busy). */
+    k_copy_cstr(out_addr, 40, addrs[first_loaded]);
+    return 1;
 }
 
 /* --- Built-in Shell Commands --- */
@@ -575,8 +662,10 @@ static void cmd_dmesg(int full) {
     con_puts("[    0.000000] VFS: root on ");
     if (g_boot_fs[0]) con_put_short_addr(g_boot_fs);
     else con_puts("(none)");
-    con_puts(" (optical_drive=");
+    con_puts(" (drives=");
     con_put_u64(g_boot_drives);
+    con_puts(", burners=");
+    con_put_u64(g_boot_burners);
     con_println(")");
 
     if (full) {
@@ -776,6 +865,26 @@ static void cmd_lsdev(void) {
     }
 }
 
+static void print_opt_blk_row(const char *pfx, int idx, const opt_drive_t *d) {
+    con_puts(pfx);
+    con_put_u64((uint64_t)idx);
+    con_puts("    ");
+    if (d->empty) {
+        con_println("empty  0B/0B      -  (no disc)");
+        return;
+    }
+    con_puts(d->media);
+    size_t ml = k_strlen(d->media);
+    while (ml < 7) { con_puts(" "); ml++; }
+    con_put_size(d->used > 0 ? (uint64_t)d->used : 0, 0);
+    con_puts("/");
+    con_put_size(d->cap > 0 ? (uint64_t)d->cap : 0, 0);
+    con_puts(d->read_only ? " RO " : " RW ");
+    if (d->label[0]) con_println(d->label);
+    else if (d->iso[0]) con_println(d->iso);
+    else con_println("-");
+}
+
 __attribute__((noinline))
 static void cmd_lsblk(void) {
     char tmp_addr[48];
@@ -800,9 +909,9 @@ static void cmd_lsblk(void) {
         else if (tmp_addr[0] && k_streq(fs_addrs[i], tmp_addr)) con_puts("tmpfs  ");
         else con_puts("disk   ");
 
-        con_put_size(used > 0 ? (uint64_t)used : 0);
+        con_put_size(used > 0 ? (uint64_t)used : 0, 0);
         con_puts("/");
-        con_put_size(cap > 0 ? (uint64_t)cap : 0);
+        con_put_size(cap > 0 ? (uint64_t)cap : 0, 0);
         con_puts(ro ? " RO " : " RW ");
         con_println(label[0] ? label : "-");
     }
@@ -811,73 +920,240 @@ static void cmd_lsblk(void) {
     int on = list_components_by_type("optical_drive", opt_addrs, MAX_OPT_DRIVES);
     for (int i = 0; i < on; i++) {
         opt_drive_t d;
-        query_optical_drive(opt_addrs[i], &d);
-        con_puts("sr");
-        con_put_u64((uint64_t)i);
-        con_puts("    ");
-        if (d.empty) {
-            con_println("empty  0B/0B      -  (no disc)");
+        query_optical_dev(opt_addrs[i], 0, &d);
+        print_opt_blk_row("sr", i, &d);
+    }
+
+    char brn_addrs[MAX_OPT_DRIVES][40];
+    int bn = list_components_by_type("optical_burner", brn_addrs, MAX_OPT_DRIVES);
+    for (int i = 0; i < bn; i++) {
+        opt_drive_t d;
+        query_optical_dev(brn_addrs[i], 1, &d);
+        print_opt_blk_row("br", i, &d);
+    }
+
+    if (fn == 0 && on == 0 && bn == 0) con_println("(no storage devices)");
+}
+
+static void print_opt_info(const char *pfx, int idx, const opt_drive_t *d) {
+    gpu_set_fg(DISTRO_COLOR_PRIMARY);
+    con_puts(pfx);
+    con_put_u64((uint64_t)idx);
+    con_puts(" [");
+    con_put_short_addr(d->addr);
+    con_puts(d->is_burner ? "] optical_burner" : "] optical_drive (RO)");
+    if (g_boot_fs[0] && d->fs_addr[0] && k_streq(d->fs_addr, g_boot_fs)) {
+        con_puts(" (BOOT)");
+    }
+    con_newline();
+    gpu_set_fg(0xFFFFFF);
+
+    if (d->is_burner) {
+        con_puts("  Power:  ");
+        con_put_u64(d->energy > 0 ? (uint64_t)d->energy : 0);
+        con_puts(" / ");
+        con_put_u64(d->energy_max > 0 ? (uint64_t)d->energy_max : 0);
+        con_puts(" OC  State: ");
+        if (d->burning) {
+            con_puts("Burning ");
+            con_put_u64(d->burn_pct > 0 ? (uint64_t)d->burn_pct : 0);
+            con_println("%");
         } else {
-            con_puts(d.media);
-            size_t ml = k_strlen(d.media);
-            while (ml < 7) { con_puts(" "); ml++; }
-            con_put_size(d.used > 0 ? (uint64_t)d.used : 0);
-            con_puts("/");
-            con_put_size(d.cap > 0 ? (uint64_t)d.cap : 0);
-            con_puts(d.read_only ? " RO " : " RW ");
-            con_println(d.label[0] ? d.label : "-");
+            con_println("Idle");
         }
     }
-    if (fn == 0 && on == 0) con_println("(no storage devices)");
+
+    if (d->empty) {
+        con_println("  Status: Empty (no disc)");
+        return;
+    }
+    con_puts("  Media:  ");
+    con_puts(d->media);
+    con_puts("  Label: ");
+    con_println(d->label[0] ? d->label : "(none)");
+
+    if (d->iso[0]) {
+        con_puts("  ISO:    ");
+        con_println(d->iso);
+    }
+
+    con_puts("  Mode:   ");
+    con_puts(d->read_only ? "Read-Only" : "Writable");
+    con_puts("  Finalized: ");
+    con_println(d->finalized ? "yes" : "no");
+
+    con_puts("  Space:  ");
+    con_put_size(d->used > 0 ? (uint64_t)d->used : 0, 1);
+    con_puts(" / ");
+    con_put_size(d->cap > 0 ? (uint64_t)d->cap : 0, 1);
+    con_newline();
 }
 
 __attribute__((noinline))
 static void cmd_cdinfo(void) {
-    char addrs[MAX_OPT_DRIVES][40];
-    int n = list_components_by_type("optical_drive", addrs, MAX_OPT_DRIVES);
-    if (n == 0) {
-        con_println("cdinfo: no optical_drive connected.");
+    char drv_addrs[MAX_OPT_DRIVES][40];
+    int nd = list_components_by_type("optical_drive", drv_addrs, MAX_OPT_DRIVES);
+    char brn_addrs[MAX_OPT_DRIVES][40];
+    int nb = list_components_by_type("optical_burner", brn_addrs, MAX_OPT_DRIVES);
+    if (nd == 0 && nb == 0) {
+        con_println("cdinfo: no optical_drive or optical_burner connected.");
         return;
     }
 
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < nd; i++) {
         opt_drive_t d;
-        query_optical_drive(addrs[i], &d);
+        query_optical_dev(drv_addrs[i], 0, &d);
+        print_opt_info("sr", i, &d);
+    }
+    for (int i = 0; i < nb; i++) {
+        opt_drive_t d;
+        query_optical_dev(brn_addrs[i], 1, &d);
+        print_opt_info("br", i, &d);
+    }
+}
+
+static void print_iso_row(const char *name, int64_t size) {
+    con_puts("  ");
+    con_puts(name);
+    size_t nl = k_strlen(name);
+    while (nl < 22) { con_puts(" "); nl++; }
+    if (size >= 0) {
+        con_puts(" ");
+        con_put_size((uint64_t)size, 1);
+    }
+    con_newline();
+}
+
+__attribute__((noinline))
+static void cmd_isolist(void) {
+    char burner[40];
+    if (!find_target_burner(3, burner)) return;
+
+    int64_t n = ml_invoke(burner, "listServerIsos", 0, 0, g_out, sizeof(g_out));
+    if (n < 7) {
+        con_println("isolist: failed to query server ISOs.");
+        return;
+    }
+    oc_reader_t r;
+    oc_r_init(&r, g_out, (size_t)n);
+    int tag = oc_r_peek(&r);
+    if (tag != OC_TAG_MAP && tag != OC_TAG_ARRAY) {
+        con_println("isolist: unexpected response.");
+        return;
+    }
+    r.pos++;
+    if (r.pos + 4 > r.len) {
+        con_println("isolist: truncated response.");
+        return;
+    }
+    uint32_t count = rd_u32(r.buf + r.pos);
+    r.pos += 4;
+
+    if (count == 0) {
+        con_println("No server ISO images found (config/ocriscv/isos/).");
+        return;
+    }
+
+    gpu_set_fg(DISTRO_COLOR_PRIMARY);
+    con_puts("Server ISOs [");
+    con_put_short_addr(burner);
+    con_println("]:");
+    gpu_set_fg(0xFFFFFF);
+
+    uint32_t shown = 0;
+    if (tag == OC_TAG_MAP) {
+        for (uint32_t i = 0; i < count; i++) {
+            char name[64];
+            if (!ml_r_cstr(&r, name, sizeof(name))) break;
+            int64_t sz = -1;
+            if (!ml_r_int(&r, &sz)) {
+                if (!oc_r_skip(&r)) break;
+            }
+            print_iso_row(name, sz);
+            shown++;
+        }
+    } else {
+        for (uint32_t i = 0; i < count; i++) {
+            int etag = oc_r_peek(&r);
+            if (etag == OC_TAG_MAP) {
+                r.pos++;
+                if (r.pos + 4 > r.len) break;
+                uint32_t kvs = rd_u32(r.buf + r.pos);
+                r.pos += 4;
+                char name[64];
+                name[0] = '\0';
+                int64_t sz = -1;
+                for (uint32_t k = 0; k < kvs; k++) {
+                    char key[24];
+                    if (!ml_r_cstr(&r, key, sizeof(key))) break;
+                    if (k_streq(key, "name")) {
+                        if (!ml_r_cstr(&r, name, sizeof(name))) {
+                            if (!oc_r_skip(&r)) break;
+                        }
+                    } else if (k_streq(key, "size") || k_streq(key, "sizeBytes")) {
+                        if (!ml_r_int(&r, &sz)) {
+                            if (!oc_r_skip(&r)) break;
+                        }
+                    } else {
+                        if (!oc_r_skip(&r)) break;
+                    }
+                }
+                if (name[0]) {
+                    print_iso_row(name, sz);
+                    shown++;
+                }
+            } else if (etag == OC_TAG_STRING || etag == OC_TAG_BYTES) {
+                char name[64];
+                if (!ml_r_cstr(&r, name, sizeof(name))) break;
+                print_iso_row(name, -1);
+                shown++;
+            } else {
+                if (!oc_r_skip(&r)) break;
+            }
+        }
+    }
+    if (shown == 0) {
+        con_println("No server ISO images found (config/ocriscv/isos/).");
+    }
+}
+
+__attribute__((noinline))
+static void cmd_burniso(const char *arg) {
+    char iso[96];
+    k_copy_trimmed(iso, sizeof(iso), arg);
+    if (!iso[0]) {
+        con_println("Usage: burniso <filename>");
+        return;
+    }
+
+    char burner[40];
+    if (!find_target_burner(4, burner)) return;
+
+    oc_writer_t w;
+    oc_w_init(&w, g_args, sizeof(g_args), 1);
+    ml_w_cstr(&w, iso);
+    int64_t n = ml_invoke(burner, "burnServerIso", g_args, w.pos, g_out, sizeof(g_out));
+
+    int ok = 0;
+    char msg[96];
+    parse_bool_err(n, &ok, msg, sizeof(msg));
+    if (ok) {
         gpu_set_fg(DISTRO_COLOR_PRIMARY);
-        con_puts("sr");
-        con_put_u64((uint64_t)i);
+        con_puts("Burning ISO ");
+        con_puts(iso);
         con_puts(" [");
-        con_put_short_addr(d.addr);
+        con_put_short_addr(burner);
         con_puts("]");
-        if (g_boot_fs[0] && d.fs_addr[0] && k_streq(d.fs_addr, g_boot_fs)) {
-            con_puts(" (BOOT)");
+        if (msg[0]) {
+            con_puts(": ");
+            con_puts(msg);
         }
         con_newline();
         gpu_set_fg(0xFFFFFF);
-
-        if (d.empty) {
-            con_println("  Status: Empty (no disc)");
-            continue;
-        }
-        con_puts("  Media:  ");
-        con_puts(d.media);
-        con_puts("  Label: ");
-        con_println(d.label[0] ? d.label : "(none)");
-
-        con_puts("  Mode:   ");
-        con_puts(d.read_only ? "Read-Only" : "Writable");
-        con_puts("  Finalized: ");
-        con_println(d.finalized ? "yes" : "no");
-
-        con_puts("  Space:  ");
-        con_put_u64(d.used > 0 ? (uint64_t)d.used : 0);
-        con_puts(" / ");
-        con_put_u64(d.cap > 0 ? (uint64_t)d.cap : 0);
-        con_puts(" B (");
-        con_put_size(d.used > 0 ? (uint64_t)d.used : 0);
-        con_puts("/");
-        con_put_size(d.cap > 0 ? (uint64_t)d.cap : 0);
-        con_println(")");
+        con_println("Run 'cdinfo' to check burn progress.");
+    } else {
+        con_puts("burniso: failed: ");
+        con_println(msg[0] ? msg : "unknown error");
     }
 }
 
@@ -904,7 +1180,7 @@ static void cmd_burn(const char *arg) {
     }
 
     char drive[40];
-    if (!find_target_drive(0, drive)) return;
+    if (!find_target_burner(0, drive)) return;
 
     oc_writer_t w;
     oc_w_init(&w, g_args, sizeof(g_args), 2);
@@ -1020,10 +1296,10 @@ static void cmd_burnclone(void) {
         return;
     }
     char drive[40];
-    if (!find_target_drive(0, drive)) return;
+    if (!find_target_burner(5, drive)) return;
 
     uint64_t s_start = 0, s_len = 0;
-    if (!get_scratch_region(&s_start, &s_len) || s_len < 28672) {
+    if (!get_scratch_region(&s_start, &s_len) || s_len < 32768) {
         con_println("burnclone: insufficient free RAM (need >=192 KiB).");
         return;
     }
@@ -1079,7 +1355,7 @@ static void cmd_burnclone(void) {
 
 static void cmd_erase(void) {
     char drive[40];
-    if (!find_target_drive(1, drive)) return;
+    if (!find_target_burner(1, drive)) return;
 
     int64_t n = ml_invoke(drive, "erase", 0, 0, g_out, sizeof(g_out));
     int ok = 0;
@@ -1087,7 +1363,7 @@ static void cmd_erase(void) {
     parse_bool_err(n, &ok, err, sizeof(err));
     if (ok) {
         gpu_set_fg(DISTRO_COLOR_PRIMARY);
-        con_puts("Erased CD-RW in [");
+        con_puts("Erased RW disc in [");
         con_put_short_addr(drive);
         con_println("].");
         gpu_set_fg(0xFFFFFF);
@@ -1099,7 +1375,7 @@ static void cmd_erase(void) {
 
 static void cmd_finalize(void) {
     char drive[40];
-    if (!find_target_drive(2, drive)) return;
+    if (!find_target_burner(2, drive)) return;
 
     int64_t n = ml_invoke(drive, "finalizeDisc", 0, 0, g_out, sizeof(g_out));
     int ok = 0;
@@ -1107,7 +1383,7 @@ static void cmd_finalize(void) {
     parse_bool_err(n, &ok, err, sizeof(err));
     if (ok) {
         gpu_set_fg(DISTRO_COLOR_PRIMARY);
-        con_puts("Finalized CD-R in [");
+        con_puts("Finalized disc in [");
         con_put_short_addr(drive);
         con_println("] (now read-only).");
         gpu_set_fg(0xFFFFFF);
@@ -1119,51 +1395,106 @@ static void cmd_finalize(void) {
 
 __attribute__((noinline))
 static void cmd_eject(const char *arg) {
-    char addrs[MAX_OPT_DRIVES][40];
-    int n = list_components_by_type("optical_drive", addrs, MAX_OPT_DRIVES);
-    if (n == 0) {
-        con_println("eject: no optical_drive connected.");
+    char drv_addrs[MAX_OPT_DRIVES][40];
+    int nd = list_components_by_type("optical_drive", drv_addrs, MAX_OPT_DRIVES);
+    char brn_addrs[MAX_OPT_DRIVES][40];
+    int nb = list_components_by_type("optical_burner", brn_addrs, MAX_OPT_DRIVES);
+    if (nd == 0 && nb == 0) {
+        con_println("eject: no optical_drive or optical_burner connected.");
         return;
     }
 
-    int target = -1;
+    const char *target_addr = 0;
+    const char *target_pfx = "sr";
+    int target_idx = 0;
+
     arg = k_skip_ws(arg);
-    if (*arg >= '0' && *arg <= '9') {
-        int idx = (int)k_parse_u64(arg);
-        if (idx >= 0 && idx < n) target = idx;
-        else {
+    if (k_starts_with(arg, "br") && arg[2] >= '0' && arg[2] <= '9') {
+        int idx = (int)k_parse_u64(arg + 2);
+        if (idx >= 0 && idx < nb) {
+            target_addr = brn_addrs[idx];
+            target_pfx = "br";
+            target_idx = idx;
+        } else {
+            con_println("eject: invalid burner index.");
+            return;
+        }
+    } else if (k_starts_with(arg, "sr") && arg[2] >= '0' && arg[2] <= '9') {
+        int idx = (int)k_parse_u64(arg + 2);
+        if (idx >= 0 && idx < nd) {
+            target_addr = drv_addrs[idx];
+            target_pfx = "sr";
+            target_idx = idx;
+        } else {
             con_println("eject: invalid drive index.");
             return;
         }
+    } else if (*arg >= '0' && *arg <= '9') {
+        int idx = (int)k_parse_u64(arg);
+        if (idx >= 0 && idx < nd) {
+            target_addr = drv_addrs[idx];
+            target_pfx = "sr";
+            target_idx = idx;
+        } else if (idx >= nd && idx < nd + nb) {
+            target_addr = brn_addrs[idx - nd];
+            target_pfx = "br";
+            target_idx = idx - nd;
+        } else {
+            con_println("eject: invalid device index.");
+            return;
+        }
+    } else if (*arg) {
+        con_println("Usage: eject [srN|brN|idx]");
+        return;
     } else {
-        int first_loaded = -1;
-        for (int i = 0; i < n; i++) {
+        const char *fallback_addr = 0;
+        const char *fallback_pfx = "br";
+        int fallback_idx = 0;
+        /* Prefer non-boot loaded optical_burner first, then non-boot optical_drive. */
+        for (int i = 0; i < nb && !target_addr; i++) {
             opt_drive_t d;
-            query_optical_drive(addrs[i], &d);
+            query_optical_dev(brn_addrs[i], 1, &d);
             if (d.empty) continue;
-            if (first_loaded < 0) first_loaded = i;
+            if (!fallback_addr) { fallback_addr = brn_addrs[i]; fallback_pfx = "br"; fallback_idx = i; }
             if (!g_boot_fs[0] || !d.fs_addr[0] || !k_streq(d.fs_addr, g_boot_fs)) {
-                target = i;
-                break;
+                target_addr = brn_addrs[i];
+                target_pfx = "br";
+                target_idx = i;
             }
         }
-        if (target < 0) target = first_loaded;
+        for (int i = 0; i < nd && !target_addr; i++) {
+            opt_drive_t d;
+            query_optical_dev(drv_addrs[i], 0, &d);
+            if (d.empty) continue;
+            if (!fallback_addr) { fallback_addr = drv_addrs[i]; fallback_pfx = "sr"; fallback_idx = i; }
+            if (!g_boot_fs[0] || !d.fs_addr[0] || !k_streq(d.fs_addr, g_boot_fs)) {
+                target_addr = drv_addrs[i];
+                target_pfx = "sr";
+                target_idx = i;
+            }
+        }
+        if (!target_addr) {
+            target_addr = fallback_addr;
+            target_pfx = fallback_pfx;
+            target_idx = fallback_idx;
+        }
     }
 
-    if (target < 0) {
-        con_println("eject: all optical drives are empty.");
+    if (!target_addr) {
+        con_println("eject: all optical drives and burners are empty.");
         return;
     }
 
-    int64_t rn = ml_invoke(addrs[target], "eject", 0, 0, g_out, sizeof(g_out));
+    int64_t rn = ml_invoke(target_addr, "eject", 0, 0, g_out, sizeof(g_out));
     int ok = 0;
     char err[96];
     parse_bool_err(rn, &ok, err, sizeof(err));
     if (ok) {
-        con_puts("Ejected disc from sr");
-        con_put_u64((uint64_t)target);
+        con_puts("Ejected disc from ");
+        con_puts(target_pfx);
+        con_put_u64((uint64_t)target_idx);
         con_puts(" [");
-        con_put_short_addr(addrs[target]);
+        con_put_short_addr(target_addr);
         con_println("].");
     } else {
         con_puts("eject: failed: ");
@@ -1177,6 +1508,7 @@ static void cmd_neofetch(void) {
     uint64_t misa = read_csr_misa();
     char addrs[MAX_OPT_DRIVES][40];
     int ndrv = list_components_by_type("optical_drive", addrs, MAX_OPT_DRIVES);
+    int nbrn = list_components_by_type("optical_burner", addrs, MAX_OPT_DRIVES);
 
     for (int i = 0; i < 7; i++) {
         gpu_set_fg(DISTRO_COLOR_PRIMARY);
@@ -1221,6 +1553,8 @@ static void cmd_neofetch(void) {
                 con_put_u64((uint64_t)g_h);
                 con_puts("  CD:");
                 con_put_u64((uint64_t)ndrv);
+                con_puts(" BR:");
+                con_put_u64((uint64_t)nbrn);
                 break;
             default:
                 break;
@@ -1288,14 +1622,16 @@ static void cmd_help(void) {
     con_println("  ls [dir], cat <file>, lsblk, lsdev");
     con_println("  neofetch, memtest, reboot, poweroff");
     gpu_set_fg(DISTRO_COLOR_ACCENT);
-    con_println("Optical drive:");
+    con_println("Optical drive / burner:");
     gpu_set_fg(0xFFFFFF);
-    con_println("  cdinfo             Disc status/usage");
-    con_println("  burn <path> <txt>  Burn file to CD");
+    con_println("  cdinfo             Drives & burners");
+    con_println("  isolist            List server ISOs");
+    con_println("  burniso <file>     Burn server ISO");
+    con_println("  burn <path> <txt>  Burn file to disc");
     con_println("  burnclone          Clone Live CD");
-    con_println("  erase              Erase CD-RW");
-    con_println("  finalize           Lock CD-R RO");
-    con_println("  eject [idx]        Eject disc");
+    con_println("  erase              Erase RW disc");
+    con_println("  finalize           Lock -R disc RO");
+    con_println("  eject [dev]        Eject disc");
 }
 
 /* --- Line Input & Command Dispatch --- */
@@ -1395,6 +1731,12 @@ static void dispatch_cmd(const char *line) {
         cmd_lsdev();
     } else if (k_streq(line, "cdinfo")) {
         cmd_cdinfo();
+    } else if (k_streq(line, "isolist")) {
+        cmd_isolist();
+    } else if (k_streq(line, "burniso")) {
+        cmd_burniso("");
+    } else if (k_starts_with(line, "burniso ")) {
+        cmd_burniso(line + 8);
     } else if (k_streq(line, "burn")) {
         cmd_burn("");
     } else if (k_starts_with(line, "burn ")) {
@@ -1469,6 +1811,7 @@ void _start(uint64_t ram_base, uint64_t ram_size, const char *boot_fs, const cha
 
     char drives[MAX_OPT_DRIVES][40];
     g_boot_drives = (uint32_t)list_components_by_type("optical_drive", drives, MAX_OPT_DRIVES);
+    g_boot_burners = (uint32_t)list_components_by_type("optical_burner", drives, MAX_OPT_DRIVES);
 
     if (g_has_gpu) {
         con_clear();

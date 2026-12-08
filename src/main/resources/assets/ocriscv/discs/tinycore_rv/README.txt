@@ -12,11 +12,15 @@ Rescue & Diagnostics:
   lsdev       Enumerate all OC components
   neofetch    Hardware & distro overview
 
-Disc Mastering & Cloning:
-  cdinfo             Inspect all optical drives
-  burn <path> <txt>  Write a file to CD-R/CD-RW
+Disc Mastering & Powered Optical Burner:
+  (Optical Drives srN are read-only; attach a
+   powered Optical Burner brN for burning.)
+  cdinfo             Inspect drives & burners
+  isolist            List server .iso images
+  burniso <file>     Burn server ISO to disc
+  burn <path> <txt>  Write file to -R/-RW disc
   burnclone          Clone TinyCore-RV onto a
-                     writable CD-R or CD-RW
-  erase              Wipe a CD-RW disc
-  finalize           Lock a CD-R as read-only
-  eject [idx]        Eject optical media
+                     writable CD/DVD/EVD disc
+  erase              Wipe a CD/DVD/EVD-RW disc
+  finalize           Lock a CD/DVD/EVD-R RO
+  eject [srN|brN]    Eject optical media

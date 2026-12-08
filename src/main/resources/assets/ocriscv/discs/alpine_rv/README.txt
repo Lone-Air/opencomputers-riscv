@@ -15,12 +15,16 @@ Quick Commands:
   neofetch    System summary with ASCII logo
   memtest     Quick RAM pattern diagnostic
 
-Optical Disc Burning:
-  1. Connect a 2nd Optical Drive with a blank
-     CD-R or CD-RW disc.
-  2. Run 'cdinfo' to inspect inserted media.
-  3. Run 'burn /note.txt hello' to write text.
-  4. Run 'burnclone' to burn a bootable copy
-     of Alpine-RV onto your CD-R / CD-RW.
-  5. Run 'finalize' (CD-R) or 'erase' (CD-RW).
-  6. Run 'eject' to remove the burned disc.
+Optical Drives & Powered Optical Burner:
+  Optical Drives (srN) are strictly READ-ONLY.
+  Attach a powered Optical Burner (brN) to burn
+  CD/DVD/EVD (-R/-RW, 700 MB / 4.7 GB / 8.5 GB):
+  1. Run 'cdinfo' to inspect drives, burners,
+     power, media type, and burned ISO status.
+  2. Run 'isolist' to list server .iso images.
+  3. Run 'burniso <file>' to burn a server ISO.
+  4. Run 'burn /note.txt hello' to write text.
+  5. Run 'burnclone' to burn a bootable copy
+     of Alpine-RV onto a writable disc.
+  6. Run 'finalize' (-R) or 'erase' (-RW).
+  7. Run 'eject [srN|brN]' to eject media.
