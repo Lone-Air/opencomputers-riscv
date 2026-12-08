@@ -1,8 +1,14 @@
 package com.ocriscv.oc;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import net.minecraft.item.ItemStack;
@@ -14,6 +20,17 @@ import com.ocriscv.cpu.ElfLoader;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.RiscVCpu;
 import com.ocriscv.cpu.TrapException;
+import com.ocriscv.optical.ItemOpticalDisc;
+import com.ocriscv.optical.ServerIsoRegistry;
+import com.ocriscv.optical.TileEntityOpticalBurner;
+import com.ocriscv.optical.TileEntityOpticalDrive;
+import com.ocriscv.platform.ClintDevice;
+import com.ocriscv.platform.PhysicalBus;
+import com.ocriscv.platform.PlicDevice;
+import com.ocriscv.platform.SbiHandler;
+import com.ocriscv.platform.SysconDevice;
+import com.ocriscv.platform.Uart16550Device;
+import com.ocriscv.platform.VirtioBlockDevice;
 
 import li.cil.oc.api.Driver;
 import li.cil.oc.api.driver.Item;
@@ -30,23 +47,54 @@ import li.cil.oc.api.network.Connector;
 import li.cil.oc.api.network.Node;
 
 /**
- * OpenComputers {@link Architecture} implementation running a pure-Java 64-bit RISC-V (RV64IMAC + Zicsr) CPU
- * with an ECALL syscall ABI for OpenComputers components, signals, and machine management.
+ * OpenComputers {@link Architecture} implementation running a pure-Java 64-bit RISC-V (RV64GC) CPU
+ * supporting both the M-mode OpenComputers ECALL syscall ABI and full Supervisor-mode RISC-V Linux
+ * (Sv39 MMU, RV64F/D, Host SBI v1.0, QEMU-{@code virt} MMIO devices, and VT100/ANSI GPU console).
  */
 @Architecture.Name(RiscVArchitecture.ARCHITECTURE_NAME)
 public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandleRegistry {
 
-    public static final String ARCHITECTURE_NAME = "RISC-V (RV64IMAC)";
+    public static final String ARCHITECTURE_NAME = "RISC-V (RV64GC)";
+    public static final String LINUX_BOOT_MAGIC_STRING = "OCLINUX1";
 
+    private static final byte[] LINUX_BOOT_MAGIC = LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII);
     private static final String NBT_ROOT = "ocRiscV";
     private static final int MAX_STRING_ARG_LEN = 64 * 1024;
     private static final int MAX_INVOKE_ARGS_LEN = 256 * 1024;
+    private static final int MAX_CMDLINE_LEN = 4096;
+    private static final int MAX_MEMORY_ROOTFS_BYTES = 32 * 1024 * 1024;
+    private static final int OC_READ_CHUNK_BYTES = 64 * 1024;
+    /** Maximum auto-attached VirtIO-Blk slots (IRQs 1..8, avoiding PLIC collision with UART IRQ 10). */
+    private static final int MAX_VIRTIO_BLK_DEVICES = VirtioBlockDevice.MAX_SLOTS;
+
+    /** 50 ms per Minecraft tick at 10 MHz CLINT timebase = 500,000 ticks. */
+    private static final long CLINT_TICKS_PER_MC_TICK = 500_000L;
+    private static final int CLINT_SYNC_INTERVAL_INSNS = 256;
+
+    private static final String[] LINUX_KERNEL_PATHS = new String[] { "/boot/Image", "/boot/Image.gz", "/Image",
+        "/Image.gz", "/boot/vmlinux", "/boot/vmlinux.gz", "/boot/vmlinuz", "/casper/vmlinuz" };
+
+    private static final String[] LINUX_INITRD_PATHS = new String[] { "/boot/initramfs.cpio.gz", "/boot/initrd.img",
+        "/boot/initrd", "/initrd.img", "/initramfs.cpio.gz", "/initramfs.cpio" };
+
+    private static final String[] LINUX_ROOTFS_PATHS = new String[] { "/boot/rootfs.ext2", "/boot/rootfs.img",
+        "/rootfs.img" };
 
     private final Machine machine;
 
     private RiscVCpu cpu;
+    private PhysicalBus physicalBus;
+    private SysconDevice syscon;
+    private ClintDevice clint;
+    private PlicDevice plic;
+    private Uart16550Device uart;
+    private SbiHandler sbiHandler;
+    private OcConsoleBridge consoleBridge;
+    private final List<VirtioBlockDevice> virtioBlocks = new ArrayList<VirtioBlockDevice>();
+
     private int memoryBytes;
     private boolean initialized;
+    private boolean linuxMode;
 
     private PendingSync pendingSync;
 
@@ -107,6 +155,68 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return (int) total;
     }
 
+    public boolean isLinuxMode() {
+        return linuxMode;
+    }
+
+    public RiscVCpu getCpu() {
+        return cpu;
+    }
+
+    public OcConsoleBridge getConsoleBridge() {
+        return consoleBridge;
+    }
+
+    public Uart16550Device getUart() {
+        return uart;
+    }
+
+    public int getVirtioBlockCount() {
+        return virtioBlocks.size();
+    }
+
+    private void initPlatform(RamMemory ram) {
+        closeVirtioBlocks();
+        this.physicalBus = new PhysicalBus(ram);
+        this.syscon = new SysconDevice();
+        this.clint = new ClintDevice();
+        this.plic = new PlicDevice();
+        this.uart = new Uart16550Device(plic);
+        this.sbiHandler = new SbiHandler(clint, uart);
+        this.consoleBridge = new OcConsoleBridge();
+        registerCoreDevices();
+        this.cpu = new RiscVCpu(physicalBus);
+        this.clint.attachCsrs(cpu.getCsrs());
+        this.linuxMode = false;
+    }
+
+    private void registerCoreDevices() {
+        if (physicalBus == null) {
+            return;
+        }
+        physicalBus.clearDevices();
+        physicalBus.registerDevice(syscon);
+        physicalBus.registerDevice(clint);
+        physicalBus.registerDevice(plic);
+        physicalBus.registerDevice(uart);
+    }
+
+    private void closeVirtioBlocks() {
+        for (int i = 0; i < virtioBlocks.size(); i++) {
+            VirtioBlockDevice dev = virtioBlocks.get(i);
+            if (dev != null && dev.getBackend() != null) {
+                try {
+                    dev.getBackend()
+                        .close();
+                } catch (IOException ignored) {}
+            }
+        }
+        virtioBlocks.clear();
+        if (physicalBus != null && syscon != null) {
+            registerCoreDevices();
+        }
+    }
+
     @Override
     public boolean initialize() {
         if (machine == null || machine.host() == null) {
@@ -119,8 +229,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
 
         disposeAllValues();
-        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, memoryBytes);
-        this.cpu = new RiscVCpu(ram);
+        initPlatform(new RamMemory(RamMemory.RAM_BASE, memoryBytes));
         this.initialized = false;
         this.pendingSync = null;
         this.waitingForSignal = false;
@@ -131,8 +240,17 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     @Override
     public void close() {
+        closeVirtioBlocks();
         disposeAllValues();
         this.cpu = null;
+        this.physicalBus = null;
+        this.syscon = null;
+        this.clint = null;
+        this.plic = null;
+        this.uart = null;
+        this.sbiHandler = null;
+        this.consoleBridge = null;
+        this.linuxMode = false;
         this.initialized = false;
         this.pendingSync = null;
         this.waitingForSignal = false;
@@ -160,6 +278,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 case BOOT_EEPROM:
                     pendingSync.result = machine.invoke(pendingSync.address, "get", new Object[0]);
                     break;
+                case LINUX_BOOT_SCAN:
+                    pendingSync.linuxScan = performLinuxBootScan(pendingSync.address, pendingSync.cmdlineOverride);
+                    break;
+                case FLUSH_CONSOLE:
+                    if (consoleBridge != null) {
+                        consoleBridge.flushToGpu(machine, pendingSync.address, pendingSync.screenAddress);
+                    }
+                    break;
                 case COMPONENT_INVOKE:
                     pendingSync.result = machine.invoke(pendingSync.address, pendingSync.method, pendingSync.args);
                     break;
@@ -181,18 +307,27 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return new ExecutionResult.Error("RISC-V CPU not initialized");
         }
 
-        cpu.getCsrs()
-            .setTimeValue((long) (machine.upTime() * 1000.0));
-
         // 1. Handle return from a synchronized server-thread call.
         if (isSynchronizedReturn) {
             PendingSync completed = this.pendingSync;
             this.pendingSync = null;
             if (completed != null) {
                 if (completed.kind == PendingSync.Kind.BOOT_EEPROM) {
-                    ExecutionResult bootErr = finishBootFromEeprom(completed);
-                    if (bootErr != null) {
-                        return bootErr;
+                    ExecutionResult bootRes = finishBootFromEeprom(completed);
+                    if (bootRes != null) {
+                        return bootRes;
+                    }
+                } else if (completed.kind == PendingSync.Kind.LINUX_BOOT_SCAN) {
+                    ExecutionResult bootRes = finishLinuxBootScan(completed);
+                    if (bootRes != null) {
+                        return bootRes;
+                    }
+                } else if (completed.kind == PendingSync.Kind.FLUSH_CONSOLE) {
+                    if (completed.shutdownAfterFlush) {
+                        return new ExecutionResult.Shutdown(completed.rebootAfterFlush);
+                    }
+                    if (completed.sleepAfterFlush) {
+                        return new ExecutionResult.Sleep(1);
                     }
                 } else {
                     finishInvokeResult(completed.result, completed.error, completed.outPtr, completed.outCap);
@@ -201,21 +336,28 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
         } else if (!initialized) {
             // 2. First run: locate an attached EEPROM and fetch its contents on the server thread.
-            String eepromAddr = findEepromAddress();
+            String eepromAddr = findFirstComponentOfType("eeprom");
             if (eepromAddr == null) {
                 return new ExecutionResult.Error("no bootable EEPROM found");
             }
             this.pendingSync = PendingSync.bootEeprom(eepromAddr);
             return new ExecutionResult.SynchronizedCall();
-        } else if (waitingForSignal) {
-            // 3. Resume a blocking SYS_PULL_SIGNAL syscall.
+        } else if (!linuxMode && waitingForSignal) {
+            // 3. Resume a blocking SYS_PULL_SIGNAL syscall (M-mode OC ABI).
             ExecutionResult sleepAgain = resumePullSignalWait();
             if (sleepAgain != null) {
                 return sleepAgain;
             }
         }
 
-        // 4. Execute a slice of RV64IMAC instructions.
+        if (linuxMode) {
+            return runLinuxSlice();
+        }
+
+        cpu.getCsrs()
+            .setTimeValue((long) (machine.upTime() * 1000.0));
+
+        // 4. Execute a slice of M-mode RV64GC instructions (preserving full RV64IMAC compatibility).
         int sliceBudget = Math.max(1000, OcRiscVConfig.instructionsPerTickSlice);
         for (int i = 0; i < sliceBudget; i++) {
             RiscVCpu.StepOutcome outcome = cpu.step();
@@ -225,18 +367,25 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 case WFI:
                     return new ExecutionResult.Sleep(1);
                 case UNHANDLED_TRAP: {
-                    TrapException trap = cpu.getLastUnhandledTrap();
-                    String detail = (trap != null) ? String.format(
-                        "RISC-V trap (%s) at pc=0x%016x tval=0x%016x",
-                        TrapException.causeName(trap.getCauseCode()),
-                        cpu.getPc(),
-                        trap.getTval()) : "RISC-V unhandled trap";
-                    return new ExecutionResult.Error(detail);
+                    return unhandledTrapError();
+                }
+                case SBI_ECALL: {
+                    SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                    if (sbiAction == SbiHandler.Action.SHUTDOWN) {
+                        return new ExecutionResult.Shutdown(false);
+                    }
+                    if (sbiAction == SbiHandler.Action.REBOOT) {
+                        return new ExecutionResult.Shutdown(true);
+                    }
+                    break;
                 }
                 case ECALL: {
                     ExecutionResult yieldResult = handleEcall();
                     if (yieldResult != null) {
                         return yieldResult;
+                    }
+                    if (linuxMode) {
+                        return runLinuxSlice();
                     }
                     break;
                 }
@@ -249,19 +398,209 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return new ExecutionResult.Sleep(0);
     }
 
-    private String findEepromAddress() {
+    private ExecutionResult runLinuxSlice() {
+        drainLinuxSignals();
+
+        int sliceBudget = Math.max(10_000, OcRiscVConfig.linuxInstructionsPerTickSlice);
+        long clintStep = Math.max(1L, (CLINT_TICKS_PER_MC_TICK * CLINT_SYNC_INTERVAL_INSNS) / sliceBudget);
+        long clintAccumulated = 0L;
+
+        for (int i = 0; i < sliceBudget; i++) {
+            if (i > 0 && (i & (CLINT_SYNC_INTERVAL_INSNS - 1)) == 0) {
+                clint.tick(clintStep, cpu.getCsrs());
+                clintAccumulated += clintStep;
+                plic.updateCsrs(cpu.getCsrs());
+            }
+
+            RiscVCpu.StepOutcome outcome = cpu.step();
+
+            int sysconAction = syscon.getRequestedAction();
+            if (sysconAction != SysconDevice.ACTION_NONE) {
+                syscon.clearRequestedAction();
+                boolean reboot = (sysconAction == SysconDevice.ACTION_REBOOT);
+                return finishLinuxShutdown(reboot);
+            }
+
+            switch (outcome) {
+                case CONTINUE:
+                    break;
+                case SBI_ECALL: {
+                    SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                    if (sbiAction == SbiHandler.Action.SHUTDOWN) {
+                        return finishLinuxShutdown(false);
+                    }
+                    if (sbiAction == SbiHandler.Action.REBOOT) {
+                        return finishLinuxShutdown(true);
+                    }
+                    break;
+                }
+                case ECALL: {
+                    ExecutionResult yieldResult = handleEcall();
+                    if (yieldResult != null) {
+                        return yieldResult;
+                    }
+                    break;
+                }
+                case WFI: {
+                    long rem = Math.max(1L, CLINT_TICKS_PER_MC_TICK - clintAccumulated);
+                    clint.tick(rem, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    ExecutionResult flushRes = finishLinuxSlice(true);
+                    if (flushRes != null) {
+                        return flushRes;
+                    }
+                    return new ExecutionResult.Sleep(1);
+                }
+                case UNHANDLED_TRAP: {
+                    drainUartToConsole();
+                    return unhandledTrapError();
+                }
+                default:
+                    return new ExecutionResult.Error("Unexpected CPU step outcome");
+            }
+        }
+
+        long rem = CLINT_TICKS_PER_MC_TICK - clintAccumulated;
+        if (rem > 0L) {
+            clint.tick(rem, cpu.getCsrs());
+        }
+        plic.updateCsrs(cpu.getCsrs());
+
+        ExecutionResult flushRes = finishLinuxSlice(false);
+        if (flushRes != null) {
+            return flushRes;
+        }
+        return new ExecutionResult.Sleep(0);
+    }
+
+    private ExecutionResult finishLinuxShutdown(boolean reboot) {
+        drainUartToConsole();
+        if (consoleBridge != null && consoleBridge.hasDirtyRows()) {
+            String gpuAddr = findFirstComponentOfType("gpu");
+            if (gpuAddr != null) {
+                String screenAddr = findFirstComponentOfType("screen");
+                this.pendingSync = PendingSync.flushConsoleForShutdown(gpuAddr, screenAddr, reboot);
+                return new ExecutionResult.SynchronizedCall();
+            }
+        }
+        return new ExecutionResult.Shutdown(reboot);
+    }
+
+    private ExecutionResult finishLinuxSlice(boolean sleepAfterFlush) {
+        drainUartToConsole();
+        if (consoleBridge != null && consoleBridge.shouldFlush(machine.worldTime())) {
+            String gpuAddr = findFirstComponentOfType("gpu");
+            if (gpuAddr != null) {
+                String screenAddr = findFirstComponentOfType("screen");
+                this.pendingSync = PendingSync.flushConsole(gpuAddr, screenAddr, sleepAfterFlush);
+                return new ExecutionResult.SynchronizedCall();
+            }
+        }
+        return null;
+    }
+
+    private void drainUartToConsole() {
+        if (uart == null || consoleBridge == null) {
+            return;
+        }
+        if (uart.hasTxData()) {
+            byte[] tx = uart.drainTxBytes();
+            if (tx.length > 0) {
+                consoleBridge.feedOutput(tx);
+            }
+        }
+        if (consoleBridge.consumeBell()) {
+            try {
+                machine.beep((short) 880, (short) 80);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void drainLinuxSignals() {
+        if (uart == null || consoleBridge == null) {
+            return;
+        }
+        boolean pushedAny = false;
+        Signal sig;
+        while ((sig = machine.popSignal()) != null) {
+            String name = sig.name();
+            Object[] args = sig.args();
+            if ("key_down".equals(name) && args != null && args.length >= 3) {
+                int charCode = toIntArg(args[1]);
+                int keyCode = toIntArg(args[2]);
+                consoleBridge.feedKeyDown(uart, charCode, keyCode);
+                pushedAny = true;
+            } else if ("clipboard".equals(name) && args != null && args.length >= 2 && args[1] != null) {
+                consoleBridge.feedClipboard(uart, String.valueOf(args[1]));
+                pushedAny = true;
+            }
+        }
+        if (pushedAny && plic != null) {
+            plic.updateCsrs(cpu.getCsrs());
+        }
+    }
+
+    private static int toIntArg(Object arg) {
+        if (arg instanceof Number) {
+            return ((Number) arg).intValue();
+        }
+        if (arg instanceof Character) {
+            return ((Character) arg).charValue();
+        }
+        return 0;
+    }
+
+    private ExecutionResult unhandledTrapError() {
+        TrapException trap = cpu.getLastUnhandledTrap();
+        String detail = (trap != null) ? String.format(
+            "RISC-V trap (%s) at pc=0x%016x tval=0x%016x",
+            TrapException.causeName(trap.getCauseCode()),
+            cpu.getPc(),
+            trap.getTval()) : "RISC-V unhandled trap";
+        return new ExecutionResult.Error(detail);
+    }
+
+    private String findFirstComponentOfType(String wantedType) {
         Map<String, String> components = machine.components();
         if (components == null) {
             return null;
         }
         synchronized (components) {
             for (Map.Entry<String, String> entry : components.entrySet()) {
-                if ("eeprom".equals(entry.getValue())) {
+                if (wantedType.equals(entry.getValue())) {
                     return entry.getKey();
                 }
             }
         }
         return null;
+    }
+
+    private List<String> findComponentsOfType(String wantedType) {
+        List<String> result = new ArrayList<String>();
+        Map<String, String> components = machine.components();
+        if (components == null) {
+            return result;
+        }
+        synchronized (components) {
+            for (Map.Entry<String, String> entry : components.entrySet()) {
+                if (wantedType.equals(entry.getValue())) {
+                    result.add(entry.getKey());
+                }
+            }
+        }
+        return result;
+    }
+
+    private static boolean startsWithLinuxBootMagic(byte[] image) {
+        if (image == null || image.length < LINUX_BOOT_MAGIC.length) {
+            return false;
+        }
+        for (int i = 0; i < LINUX_BOOT_MAGIC.length; i++) {
+            if (image[i] != LINUX_BOOT_MAGIC[i]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private ExecutionResult finishBootFromEeprom(PendingSync completed) {
@@ -272,24 +611,58 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return new ExecutionResult.Error("EEPROM is empty");
         }
 
-        byte[] image;
-        Object raw = completed.result[0];
-        if (raw instanceof byte[]) {
-            image = (byte[]) raw;
-        } else if (raw instanceof String) {
-            // Preserve raw 8-bit bytes if an EEPROM returned ISO-8859-1 string data.
-            image = ((String) raw).getBytes(StandardCharsets.ISO_8859_1);
-        } else {
+        byte[] image = toBytes(completed.result[0]);
+        if (image == null) {
             return new ExecutionResult.Error(
-                "unsupported EEPROM data type: " + raw.getClass()
+                "unsupported EEPROM data type: " + completed.result[0].getClass()
                     .getSimpleName());
         }
-
         if (image.length == 0) {
             return new ExecutionResult.Error("EEPROM is empty");
         }
 
+        // Path B: EEPROM (RISC-V Linux Boot) magic "OCLINUX1" -> scan attached disks/optical drives on server thread.
+        if (startsWithLinuxBootMagic(image)) {
+            String extraCmdline = null;
+            if (image.length > LINUX_BOOT_MAGIC.length) {
+                String tail = new String(
+                    image,
+                    LINUX_BOOT_MAGIC.length,
+                    image.length - LINUX_BOOT_MAGIC.length,
+                    StandardCharsets.UTF_8).trim();
+                if (!tail.isEmpty()) {
+                    extraCmdline = tail;
+                }
+            }
+            this.pendingSync = PendingSync.linuxBootScan(completed.address, extraCmdline);
+            return new ExecutionResult.SynchronizedCall();
+        }
+
+        // Path A: Direct RISC-V Linux Image / Image.gz stored directly in EEPROM.
+        boolean recognizedLinux = false;
         try {
+            byte[] maybeUnzipped = LinuxBootLoader.isGzipped(image) ? LinuxBootLoader.maybeGunzip(
+                image,
+                cpu.getRam()
+                    .getSize())
+                : image;
+            if (LinuxBootLoader.isLinuxImage(maybeUnzipped)) {
+                recognizedLinux = true;
+                activateLinuxBoot(
+                    new LinuxBootLoader.BootConfig(maybeUnzipped, null, null, 0),
+                    Collections.<VirtioBlockDevice.BlockBackend>emptyList());
+                return null;
+            }
+        } catch (IllegalArgumentException e) {
+            if (recognizedLinux || LinuxBootLoader.isGzipped(image)) {
+                return new ExecutionResult.Error("Linux boot image error: " + e.getMessage());
+            }
+        }
+
+        // Standard M-mode BIOS / ELF64 / Raw binary boot path (100% backward-compatible).
+        try {
+            closeVirtioBlocks();
+            this.linuxMode = false;
             cpu.getRam()
                 .clear();
             long entryPc = ElfLoader.load(image, cpu.getRam());
@@ -309,6 +682,264 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         } catch (IllegalArgumentException e) {
             return new ExecutionResult.Error("boot image error: " + e.getMessage());
         }
+    }
+
+    private LinuxScanResult performLinuxBootScan(String eepromAddr, String eepromCmdline) {
+        List<String> allFs = findComponentsOfType("filesystem");
+        String tmpAddr = machine.tmpAddress();
+        List<String> orderedFs = new ArrayList<String>(allFs.size());
+        for (int i = 0; i < allFs.size(); i++) {
+            String fs = allFs.get(i);
+            if (tmpAddr == null || !tmpAddr.equals(fs)) {
+                orderedFs.add(fs);
+            }
+        }
+        if (tmpAddr != null && allFs.contains(tmpAddr)) {
+            orderedFs.add(tmpAddr);
+        }
+
+        int ramLimit = Math.max(
+            1024 * 1024,
+            cpu.getRam()
+                .getSize());
+        byte[] kernelBytes = null;
+        String bootFsAddr = null;
+
+        outer: for (int i = 0; i < orderedFs.size(); i++) {
+            String fsAddr = orderedFs.get(i);
+            for (int k = 0; k < LINUX_KERNEL_PATHS.length; k++) {
+                byte[] candidate = readOcFile(fsAddr, LINUX_KERNEL_PATHS[k], ramLimit);
+                if (candidate != null && candidate.length > 0) {
+                    kernelBytes = candidate;
+                    bootFsAddr = fsAddr;
+                    break outer;
+                }
+            }
+        }
+
+        if (kernelBytes == null) {
+            throw new IllegalStateException("no Linux kernel found (/boot/Image, /boot/Image.gz, /boot/vmlinux)");
+        }
+
+        // Order filesystems with bootFsAddr first for initrd, cmdline, and rootfs lookup.
+        List<String> searchFs = new ArrayList<String>(orderedFs.size());
+        if (bootFsAddr != null) {
+            searchFs.add(bootFsAddr);
+        }
+        for (int i = 0; i < orderedFs.size(); i++) {
+            String fs = orderedFs.get(i);
+            if (!fs.equals(bootFsAddr)) {
+                searchFs.add(fs);
+            }
+        }
+
+        byte[] initrdBytes = null;
+        initrdSearch: for (int i = 0; i < searchFs.size(); i++) {
+            String fsAddr = searchFs.get(i);
+            for (int k = 0; k < LINUX_INITRD_PATHS.length; k++) {
+                byte[] candidate = readOcFile(fsAddr, LINUX_INITRD_PATHS[k], ramLimit);
+                if (candidate != null && candidate.length > 0) {
+                    initrdBytes = candidate;
+                    break initrdSearch;
+                }
+            }
+        }
+
+        String cmdline = null;
+        for (int i = 0; i < searchFs.size(); i++) {
+            byte[] cmdBytes = readOcFile(searchFs.get(i), "/boot/cmdline.txt", MAX_CMDLINE_LEN);
+            if (cmdBytes != null && cmdBytes.length > 0) {
+                String text = new String(cmdBytes, StandardCharsets.UTF_8).trim();
+                if (!text.isEmpty()) {
+                    cmdline = text;
+                    break;
+                }
+            }
+        }
+        if (cmdline == null && eepromCmdline != null && !eepromCmdline.isEmpty()) {
+            cmdline = eepromCmdline;
+        }
+        if (cmdline == null && eepromAddr != null) {
+            try {
+                Object[] dataRes = machine.invoke(eepromAddr, "getData", new Object[0]);
+                if (dataRes != null && dataRes.length > 0 && dataRes[0] != null) {
+                    byte[] dataBytes = toBytes(dataRes[0]);
+                    if (dataBytes != null && dataBytes.length > 0) {
+                        String text = new String(dataBytes, StandardCharsets.UTF_8).trim();
+                        if (!text.isEmpty()) {
+                            cmdline = text;
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        List<VirtioBlockDevice.BlockBackend> backends = new ArrayList<VirtioBlockDevice.BlockBackend>();
+        try {
+            // Auto-attach inserted optical ISO images as read-only VirtIO-Blk devices.
+            attachOpticalIsoBackends(backends, "optical_drive");
+            attachOpticalIsoBackends(backends, "optical_burner");
+
+            // Auto-attach rootfs disk images (/boot/rootfs.ext2, /boot/rootfs.img, /rootfs.img).
+            for (int i = 0; i < searchFs.size() && backends.size() < MAX_VIRTIO_BLK_DEVICES; i++) {
+                String fsAddr = searchFs.get(i);
+                for (int r = 0; r < LINUX_ROOTFS_PATHS.length && backends.size() < MAX_VIRTIO_BLK_DEVICES; r++) {
+                    byte[] rootfs = readOcFile(fsAddr, LINUX_ROOTFS_PATHS[r], MAX_MEMORY_ROOTFS_BYTES);
+                    if (rootfs != null && rootfs.length >= VirtioBlockDevice.SECTOR_SIZE) {
+                        backends.add(new VirtioBlockDevice.MemoryBlockBackend(rootfs, false));
+                        break;
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            closeBackendsQuietly(backends);
+            throw new IllegalStateException("failed to attach VirtIO block devices: " + errorMessage(t), t);
+        }
+
+        return new LinuxScanResult(kernelBytes, initrdBytes, cmdline, backends);
+    }
+
+    private void attachOpticalIsoBackends(List<VirtioBlockDevice.BlockBackend> backends, String componentType) {
+        List<String> addrs = findComponentsOfType(componentType);
+        for (int i = 0; i < addrs.size() && backends.size() < MAX_VIRTIO_BLK_DEVICES; i++) {
+            Component comp = findVisibleComponent(addrs.get(i));
+            if (comp == null || comp.host() == null) {
+                continue;
+            }
+            ItemStack disc = null;
+            if (comp.host() instanceof TileEntityOpticalDrive) {
+                disc = ((TileEntityOpticalDrive) comp.host()).getStackInSlot(0);
+            } else if (comp.host() instanceof TileEntityOpticalBurner) {
+                disc = ((TileEntityOpticalBurner) comp.host()).getStackInSlot(0);
+            }
+            if (disc == null) {
+                continue;
+            }
+            String isoName = ItemOpticalDisc.getIsoName(disc);
+            if (isoName == null) {
+                continue;
+            }
+            File isoFile = ServerIsoRegistry.resolveIso(isoName);
+            if (isoFile != null && isoFile.isFile() && isoFile.length() >= VirtioBlockDevice.SECTOR_SIZE) {
+                try {
+                    backends.add(new VirtioBlockDevice.FileBlockBackend(isoFile, true));
+                } catch (IOException ignored) {}
+            }
+        }
+    }
+
+    private byte[] readOcFile(String fsAddr, String path, int maxBytes) {
+        try {
+            Object[] existsRes = machine.invoke(fsAddr, "exists", new Object[] { path });
+            if (existsRes == null || existsRes.length == 0 || !Boolean.TRUE.equals(existsRes[0])) {
+                return null;
+            }
+            Object[] openRes = machine.invoke(fsAddr, "open", new Object[] { path, "r" });
+            if (openRes == null || openRes.length == 0 || openRes[0] == null) {
+                return null;
+            }
+            Object handle = openRes[0];
+            ByteArrayOutputStream out = new ByteArrayOutputStream(4096);
+            try {
+                while (true) {
+                    Object[] readRes = machine
+                        .invoke(fsAddr, "read", new Object[] { handle, Integer.valueOf(OC_READ_CHUNK_BYTES) });
+                    if (readRes == null || readRes.length == 0 || readRes[0] == null) {
+                        break;
+                    }
+                    byte[] chunk = toBytes(readRes[0]);
+                    if (chunk == null || chunk.length == 0) {
+                        break;
+                    }
+                    if (out.size() + chunk.length > maxBytes) {
+                        return null;
+                    }
+                    out.write(chunk, 0, chunk.length);
+                }
+            } finally {
+                try {
+                    machine.invoke(fsAddr, "close", new Object[] { handle });
+                } catch (Throwable ignored) {}
+            }
+            return out.toByteArray();
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private ExecutionResult finishLinuxBootScan(PendingSync completed) {
+        if (completed.error != null) {
+            if (completed.linuxScan != null) {
+                closeBackendsQuietly(completed.linuxScan.backends);
+            }
+            return new ExecutionResult.Error(errorMessage(completed.error));
+        }
+        LinuxScanResult scan = completed.linuxScan;
+        if (scan == null || scan.kernelBytes == null || scan.kernelBytes.length == 0) {
+            return new ExecutionResult.Error("no Linux kernel found (/boot/Image, /boot/Image.gz, /boot/vmlinux)");
+        }
+        try {
+            LinuxBootLoader.BootConfig cfg = new LinuxBootLoader.BootConfig(
+                scan.kernelBytes,
+                scan.initrdBytes,
+                scan.cmdline,
+                scan.backends.size());
+            activateLinuxBoot(cfg, scan.backends);
+            return null;
+        } catch (IllegalArgumentException e) {
+            closeBackendsQuietly(scan.backends);
+            return new ExecutionResult.Error("Linux boot error: " + e.getMessage());
+        }
+    }
+
+    private void activateLinuxBoot(LinuxBootLoader.BootConfig cfg, List<VirtioBlockDevice.BlockBackend> newBackends) {
+        if (newBackends != null) {
+            closeVirtioBlocks();
+            for (int i = 0; i < newBackends.size(); i++) {
+                VirtioBlockDevice dev = new VirtioBlockDevice(i, cpu.getRam(), plic, newBackends.get(i));
+                virtioBlocks.add(dev);
+                physicalBus.registerDevice(dev);
+            }
+        }
+        syscon.reset();
+        clint.reset();
+        plic.reset();
+        uart.reset();
+        consoleBridge.reset();
+
+        LinuxBootLoader.loadLinux(cfg, cpu);
+        clint.attachCsrs(cpu.getCsrs());
+        plic.updateCsrs(cpu.getCsrs());
+
+        this.waitingForSignal = false;
+        this.bufferedSignal = null;
+        this.pendingOverflowResult = null;
+        this.linuxMode = true;
+        this.initialized = true;
+    }
+
+    private static void closeBackendsQuietly(List<VirtioBlockDevice.BlockBackend> backends) {
+        if (backends == null) {
+            return;
+        }
+        for (int i = 0; i < backends.size(); i++) {
+            VirtioBlockDevice.BlockBackend b = backends.get(i);
+            if (b != null) {
+                try {
+                    b.close();
+                } catch (IOException ignored) {}
+            }
+        }
+    }
+
+    private static byte[] toBytes(Object raw) {
+        if (raw instanceof byte[]) {
+            return (byte[]) raw;
+        }
+        if (raw instanceof String) {
+            return ((String) raw).getBytes(StandardCharsets.ISO_8859_1);
+        }
+        return null;
     }
 
     private ExecutionResult handleEcall() {
@@ -498,10 +1129,69 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             cpu.advancePcAfterEcall();
             return null;
         }
+        if (sysno == SyscallNumbers.SYS_BOOT_LINUX) {
+            return handleBootLinuxSyscall(a0);
+        }
 
         cpu.setReg(RiscVCpu.REG_A0, SyscallNumbers.ERR_INVALID_SYSCALL);
         cpu.advancePcAfterEcall();
         return null;
+    }
+
+    /**
+     * {@code SYS_BOOT_LINUX(a0 = &oc_linux_boot_req)}.
+     *
+     * <pre>
+     * struct oc_linux_boot_req {
+     *     uint64_t kernel_ptr;
+     *     uint64_t kernel_len;
+     *     uint64_t initrd_ptr;
+     *     uint64_t initrd_len;
+     *     uint64_t cmdline_ptr;
+     *     uint64_t cmdline_len;
+     * };
+     * </pre>
+     */
+    private ExecutionResult handleBootLinuxSyscall(long reqPtr) {
+        try {
+            RamMemory ram = cpu.getRam();
+            long kernelPtr = ram.read64(reqPtr);
+            long kernelLen = ram.read64(reqPtr + 8L);
+            long initrdPtr = ram.read64(reqPtr + 16L);
+            long initrdLen = ram.read64(reqPtr + 24L);
+            long cmdlinePtr = ram.read64(reqPtr + 32L);
+            long cmdlineLen = ram.read64(reqPtr + 40L);
+
+            if (kernelLen <= 0L || kernelLen > ram.getSize()
+                || initrdLen < 0L
+                || initrdLen > ram.getSize()
+                || cmdlineLen < 0L
+                || cmdlineLen > MAX_CMDLINE_LEN) {
+                cpu.setReg(RiscVCpu.REG_A0, SyscallNumbers.ERR_INVALID_ARG);
+                cpu.advancePcAfterEcall();
+                return null;
+            }
+
+            byte[] kernelBytes = ram.readBytes(kernelPtr, (int) kernelLen);
+            byte[] initrdBytes = (initrdPtr != 0L && initrdLen > 0L) ? ram.readBytes(initrdPtr, (int) initrdLen) : null;
+            String cmdline = (cmdlinePtr != 0L && cmdlineLen > 0L) ? readGuestString(cmdlinePtr, cmdlineLen) : null;
+
+            LinuxBootLoader.BootConfig cfg = new LinuxBootLoader.BootConfig(
+                kernelBytes,
+                initrdBytes,
+                cmdline,
+                virtioBlocks.size());
+            activateLinuxBoot(cfg, null);
+            return null;
+        } catch (TrapException e) {
+            cpu.setReg(RiscVCpu.REG_A0, SyscallNumbers.ERR_FAULT);
+            cpu.advancePcAfterEcall();
+            return null;
+        } catch (IllegalArgumentException e) {
+            cpu.setReg(RiscVCpu.REG_A0, SyscallNumbers.ERR_INVALID_ARG);
+            cpu.advancePcAfterEcall();
+            return null;
+        }
     }
 
     private ExecutionResult handlePullSignal(long timeoutTicks, long outPtr, long outCap) {
@@ -987,6 +1677,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         NBTTagCompound tag = new NBTTagCompound();
         tag.setBoolean("initialized", initialized);
+        tag.setBoolean("linuxMode", linuxMode);
         tag.setInteger("memoryBytes", memoryBytes);
         tag.setBoolean("waitingForSignal", waitingForSignal);
         tag.setLong("waitDeadline", waitDeadlineWorldTime);
@@ -1000,6 +1691,32 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         cpu.save(cpuTag);
         tag.setTag("cpu", cpuTag);
 
+        if (syscon != null) {
+            NBTTagCompound sysconTag = new NBTTagCompound();
+            syscon.save(sysconTag);
+            tag.setTag("syscon", sysconTag);
+        }
+        if (clint != null) {
+            NBTTagCompound clintTag = new NBTTagCompound();
+            clint.save(clintTag);
+            tag.setTag("clint", clintTag);
+        }
+        if (plic != null) {
+            NBTTagCompound plicTag = new NBTTagCompound();
+            plic.save(plicTag);
+            tag.setTag("plic", plicTag);
+        }
+        if (uart != null) {
+            NBTTagCompound uartTag = new NBTTagCompound();
+            uart.save(uartTag);
+            tag.setTag("uart", uartTag);
+        }
+        if (consoleBridge != null) {
+            NBTTagCompound consoleTag = new NBTTagCompound();
+            consoleBridge.save(consoleTag);
+            tag.setTag("console", consoleTag);
+        }
+
         nbt.setTag(NBT_ROOT, tag);
     }
 
@@ -1012,13 +1729,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         int savedMem = tag.getInteger("memoryBytes");
         if (cpu == null && savedMem > 0) {
             memoryBytes = Math.min(savedMem, OcRiscVConfig.maxRamBytes);
-            cpu = new RiscVCpu(new RamMemory(RamMemory.RAM_BASE, memoryBytes));
+            initPlatform(new RamMemory(RamMemory.RAM_BASE, memoryBytes));
         }
         if (cpu == null) {
             return;
         }
 
         initialized = tag.getBoolean("initialized");
+        linuxMode = tag.getBoolean("linuxMode");
         waitingForSignal = tag.getBoolean("waitingForSignal");
         waitDeadlineWorldTime = tag.getLong("waitDeadline");
         waitOutPtr = tag.getLong("waitOutPtr");
@@ -1030,48 +1748,179 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (tag.hasKey("cpu")) {
             cpu.load(tag.getCompoundTag("cpu"));
         }
+        if (syscon != null && tag.hasKey("syscon")) {
+            syscon.load(tag.getCompoundTag("syscon"));
+        }
+        if (clint != null && tag.hasKey("clint")) {
+            clint.load(tag.getCompoundTag("clint"));
+            clint.attachCsrs(cpu.getCsrs());
+        }
+        if (plic != null && tag.hasKey("plic")) {
+            plic.load(tag.getCompoundTag("plic"));
+            plic.updateCsrs(cpu.getCsrs());
+        }
+        if (uart != null && tag.hasKey("uart")) {
+            uart.load(tag.getCompoundTag("uart"));
+        }
+        if (consoleBridge != null && tag.hasKey("console")) {
+            consoleBridge.load(tag.getCompoundTag("console"));
+        }
+    }
+
+    private static final class LinuxScanResult {
+
+        final byte[] kernelBytes;
+        final byte[] initrdBytes;
+        final String cmdline;
+        final List<VirtioBlockDevice.BlockBackend> backends;
+
+        LinuxScanResult(byte[] kernelBytes, byte[] initrdBytes, String cmdline,
+            List<VirtioBlockDevice.BlockBackend> backends) {
+            this.kernelBytes = kernelBytes;
+            this.initrdBytes = initrdBytes;
+            this.cmdline = cmdline;
+            this.backends = backends;
+        }
     }
 
     private static final class PendingSync {
 
         enum Kind {
             BOOT_EEPROM,
+            LINUX_BOOT_SCAN,
+            FLUSH_CONSOLE,
             COMPONENT_INVOKE,
             VALUE_INVOKE
         }
 
         final Kind kind;
         final String address;
+        final String screenAddress;
+        final String cmdlineOverride;
         final Value value;
         final String method;
         final Object[] args;
         final long outPtr;
         final long outCap;
+        final boolean sleepAfterFlush;
+        final boolean shutdownAfterFlush;
+        final boolean rebootAfterFlush;
 
         Object[] result;
+        LinuxScanResult linuxScan;
         Throwable error;
 
-        private PendingSync(Kind kind, String address, Value value, String method, Object[] args, long outPtr,
-            long outCap) {
+        private PendingSync(Kind kind, String address, String screenAddress, String cmdlineOverride, Value value,
+            String method, Object[] args, long outPtr, long outCap, boolean sleepAfterFlush, boolean shutdownAfterFlush,
+            boolean rebootAfterFlush) {
             this.kind = kind;
             this.address = address;
+            this.screenAddress = screenAddress;
+            this.cmdlineOverride = cmdlineOverride;
             this.value = value;
             this.method = method;
             this.args = args;
             this.outPtr = outPtr;
             this.outCap = outCap;
+            this.sleepAfterFlush = sleepAfterFlush;
+            this.shutdownAfterFlush = shutdownAfterFlush;
+            this.rebootAfterFlush = rebootAfterFlush;
         }
 
         static PendingSync bootEeprom(String eepromAddr) {
-            return new PendingSync(Kind.BOOT_EEPROM, eepromAddr, null, "get", new Object[0], 0L, 0L);
+            return new PendingSync(
+                Kind.BOOT_EEPROM,
+                eepromAddr,
+                null,
+                null,
+                null,
+                "get",
+                new Object[0],
+                0L,
+                0L,
+                false,
+                false,
+                false);
+        }
+
+        static PendingSync linuxBootScan(String eepromAddr, String cmdlineOverride) {
+            return new PendingSync(
+                Kind.LINUX_BOOT_SCAN,
+                eepromAddr,
+                null,
+                cmdlineOverride,
+                null,
+                null,
+                null,
+                0L,
+                0L,
+                false,
+                false,
+                false);
+        }
+
+        static PendingSync flushConsole(String gpuAddr, String screenAddr, boolean sleepAfterFlush) {
+            return new PendingSync(
+                Kind.FLUSH_CONSOLE,
+                gpuAddr,
+                screenAddr,
+                null,
+                null,
+                null,
+                null,
+                0L,
+                0L,
+                sleepAfterFlush,
+                false,
+                false);
+        }
+
+        static PendingSync flushConsoleForShutdown(String gpuAddr, String screenAddr, boolean reboot) {
+            return new PendingSync(
+                Kind.FLUSH_CONSOLE,
+                gpuAddr,
+                screenAddr,
+                null,
+                null,
+                null,
+                null,
+                0L,
+                0L,
+                false,
+                true,
+                reboot);
         }
 
         static PendingSync componentInvoke(String addr, String method, Object[] args, long outPtr, long outCap) {
-            return new PendingSync(Kind.COMPONENT_INVOKE, addr, null, method, args, outPtr, outCap);
+            return new PendingSync(
+                Kind.COMPONENT_INVOKE,
+                addr,
+                null,
+                null,
+                null,
+                method,
+                args,
+                outPtr,
+                outCap,
+                false,
+                false,
+                false);
         }
 
         static PendingSync valueInvoke(Value val, String method, Object[] args, long outPtr, long outCap) {
-            return new PendingSync(Kind.VALUE_INVOKE, null, val, method, args, outPtr, outCap);
+            return new PendingSync(
+                Kind.VALUE_INVOKE,
+                null,
+                null,
+                null,
+                val,
+                method,
+                args,
+                outPtr,
+                outCap,
+                false,
+                false,
+                false);
         }
     }
 }

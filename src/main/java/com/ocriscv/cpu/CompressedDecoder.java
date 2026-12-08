@@ -6,9 +6,11 @@ package com.ocriscv.cpu;
 public final class CompressedDecoder {
 
     private static final int OP_LOAD = 0x03;
+    private static final int OP_LOAD_FP = 0x07;
     private static final int OP_IMM = 0x13;
     private static final int OP_IMM_32 = 0x1B;
     private static final int OP_STORE = 0x23;
+    private static final int OP_STORE_FP = 0x27;
     private static final int OP_REG = 0x33;
     private static final int OP_REG_32 = 0x3B;
     private static final int OP_LUI = 0x37;
@@ -56,6 +58,11 @@ public final class CompressedDecoder {
                 }
                 return encodeI(OP_IMM, rdPrime, 0, 2, nzuimm);
             }
+            case 1: {
+                // C.FLD (RV64DC): fld rd', uimm(rs1')
+                int uimm = (((insn >>> 10) & 0x7) << 3) | (((insn >>> 5) & 0x3) << 6);
+                return encodeI(OP_LOAD_FP, rdPrime, 3, rs1Prime, uimm);
+            }
             case 2: {
                 // C.LW: lw rd', uimm(rs1')
                 int uimm = (((insn >>> 10) & 0x7) << 3) | (((insn >>> 6) & 0x1) << 2) | (((insn >>> 5) & 0x1) << 6);
@@ -65,6 +72,11 @@ public final class CompressedDecoder {
                 // C.LD (RV64C): ld rd', uimm(rs1')
                 int uimm = (((insn >>> 10) & 0x7) << 3) | (((insn >>> 5) & 0x3) << 6);
                 return encodeI(OP_LOAD, rdPrime, 3, rs1Prime, uimm);
+            }
+            case 5: {
+                // C.FSD (RV64DC): fsd rs2', uimm(rs1')
+                int uimm = (((insn >>> 10) & 0x7) << 3) | (((insn >>> 5) & 0x3) << 6);
+                return encodeS(OP_STORE_FP, 3, rs1Prime, rdPrime, uimm);
             }
             case 6: {
                 // C.SW: sw rs2', uimm(rs1')
@@ -212,6 +224,11 @@ public final class CompressedDecoder {
                 int shamt = (bit12 << 5) | rs2;
                 return encodeI(OP_IMM, rd, 1, rd, shamt);
             }
+            case 1: {
+                // C.FLDSP (RV64DC): fld rd, uimm(x2) (rd == 0 is valid for f0)
+                int uimm = (bit12 << 5) | (((insn >>> 5) & 0x3) << 3) | (((insn >>> 2) & 0x7) << 6);
+                return encodeI(OP_LOAD_FP, rd, 3, 2, uimm);
+            }
             case 2: {
                 // C.LWSP: lw rd, uimm(x2) (rd == 0 is reserved)
                 if (rd == 0) {
@@ -254,6 +271,11 @@ public final class CompressedDecoder {
                         return encodeR(OP_REG, rd, 0, rd, rs2, 0x00);
                     }
                 }
+            }
+            case 5: {
+                // C.FSDSP (RV64DC): fsd rs2, uimm(x2)
+                int uimm = (((insn >>> 10) & 0x7) << 3) | (((insn >>> 7) & 0x7) << 6);
+                return encodeS(OP_STORE_FP, 3, 2, rs2, uimm);
             }
             case 6: {
                 // C.SWSP: sw rs2, uimm(x2)

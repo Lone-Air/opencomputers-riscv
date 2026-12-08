@@ -49,5 +49,8 @@ public final class SyscallNumbers {
     public static final long SYS_VALUE_DISPOSE = 0x28L;
     public static final long SYS_VALUE_METHODS = 0x29L;
 
+    // Linux Supervisor-mode boot syscall (0x30)
+    public static final long SYS_BOOT_LINUX = 0x30L;
+
     private SyscallNumbers() {}
 }

@@ -5,9 +5,13 @@ import java.util.Arrays;
 import net.minecraft.nbt.NBTTagCompound;
 
 /**
- * Pure-Java 64-bit RISC-V (RV64IMAC + Zicsr) CPU emulator.
+ * Pure-Java 64-bit RISC-V (RV64GC + Zicsr + Privileged M/S/U + Sv39 MMU) CPU emulator.
  */
 public final class RiscVCpu {
+
+    public static final int PRIV_U = CsrFile.PRIV_U;
+    public static final int PRIV_S = CsrFile.PRIV_S;
+    public static final int PRIV_M = CsrFile.PRIV_M;
 
     public static final int REG_ZERO = 0;
     public static final int REG_RA = 1;
@@ -24,15 +28,21 @@ public final class RiscVCpu {
     public enum StepOutcome {
         CONTINUE,
         ECALL,
+        SBI_ECALL,
         WFI,
         UNHANDLED_TRAP
     }
 
     private final long[] regs = new long[32];
     private final CsrFile csrs = new CsrFile();
+    private final Mmu mmu = new Mmu();
+    private final FpUnit fpUnit = new FpUnit();
+    private final MemoryBus bus;
     private final RamMemory ram;
 
     private long pc;
+    private int privilege = PRIV_M;
+    private boolean hostSbiEnabled;
     private int pendingEcallLength = 4;
 
     private boolean reservationValid;
@@ -41,14 +51,23 @@ public final class RiscVCpu {
     private TrapException lastUnhandledTrap;
 
     public RiscVCpu(RamMemory ram) {
-        this.ram = ram;
-        this.pc = ram.getBaseAddress();
+        this(MemoryBus.wrapRam(ram));
+    }
+
+    public RiscVCpu(MemoryBus bus) {
+        this.bus = bus;
+        this.ram = bus.getRam();
+        this.pc = this.ram.getBaseAddress();
     }
 
     public void reset(long entryPc) {
         Arrays.fill(regs, 0L);
+        fpUnit.reset();
         csrs.reset();
+        mmu.flushTlb();
         pc = entryPc;
+        privilege = PRIV_M;
+        hostSbiEnabled = false;
         pendingEcallLength = 4;
         reservationValid = false;
         reservationAddr = 0L;
@@ -59,8 +78,46 @@ public final class RiscVCpu {
         return ram;
     }
 
+    public MemoryBus getBus() {
+        return bus;
+    }
+
     public CsrFile getCsrs() {
         return csrs;
+    }
+
+    public Mmu getMmu() {
+        return mmu;
+    }
+
+    public FpUnit getFpUnit() {
+        return fpUnit;
+    }
+
+    public void flushTlb() {
+        mmu.flushTlb();
+    }
+
+    public int getPrivilege() {
+        return privilege;
+    }
+
+    public void setPrivilege(int privilege) {
+        if (privilege != PRIV_U && privilege != PRIV_S && privilege != PRIV_M) {
+            throw new IllegalArgumentException("Invalid RISC-V privilege level: " + privilege);
+        }
+        this.privilege = privilege;
+    }
+
+    public boolean isHostSbiEnabled() {
+        return hostSbiEnabled;
+    }
+
+    public void setHostSbiEnabled(boolean hostSbiEnabled) {
+        this.hostSbiEnabled = hostSbiEnabled;
+        if (hostSbiEnabled) {
+            csrs.configureHostSbiDelegation();
+        }
     }
 
     public long getPc() {
@@ -87,7 +144,7 @@ public final class RiscVCpu {
     }
 
     /**
-     * Advances PC past the ECALL instruction once the host syscall has finished.
+     * Advances PC past the ECALL instruction once the host syscall or SBI call has finished.
      */
     public void advancePcAfterEcall() {
         pc += pendingEcallLength;
@@ -95,10 +152,16 @@ public final class RiscVCpu {
     }
 
     /**
-     * Executes a single RV64IMAC + Zicsr instruction.
+     * Executes a single RV64GC instruction (or delivers a pending enabled interrupt).
      */
     public StepOutcome step() {
         lastUnhandledTrap = null;
+
+        StepOutcome irqOutcome = checkPendingInterrupt();
+        if (irqOutcome != null) {
+            return irqOutcome;
+        }
+
         try {
             if ((pc & 1L) != 0L) {
                 throw new TrapException(
@@ -107,48 +170,290 @@ public final class RiscVCpu {
                     String.format("Instruction address misaligned: pc=0x%016x", pc));
             }
 
-            int low16 = ram.fetch16(pc);
+            int low16;
             int insn;
             int insnLen;
 
-            if ((low16 & 0x3) != 0x3) {
-                insnLen = 2;
-                insn = CompressedDecoder.expand(low16, pc);
+            if (privilege == PRIV_M || csrs.getSatp() == 0L) {
+                low16 = bus.fetch16(pc);
+                if ((low16 & 0x3) != 0x3) {
+                    insnLen = 2;
+                    insn = CompressedDecoder.expand(low16, pc);
+                } else {
+                    insnLen = 4;
+                    int high16 = bus.fetch16(pc + 2L);
+                    insn = low16 | (high16 << 16);
+                }
             } else {
-                insnLen = 4;
-                int high16 = ram.fetch16(pc + 2L);
-                insn = low16 | (high16 << 16);
+                long paLow = mmu.translate(pc, Mmu.AccessType.FETCH, privilege, csrs, bus);
+                low16 = bus.fetch16(paLow);
+                if ((low16 & 0x3) != 0x3) {
+                    insnLen = 2;
+                    insn = CompressedDecoder.expand(low16, pc);
+                } else {
+                    insnLen = 4;
+                    long paHigh = ((pc & 0xFFFL) != 0xFFEL) ? (paLow + 2L)
+                        : mmu.translate(pc + 2L, Mmu.AccessType.FETCH, privilege, csrs, bus);
+                    int high16 = bus.fetch16(paHigh);
+                    insn = low16 | (high16 << 16);
+                }
             }
 
             return execute32(insn, insnLen);
         } catch (TrapException trap) {
-            return handleTrap(trap);
+            return handleTrap(trap.getCauseCode(), trap.getTval(), trap);
         }
     }
 
-    private StepOutcome handleTrap(TrapException trap) {
+    private StepOutcome checkPendingInterrupt() {
+        long pending = csrs.getMip() & csrs.getMie();
+        if (pending == 0L) {
+            return null;
+        }
+
+        long mideleg = csrs.getMideleg();
+        long mstatus = csrs.getMstatus();
+
+        // Machine-mode interrupts (not delegated to S-mode)
+        long mPending = pending & ~mideleg;
+        boolean mEnabled = (privilege < PRIV_M) || ((mstatus & CsrFile.MSTATUS_MIE) != 0L);
+        if (mEnabled && mPending != 0L) {
+            long irq = selectHighestPriorityIrq(mPending);
+            if (irq >= 0L) {
+                return handleTrap(TrapException.INTERRUPT_BIT | irq, 0L, null);
+            }
+        }
+
+        // Supervisor-mode interrupts (delegated to S-mode)
+        long sPending = pending & mideleg;
+        boolean sEnabled = (privilege < PRIV_S) || (privilege == PRIV_S && (mstatus & CsrFile.MSTATUS_SIE) != 0L);
+        if (sEnabled && sPending != 0L) {
+            long irq = selectHighestPriorityIrq(sPending);
+            if (irq >= 0L) {
+                return handleTrap(TrapException.INTERRUPT_BIT | irq, 0L, null);
+            }
+        }
+
+        return null;
+    }
+
+    private static long selectHighestPriorityIrq(long pendingMask) {
+        if ((pendingMask & CsrFile.MIP_MEIP) != 0L) return TrapException.IRQ_M_EXT;
+        if ((pendingMask & CsrFile.MIP_MSIP) != 0L) return TrapException.IRQ_M_SOFT;
+        if ((pendingMask & CsrFile.MIP_MTIP) != 0L) return TrapException.IRQ_M_TIMER;
+        if ((pendingMask & CsrFile.MIP_SEIP) != 0L) return TrapException.IRQ_S_EXT;
+        if ((pendingMask & CsrFile.MIP_SSIP) != 0L) return TrapException.IRQ_S_SOFT;
+        if ((pendingMask & CsrFile.MIP_STIP) != 0L) return TrapException.IRQ_S_TIMER;
+        return -1L;
+    }
+
+    private StepOutcome handleTrap(long cause, long tval, TrapException sourceTrap) {
         reservationValid = false;
+        boolean isInterrupt = (cause & TrapException.INTERRUPT_BIT) != 0L;
+        long causeCode = cause & ~TrapException.INTERRUPT_BIT;
+
+        boolean delegateToS = false;
+        if (privilege <= PRIV_S && causeCode < 64L) {
+            long deleg = isInterrupt ? csrs.getMideleg() : csrs.getMedeleg();
+            delegateToS = ((deleg >>> causeCode) & 1L) != 0L;
+        }
+
+        if (delegateToS) {
+            long stvec = csrs.getStvec();
+            if (stvec == 0L) {
+                lastUnhandledTrap = (sourceTrap != null) ? sourceTrap
+                    : new TrapException(cause, tval, TrapException.causeName(cause));
+                return StepOutcome.UNHANDLED_TRAP;
+            }
+
+            csrs.setSepc(pc);
+            csrs.setScause(cause);
+            csrs.setStval(tval);
+
+            long mstatus = csrs.getMstatus();
+            boolean sie = (mstatus & CsrFile.MSTATUS_SIE) != 0L;
+            long nextMstatus = mstatus & ~(CsrFile.MSTATUS_SIE | CsrFile.MSTATUS_SPIE | CsrFile.MSTATUS_SPP);
+            if (sie) {
+                nextMstatus |= CsrFile.MSTATUS_SPIE;
+            }
+            if (privilege == PRIV_S) {
+                nextMstatus |= CsrFile.MSTATUS_SPP;
+            }
+            csrs.setMstatus(nextMstatus);
+            privilege = PRIV_S;
+
+            long base = stvec & ~3L;
+            long mode = stvec & 3L;
+            pc = (isInterrupt && mode == 1L) ? (base + (causeCode << 2)) : base;
+            return StepOutcome.CONTINUE;
+        }
+
         long mtvec = csrs.getMtvec();
         if (mtvec == 0L) {
-            lastUnhandledTrap = trap;
+            lastUnhandledTrap = (sourceTrap != null) ? sourceTrap
+                : new TrapException(cause, tval, TrapException.causeName(cause));
             return StepOutcome.UNHANDLED_TRAP;
         }
 
         csrs.setMepc(pc);
-        csrs.setMcause(trap.getCauseCode());
-        csrs.setMtval(trap.getTval());
+        csrs.setMcause(cause);
+        csrs.setMtval(tval);
 
         long mstatus = csrs.getMstatus();
         boolean mie = (mstatus & CsrFile.MSTATUS_MIE) != 0L;
-        long nextMstatus = (mstatus & ~(CsrFile.MSTATUS_MIE | CsrFile.MSTATUS_MPIE)) | CsrFile.MSTATUS_MPP_MACHINE;
+        long nextMstatus = mstatus & ~(CsrFile.MSTATUS_MIE | CsrFile.MSTATUS_MPIE | CsrFile.MSTATUS_MPP_MASK);
         if (mie) {
             nextMstatus |= CsrFile.MSTATUS_MPIE;
         }
+        nextMstatus |= ((long) privilege) << CsrFile.MSTATUS_MPP_SHIFT;
         csrs.setMstatus(nextMstatus);
+        privilege = PRIV_M;
 
-        // Synchronous exceptions jump to mtvec BASE (bits [63:2] << 2).
-        pc = mtvec & ~3L;
+        long base = mtvec & ~3L;
+        long mode = mtvec & 3L;
+        pc = (isInterrupt && mode == 1L) ? (base + (causeCode << 2)) : base;
         return StepOutcome.CONTINUE;
+    }
+
+    private boolean needsDataTranslation() {
+        if (csrs.getSatp() == 0L) {
+            return false;
+        }
+        if (privilege != PRIV_M) {
+            return true;
+        }
+        long mstatus = csrs.getMstatus();
+        if ((mstatus & CsrFile.MSTATUS_MPRV) == 0L) {
+            return false;
+        }
+        int mpp = (int) ((mstatus & CsrFile.MSTATUS_MPP_MASK) >>> CsrFile.MSTATUS_MPP_SHIFT);
+        return mpp != PRIV_M;
+    }
+
+    private byte memRead8(long va) throws TrapException {
+        if (!needsDataTranslation()) {
+            return bus.read8(va);
+        }
+        long pa = mmu.translate(va, Mmu.AccessType.LOAD, privilege, csrs, bus);
+        return bus.read8(pa);
+    }
+
+    private short memRead16(long va) throws TrapException {
+        if (!needsDataTranslation()) {
+            return bus.read16(va);
+        }
+        if ((va & 0xFFFL) <= 0xFFEL) {
+            long pa = mmu.translate(va, Mmu.AccessType.LOAD, privilege, csrs, bus);
+            return bus.read16(pa);
+        }
+        long pa0 = mmu.translate(va, Mmu.AccessType.LOAD, privilege, csrs, bus);
+        long pa1 = mmu.translate(va + 1L, Mmu.AccessType.LOAD, privilege, csrs, bus);
+        int lo = bus.read8(pa0) & 0xFF;
+        int hi = bus.read8(pa1) & 0xFF;
+        return (short) (lo | (hi << 8));
+    }
+
+    private int memRead32(long va) throws TrapException {
+        if (!needsDataTranslation()) {
+            return bus.read32(va);
+        }
+        if ((va & 0xFFFL) <= 0xFFCL) {
+            long pa = mmu.translate(va, Mmu.AccessType.LOAD, privilege, csrs, bus);
+            return bus.read32(pa);
+        }
+        int res = 0;
+        for (int i = 0; i < 4; i++) {
+            long pa = mmu.translate(va + i, Mmu.AccessType.LOAD, privilege, csrs, bus);
+            res |= (bus.read8(pa) & 0xFF) << (i * 8);
+        }
+        return res;
+    }
+
+    private long memRead64(long va) throws TrapException {
+        if (!needsDataTranslation()) {
+            return bus.read64(va);
+        }
+        if ((va & 0xFFFL) <= 0xFF8L) {
+            long pa = mmu.translate(va, Mmu.AccessType.LOAD, privilege, csrs, bus);
+            return bus.read64(pa);
+        }
+        long res = 0L;
+        for (int i = 0; i < 8; i++) {
+            long pa = mmu.translate(va + i, Mmu.AccessType.LOAD, privilege, csrs, bus);
+            res |= (bus.read8(pa) & 0xFFL) << (i * 8);
+        }
+        return res;
+    }
+
+    private void memWrite8(long va, int val) throws TrapException {
+        long pa = needsDataTranslation() ? mmu.translate(va, Mmu.AccessType.STORE, privilege, csrs, bus) : va;
+        invalidateReservationIfOverlaps(pa);
+        bus.write8(pa, val);
+    }
+
+    private void memWrite16(long va, int val) throws TrapException {
+        if (!needsDataTranslation()) {
+            invalidateReservationIfOverlaps(va);
+            bus.write16(va, val);
+            return;
+        }
+        if ((va & 0xFFFL) <= 0xFFEL) {
+            long pa = mmu.translate(va, Mmu.AccessType.STORE, privilege, csrs, bus);
+            invalidateReservationIfOverlaps(pa);
+            bus.write16(pa, val);
+            return;
+        }
+        // Translate both pages before mutating memory so a second-page fault is clean.
+        long pa0 = mmu.translate(va, Mmu.AccessType.STORE, privilege, csrs, bus);
+        long pa1 = mmu.translate(va + 1L, Mmu.AccessType.STORE, privilege, csrs, bus);
+        invalidateReservationIfOverlaps(pa0);
+        invalidateReservationIfOverlaps(pa1);
+        bus.write8(pa0, val & 0xFF);
+        bus.write8(pa1, (val >>> 8) & 0xFF);
+    }
+
+    private void memWrite32(long va, int val) throws TrapException {
+        if (!needsDataTranslation()) {
+            invalidateReservationIfOverlaps(va);
+            bus.write32(va, val);
+            return;
+        }
+        if ((va & 0xFFFL) <= 0xFFCL) {
+            long pa = mmu.translate(va, Mmu.AccessType.STORE, privilege, csrs, bus);
+            invalidateReservationIfOverlaps(pa);
+            bus.write32(pa, val);
+            return;
+        }
+        long[] pas = new long[4];
+        for (int i = 0; i < 4; i++) {
+            pas[i] = mmu.translate(va + i, Mmu.AccessType.STORE, privilege, csrs, bus);
+        }
+        for (int i = 0; i < 4; i++) {
+            invalidateReservationIfOverlaps(pas[i]);
+            bus.write8(pas[i], (val >>> (i * 8)) & 0xFF);
+        }
+    }
+
+    private void memWrite64(long va, long val) throws TrapException {
+        if (!needsDataTranslation()) {
+            invalidateReservationIfOverlaps(va);
+            bus.write64(va, val);
+            return;
+        }
+        if ((va & 0xFFFL) <= 0xFF8L) {
+            long pa = mmu.translate(va, Mmu.AccessType.STORE, privilege, csrs, bus);
+            invalidateReservationIfOverlaps(pa);
+            bus.write64(pa, val);
+            return;
+        }
+        long[] pas = new long[8];
+        for (int i = 0; i < 8; i++) {
+            pas[i] = mmu.translate(va + i, Mmu.AccessType.STORE, privilege, csrs, bus);
+        }
+        for (int i = 0; i < 8; i++) {
+            invalidateReservationIfOverlaps(pas[i]);
+            bus.write8(pas[i], (int) ((val >>> (i * 8)) & 0xFFL));
+        }
     }
 
     private StepOutcome execute32(int insn, int insnLen) throws TrapException {
@@ -230,25 +535,25 @@ public final class RiscVCpu {
                 long val;
                 switch (funct3) {
                     case 0:
-                        val = ram.read8(addr);
+                        val = memRead8(addr);
                         break; // LB
                     case 1:
-                        val = ram.read16(addr);
+                        val = memRead16(addr);
                         break; // LH
                     case 2:
-                        val = ram.read32(addr);
+                        val = memRead32(addr);
                         break; // LW
                     case 3:
-                        val = ram.read64(addr);
+                        val = memRead64(addr);
                         break; // LD
                     case 4:
-                        val = ram.read8(addr) & 0xFFL;
+                        val = memRead8(addr) & 0xFFL;
                         break; // LBU
                     case 5:
-                        val = ram.read16(addr) & 0xFFFFL;
+                        val = memRead16(addr) & 0xFFFFL;
                         break; // LHU
                     case 6:
-                        val = ram.read32(addr) & 0xFFFF_FFFFL;
+                        val = memRead32(addr) & 0xFFFF_FFFFL;
                         break; // LWU
                     default:
                         throw illegal(insn);
@@ -256,26 +561,64 @@ public final class RiscVCpu {
                 setReg(rd, val);
                 break;
             }
+            case 0x07: { // LOAD-FP (FLW, FLD)
+                fpUnit.requireFpEnabled(csrs, insn, pc);
+                long addr = regs[rs1] + immI(insn);
+                if (funct3 == 2) { // FLW
+                    int bits = memRead32(addr);
+                    fpUnit.setRawReg(rd, FpUnit.boxFloatBits(bits));
+                    csrs.markFpDirty();
+                } else if (funct3 == 3) { // FLD
+                    long bits = memRead64(addr);
+                    fpUnit.setRawReg(rd, bits);
+                    csrs.markFpDirty();
+                } else {
+                    throw illegal(insn);
+                }
+                break;
+            }
             case 0x23: { // STORE
                 long addr = regs[rs1] + immS(insn);
                 long val = regs[rs2];
-                invalidateReservationIfOverlaps(addr);
                 switch (funct3) {
                     case 0:
-                        ram.write8(addr, (int) val);
+                        memWrite8(addr, (int) val);
                         break; // SB
                     case 1:
-                        ram.write16(addr, (int) val);
+                        memWrite16(addr, (int) val);
                         break; // SH
                     case 2:
-                        ram.write32(addr, (int) val);
+                        memWrite32(addr, (int) val);
                         break; // SW
                     case 3:
-                        ram.write64(addr, val);
+                        memWrite64(addr, val);
                         break; // SD
                     default:
                         throw illegal(insn);
                 }
+                break;
+            }
+            case 0x27: { // STORE-FP (FSW, FSD)
+                fpUnit.requireFpEnabled(csrs, insn, pc);
+                long addr = regs[rs1] + immS(insn);
+                if (funct3 == 2) { // FSW
+                    memWrite32(addr, (int) fpUnit.getRawReg(rs2));
+                } else if (funct3 == 3) { // FSD
+                    memWrite64(addr, fpUnit.getRawReg(rs2));
+                } else {
+                    throw illegal(insn);
+                }
+                break;
+            }
+            case 0x43: // FMADD
+            case 0x47: // FMSUB
+            case 0x4B: // FNMSUB
+            case 0x4F: { // FNMADD
+                fpUnit.executeFma(opcode, insn, csrs, pc);
+                break;
+            }
+            case 0x53: { // OP-FP
+                fpUnit.executeOpFp(insn, this, csrs, pc);
                 break;
             }
             case 0x13: { // OP-IMM (64-bit)
@@ -391,31 +734,90 @@ public final class RiscVCpu {
                 executeAtomic(insn, rd, funct3, rs1, rs2);
                 break;
             }
-            case 0x73: { // SYSTEM (ECALL, EBREAK, MRET, WFI, Zicsr)
+            case 0x73: { // SYSTEM (ECALL, EBREAK, SRET, MRET, WFI, SFENCE.VMA, Zicsr)
                 if (funct3 == 0) {
                     if (insn == 0x0000_0073) { // ECALL
-                        pendingEcallLength = insnLen;
-                        return StepOutcome.ECALL;
+                        if (privilege == PRIV_U) {
+                            throw new TrapException(
+                                TrapException.CAUSE_ECALL_U,
+                                0L,
+                                String.format("ECALL from U-mode at pc=0x%016x", pc));
+                        } else if (privilege == PRIV_S) {
+                            if (hostSbiEnabled) {
+                                pendingEcallLength = insnLen;
+                                return StepOutcome.SBI_ECALL;
+                            }
+                            throw new TrapException(
+                                TrapException.CAUSE_ECALL_S,
+                                0L,
+                                String.format("ECALL from S-mode at pc=0x%016x", pc));
+                        } else {
+                            pendingEcallLength = insnLen;
+                            return StepOutcome.ECALL;
+                        }
                     } else if (insn == 0x0010_0073) { // EBREAK
                         throw new TrapException(
                             TrapException.CAUSE_BREAKPOINT,
                             pc,
                             String.format("EBREAK at pc=0x%016x", pc));
+                    } else if (insn == 0x1020_0073) { // SRET
+                        if (privilege < PRIV_S) {
+                            throw illegal(insn);
+                        }
+                        long mstatus = csrs.getMstatus();
+                        if (privilege == PRIV_S && (mstatus & CsrFile.MSTATUS_TSR) != 0L) {
+                            throw illegal(insn);
+                        }
+                        reservationValid = false;
+                        int spp = ((mstatus & CsrFile.MSTATUS_SPP) != 0L) ? PRIV_S : PRIV_U;
+                        boolean spie = (mstatus & CsrFile.MSTATUS_SPIE) != 0L;
+                        long nextMstatus = (mstatus
+                            & ~(CsrFile.MSTATUS_SIE | CsrFile.MSTATUS_SPP | CsrFile.MSTATUS_MPRV))
+                            | CsrFile.MSTATUS_SPIE;
+                        if (spie) {
+                            nextMstatus |= CsrFile.MSTATUS_SIE;
+                        }
+                        csrs.setMstatus(nextMstatus);
+                        privilege = spp;
+                        nextPc = csrs.getSepc();
                     } else if (insn == 0x3020_0073) { // MRET
+                        if (privilege != PRIV_M) {
+                            throw illegal(insn);
+                        }
                         reservationValid = false;
                         long mstatus = csrs.getMstatus();
+                        int mpp = (int) ((mstatus & CsrFile.MSTATUS_MPP_MASK) >>> CsrFile.MSTATUS_MPP_SHIFT);
                         boolean mpie = (mstatus & CsrFile.MSTATUS_MPIE) != 0L;
-                        long nextMstatus = (mstatus & ~CsrFile.MSTATUS_MIE) | CsrFile.MSTATUS_MPIE
-                            | CsrFile.MSTATUS_MPP_MACHINE;
+                        long nextMstatus = (mstatus & ~(CsrFile.MSTATUS_MIE | CsrFile.MSTATUS_MPP_MASK))
+                            | CsrFile.MSTATUS_MPIE;
                         if (mpie) {
                             nextMstatus |= CsrFile.MSTATUS_MIE;
                         }
+                        if (mpp != PRIV_M) {
+                            nextMstatus &= ~CsrFile.MSTATUS_MPRV;
+                        }
                         csrs.setMstatus(nextMstatus);
+                        privilege = mpp;
                         nextPc = csrs.getMepc();
                     } else if (insn == 0x1050_0073) { // WFI
+                        if (privilege == PRIV_U
+                            || (privilege == PRIV_S && (csrs.getMstatus() & CsrFile.MSTATUS_TW) != 0L)) {
+                            throw illegal(insn);
+                        }
                         pc = nextPc;
                         csrs.incrementRetired();
+                        if ((csrs.getMip() & csrs.getMie()) != 0L) {
+                            return StepOutcome.CONTINUE;
+                        }
                         return StepOutcome.WFI;
+                    } else if (funct7 == 0x09 && rd == 0) { // SFENCE.VMA
+                        if (privilege < PRIV_S) {
+                            throw illegal(insn);
+                        }
+                        if (privilege == PRIV_S && (csrs.getMstatus() & CsrFile.MSTATUS_TVM) != 0L) {
+                            throw illegal(insn);
+                        }
+                        mmu.flushTlb();
                     } else {
                         throw illegal(insn);
                     }
@@ -570,6 +972,7 @@ public final class RiscVCpu {
     private void executeAtomic(int insn, int rd, int funct3, int rs1, int rs2) throws TrapException {
         int funct5 = (insn >>> 27) & 0x1F;
         long addr = regs[rs1];
+        boolean translate = needsDataTranslation();
 
         if (funct3 == 2) { // 32-bit .W
             if ((addr & 3L) != 0L) {
@@ -580,24 +983,27 @@ public final class RiscVCpu {
             }
             if (funct5 == 0x02) { // LR.W
                 if (rs2 != 0) throw illegal(insn);
-                int val = ram.read32(addr);
+                long pa = translate ? mmu.translate(addr, Mmu.AccessType.LOAD, privilege, csrs, bus) : addr;
+                int val = bus.read32(pa);
                 reservationValid = true;
-                reservationAddr = addr;
+                reservationAddr = pa;
                 setReg(rd, (long) val);
                 return;
             }
             if (funct5 == 0x03) { // SC.W
-                boolean ok = reservationValid && reservationAddr == addr;
+                long pa = translate ? mmu.translate(addr, Mmu.AccessType.STORE, privilege, csrs, bus) : addr;
+                boolean ok = reservationValid && reservationAddr == pa;
                 reservationValid = false;
                 if (ok) {
-                    ram.write32(addr, (int) regs[rs2]);
+                    bus.write32(pa, (int) regs[rs2]);
                     setReg(rd, 0L);
                 } else {
                     setReg(rd, 1L);
                 }
                 return;
             }
-            int oldVal = ram.read32(addr);
+            long pa = translate ? mmu.translate(addr, Mmu.AccessType.STORE, privilege, csrs, bus) : addr;
+            int oldVal = bus.read32(pa);
             int src = (int) regs[rs2];
             int newVal;
             switch (funct5) {
@@ -631,8 +1037,8 @@ public final class RiscVCpu {
                 default:
                     throw illegal(insn);
             }
-            invalidateReservationIfOverlaps(addr);
-            ram.write32(addr, newVal);
+            invalidateReservationIfOverlaps(pa);
+            bus.write32(pa, newVal);
             setReg(rd, (long) oldVal);
         } else if (funct3 == 3) { // 64-bit .D
             if ((addr & 7L) != 0L) {
@@ -643,24 +1049,27 @@ public final class RiscVCpu {
             }
             if (funct5 == 0x02) { // LR.D
                 if (rs2 != 0) throw illegal(insn);
-                long val = ram.read64(addr);
+                long pa = translate ? mmu.translate(addr, Mmu.AccessType.LOAD, privilege, csrs, bus) : addr;
+                long val = bus.read64(pa);
                 reservationValid = true;
-                reservationAddr = addr;
+                reservationAddr = pa;
                 setReg(rd, val);
                 return;
             }
             if (funct5 == 0x03) { // SC.D
-                boolean ok = reservationValid && reservationAddr == addr;
+                long pa = translate ? mmu.translate(addr, Mmu.AccessType.STORE, privilege, csrs, bus) : addr;
+                boolean ok = reservationValid && reservationAddr == pa;
                 reservationValid = false;
                 if (ok) {
-                    ram.write64(addr, regs[rs2]);
+                    bus.write64(pa, regs[rs2]);
                     setReg(rd, 0L);
                 } else {
                     setReg(rd, 1L);
                 }
                 return;
             }
-            long oldVal = ram.read64(addr);
+            long pa = translate ? mmu.translate(addr, Mmu.AccessType.STORE, privilege, csrs, bus) : addr;
+            long oldVal = bus.read64(pa);
             long src = regs[rs2];
             long newVal;
             switch (funct5) {
@@ -694,8 +1103,8 @@ public final class RiscVCpu {
                 default:
                     throw illegal(insn);
             }
-            invalidateReservationIfOverlaps(addr);
-            ram.write64(addr, newVal);
+            invalidateReservationIfOverlaps(pa);
+            bus.write64(pa, newVal);
             setReg(rd, oldVal);
         } else {
             throw illegal(insn);
@@ -704,53 +1113,60 @@ public final class RiscVCpu {
 
     private void executeCsr(int insn, int rd, int funct3, int rs1) throws TrapException {
         int csr = (insn >>> 20) & 0xFFF;
+        boolean wrote = false;
         switch (funct3) {
             case 1: { // CSRRW
                 long src = regs[rs1];
-                long oldVal = (rd != 0) ? csrs.read(csr, pc) : 0L;
-                csrs.write(csr, src, pc);
+                long oldVal = (rd != 0) ? csrs.read(csr, pc, privilege) : 0L;
+                csrs.write(csr, src, pc, privilege);
+                wrote = true;
                 setReg(rd, oldVal);
                 break;
             }
             case 2: { // CSRRS
                 long src = regs[rs1];
-                long oldVal = csrs.read(csr, pc);
+                long oldVal = csrs.read(csr, pc, privilege);
                 if (rs1 != 0) {
-                    csrs.write(csr, oldVal | src, pc);
+                    csrs.write(csr, oldVal | src, pc, privilege);
+                    wrote = true;
                 }
                 setReg(rd, oldVal);
                 break;
             }
             case 3: { // CSRRC
                 long src = regs[rs1];
-                long oldVal = csrs.read(csr, pc);
+                long oldVal = csrs.read(csr, pc, privilege);
                 if (rs1 != 0) {
-                    csrs.write(csr, oldVal & ~src, pc);
+                    csrs.write(csr, oldVal & ~src, pc, privilege);
+                    wrote = true;
                 }
                 setReg(rd, oldVal);
                 break;
             }
             case 5: { // CSRRWI
                 long zimm = rs1 & 0x1FL;
-                long oldVal = (rd != 0) ? csrs.read(csr, pc) : 0L;
-                csrs.write(csr, zimm, pc);
+                long oldVal = (rd != 0) ? csrs.read(csr, pc, privilege) : 0L;
+                csrs.write(csr, zimm, pc, privilege);
+                wrote = true;
                 setReg(rd, oldVal);
                 break;
             }
             case 6: { // CSRRSI
                 long zimm = rs1 & 0x1FL;
-                long oldVal = csrs.read(csr, pc);
+                long oldVal = csrs.read(csr, pc, privilege);
                 if (zimm != 0L) {
-                    csrs.write(csr, oldVal | zimm, pc);
+                    csrs.write(csr, oldVal | zimm, pc, privilege);
+                    wrote = true;
                 }
                 setReg(rd, oldVal);
                 break;
             }
             case 7: { // CSRRCI
                 long zimm = rs1 & 0x1FL;
-                long oldVal = csrs.read(csr, pc);
+                long oldVal = csrs.read(csr, pc, privilege);
                 if (zimm != 0L) {
-                    csrs.write(csr, oldVal & ~zimm, pc);
+                    csrs.write(csr, oldVal & ~zimm, pc, privilege);
+                    wrote = true;
                 }
                 setReg(rd, oldVal);
                 break;
@@ -758,10 +1174,13 @@ public final class RiscVCpu {
             default:
                 throw illegal(insn);
         }
+        if (wrote && csr == CsrFile.CSR_SATP) {
+            mmu.flushTlb();
+        }
     }
 
-    private void invalidateReservationIfOverlaps(long addr) {
-        if (reservationValid && (addr & ~7L) == (reservationAddr & ~7L)) {
+    private void invalidateReservationIfOverlaps(long physAddr) {
+        if (reservationValid && (physAddr & ~7L) == (reservationAddr & ~7L)) {
             reservationValid = false;
         }
     }
@@ -801,9 +1220,15 @@ public final class RiscVCpu {
             nbt.setLong("x" + i, regs[i]);
         }
         nbt.setLong("pc", pc);
+        nbt.setInteger("priv", privilege);
+        nbt.setBoolean("hostSbi", hostSbiEnabled);
         nbt.setInteger("pendingEcallLen", pendingEcallLength);
         nbt.setBoolean("resValid", reservationValid);
         nbt.setLong("resAddr", reservationAddr);
+
+        NBTTagCompound fpTag = new NBTTagCompound();
+        fpUnit.save(fpTag);
+        nbt.setTag("fp", fpTag);
 
         NBTTagCompound csrTag = new NBTTagCompound();
         csrs.save(csrTag);
@@ -818,13 +1243,21 @@ public final class RiscVCpu {
             regs[i] = nbt.getLong("x" + i);
         }
         pc = nbt.getLong("pc");
+        int loadedPriv = nbt.hasKey("priv") ? nbt.getInteger("priv") : PRIV_M;
+        privilege = (loadedPriv == PRIV_U || loadedPriv == PRIV_S || loadedPriv == PRIV_M) ? loadedPriv : PRIV_M;
+        hostSbiEnabled = nbt.getBoolean("hostSbi");
         pendingEcallLength = nbt.hasKey("pendingEcallLen") ? nbt.getInteger("pendingEcallLen") : 4;
         reservationValid = nbt.getBoolean("resValid");
         reservationAddr = nbt.getLong("resAddr");
 
+        fpUnit.reset();
+        if (nbt.hasKey("fp")) {
+            fpUnit.load(nbt.getCompoundTag("fp"));
+        }
         if (nbt.hasKey("csrs")) {
             csrs.load(nbt.getCompoundTag("csrs"));
         }
+        mmu.flushTlb();
         ram.load(nbt);
     }
 }

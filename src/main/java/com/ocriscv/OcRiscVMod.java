@@ -3,6 +3,7 @@ package com.ocriscv;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Callable;
 
 import net.minecraft.init.Blocks;
@@ -61,6 +62,7 @@ public class OcRiscVMod {
 
     public static final String BIOS_RESOURCE_PATH = "/assets/" + MODID + "/roms/riscv_bios.bin";
     public static final String BIOS_EEPROM_NAME = "EEPROM (RISC-V BIOS)";
+    public static final String LINUX_BOOT_EEPROM_NAME = "EEPROM (RISC-V Linux Boot)";
     public static final String RISCOS_FLOPPY_NAME = "RiscOS (RISC-V)";
 
     public static BlockOpticalDrive blockOpticalDrive;
@@ -108,6 +110,7 @@ public class OcRiscVMod {
         NetworkRegistry.INSTANCE.registerGuiHandler(this, new OcRiscVGuiHandler());
 
         registerBuiltInBios();
+        registerLinuxBootEeprom();
         registerRiscOsFloppy();
         registerOpticalAndStorageRecipes();
     }
@@ -126,6 +129,23 @@ public class OcRiscVMod {
             ItemStack emptyEeprom = baseEeprom.createItemStack(1);
             if (emptyEeprom != null) {
                 GameRegistry.addShapelessRecipe(biosEeprom.copy(), emptyEeprom, new ItemStack(Blocks.redstone_torch));
+            }
+        }
+    }
+
+    private void registerLinuxBootEeprom() {
+        byte[] magic = "OCLINUX1".getBytes(StandardCharsets.US_ASCII);
+        ItemStack linuxEeprom = Items.registerEEPROM(LINUX_BOOT_EEPROM_NAME, magic, null, false);
+        LOG.info("Registered OpenComputers EEPROM '{}' ({} bytes)", LINUX_BOOT_EEPROM_NAME, magic.length);
+
+        ItemInfo baseEeprom = Items.get("eeprom");
+        if (linuxEeprom != null && baseEeprom != null) {
+            ItemStack emptyEeprom = baseEeprom.createItemStack(1);
+            if (emptyEeprom != null) {
+                GameRegistry.addShapelessRecipe(
+                    linuxEeprom.copy(),
+                    emptyEeprom,
+                    new ItemStack(net.minecraft.init.Items.compass));
             }
         }
     }

@@ -1,0 +1,324 @@
+package com.ocriscv.platform;
+
+import java.io.ByteArrayOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+/**
+ * Pure-Java binary Flattened Device Tree ({@code .dtb}, FDT v17, big-endian) builder
+ * emitting a QEMU-{@code virt}-compatible RISC-V 64-bit Linux device tree.
+ */
+public final class DeviceTreeBuilder {
+
+    public static final int FDT_MAGIC = 0xD00D_FEED;
+    public static final int FDT_VERSION = 17;
+    public static final int FDT_LAST_COMP_VERSION = 16;
+
+    public static final int FDT_BEGIN_NODE = 0x0000_0001;
+    public static final int FDT_END_NODE = 0x0000_0002;
+    public static final int FDT_PROP = 0x0000_0003;
+    public static final int FDT_NOP = 0x0000_0004;
+    public static final int FDT_END = 0x0000_0009;
+
+    public static final int HEADER_SIZE = 40;
+    public static final int MEM_RSVMAP_SIZE = 16;
+
+    private static final int PHANDLE_CPU_INTC = 1;
+    private static final int PHANDLE_PLIC = 2;
+    private static final int PHANDLE_SYSCON = 3;
+
+    private static final int UART_CLOCK_HZ = 3_686_400;
+
+    private DeviceTreeBuilder() {}
+
+    /**
+     * Builds a complete FDT v17 binary {@code .dtb} blob for a QEMU-{@code virt}-compatible
+     * single-hart RV64GC Linux machine.
+     */
+    public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
+        int virtioBlkCount) {
+        if (ramSize < 0L) {
+            throw new IllegalArgumentException("ramSize must be non-negative: " + ramSize);
+        }
+        if (virtioBlkCount < 0) {
+            throw new IllegalArgumentException("virtioBlkCount must be non-negative: " + virtioBlkCount);
+        }
+
+        FdtWriter w = new FdtWriter();
+
+        // Root node "/"
+        w.beginNode("");
+        w.propU32("#address-cells", 2);
+        w.propU32("#size-cells", 2);
+        w.propString("compatible", "riscv-virtio");
+        w.propString("model", "riscv-virtio,ocriscv");
+
+        // /chosen
+        w.beginNode("chosen");
+        if (bootargs != null && !bootargs.isEmpty()) {
+            w.propString("bootargs", bootargs);
+        }
+        w.propString("stdout-path", "/soc/serial@" + Long.toHexString(Uart16550Device.BASE_ADDR));
+        if (initrdEnd > initrdStart) {
+            w.propU64("linux,initrd-start", initrdStart);
+            w.propU64("linux,initrd-end", initrdEnd);
+        }
+        w.endNode();
+
+        // /memory@80000000
+        w.beginNode("memory@" + Long.toHexString(ramBase));
+        w.propString("device_type", "memory");
+        w.propU64Array("reg", ramBase, ramSize);
+        w.endNode();
+
+        // /cpus
+        w.beginNode("cpus");
+        w.propU32("#address-cells", 1);
+        w.propU32("#size-cells", 0);
+        w.propU32("timebase-frequency", (int) ClintDevice.TIMEBASE_HZ);
+
+        w.beginNode("cpu@0");
+        w.propString("device_type", "cpu");
+        w.propU32("reg", 0);
+        w.propString("status", "okay");
+        w.propString("compatible", "riscv");
+        w.propString("riscv,isa", "rv64imafdc");
+        w.propString("mmu-type", "riscv,sv39");
+
+        w.beginNode("interrupt-controller");
+        w.propU32("#interrupt-cells", 1);
+        w.propEmpty("interrupt-controller");
+        w.propString("compatible", "riscv,cpu-intc");
+        w.propU32("phandle", PHANDLE_CPU_INTC);
+        w.endNode(); // interrupt-controller
+
+        w.endNode(); // cpu@0
+        w.endNode(); // cpus
+
+        // /soc
+        w.beginNode("soc");
+        w.propU32("#address-cells", 2);
+        w.propU32("#size-cells", 2);
+        w.propString("compatible", "simple-bus");
+        w.propEmpty("ranges");
+
+        // /soc/clint@2000000
+        w.beginNode("clint@" + Long.toHexString(ClintDevice.BASE_ADDR));
+        w.propStringList("compatible", "sifive,clint0", "riscv,clint0");
+        w.propU64Array("reg", ClintDevice.BASE_ADDR, ClintDevice.SIZE);
+        w.propU32Array("interrupts-extended", PHANDLE_CPU_INTC, 3, PHANDLE_CPU_INTC, 7);
+        w.endNode();
+
+        // /soc/plic@c000000
+        w.beginNode("plic@" + Long.toHexString(PlicDevice.BASE_ADDR));
+        w.propStringList("compatible", "sifive,plic-1.0.0", "riscv,plic0");
+        w.propU64Array("reg", PlicDevice.BASE_ADDR, PlicDevice.SIZE);
+        w.propU32("#address-cells", 0);
+        w.propU32("#interrupt-cells", 1);
+        w.propEmpty("interrupt-controller");
+        w.propU32Array("interrupts-extended", PHANDLE_CPU_INTC, 11, PHANDLE_CPU_INTC, 9);
+        w.propU32("riscv,ndev", PlicDevice.NUM_SOURCES - 1);
+        w.propU32("phandle", PHANDLE_PLIC);
+        w.endNode();
+
+        // /soc/serial@10000000
+        w.beginNode("serial@" + Long.toHexString(Uart16550Device.BASE_ADDR));
+        w.propString("compatible", "ns16550a");
+        w.propU64Array("reg", Uart16550Device.BASE_ADDR, Uart16550Device.SIZE);
+        w.propU32("clock-frequency", UART_CLOCK_HZ);
+        w.propU32("reg-shift", 0);
+        w.propU32("reg-io-width", 1);
+        w.propU32("interrupt-parent", PHANDLE_PLIC);
+        w.propU32("interrupts", Uart16550Device.IRQ_NUM);
+        w.endNode();
+
+        // /soc/test@100000 (SiFive Test/Syscon)
+        w.beginNode("test@" + Long.toHexString(SysconDevice.BASE_ADDR));
+        w.propStringList("compatible", "sifive,test1", "sifive,test0", "syscon");
+        w.propU64Array("reg", SysconDevice.BASE_ADDR, SysconDevice.SIZE);
+        w.propU32("phandle", PHANDLE_SYSCON);
+        w.endNode();
+
+        // /soc/virtio_mmio@10001000 ...
+        for (int i = 0; i < virtioBlkCount; i++) {
+            long base = VirtioBlockDevice.BASE_ADDR + (long) i * VirtioBlockDevice.STRIDE;
+            int irq = VirtioBlockDevice.BASE_IRQ + i;
+            w.beginNode("virtio_mmio@" + Long.toHexString(base));
+            w.propString("compatible", "virtio,mmio");
+            w.propU64Array("reg", base, VirtioBlockDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", irq);
+            w.endNode();
+        }
+
+        w.endNode(); // soc
+
+        // /poweroff
+        w.beginNode("poweroff");
+        w.propString("compatible", "syscon-poweroff");
+        w.propU32("regmap", PHANDLE_SYSCON);
+        w.propU32("offset", 0);
+        w.propU32("value", SysconDevice.FINISHER_PASS);
+        w.endNode();
+
+        // /reboot
+        w.beginNode("reboot");
+        w.propString("compatible", "syscon-reboot");
+        w.propU32("regmap", PHANDLE_SYSCON);
+        w.propU32("offset", 0);
+        w.propU32("value", SysconDevice.FINISHER_RESET);
+        w.endNode();
+
+        w.endNode(); // root
+
+        return w.finish();
+    }
+
+    private static final class FdtWriter {
+
+        private final ByteArrayOutputStream struct = new ByteArrayOutputStream(2048);
+        private final ByteArrayOutputStream strings = new ByteArrayOutputStream(512);
+        private final Map<String, Integer> stringOffsets = new LinkedHashMap<String, Integer>();
+
+        void beginNode(String name) {
+            writeBe32(struct, FDT_BEGIN_NODE);
+            byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
+            struct.write(nameBytes, 0, nameBytes.length);
+            struct.write(0);
+            padTo4(struct);
+        }
+
+        void endNode() {
+            writeBe32(struct, FDT_END_NODE);
+        }
+
+        void propEmpty(String name) {
+            propBytes(name, new byte[0]);
+        }
+
+        void propU32(String name, int value) {
+            byte[] data = new byte[4];
+            putBe32(data, 0, value);
+            propBytes(name, data);
+        }
+
+        void propU32Array(String name, int... values) {
+            byte[] data = new byte[values.length * 4];
+            for (int i = 0; i < values.length; i++) {
+                putBe32(data, i * 4, values[i]);
+            }
+            propBytes(name, data);
+        }
+
+        void propU64(String name, long value) {
+            byte[] data = new byte[8];
+            putBe64(data, 0, value);
+            propBytes(name, data);
+        }
+
+        void propU64Array(String name, long... values) {
+            byte[] data = new byte[values.length * 8];
+            for (int i = 0; i < values.length; i++) {
+                putBe64(data, i * 8, values[i]);
+            }
+            propBytes(name, data);
+        }
+
+        void propString(String name, String value) {
+            byte[] raw = value.getBytes(StandardCharsets.UTF_8);
+            byte[] nulTerminated = new byte[raw.length + 1];
+            System.arraycopy(raw, 0, nulTerminated, 0, raw.length);
+            propBytes(name, nulTerminated);
+        }
+
+        void propStringList(String name, String... values) {
+            ByteArrayOutputStream baos = new ByteArrayOutputStream();
+            for (int i = 0; i < values.length; i++) {
+                byte[] raw = values[i].getBytes(StandardCharsets.UTF_8);
+                baos.write(raw, 0, raw.length);
+                baos.write(0);
+            }
+            propBytes(name, baos.toByteArray());
+        }
+
+        void propBytes(String name, byte[] data) {
+            int nameOff = internString(name);
+            writeBe32(struct, FDT_PROP);
+            writeBe32(struct, data.length);
+            writeBe32(struct, nameOff);
+            if (data.length > 0) {
+                struct.write(data, 0, data.length);
+                padTo4(struct);
+            }
+        }
+
+        private int internString(String name) {
+            Integer existing = stringOffsets.get(name);
+            if (existing != null) {
+                return existing.intValue();
+            }
+            int offset = strings.size();
+            byte[] raw = name.getBytes(StandardCharsets.UTF_8);
+            strings.write(raw, 0, raw.length);
+            strings.write(0);
+            stringOffsets.put(name, Integer.valueOf(offset));
+            return offset;
+        }
+
+        byte[] finish() {
+            writeBe32(struct, FDT_END);
+
+            byte[] structBytes = struct.toByteArray();
+            byte[] stringsBytes = strings.toByteArray();
+
+            int offMemRsvmap = HEADER_SIZE;
+            int offDtStruct = offMemRsvmap + MEM_RSVMAP_SIZE;
+            int offDtStrings = offDtStruct + structBytes.length;
+            int rawTotal = offDtStrings + stringsBytes.length;
+            int totalSize = (rawTotal + 7) & ~7;
+
+            byte[] out = new byte[totalSize];
+            putBe32(out, 0, FDT_MAGIC);
+            putBe32(out, 4, totalSize);
+            putBe32(out, 8, offDtStruct);
+            putBe32(out, 12, offDtStrings);
+            putBe32(out, 16, offMemRsvmap);
+            putBe32(out, 20, FDT_VERSION);
+            putBe32(out, 24, FDT_LAST_COMP_VERSION);
+            putBe32(out, 28, 0); // boot_cpuid_phys
+            putBe32(out, 32, stringsBytes.length);
+            putBe32(out, 36, structBytes.length);
+
+            // Memory reservation terminating entry (16 zero bytes) is already zeroed.
+            System.arraycopy(structBytes, 0, out, offDtStruct, structBytes.length);
+            System.arraycopy(stringsBytes, 0, out, offDtStrings, stringsBytes.length);
+            return out;
+        }
+
+        private static void padTo4(ByteArrayOutputStream out) {
+            while ((out.size() & 3) != 0) {
+                out.write(0);
+            }
+        }
+
+        private static void writeBe32(ByteArrayOutputStream out, int v) {
+            out.write((v >>> 24) & 0xFF);
+            out.write((v >>> 16) & 0xFF);
+            out.write((v >>> 8) & 0xFF);
+            out.write(v & 0xFF);
+        }
+
+        private static void putBe32(byte[] dst, int off, int v) {
+            dst[off] = (byte) (v >>> 24);
+            dst[off + 1] = (byte) (v >>> 16);
+            dst[off + 2] = (byte) (v >>> 8);
+            dst[off + 3] = (byte) v;
+        }
+
+        private static void putBe64(byte[] dst, int off, long v) {
+            putBe32(dst, off, (int) (v >>> 32));
+            putBe32(dst, off + 4, (int) v);
+        }
+    }
+}

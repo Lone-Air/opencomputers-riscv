@@ -1,24 +1,25 @@
 # OpenComputers RISC-V (`ocriscv`)
 
-面向 **Minecraft 1.7.10（GTNH 非官方版 OpenComputers）** 的纯 Java **64 位 RISC-V（RV64IMAC + Zicsr）** CPU 架构与存储扩展 Mod，参考 [OpenComputers Custom Architectures 教程](https://ocdoc.cil.li/tutorial:modding_architecture) 实现。
+面向 **Minecraft 1.7.10（GTNH 非官方版 OpenComputers）** 的纯 Java **64 位 RISC-V（RV64GC + Sv39 + SBI v1.0）** CPU 架构与存储扩展 Mod，既完整兼容 M-mode OpenComputers ECALL 固件（RISC-V BIOS / RiscOS / Live CD），也支持直接引导真实 **`riscv64` Linux 内核**，参考 [OpenComputers Custom Architectures 教程](https://ocdoc.cil.li/tutorial:modding_architecture) 实现。
 
 ## 核心特性
 
-- **纯 Java RV64IMAC + Zicsr 仿真器**：零原生库依赖，编译为 Java 8 字节码，兼容 GTNH 1.7.10（Java 8 及 lwjgl3ify Java 17/21/25）。
-  - `RV64I`：完整 64 位整数与 32 位字操作指令（`*W`、`LD`/`SD`/`LWU` 等）
-  - `RV64M`：乘除法及精确 128 位高位乘法（`MULH`/`MULHSU`/`MULHU`）与 RISC-V 除零/溢出语义
-  - `RV64A`：`LR.W/SC.W`、`LR.D/SC.D` 与全部 32/64 位 `AMO*` 原子操作
-  - `RV64C`：完整 16 位压缩指令扩展（含 `C.LD`/`C.SD`/`C.LDSP`/`C.SDSP`/`C.ADDIW`/`C.ADDW`/`C.SUBW`）
-  - `Zicsr`：机器态 CSR 指令（`CSRRW/S/C` 及立即数变体）、`mtvec` 异常向量、`MRET`、`WFI`、`EBREAK`、`ECALL`
-- **无缝接入原版 OC CPU**：在 `FMLInitializationEvent` 中通过 `li.cil.oc.api.Machine.add(RiscVArchitecture.class)` 注册，游戏中**手持任意原版 OC CPU 潜行右键**即可切换为 `RISC-V (RV64IMAC)` 架构。
-- **内置 RISC-V BIOS 与默认 RiscOS 系统软盘**：
+- **纯 Java RV64GC + Sv39 仿真器**：零原生库依赖，编译为 Java 8 字节码，兼容 GTNH 1.7.10（Java 8 及 lwjgl3ify Java 17/21/25）。
+  - `RV64I` / `RV64M` / `RV64A` / `RV64C`：完整 64 位整数、乘除法（含精确 128 位高位乘法）、`LR/SC` 与全部 `AMO*` 原子指令、16 位压缩指令（含 `C.FLD`/`C.FSD`/`C.FLDSP`/`C.FSDSP`）
+  - `RV64F` / `RV64D`：完整单/双精度 IEEE 754 浮点单元（含 NaN-boxing、精确 FMA、舍入/饱和转换、`FCLASS`、`fcsr`/`frm`/`fflags` 及 `mstatus.FS` 脏位追踪）
+  - **M/S/U 特权级 + Sv39 MMU**：完整 Machine / Supervisor / User 三态特权级、`medeleg`/`mideleg` 异常与中断委派、Sv39 三级页表（4 KiB / 2 MiB / 1 GiB 大页 + 256 项直映 TLB + `SFENCE.VMA`）、`SRET`/`MRET`/`WFI`
+  - **QEMU `virt` 兼容硬件平台 + Host SBI v1.0 + FDT `.dtb` 生成器**：内置 SiFive CLINT（10 MHz 定时器）、PLIC（31 路外部中断）、NS16550A 串口（`ttyS0`，`0x10000000` IRQ 10）、SiFive Syscon（`0x00100000` 关机/重启）、Modern VirtIO-MMIO v2 块设备（`0x10001000+`，`/dev/vda`..）、Host SBI v1.0（Base/TIME/sPI/RFNC/HSM/SRST/DBCN + Legacy v0.1）与纯 Java 二进制设备树（`.dtb`）构建器
+  - **VT100/ANSI 终端桥接（`OcConsoleBridge`）**：将 Linux `ttyS0` 串口输出实时解析为 16 色/256 色 ANSI 字符帧缓冲，按脏行合并同色段高效刷新至 OC 显卡与屏幕，并将 OC 键盘（含方向键/Home/End/Delete/Ctrl+C/D）与剪贴板输入转发至 UART RX
+- **无缝接入原版 OC CPU**：在 `FMLInitializationEvent` 中通过 `li.cil.oc.api.Machine.add(RiscVArchitecture.class)` 注册，游戏中**手持任意原版 OC CPU 潜行右键**即可切换为 `RISC-V (RV64GC)` 架构。
+- **内置 RISC-V BIOS、Linux 引导 EEPROM 与默认 RiscOS 系统软盘**：
   - `EEPROM (RISC-V BIOS)`：内置 < 4 KiB 的原生 RV64IMAC 引导程序，自动绑定显卡与屏幕输出 POST 信息，扫描已挂载磁盘/光盘上的 `/boot/kernel.elf`、`/boot/kernel.bin`、`/init.elf`、`/init.bin` 加载启动；无启动盘时等待插盘或按键重试。支持创造/NEI 获取或使用 **空 EEPROM + 红石火把** 合成。
+  - `EEPROM (RISC-V Linux Boot)`：内置 `OCLINUX1` 引导头，自动扫描所有已挂载 OC 硬盘与光盘中的真实 `riscv64` Linux 内核（`/boot/Image`、`/boot/Image.gz`、`/Image`、`/Image.gz`、`/boot/vmlinux`、`/boot/vmlinux.gz`、`/boot/vmlinuz`、`/casper/vmlinuz`）、可选 initrd（`/boot/initramfs.cpio.gz`、`/boot/initrd.img` 等）与 `/boot/cmdline.txt`，自动挂载光驱/刻录机中的 `.iso` 及磁盘上的 `/boot/rootfs.ext2`/`rootfs.img` 为 VirtIO-Blk `/dev/vda`..，生成 `.dtb` 并直接以 S-mode + Host SBI v1.0 启动 Linux！支持创造/NEI 获取或使用 **空 EEPROM + 指南针** 合成。
   - `RiscOS (RISC-V)` 可启动软盘：默认可选的原生 RV64IMAC 交互式微型操作系统（`/boot/kernel.bin`），支持 `help`、`info`（读取真实 `misa/mcycle/minstret` CSR）、`ls`、`cat`、`lsdev`、`beep`、`echo`、`clear`、`reboot`、`shutdown`。支持创造/NEI、软盘循环合成或使用 **空软盘 + 红石火把** 合成。
 - **光驱（只读）与通电光盘刻录机（CD / DVD / EVD + 服务端 ISO 9660 镜像）**：
   - **`光驱`（`optical_drive` 组件，严格只读）**：支持漏斗/管道自动化（`ISidedInventory`）、比较器输出（插盘为 15，空盘为 0）、右键插盘、空手或潜行右键弹出。插盘后将光盘以只读方式挂载为全网络可见（`Visibility.Network`）的 OpenComputers `filesystem` 组件，用于读取数据与引导启动，**不允许刻录或修改**。
   - **`光盘刻录机`（`optical_burner` 组件，需接入 OC 电力）**：内置 `4000` OC 能量缓存（通过 OC 线缆 / 电源转换器 / 电容供电），拥有三种前面板状态灯（空置 / 已插盘 / 激光刻录中）与交互式 GUI：
     - **GUI 直接通电刻录服务端 `.iso` 镜像**：将任意标准 ISO 9660（支持 Joliet UTF-16BE / Rock Ridge 长文件名 / 多 Extent）镜像文件放入服务端 `config/ocriscv/isos/` 目录，右键打开刻录机 GUI 选择镜像并点击 `Burn ISO` 即可耗电刻录（自动校验光盘容量，支持 `Erase RW` 擦除与 `Finalize` 封盘），也可通过任意 OC 电脑调用 `optical_burner.burnServerIso(name)` 触发。
-    - **RISC-V 专属自定义内容刻录**：`burnFile`、`appendFile`、`deleteFile`、`mkdir`、`setLabel`、`erase`、`finalizeDisc` 等自定义刻录接口**仅允许运行 `RISC-V (RV64IMAC)` 架构的计算机调用**且消耗 OC 能量。
+    - **RISC-V 专属自定义内容刻录**：`burnFile`、`appendFile`、`deleteFile`、`mkdir`、`setLabel`、`erase`、`finalizeDisc` 等自定义刻录接口**仅允许运行 `RISC-V (RV64GC)` 架构的计算机调用**且消耗 OC 能量。
   - **9 种真实容量光盘介质与存档级 UUID 持久化**：
     - 写入存档的自定义光盘文件采用流式持久化存储于 `<世界存档>/ocriscv_discs/<uuid>/` 目录（光盘物品 NBT 仅保存元数据与 UUID，杜绝大文件撑爆物品 NBT；测试/无存档上下文自动回退 512 KiB 压缩 NBT 并自动迁移旧存档）。
 
@@ -139,11 +140,29 @@
 | `0x27` | `SYS_RESULT_READ` | `a0=outPtr, a1=outCap` | 读取上次因缓冲区过小（`-4`）缓存的结果 |
 | `0x28` | `SYS_VALUE_DISPOSE` | `a0=handle` | 释放 `Value` userdata 句柄 |
 | `0x29` | `SYS_VALUE_METHODS` | `a0=handle, a1=outPtr, a2=outCap` | 列出 `Value` userdata 方法 |
+| `0x30` | `SYS_BOOT_LINUX` | `a0=&oc_linux_boot_req_t` | 从自定义 M-mode 引导器直接加载 Linux `Image`/`ELF64` 并切换至 S-mode + Host SBI |
+
+## 启动真实 `riscv64` Linux 系统
+
+本 Mod 提供完整的 **QEMU `virt` 兼容 RV64GC 平台**（Sv39 MMU + RV64F/D + Host SBI v1.0 + CLINT/PLIC/NS16550A/VirtIO-Blk/Syscon + 自动生成 FDT `.dtb`），可直接引导标准 `riscv64` Linux 内核（如 Buildroot、Alpine Linux、Debian `riscv64`）：
+
+1. **硬件配置建议**：
+   - CPU 切换为 `RISC-V (RV64GC)`；
+   - 装配 **128 MB ～ 512 MB** 本 Mod 提供的按需分页大容量内存条（推荐至少 64 MB，标准发行版建议 128 MB～512 MB）；
+   - 安装显卡、屏幕与键盘（终端自动桥接 `console=ttyS0`）；
+   - 机箱 EEPROM 槽放入 **`EEPROM (RISC-V Linux Boot)`**（合成：`空 EEPROM + 指南针`）。
+2. **准备内核与镜像（任选其一）**：
+   - **方式一（光盘 ISO）**：将标准 `riscv64` Linux `.iso` 放入服务端 `config/ocriscv/isos/`，使用光盘刻录机刻录到 CD/DVD/EVD 后插入光驱。引导器会自动从 ISO 9660 文件系统加载内核/initrd，并将整张 ISO 镜像以只读 VirtIO-Blk（`/dev/vda`）暴露给 Linux。
+   - **方式二（OC 硬盘）**：将 `Image` 或 `Image.gz`（或 `vmlinux`）放入已挂载硬盘的 `/boot/Image`（或 `/boot/Image.gz`），可选放入 `/boot/initramfs.cpio.gz`、`/boot/cmdline.txt` 以及 `/boot/rootfs.ext2`（自动挂载为可写 `/dev/vda`）。
+3. **默认内核启动参数**：
+   - 存在 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi rdinit=/init`
+   - 无 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi root=/dev/vda rw`
+   - 可在 `config/ocriscv.cfg` 中调整 `linuxInstructionsPerTickSlice`（默认 `250000`）以平衡 Linux 启动速度与服务器 TPS。
 
 ## 游戏内快速上手
 
-1. 手持任意 OpenComputers CPU **潜行右键**，将架构切换为 `RISC-V (RV64IMAC)`，装入机箱（同时装好内存、显卡、连接屏幕和键盘；如需大内存或大硬盘可直接使用本 Mod 提供的 `16 MB ~ 512 MB` 内存条与 `128 MB ~ 4 GB` 硬盘）。
-2. 在机箱 EEPROM 槽放入 **`EEPROM (RISC-V BIOS)`**（创造模式/NEI 直接获取，或用 `空 EEPROM + 红石火把` 无序合成）。
+1. 手持任意 OpenComputers CPU **潜行右键**，将架构切换为 `RISC-V (RV64GC)`，装入机箱（同时装好内存、显卡、连接屏幕和键盘；如需大内存或大硬盘可直接使用本 Mod 提供的 `16 MB ~ 512 MB` 内存条与 `128 MB ~ 4 GB` 硬盘）。
+2. 在机箱 EEPROM 槽放入 **`EEPROM (RISC-V BIOS)`**（用于 RiscOS / Live CD，合成：`空 EEPROM + 红石火把`）或 **`EEPROM (RISC-V Linux Boot)`**（用于真实 `riscv64` Linux，合成：`空 EEPROM + 指南针`）。
 3. 选择以下任一启动介质：
    - 在机箱软驱槽或外置磁盘驱动器放入 **`RiscOS (RISC-V)`** 软盘；或
    - 在与机箱相连的 **光驱** 中放入 **`Alpine-RV 3.20`** / **`TinyCore-RV 15`** / **`Debian-RV 12`** Live CD。
@@ -168,4 +187,4 @@ cd examples
 make
 ```
 
-在游戏中的 Lua 电脑上可使用 OpenOS 将 `hello_gpu.bin`（或 `hello_gpu.elf`）写入 EEPROM（`eeprom.set(data)`），然后将该 EEPROM 与切换为 `RISC-V (RV64IMAC)` 的 CPU 装入机箱开机即可运行。
+在游戏中的 Lua 电脑上可使用 OpenOS 将 `hello_gpu.bin`（或 `hello_gpu.elf`）写入 EEPROM（`eeprom.set(data)`），然后将该 EEPROM 与切换为 `RISC-V (RV64GC)` 的 CPU 装入机箱开机即可运行。

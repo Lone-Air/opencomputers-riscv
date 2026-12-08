@@ -10,6 +10,7 @@ import net.minecraftforge.common.config.Configuration;
 public final class OcRiscVConfig {
 
     public static int instructionsPerTickSlice = 50000;
+    public static int linuxInstructionsPerTickSlice = 250000;
     public static int maxRamBytes = 1024 * 1024 * 1024;
     public static int minRamBytes = 64 * 1024;
     public static int maxValueHandles = 256;
@@ -27,6 +28,14 @@ public final class OcRiscVConfig {
             1000,
             2_000_000,
             "Maximum RV64 instructions executed per OpenComputers worker slice before yielding.");
+
+        linuxInstructionsPerTickSlice = cfg.getInt(
+            "linuxInstructionsPerTickSlice",
+            Configuration.CATEGORY_GENERAL,
+            linuxInstructionsPerTickSlice,
+            10_000,
+            5_000_000,
+            "Maximum RV64GC instructions executed per OpenComputers worker slice in Linux mode.");
 
         maxRamBytes = cfg.getInt(
             "maxRamBytes",
