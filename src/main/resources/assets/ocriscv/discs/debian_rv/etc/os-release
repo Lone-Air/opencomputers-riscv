@@ -1,0 +1,9 @@
+PRETTY_NAME="Debian-RV 12 Minimal Live CD (bookworm)"
+NAME="Debian-RV GNU/Linux"
+VERSION_ID="12"
+VERSION="12 (bookworm-rv64)"
+VERSION_CODENAME=bookworm
+ID=debian
+HOME_URL="https://www.debian.org/"
+ARCH="riscv64"
+KERNEL="6.6.40-debian-rv64"

@@ -1,0 +1,7 @@
+NAME="Alpine-RV"
+ID=alpine
+VERSION_ID=3.20.2
+PRETTY_NAME="Alpine-RV 3.20 Live CD (RV64IMAC)"
+HOME_URL="https://alpinelinux.org/"
+ARCH="riscv64"
+KERNEL="6.6.40-alpine-rv64"

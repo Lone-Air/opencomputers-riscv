@@ -1,0 +1,4 @@
+# <fs>      <mount>  <type>   <opts>
+/dev/sr0    /        iso9660  ro,noatime 0 0
+tmpfs       /tmp     tmpfs    rw,nosuid  0 0
+proc        /proc    proc     defaults   0 0

@@ -12,11 +12,22 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import com.ocriscv.oc.RiscVArchitecture;
+import com.ocriscv.optical.BlockOpticalDrive;
+import com.ocriscv.optical.ItemOpticalDisc;
+import com.ocriscv.optical.OcRiscVCreativeTab;
+import com.ocriscv.optical.TileEntityOpticalDrive;
+import com.ocriscv.storage.DriverLargeHdd;
+import com.ocriscv.storage.DriverLargeMemory;
+import com.ocriscv.storage.HddTier;
+import com.ocriscv.storage.ItemLargeHdd;
+import com.ocriscv.storage.ItemLargeMemory;
+import com.ocriscv.storage.RamTier;
 
 import cpw.mods.fml.common.Mod;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLPreInitializationEvent;
 import cpw.mods.fml.common.registry.GameRegistry;
+import li.cil.oc.api.Driver;
 import li.cil.oc.api.FileSystem;
 import li.cil.oc.api.Items;
 import li.cil.oc.api.Machine;
@@ -24,12 +35,9 @@ import li.cil.oc.api.detail.ItemInfo;
 
 /**
  * OpenComputers (GTNH 1.7.10) addon providing a 64-bit RISC-V (RV64IMAC + Zicsr) CPU architecture,
- * a built-in RISC-V BIOS bootloader EEPROM, and the default RiscOS bootable floppy disk.
- *
- * <p>
- * Registers {@link RiscVArchitecture} with {@link li.cil.oc.api.Machine#add(Class)} during
- * {@link FMLInitializationEvent} so any standard OpenComputers CPU can be switched to RISC-V by
- * shift-right-clicking in hand.
+ * a built-in RISC-V BIOS bootloader EEPROM, RiscOS bootable floppy disk, an Optical Disc Drive with
+ * CD-ROM/CD-R/CD-RW burning &amp; bootable RISC-V Linux Live CDs, and high-capacity OC HDD &amp; Memory
+ * modules.
  */
 @Mod(
     modid = OcRiscVMod.MODID,
@@ -46,19 +54,43 @@ public class OcRiscVMod {
     public static final String BIOS_EEPROM_NAME = "EEPROM (RISC-V BIOS)";
     public static final String RISCOS_FLOPPY_NAME = "RiscOS (RISC-V)";
 
+    public static BlockOpticalDrive blockOpticalDrive;
+    public static ItemOpticalDisc itemOpticalDisc;
+    public static ItemLargeHdd itemLargeHdd;
+    public static ItemLargeMemory itemLargeMemory;
+
     @Mod.EventHandler
     public void preInit(FMLPreInitializationEvent event) {
         OcRiscVConfig.synchronizeConfiguration(event.getSuggestedConfigurationFile());
+
+        blockOpticalDrive = new BlockOpticalDrive();
+        GameRegistry.registerBlock(blockOpticalDrive, "optical_drive");
+        GameRegistry.registerTileEntity(TileEntityOpticalDrive.class, MODID + ":optical_drive");
+
+        itemOpticalDisc = new ItemOpticalDisc();
+        GameRegistry.registerItem(itemOpticalDisc, "optical_disc");
+        OcRiscVCreativeTab.INSTANCE.setIconItem(itemOpticalDisc);
+
+        itemLargeHdd = new ItemLargeHdd();
+        GameRegistry.registerItem(itemLargeHdd, "large_hdd");
+
+        itemLargeMemory = new ItemLargeMemory();
+        GameRegistry.registerItem(itemLargeMemory, "large_memory");
     }
 
     @Mod.EventHandler
     public void init(FMLInitializationEvent event) {
-        // Per OpenComputers API contract, architectures and loot items must be registered in init (not preInit).
+        // Per OpenComputers API contract, architectures, drivers, and loot items must be registered in init.
         Machine.add(RiscVArchitecture.class);
         LOG.info("Registered OpenComputers architecture: {}", RiscVArchitecture.ARCHITECTURE_NAME);
 
+        Driver.add(new DriverLargeHdd(itemLargeHdd));
+        Driver.add(new DriverLargeMemory(itemLargeMemory));
+        LOG.info("Registered OpenComputers Large HDD and Large Memory drivers");
+
         registerBuiltInBios();
         registerRiscOsFloppy();
+        registerOpticalAndStorageRecipes();
     }
 
     private void registerBuiltInBios() {
@@ -96,6 +128,265 @@ public class OcRiscVMod {
                 GameRegistry.addShapelessRecipe(floppy.copy(), emptyFloppy, new ItemStack(Blocks.redstone_torch));
             }
         }
+    }
+
+    private void registerOpticalAndStorageRecipes() {
+        Object chip1 = ocOrFallback("chip1", net.minecraft.init.Items.redstone);
+        Object chip2 = ocOrFallback("chip2", net.minecraft.init.Items.gold_ingot);
+        Object chip3 = ocOrFallback("chip3", net.minecraft.init.Items.diamond);
+        Object transistor = ocOrFallback("transistor", Blocks.glass_pane);
+
+        // Optical Disc Drive
+        GameRegistry.addShapedRecipe(
+            new ItemStack(blockOpticalDrive),
+            "III",
+            "GTG",
+            "ICI",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'G',
+            Blocks.glass_pane,
+            'T',
+            transistor,
+            'C',
+            chip1);
+
+        // Blank Optical Discs (CD-ROM, CD-R, CD-RW)
+        ItemStack cdrom = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_CDROM);
+        ItemStack cdr = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_CDR);
+        ItemStack cdrw = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_CDRW);
+
+        GameRegistry.addShapedRecipe(
+            cdrom.copy(),
+            " G ",
+            "GIG",
+            " G ",
+            'G',
+            Blocks.glass_pane,
+            'I',
+            net.minecraft.init.Items.iron_ingot);
+
+        GameRegistry.addShapedRecipe(
+            cdr.copy(),
+            " G ",
+            "GUG",
+            " R ",
+            'G',
+            Blocks.glass_pane,
+            'U',
+            net.minecraft.init.Items.gold_ingot,
+            'R',
+            net.minecraft.init.Items.redstone);
+
+        GameRegistry.addShapedRecipe(
+            cdrw.copy(),
+            " G ",
+            "GDG",
+            " R ",
+            'G',
+            Blocks.glass_pane,
+            'D',
+            net.minecraft.init.Items.diamond,
+            'R',
+            net.minecraft.init.Items.redstone);
+
+        // Bootable RISC-V Linux Live CDs (blank CD-ROM + dye)
+        GameRegistry.addShapelessRecipe(
+            ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_ALPINE),
+            cdrom.copy(),
+            new ItemStack(net.minecraft.init.Items.dye, 1, 6)); // Cyan dye
+        GameRegistry.addShapelessRecipe(
+            ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_TINYCORE),
+            cdrom.copy(),
+            new ItemStack(net.minecraft.init.Items.dye, 1, 2)); // Cactus green dye
+        GameRegistry.addShapelessRecipe(
+            ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_DEBIAN),
+            cdrom.copy(),
+            new ItemStack(net.minecraft.init.Items.dye, 1, 1)); // Rose red dye
+
+        // Progressive High-Capacity Hard Disk Drives (128 MB .. 4 GB)
+        ItemStack hdd128 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_128);
+        ItemStack hdd256 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_256);
+        ItemStack hdd512 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_512);
+        ItemStack hdd1g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_1);
+        ItemStack hdd4g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_4);
+
+        Object baseHdd = ocOrFallback("hdd1", Blocks.iron_block);
+        GameRegistry.addShapedRecipe(
+            hdd128.copy(),
+            "IRI",
+            "IHI",
+            "ICI",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'R',
+            net.minecraft.init.Items.redstone,
+            'H',
+            baseHdd,
+            'C',
+            chip1);
+
+        GameRegistry.addShapedRecipe(
+            hdd256.copy(),
+            "GCG",
+            "H H",
+            "GRG",
+            'G',
+            net.minecraft.init.Items.gold_ingot,
+            'C',
+            chip2,
+            'H',
+            hdd128.copy(),
+            'R',
+            net.minecraft.init.Items.redstone);
+
+        GameRegistry.addShapedRecipe(
+            hdd512.copy(),
+            "DCD",
+            "H H",
+            "DRD",
+            'D',
+            net.minecraft.init.Items.diamond,
+            'C',
+            chip2,
+            'H',
+            hdd256.copy(),
+            'R',
+            net.minecraft.init.Items.redstone);
+
+        GameRegistry.addShapedRecipe(
+            hdd1g.copy(),
+            "DCD",
+            "H H",
+            "DED",
+            'D',
+            net.minecraft.init.Items.diamond,
+            'C',
+            chip3,
+            'H',
+            hdd512.copy(),
+            'E',
+            net.minecraft.init.Items.emerald);
+
+        GameRegistry.addShapedRecipe(
+            hdd4g.copy(),
+            "EHE",
+            "HCH",
+            "EHE",
+            'E',
+            net.minecraft.init.Items.emerald,
+            'H',
+            hdd1g.copy(),
+            'C',
+            chip3);
+
+        // Progressive High-Capacity Memory Sticks (16 MB .. 512 MB)
+        ItemStack ram16 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_16);
+        ItemStack ram32 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_32);
+        ItemStack ram64 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_64);
+        ItemStack ram128 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_128);
+        ItemStack ram256 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_256);
+        ItemStack ram512 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_512);
+
+        Object baseRam = ocOrFallback("ram1", net.minecraft.init.Items.iron_ingot);
+        GameRegistry.addShapedRecipe(
+            ram16.copy(),
+            "GCG",
+            "RMR",
+            "III",
+            'G',
+            net.minecraft.init.Items.gold_ingot,
+            'C',
+            chip1,
+            'R',
+            net.minecraft.init.Items.redstone,
+            'M',
+            baseRam,
+            'I',
+            net.minecraft.init.Items.iron_ingot);
+
+        GameRegistry.addShapedRecipe(
+            ram32.copy(),
+            "GCG",
+            "M M",
+            "GRG",
+            'G',
+            net.minecraft.init.Items.gold_ingot,
+            'C',
+            chip1,
+            'M',
+            ram16.copy(),
+            'R',
+            net.minecraft.init.Items.redstone);
+
+        GameRegistry.addShapedRecipe(
+            ram64.copy(),
+            "GCG",
+            "M M",
+            "DRD",
+            'G',
+            net.minecraft.init.Items.gold_ingot,
+            'C',
+            chip2,
+            'M',
+            ram32.copy(),
+            'D',
+            net.minecraft.init.Items.diamond,
+            'R',
+            net.minecraft.init.Items.redstone);
+
+        GameRegistry.addShapedRecipe(
+            ram128.copy(),
+            "DCD",
+            "M M",
+            "DRD",
+            'D',
+            net.minecraft.init.Items.diamond,
+            'C',
+            chip2,
+            'M',
+            ram64.copy(),
+            'R',
+            net.minecraft.init.Items.redstone);
+
+        GameRegistry.addShapedRecipe(
+            ram256.copy(),
+            "DCD",
+            "M M",
+            "DED",
+            'D',
+            net.minecraft.init.Items.diamond,
+            'C',
+            chip3,
+            'M',
+            ram128.copy(),
+            'E',
+            net.minecraft.init.Items.emerald);
+
+        GameRegistry.addShapedRecipe(
+            ram512.copy(),
+            "ECE",
+            "M M",
+            "EDE",
+            'E',
+            net.minecraft.init.Items.emerald,
+            'C',
+            chip3,
+            'M',
+            ram256.copy(),
+            'D',
+            net.minecraft.init.Items.diamond);
+    }
+
+    private static Object ocOrFallback(String ocItemName, Object fallback) {
+        ItemInfo info = Items.get(ocItemName);
+        if (info != null) {
+            ItemStack stack = info.createItemStack(1);
+            if (stack != null) {
+                return stack;
+            }
+        }
+        return fallback;
     }
 
     public static byte[] readResourceBytes(String path) {

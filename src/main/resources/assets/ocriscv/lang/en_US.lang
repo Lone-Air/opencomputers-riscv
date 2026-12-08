@@ -1,0 +1,35 @@
+itemGroup.ocriscv=OpenComputers RISC-V
+
+tile.ocriscv.optical_drive.name=Optical Disc Drive
+container.ocriscv.optical_drive=Optical Disc Drive
+
+item.ocriscv.disc.cdrom.name=Optical Disc (CD-ROM)
+item.ocriscv.disc.cdr.name=Optical Disc (CD-R)
+item.ocriscv.disc.cdrw.name=Optical Disc (CD-RW)
+item.ocriscv.disc.alpine_rv.name=Alpine-RV 3.20 Live CD
+item.ocriscv.disc.tinycore_rv.name=TinyCore-RV 15 Rescue CD
+item.ocriscv.disc.debian_rv.name=Debian-RV 12 Minimal Live CD
+
+item.ocriscv.hdd.128m.name=Hard Disk Drive (128 MB)
+item.ocriscv.hdd.256m.name=Hard Disk Drive (256 MB)
+item.ocriscv.hdd.512m.name=Hard Disk Drive (512 MB)
+item.ocriscv.hdd.1g.name=Hard Disk Drive (1 GB)
+item.ocriscv.hdd.4g.name=Hard Disk Drive (4 GB)
+
+item.ocriscv.ram.16m.name=Memory (16 MB)
+item.ocriscv.ram.32m.name=Memory (32 MB)
+item.ocriscv.ram.64m.name=Memory (64 MB)
+item.ocriscv.ram.128m.name=Memory (128 MB)
+item.ocriscv.ram.256m.name=Memory (256 MB)
+item.ocriscv.ram.512m.name=Memory (512 MB)
+
+tooltip.ocriscv.optical_drive=Reads and burns CD-ROM, CD-R, CD-RW, and bootable RISC-V Live CDs.
+tooltip.ocriscv.disc.cdrom=Read-only pressed optical media.
+tooltip.ocriscv.disc.cdr=Recordable optical media (can be finalized read-only).
+tooltip.ocriscv.disc.cdrw=Rewritable optical media (supports burning and erasing).
+tooltip.ocriscv.disc.alpine_rv=Bootable Alpine-RV 3.20 RISC-V Live CD
+tooltip.ocriscv.disc.tinycore_rv=Bootable TinyCore-RV 15 Rescue Live CD
+tooltip.ocriscv.disc.debian_rv=Bootable Debian-RV 12 Minimal Live CD
+tooltip.ocriscv.disc.readonly=Read-Only
+tooltip.ocriscv.disc.writable=Writable
+tooltip.ocriscv.disc.finalized=Finalized (Read-Only)

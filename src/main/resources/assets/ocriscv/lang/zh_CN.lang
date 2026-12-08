@@ -1,0 +1,35 @@
+itemGroup.ocriscv=OpenComputers RISC-V
+
+tile.ocriscv.optical_drive.name=光驱
+container.ocriscv.optical_drive=光驱
+
+item.ocriscv.disc.cdrom.name=光盘 (CD-ROM)
+item.ocriscv.disc.cdr.name=刻录光盘 (CD-R)
+item.ocriscv.disc.cdrw.name=可擦写光盘 (CD-RW)
+item.ocriscv.disc.alpine_rv.name=Alpine-RV 3.20 Live CD
+item.ocriscv.disc.tinycore_rv.name=TinyCore-RV 15 救援光盘
+item.ocriscv.disc.debian_rv.name=Debian-RV 12 精简 Live CD
+
+item.ocriscv.hdd.128m.name=大容量硬盘 (128 MB)
+item.ocriscv.hdd.256m.name=大容量硬盘 (256 MB)
+item.ocriscv.hdd.512m.name=大容量硬盘 (512 MB)
+item.ocriscv.hdd.1g.name=大容量硬盘 (1 GB)
+item.ocriscv.hdd.4g.name=大容量硬盘 (4 GB)
+
+item.ocriscv.ram.16m.name=大容量内存 (16 MB)
+item.ocriscv.ram.32m.name=大容量内存 (32 MB)
+item.ocriscv.ram.64m.name=大容量内存 (64 MB)
+item.ocriscv.ram.128m.name=大容量内存 (128 MB)
+item.ocriscv.ram.256m.name=大容量内存 (256 MB)
+item.ocriscv.ram.512m.name=大容量内存 (512 MB)
+
+tooltip.ocriscv.optical_drive=支持读取和刻录 CD-ROM、CD-R、CD-RW 及可启动 RISC-V Live CD 光盘。
+tooltip.ocriscv.disc.cdrom=只读光盘介质。
+tooltip.ocriscv.disc.cdr=可刻录光盘介质（支持封盘锁定为只读）。
+tooltip.ocriscv.disc.cdrw=可擦写光盘介质（支持反复刻录与擦除）。
+tooltip.ocriscv.disc.alpine_rv=可启动 Alpine-RV 3.20 RISC-V Live CD 光盘
+tooltip.ocriscv.disc.tinycore_rv=可启动 TinyCore-RV 15 RISC-V 救援光盘
+tooltip.ocriscv.disc.debian_rv=可启动 Debian-RV 12 RISC-V 精简 Live CD 光盘
+tooltip.ocriscv.disc.readonly=只读
+tooltip.ocriscv.disc.writable=可写
+tooltip.ocriscv.disc.finalized=已封盘（只读）

@@ -1,0 +1,4 @@
+TinyCore-RV 15 Rescue & Disc-Burning Live CD
+Fast RV64IMAC toolkit for diagnostics & CDs.
+Try: 'help', 'memtest', 'lsblk', 'cdinfo',
+'burn <path> <txt>', 'burnclone', 'erase'.

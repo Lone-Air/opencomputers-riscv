@@ -10,7 +10,7 @@ import net.minecraftforge.common.config.Configuration;
 public final class OcRiscVConfig {
 
     public static int instructionsPerTickSlice = 50000;
-    public static int maxRamBytes = 16 * 1024 * 1024;
+    public static int maxRamBytes = 1024 * 1024 * 1024;
     public static int minRamBytes = 64 * 1024;
     public static int maxValueHandles = 256;
     public static boolean enableDebugLogging = false;
@@ -33,7 +33,7 @@ public final class OcRiscVConfig {
             Configuration.CATEGORY_GENERAL,
             maxRamBytes,
             64 * 1024,
-            128 * 1024 * 1024,
+            1536 * 1024 * 1024,
             "Maximum guest RAM in bytes allocated to a single RISC-V computer.");
 
         minRamBytes = cfg.getInt(

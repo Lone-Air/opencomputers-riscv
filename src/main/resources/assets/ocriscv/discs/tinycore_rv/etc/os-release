@@ -1,0 +1,7 @@
+NAME="TinyCore-RV"
+ID=tinycore
+VERSION_ID=15.0
+PRETTY_NAME="TinyCore-RV 15 Rescue CD (RV64IMAC)"
+HOME_URL="http://tinycorelinux.net/"
+ARCH="riscv64"
+KERNEL="6.6.40-tinycore-rv64"

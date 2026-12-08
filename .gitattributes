@@ -51,3 +51,7 @@
 *.[pP][dD][bB]          binary
 *.[dD][yY][lL][iI][bB]  binary
 *.[jJ][aA][rR]          binary
+
+# Firmware binaries are binary
+*.[bB][iI][nN]          binary
+*.[eE][lL][fF]          binary
