@@ -1,0 +1,9 @@
+dependencies {
+    devOnlyNonPublishable("com.github.GTNewHorizons:OpenComputers:1.13.3-GTNH:dev") {
+        transitive = false
+    }
+    testImplementation("com.github.GTNewHorizons:OpenComputers:1.13.3-GTNH:dev") {
+        transitive = false
+    }
+    testImplementation("junit:junit:4.13.2")
+}

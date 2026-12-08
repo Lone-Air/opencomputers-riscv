@@ -1,0 +1,21 @@
+{
+	"modListVersion": 2,
+	"modList": [{
+		"modid": "${modId}",
+		"name": "${modName}",
+		"description": "Adds a pure-Java 64-bit RISC-V (RV64IMAC + Zicsr) CPU architecture with an ECALL syscall ABI to OpenComputers (GTNH 1.7.10).",
+		"version": "${modVersion}",
+		"mcversion": "${minecraftVersion}",
+		"url": "",
+		"updateUrl": "",
+		"authorList": ["ocriscv"],
+		"credits": "Built for OpenComputers (GTNH 1.7.10)",
+		"logoFile": "",
+		"screenshots": [],
+		"parent": "",
+		"requiredMods": ["OpenComputers"],
+		"dependencies": ["OpenComputers"],
+		"dependants": [],
+		"useDependencyInformation": true
+	}]
+}
