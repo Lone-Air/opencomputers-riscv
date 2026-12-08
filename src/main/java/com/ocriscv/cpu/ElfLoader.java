@@ -1,5 +1,7 @@
 package com.ocriscv.cpu;
 
+import java.nio.charset.StandardCharsets;
+
 /**
  * Loads either a 64-bit little-endian RISC-V ELF executable or a flat raw binary into guest RAM.
  */
@@ -24,6 +26,38 @@ public final class ElfLoader {
     }
 
     /**
+     * Heuristically detects plain-text Lua or shell scripts accidentally installed in a RISC-V EEPROM
+     * (for example OpenComputers' default Lua BIOS starting with {@code "local init"}).
+     */
+    public static boolean looksLikePlainTextScript(byte[] image) {
+        if (image == null || image.length < 4 || isElf(image)) {
+            return false;
+        }
+        String head = new String(image, 0, Math.min(image.length, 16), StandardCharsets.ISO_8859_1);
+        if (head.startsWith("local ") || head.startsWith("--")
+            || head.startsWith("function ")
+            || head.startsWith("return ")
+            || head.startsWith("#!")) {
+            return true;
+        }
+        if (image.length >= 16) {
+            int checkLen = Math.min(image.length, 64);
+            boolean allText = true;
+            for (int i = 0; i < checkLen; i++) {
+                int b = image[i] & 0xFF;
+                if (!(b == '\n' || b == '\r' || b == '\t' || (b >= 0x20 && b <= 0x7E))) {
+                    allText = false;
+                    break;
+                }
+            }
+            if (allText) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
      * Loads a boot image (ELF64 RISC-V or raw flat binary) into RAM and returns the entry PC.
      *
      * @throws IllegalArgumentException if the image is malformed or does not fit in RAM.
@@ -34,6 +68,11 @@ public final class ElfLoader {
         }
         if (isElf(image)) {
             return loadElf64(image, ram);
+        }
+        if (looksLikePlainTextScript(image)) {
+            throw new IllegalArgumentException(
+                "EEPROM contains Lua/text script, not a RISC-V binary/ELF. "
+                    + "Use 'EEPROM (RISC-V BIOS)' or flash a compiled RV64IMAC image.");
         }
         return loadRaw(image, ram);
     }

@@ -11,7 +11,10 @@
   - `RV64C`：完整 16 位压缩指令扩展（含 `C.LD`/`C.SD`/`C.LDSP`/`C.SDSP`/`C.ADDIW`/`C.ADDW`/`C.SUBW`）
   - `Zicsr`：机器态 CSR 指令（`CSRRW/S/C` 及立即数变体）、`mtvec` 异常向量、`MRET`、`WFI`、`EBREAK`、`ECALL`
 - **无缝接入原版 OC CPU**：在 `FMLInitializationEvent` 中通过 `li.cil.oc.api.Machine.add(RiscVArchitecture.class)` 注册，游戏中**手持任意原版 OC CPU 潜行右键**即可切换为 `RISC-V (RV64IMAC)` 架构。
-- **双格式 EEPROM 启动**：开机自动读取安装的 OC `eeprom` 组件，同时支持标准 **ELF64 RISC-V 可执行文件** 与 **原始 Flat Binary**（加载基址 `0x80000000`）。
+- **内置 RISC-V BIOS 与默认 RiscOS 系统软盘**：
+  - `EEPROM (RISC-V BIOS)`：内置 < 4 KiB 的原生 RV64IMAC 引导程序，自动绑定显卡与屏幕输出 POST 信息，扫描已挂载磁盘上的 `/boot/kernel.elf`、`/boot/kernel.bin`、`/init.elf`、`/init.bin` 加载启动；无启动盘时等待插盘或按键重试。支持创造/NEI 获取或使用 **空 EEPROM + 红石火把** 合成。
+  - `RiscOS (RISC-V)` 可启动软盘：默认可选的原生 RV64IMAC 交互式微型操作系统（`/boot/kernel.bin`），支持 `help`、`info`（读取真实 `misa/mcycle/minstret` CSR）、`ls`、`cat`、`lsdev`、`beep`、`echo`、`clear`、`reboot`、`shutdown`。支持创造/NEI、软盘循环合成或使用 **空软盘 + 红石火把** 合成。
+- **双格式 EEPROM 启动 & Lua 脚本防误插提示**：开机自动读取安装的 OC `eeprom` 组件，支持 **ELF64 RISC-V** 与 **Raw Flat Binary**；若误插了默认 Lua BIOS 文本脚本，会直接给出清晰错误提示。
 - **ECALL 系统调用 ABI**：完整覆盖组件枚举/方法查询/直接与主线程同步调用（自动处理 `Callback.direct()` 与 `LimitReachedException`）、信号收发（含阻塞休眠唤醒）、`Value` userdata 句柄管理、蜂鸣器、内存/能量/时间查询与关机重启。
 - **完整 NBT 持久化**：支持区块卸载与世界保存时通过 zlib 压缩持久化 RAM、通用寄存器、PC、CSR 与信号等待状态。
 
@@ -63,7 +66,24 @@
 | `0x28` | `SYS_VALUE_DISPOSE` | `a0=handle` | 释放 `Value` userdata 句柄 |
 | `0x29` | `SYS_VALUE_METHODS` | `a0=handle, a1=outPtr, a2=outCap` | 列出 `Value` userdata 方法 |
 
-## 编写并烧录 RISC-V EEPROM 示例
+## 游戏内快速上手
+
+1. 手持任意 OpenComputers CPU **潜行右键**，将架构切换为 `RISC-V (RV64IMAC)`，装入机箱（同时装好内存、显卡、连接屏幕和键盘）。
+2. 在机箱 EEPROM 槽放入 **`EEPROM (RISC-V BIOS)`**（创造模式/NEI 直接获取，或用 `空 EEPROM + 红石火把` 无序合成）。
+3. 在机箱软驱槽或外置磁盘驱动器放入 **`RiscOS (RISC-V)`** 软盘（创造模式/NEI 获取，或用 `空软盘 + 红石火把` 无序合成）。
+4. 开机后 BIOS 将自动加载 `/boot/kernel.bin` 并进入 `riscos> ` 交互式终端。
+
+## BIOS 引导协议与固件重新编译
+
+- BIOS 位于 `firmware/bios/bios.c`，RiscOS 内核位于 `firmware/riscos/kernel.c`，可通过 `make -C firmware` 使用 `clang --target=riscv64-unknown-elf` 与 `tools/rv64link.py` 重新编译。
+- BIOS 扫描真实磁盘（优先于 `tmpfs`）中的 `/boot/kernel.elf`、`/boot/kernel.bin`、`/init.elf`、`/init.bin`，将原始 `.bin` 加载到 `0x80004000`（ELF64 按 `PT_LOAD` 段地址加载，要求 `>= 0x80004000`），并按以下寄存器约定跳转进入内核入口：
+  - `a0`: `ram_base` (`0x80000000`)
+  - `a1`: `ram_size`（字节）
+  - `a2`: `boot_fs`（指向启动磁盘 OC 地址的以 `\0` 结尾字符串）
+  - `a3`: `gpu`（指向已绑定显卡地址字符串，无显卡为 `0`）
+  - `a4`: `screen`（指向屏幕地址字符串，无屏幕为 `0`）
+
+## 编写并烧录自定义 RISC-V EEPROM 示例
 
 参见 `examples/` 目录（包含 `oc_abi.h`、`hello_gpu.c`、`link.ld`、`Makefile`）：
 
