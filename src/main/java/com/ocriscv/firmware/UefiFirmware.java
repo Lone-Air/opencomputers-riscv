@@ -811,8 +811,9 @@ public final class UefiFirmware {
 
                 // Block IO Protocol
                 case SVC_BLKIO_RESET:
-                case SVC_BLKIO_FLUSH_BLOCKS:
                     return retVal(cpu, UefiConstants.EFI_SUCCESS);
+                case SVC_BLKIO_FLUSH_BLOCKS:
+                    return handleBlockIoFlush(cpu);
                 case SVC_BLKIO_READ_BLOCKS:
                     return handleBlockIoRead(cpu);
                 case SVC_BLKIO_WRITE_BLOCKS:
@@ -2308,6 +2309,22 @@ public final class UefiFirmware {
         } catch (IOException e) {
             return retVal(cpu, UefiConstants.EFI_DEVICE_ERROR);
         }
+    }
+
+    private Action handleBlockIoFlush(RiscVCpu cpu) {
+        long protoPtr = cpu.getReg(RiscVCpu.REG_A0);
+        BlockIoEntry entry = blockIoByProto.get(Long.valueOf(protoPtr));
+        if (entry == null) {
+            return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+        }
+        if (!entry.backend.isReadOnly()) {
+            try {
+                entry.backend.flush();
+            } catch (IOException e) {
+                return retVal(cpu, UefiConstants.EFI_DEVICE_ERROR);
+            }
+        }
+        return retVal(cpu, UefiConstants.EFI_SUCCESS);
     }
 
     // -------------------------------------------------------------------------

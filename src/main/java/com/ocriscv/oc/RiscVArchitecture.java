@@ -3,6 +3,7 @@ package com.ocriscv.oc;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -41,6 +42,7 @@ import com.ocriscv.platform.ClintDevice;
 import com.ocriscv.platform.PhysicalBus;
 import com.ocriscv.platform.PlicDevice;
 import com.ocriscv.platform.SbiHandler;
+import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.platform.SysconDevice;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
@@ -83,6 +85,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private static final int OC_READ_CHUNK_BYTES = 64 * 1024;
     /** Maximum auto-attached VirtIO-Blk slots (IRQs 1..8, avoiding PLIC collision with UART IRQ 10). */
     private static final int MAX_VIRTIO_BLK_DEVICES = VirtioBlockDevice.MAX_SLOTS;
+    /**
+     * Minimum capacity for auto-provisioning a sparse VirtIO-Blk HDD on a writable host-backed OC
+     * {@code filesystem} (1 MiB includes vanilla OC T1/T2/T3 HDDs and Large HDDs while excluding 512 KiB floppies).
+     */
+    static final long MIN_AUTO_HDD_BYTES = 1024L * 1024L;
 
     /** Snappy inner execution chunk sizes for cooperative wall-clock yielding and 10 MHz CLINT sync. */
     private static final int NATIVE_CHUNK_INSNS = 262_144;
@@ -250,6 +257,17 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return virtioBlocks.size();
     }
 
+    public List<VirtioBlockDevice> getVirtioBlocks() {
+        return Collections.unmodifiableList(virtioBlocks);
+    }
+
+    public VirtioBlockDevice getVirtioBlock(int index) {
+        if (index < 0 || index >= virtioBlocks.size()) {
+            return null;
+        }
+        return virtioBlocks.get(index);
+    }
+
     public VirtioNetDevice getVirtioNet() {
         return virtioNet;
     }
@@ -343,6 +361,20 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private void pollVirtioNet() {
         if (virtioNet != null) {
             virtioNet.poll();
+        }
+    }
+
+    private void flushVirtioBlocks() {
+        for (int i = 0; i < virtioBlocks.size(); i++) {
+            VirtioBlockDevice dev = virtioBlocks.get(i);
+            if (dev != null && dev.getBackend() != null
+                && !dev.getBackend()
+                    .isReadOnly()) {
+                try {
+                    dev.getBackend()
+                        .flush();
+                } catch (IOException ignored) {}
+            }
         }
     }
 
@@ -913,6 +945,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private ExecutionResult finishLinuxShutdown(boolean reboot) {
+        flushVirtioBlocks();
         drainUartToConsole();
         if (consoleBridge != null && consoleBridge.hasDirtyRows()) {
             String gpuAddr = findFirstComponentOfType("gpu");
@@ -1183,9 +1216,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 fsViews.add(new BootFsView(fsAddr, tryGetDirectFileSystem(fsAddr)));
             }
 
-            // Build Virtual Storage Bus: expose optical ISOs (CD-ROM, RO) and persistent HDD images (RW) as real
-            // multi-slot VirtIO-MMIO block devices visible to BOTH UEFI firmware and Linux (/dev/vda, /dev/vdb...).
-            enumerateVmBlockDrives(opticalIsoFiles, fsViews, vmDrives, openedBackends);
+            // Build Virtual Storage Bus: expose optical ISOs (CD-ROM, RO), managed OC HDDs (sparse .svhd or explicit
+            // .img, RW), and unmanaged OC drives ("drive", RW) as real multi-slot VirtIO-MMIO block devices visible
+            // to BOTH UEFI firmware and Linux (/dev/vda, /dev/vdb...).
+            enumerateVmBlockDrives(opticalIsoFiles, fsViews, tmpAddr, vmDrives, openedBackends);
 
             // Primary Real-VM Boot Path: scan raw VirtIO block sectors for El Torito / GPT / MBR -> FAT ESP ->
             // /EFI/BOOT/BOOTRISCV64.EFI and boot natively through RISC-V64 UEFI Boot Services (GRUB2 / Linux EFI stub)
@@ -1403,7 +1437,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
-    private void enumerateVmBlockDrives(List<File> opticalIsoFiles, List<BootFsView> fsViews,
+    private void enumerateVmBlockDrives(List<File> opticalIsoFiles, List<BootFsView> fsViews, String tmpAddr,
         List<UefiFirmware.DriveDescriptor> outDrives, List<VirtioBlockDevice.BlockBackend> outBackends) {
         Set<String> seenFiles = new HashSet<String>();
 
@@ -1438,14 +1472,20 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
         }
 
-        // 3. Persistent host-backed HDD images (virtio-disk.img, disk.img, rootfs.img) or in-memory rootfs images.
+        // 3. Managed OC filesystems:
+        // (a) Explicit legacy raw disk images (virtio-disk.img, disk.img, rootfs.img), then
+        // (b) Auto-provisioned crash-safe sparse virtual HDDs (.svhd) for ALL writable host-backed OC HDDs >= 1 MiB
+        // (both vanilla OC T1/T2/T3 HDDs and ItemLargeHdd 128 MB..4 GB), excluding tmpfs, read-only media, & floppies.
         for (int i = 0; i < fsViews.size() && outBackends.size() < MAX_VIRTIO_BLK_DEVICES; i++) {
             BootFsView view = fsViews.get(i);
             if (unwrapIsoFile(view.directFs) != null) {
                 continue;
             }
-            File hostDir = tryGetHostDirectory(view.directFs);
+            boolean isTmpFs = (tmpAddr != null && tmpAddr.equals(view.fsAddr)) || isVolatileMemoryFs(view.directFs);
+            boolean readOnlyFs = safeIsReadOnly(view.directFs);
+            File hostDir = tryGetHostDirectory(view.directFs, false);
             boolean attachedFromFs = false;
+
             if (hostDir != null && hostDir.isDirectory()) {
                 for (int r = 0; r < LINUX_ROOTFS_PATHS.length && outBackends.size() < MAX_VIRTIO_BLK_DEVICES; r++) {
                     String rel = LINUX_ROOTFS_PATHS[r].startsWith("/") ? LINUX_ROOTFS_PATHS[r].substring(1)
@@ -1457,7 +1497,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                             try {
                                 VirtioBlockDevice.BlockBackend backend = new VirtioBlockDevice.FileBlockBackend(
                                     imgFile,
-                                    false);
+                                    readOnlyFs);
                                 int slot = outBackends.size();
                                 outBackends.add(backend);
                                 outDrives
@@ -1469,51 +1509,327 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     }
                 }
             }
-            if (!attachedFromFs) {
+            if (!attachedFromFs && !isTmpFs) {
                 for (int r = 0; r < LINUX_ROOTFS_PATHS.length && outBackends.size() < MAX_VIRTIO_BLK_DEVICES; r++) {
                     FileReadOutcome outcome = readBootFile(view, LINUX_ROOTFS_PATHS[r], MAX_MEMORY_ROOTFS_BYTES);
                     if (outcome.data != null && outcome.data.length >= VirtioBlockDevice.SECTOR_SIZE) {
                         VirtioBlockDevice.BlockBackend backend = new VirtioBlockDevice.MemoryBlockBackend(
                             outcome.data,
-                            false);
+                            readOnlyFs);
                         int slot = outBackends.size();
                         outBackends.add(backend);
                         outDrives.add(new UefiFirmware.DriveDescriptor(slot, backend, false, LINUX_ROOTFS_PATHS[r]));
+                        attachedFromFs = true;
                         break;
                     }
                 }
+            }
+
+            if (!attachedFromFs && !isTmpFs && view.directFs != null && !readOnlyFs && hostDir != null) {
+                long capacity = safeSpaceTotal(view.directFs);
+                if (capacity >= MIN_AUTO_HDD_BYTES && capacity <= SparseDiskBlockBackend.MAX_CAPACITY_BYTES) {
+                    long sectorAlignedBytes = (capacity / VirtioBlockDevice.SECTOR_SIZE)
+                        * VirtioBlockDevice.SECTOR_SIZE;
+                    File svhdFile = resolveSparseHddFile(hostDir, view.fsAddr);
+                    if (svhdFile != null && sectorAlignedBytes >= VirtioBlockDevice.SECTOR_SIZE) {
+                        String key = canonicalOrAbsPath(svhdFile);
+                        if (seenFiles.add(key)) {
+                            try {
+                                VirtioBlockDevice.BlockBackend backend = new SparseDiskBlockBackend(
+                                    svhdFile,
+                                    sectorAlignedBytes,
+                                    false);
+                                int slot = outBackends.size();
+                                String label = formatHddDriveLabel(
+                                    view.fsAddr,
+                                    tryGetComponentLabel(view.fsAddr),
+                                    "OC-HDD");
+                                outBackends.add(backend);
+                                outDrives.add(new UefiFirmware.DriveDescriptor(slot, backend, false, label));
+                            } catch (IOException e) {
+                                OcRiscVMod.LOG.warn(
+                                    "Failed to attach sparse virtual HDD {} for filesystem {}: {}",
+                                    svhdFile,
+                                    view.fsAddr,
+                                    e.getMessage());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Unmanaged OpenComputers raw block drives ("drive" components, e.g. wrenched HDDs).
+        List<String> driveAddrs = findComponentsOfType("drive");
+        Set<String> seenDrives = new HashSet<String>();
+        for (int i = 0; i < driveAddrs.size() && outBackends.size() < MAX_VIRTIO_BLK_DEVICES; i++) {
+            String driveAddr = driveAddrs.get(i);
+            if (driveAddr == null || !seenDrives.add(driveAddr)) {
+                continue;
+            }
+            Component comp = findVisibleComponent(driveAddr);
+            if (comp == null || comp.host() == null) {
+                continue;
+            }
+            VirtioBlockDevice.BlockBackend backend = tryCreateUnmanagedDriveBackend(comp.host());
+            if (backend != null) {
+                int slot = outBackends.size();
+                String label = formatHddDriveLabel(driveAddr, tryGetComponentLabel(driveAddr), "OC-Drive");
+                outBackends.add(backend);
+                outDrives.add(new UefiFirmware.DriveDescriptor(slot, backend, false, label));
             }
         }
     }
 
     private static File unwrapIsoFile(li.cil.oc.api.fs.FileSystem fs) {
         li.cil.oc.api.fs.FileSystem cur = fs;
-        for (int depth = 0; depth < 4 && cur != null; depth++) {
+        for (int depth = 0; depth < 8 && cur != null; depth++) {
             if (cur instanceof Iso9660FileSystem) {
                 return ((Iso9660FileSystem) cur).getIsoFile();
             }
-            if (cur instanceof ReadOnlyFileSystem) {
-                cur = ((ReadOnlyFileSystem) cur).getDelegate();
-            } else {
-                break;
-            }
+            cur = unwrapDelegateFileSystem(cur);
         }
         return null;
     }
 
-    private static File tryGetHostDirectory(li.cil.oc.api.fs.FileSystem fs) {
-        if (fs == null) {
-            return null;
+    static File tryGetHostDirectory(li.cil.oc.api.fs.FileSystem fs, boolean requireExists) {
+        li.cil.oc.api.fs.FileSystem cur = fs;
+        for (int depth = 0; depth < 8 && cur != null; depth++) {
+            // GTNH OC BufferedFileSystem exposes its host save directory via fileRoot() (while root() is a
+            // VirtualDirectory); ReadWriteFileSystem / FileInputStreamFileSystem expose it via root().
+            File candidate = invokeFileGetter(cur, "fileRoot");
+            if (candidate == null) {
+                candidate = invokeFileGetter(cur, "root");
+            }
+            if (candidate != null) {
+                if (!requireExists || candidate.isDirectory()) {
+                    return candidate;
+                }
+                return null;
+            }
+            cur = unwrapDelegateFileSystem(cur);
         }
+        return null;
+    }
+
+    private static File invokeFileGetter(Object target, String methodName) {
         try {
-            Method m = fs.getClass()
-                .getMethod("root");
-            Object res = m.invoke(fs);
-            if (res instanceof File && ((File) res).isDirectory()) {
+            Method m = target.getClass()
+                .getMethod(methodName);
+            Object res = m.invoke(target);
+            if (res instanceof File) {
                 return (File) res;
             }
         } catch (Throwable ignored) {}
         return null;
+    }
+
+    private static li.cil.oc.api.fs.FileSystem unwrapDelegateFileSystem(li.cil.oc.api.fs.FileSystem fs) {
+        if (fs instanceof ReadOnlyFileSystem) {
+            return ((ReadOnlyFileSystem) fs).getDelegate();
+        }
+        try {
+            Method m = fs.getClass()
+                .getMethod("fileSystem");
+            Object res = m.invoke(fs);
+            if (res instanceof li.cil.oc.api.fs.FileSystem && res != fs) {
+                return (li.cil.oc.api.fs.FileSystem) res;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    static boolean isVolatileMemoryFs(li.cil.oc.api.fs.FileSystem fs) {
+        li.cil.oc.api.fs.FileSystem cur = fs;
+        for (int depth = 0; depth < 8 && cur != null; depth++) {
+            Class<?> cls = cur.getClass();
+            while (cls != null && cls != Object.class) {
+                String name = cls.getName();
+                if (name.endsWith(".RamFileSystem") || name.endsWith("$RamFileSystem")
+                    || name.endsWith(".MemoryFileSystem")
+                    || name.endsWith("$MemoryFileSystem")) {
+                    return true;
+                }
+                Class<?>[] ifaces = cls.getInterfaces();
+                for (int i = 0; i < ifaces.length; i++) {
+                    String iname = ifaces[i].getName();
+                    if ("li.cil.oc.server.fs.Volatile".equals(iname)) {
+                        return true;
+                    }
+                }
+                cls = cls.getSuperclass();
+            }
+            cur = unwrapDelegateFileSystem(cur);
+        }
+        return false;
+    }
+
+    private static boolean safeIsReadOnly(li.cil.oc.api.fs.FileSystem fs) {
+        if (fs == null) {
+            return false;
+        }
+        try {
+            return fs.isReadOnly();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private static long safeSpaceTotal(li.cil.oc.api.fs.FileSystem fs) {
+        if (fs == null) {
+            return -1L;
+        }
+        try {
+            return fs.spaceTotal();
+        } catch (Throwable ignored) {
+            return -1L;
+        }
+    }
+
+    /**
+     * Resolves the persistent {@code .svhd} sparse virtual disk path for a host-backed OC HDD
+     * ({@code <worldSave>/ocriscv/disks/<uuid>.svhd}) derived from the parent of OC's
+     * {@code opencomputers/<uuid>} save directory so it remains portable across computers without
+     * polluting OC's Lua filesystem listing or capacity accounting.
+     */
+    static File resolveSparseHddFile(File hostSaveDir, String fsAddr) {
+        if (hostSaveDir == null) {
+            return null;
+        }
+        String rawId = (fsAddr != null && !fsAddr.trim()
+            .isEmpty()) ? fsAddr.trim() : hostSaveDir.getName();
+        String safeId = sanitizeDiskIdentifier(rawId);
+        if (safeId.isEmpty()) {
+            return null;
+        }
+        File parent = hostSaveDir.getParentFile();
+        if (parent == null) {
+            return null;
+        }
+        File baseDir;
+        if ("opencomputers".equalsIgnoreCase(parent.getName()) && parent.getParentFile() != null) {
+            baseDir = parent.getParentFile();
+        } else {
+            baseDir = parent;
+        }
+        return new File(new File(new File(baseDir, "ocriscv"), "disks"), safeId + ".svhd");
+    }
+
+    private static String sanitizeDiskIdentifier(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_') {
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    private String tryGetComponentLabel(String compAddr) {
+        Component comp = findVisibleComponent(compAddr);
+        if (comp != null && comp.host() != null) {
+            try {
+                Method m = comp.host()
+                    .getClass()
+                    .getMethod("label");
+                Object lblObj = m.invoke(comp.host());
+                if (lblObj instanceof li.cil.oc.api.fs.Label) {
+                    String s = ((li.cil.oc.api.fs.Label) lblObj).getLabel();
+                    if (s != null && !s.trim()
+                        .isEmpty()) {
+                        return s.trim();
+                    }
+                } else if (lblObj instanceof String && !((String) lblObj).trim()
+                    .isEmpty()) {
+                        return ((String) lblObj).trim();
+                    }
+            } catch (Throwable ignored) {}
+        }
+        if (compAddr != null) {
+            try {
+                Object[] res = machine.invoke(compAddr, "getLabel", new Object[0]);
+                if (res != null && res.length > 0 && res[0] instanceof String) {
+                    String s = ((String) res[0]).trim();
+                    if (!s.isEmpty()) {
+                        return s;
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static String formatHddDriveLabel(String addr, String ocLabel, String defaultPrefix) {
+        String shortId = "";
+        if (addr != null && !addr.isEmpty()) {
+            shortId = addr.length() > 8 ? addr.substring(0, 8) : addr;
+        }
+        if (ocLabel != null && !ocLabel.isEmpty()) {
+            return shortId.isEmpty() ? ocLabel : (ocLabel + " (" + shortId + ")");
+        }
+        return shortId.isEmpty() ? defaultPrefix : (defaultPrefix + "-" + shortId);
+    }
+
+    private static VirtioBlockDevice.BlockBackend tryCreateUnmanagedDriveBackend(Object driveHost) {
+        if (driveHost == null) {
+            return null;
+        }
+        byte[] data = null;
+        try {
+            Method dataMethod = driveHost.getClass()
+                .getMethod("data");
+            Object raw = dataMethod.invoke(driveHost);
+            if (raw instanceof byte[]) {
+                data = (byte[]) raw;
+            }
+        } catch (Throwable ignored) {}
+        if (data == null || data.length < VirtioBlockDevice.SECTOR_SIZE) {
+            return null;
+        }
+
+        int rawCapacity = data.length;
+        try {
+            Method capMethod = driveHost.getClass()
+                .getMethod("capacity");
+            Object rawCap = capMethod.invoke(driveHost);
+            if (rawCap instanceof Number) {
+                int c = ((Number) rawCap).intValue();
+                if (c > 0 && c < rawCapacity) {
+                    rawCapacity = c;
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        int usableBytes = (rawCapacity / VirtioBlockDevice.SECTOR_SIZE) * VirtioBlockDevice.SECTOR_SIZE;
+        if (usableBytes < VirtioBlockDevice.SECTOR_SIZE) {
+            return null;
+        }
+
+        boolean readOnly = false;
+        try {
+            Method lockedMethod = driveHost.getClass()
+                .getMethod("isLocked");
+            Object rawLocked = lockedMethod.invoke(driveHost);
+            if (rawLocked instanceof Boolean) {
+                readOnly = ((Boolean) rawLocked).booleanValue();
+            }
+        } catch (Throwable ignored) {}
+
+        File savePath = null;
+        try {
+            Method savePathMethod = driveHost.getClass()
+                .getMethod("savePath");
+            Object rawPath = savePathMethod.invoke(driveHost);
+            if (rawPath instanceof File) {
+                savePath = (File) rawPath;
+            }
+        } catch (Throwable ignored) {}
+
+        return new UnmanagedOcDriveBackend(driveHost, data, usableBytes, readOnly, savePath);
     }
 
     private static String canonicalOrAbsPath(File file) {
@@ -3016,6 +3332,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (cpu == null) {
             return;
         }
+        flushVirtioBlocks();
         NBTTagCompound tag = new NBTTagCompound();
         tag.setBoolean("initialized", initialized);
         tag.setBoolean("linuxMode", linuxMode);
@@ -3390,6 +3707,121 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 false,
                 false,
                 false);
+        }
+    }
+
+    /**
+     * {@link VirtioBlockDevice.BlockBackend} wrapping an unmanaged OpenComputers {@code "drive"} component
+     * ({@code li.cil.oc.server.component.Drive}) directly against its live backing {@code byte[]} buffer,
+     * with optional {@code savePath()} durability on {@link #flush()}/{@link #close()}.
+     */
+    static final class UnmanagedOcDriveBackend implements VirtioBlockDevice.BlockBackend {
+
+        private final Object lockMonitor;
+        private final byte[] data;
+        private final int sizeBytes;
+        private final boolean readOnly;
+        private final File savePath;
+        private boolean dirty;
+        private boolean closed;
+
+        UnmanagedOcDriveBackend(Object lockMonitor, byte[] data, int sizeBytes, boolean readOnly, File savePath) {
+            this.lockMonitor = (lockMonitor != null) ? lockMonitor : this;
+            this.data = data;
+            this.sizeBytes = sizeBytes;
+            this.readOnly = readOnly;
+            this.savePath = savePath;
+        }
+
+        @Override
+        public long getSizeBytes() {
+            return (long) sizeBytes;
+        }
+
+        @Override
+        public boolean isReadOnly() {
+            return readOnly;
+        }
+
+        @Override
+        public void read(long offset, byte[] dst, int dstOff, int len) throws IOException {
+            synchronized (lockMonitor) {
+                if (closed) {
+                    throw new IOException("Unmanaged drive backend is closed");
+                }
+                if (dst == null || dstOff < 0 || len < 0 || dstOff > dst.length - len) {
+                    throw new IOException("Invalid destination buffer bounds");
+                }
+                if (offset < 0L || offset > (long) sizeBytes || (long) len > (long) sizeBytes - offset) {
+                    throw new IOException(
+                        "Block read out of range: offset=" + offset + " len=" + len + " size=" + sizeBytes);
+                }
+                if (len > 0) {
+                    System.arraycopy(data, (int) offset, dst, dstOff, len);
+                }
+            }
+        }
+
+        @Override
+        public void write(long offset, byte[] src, int srcOff, int len) throws IOException {
+            synchronized (lockMonitor) {
+                if (closed) {
+                    throw new IOException("Unmanaged drive backend is closed");
+                }
+                if (readOnly) {
+                    throw new IOException("Block backend is read-only");
+                }
+                if (src == null || srcOff < 0 || len < 0 || srcOff > src.length - len) {
+                    throw new IOException("Invalid source buffer bounds");
+                }
+                if (offset < 0L || offset > (long) sizeBytes || (long) len > (long) sizeBytes - offset) {
+                    throw new IOException(
+                        "Block write out of range: offset=" + offset + " len=" + len + " size=" + sizeBytes);
+                }
+                if (len > 0) {
+                    System.arraycopy(src, srcOff, data, (int) offset, len);
+                    dirty = true;
+                }
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            synchronized (lockMonitor) {
+                if (closed || readOnly || !dirty || savePath == null) {
+                    return;
+                }
+                File parent = savePath.getParentFile();
+                if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
+                    throw new IOException("Failed to create parent directory for unmanaged drive: " + parent);
+                }
+                RandomAccessFile raf = new RandomAccessFile(savePath, "rw");
+                try {
+                    raf.seek(0L);
+                    raf.write(data, 0, data.length);
+                    if (raf.length() > data.length) {
+                        raf.setLength(data.length);
+                    }
+                    raf.getFD()
+                        .sync();
+                    dirty = false;
+                } finally {
+                    raf.close();
+                }
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            synchronized (lockMonitor) {
+                if (closed) {
+                    return;
+                }
+                try {
+                    flush();
+                } catch (IOException ignored) {}
+                closed = true;
+            }
         }
     }
 }

@@ -15,7 +15,7 @@
 - **内置 RISC-V BIOS、Linux 引导 EEPROM 与默认 RiscOS 系统软盘**：
   - `EEPROM (RISC-V BIOS)`：内置 < 4 KiB 的原生 RV64IMAC 引导程序，自动绑定显卡与屏幕输出 POST 信息，扫描已挂载磁盘/光盘上的 `/boot/kernel.elf`、`/boot/kernel.bin`、`/init.elf`、`/init.bin` 加载启动；无启动盘时等待插盘或按键重试。支持创造/NEI 获取或使用 **空 EEPROM + 红石火把** 合成。
   - `EEPROM (RISC-V Linux)`：内置 `OCLINUX1` 引导头，模拟真实虚拟机固件（类似 QEMU + OVMF/EDK2 + VirtIO-Blk）：
-    - **真实虚拟机 UEFI 引导主路径**：自动枚举光驱/刻录机中的原始 `.iso`（只读 `VIRTIO_BLK_F_RO`）与 OC 硬盘中的持久化磁盘镜像（`virtio-disk.img`/`disk.img`/`rootfs.img`，可读写）挂载为多槽位 **VirtIO-MMIO v2 块设备**（`0x10001000..0x10008000`，PLIC IRQ `1..8`）；直接从原始块设备扇区解析 **El Torito（Sector 17，Platform `0xEF`）/ GPT / MBR** 与 **FAT12/16/32 ESP**，加载并原生执行未经修改的 PE32+ **`/EFI/BOOT/BOOTRISCV64.EFI`**（如官方 Alpine / Debian / Ubuntu `riscv64` ISO 中的 **GNU GRUB 2** 与 Linux PE32+ EFI Stub），提供完整核心 UEFI 2.10 Boot Services / Runtime Services（`EFI_BLOCK_IO_PROTOCOL`、`EFI_SIMPLE_TEXT_OUTPUT/INPUT`、`EFI_DTB_TABLE_GUID`、`RISCV_EFI_BOOT_PROTOCOL`、`EFI_LOAD_FILE2_PROTOCOL`、`ExitBootServices`、`SetVirtualAddressMap`），在 OC 屏幕上直接呈现真实 GRUB 交互菜单并引导 Linux 内核！
+    - **真实虚拟机 UEFI 引导主路径**：自动枚举光驱/刻录机中的原始 `.iso`（只读 `VIRTIO_BLK_F_RO`）、**全部已安装的 OpenComputers 托管硬盘**（原版 OC T1/T2/T3 硬盘与本 Mod 的 `128 MB ~ 4 GB` 大容量硬盘，自动按 UUID 挂载为持久化 64 KiB 分块稀疏磁盘 `.svhd`）、**非托管原生块硬盘（`drive` 组件）**以及旧版显式镜像（`virtio-disk.img`/`disk.img`/`rootfs.img`），统一暴露为多槽位 **VirtIO-MMIO v2 块设备**（`0x10001000..0x10008000`，PLIC IRQ `1..8`，`/dev/vda`..`/dev/vdh`）；直接从原始块设备扇区解析 **El Torito（Sector 17，Platform `0xEF`）/ GPT / MBR** 与 **FAT12/16/32 ESP**，优先从可引导光盘启动、无光盘时自动从已安装系统的 UEFI 硬盘（`/EFI/BOOT/BOOTRISCV64.EFI`）启动，原生运行未经修改的 **GNU GRUB 2** 与 Linux PE32+ EFI Stub，在 OC 屏幕上直接呈现真实 GRUB 交互菜单并引导 Linux 内核！
     - **非 UEFI 镜像无缝回退**：对于不含 UEFI ESP 的精简磁盘或 Buildroot 镜像，自动解析 `grub.cfg`/`extlinux.conf` 或动态扫描 `/boot/` 中的 `vmlinuz*`（含 gzip 与 `CONFIG_EFI_ZBOOT` `"zimg"` 容器）、`Image*`、`vmlinux*` 与配套 `initramfs*`/`initrd*` 直启内核。支持创造/NEI 获取或使用 **空 EEPROM + 指南针** 合成。
   - `RiscOS (RISC-V)` 可启动软盘：默认可选的原生 RV64IMAC 交互式微型操作系统（`/boot/kernel.bin`），支持 `help`、`info`（读取真实 `misa/mcycle/minstret` CSR）、`ls`、`cat`、`lsdev`、`beep`、`echo`、`clear`、`reboot`、`shutdown`。支持创造/NEI、软盘循环合成或使用 **空软盘 + 红石火把** 合成。
 - **光驱（只读）与通电光盘刻录机（CD / DVD / EVD + 服务端 ISO 9660 镜像）**：
@@ -37,9 +37,14 @@
   - **TinyCore-RV 15 Rescue CD**（`CD-ROM + 仙人掌绿`）：绿白配色救援光盘（`tc@tinycore-rv:~$ `），适合快速维护与光盘刻录。
   - **Debian-RV 12 Minimal Live CD**（`CD-ROM + 玫瑰红`）：红白配色 Debian 精简终端（`root@debian-rv:~# `）。
   - 全部三款 Live CD 均为真实编译的 RV64IMAC+Zicsr 原生内核（<= 28 KiB，兼容 192 KiB 内存与 T1/T2/T3 显卡），内置命令：`help`、`uname [-a]`、`dmesg`、`free`、`uptime`、`ls`、`cat`、`lsblk`/`lsdev`、`cdinfo`（同时展示只读 `optical_drive` 与通电 `optical_burner` 状态/能量/进度/ISO 名）、`isolist`（列出服务端 `config/ocriscv/isos/` 可刻录镜像及大小）、`burniso <filename>`（命令行触发通电 ISO 刻录）、`burn <path> <text>`、`burnclone`（将当前启动的 Live CD 内核与配置克隆到刻录机中的可写 CD/DVD/EVD 光盘）、`erase`、`finalize`、`eject`、`neofetch`、`memtest`、`clear`、`echo`、`beep`、`reboot`、`poweroff`。
-- **大容量 OpenComputers 硬盘（128 MB ～ 4 GB）**：
+- **大容量 OpenComputers 硬盘（128 MB ～ 4 GB）与 RISC-V VM 硬盘原生兼容**：
   - 提供 **128 MB**（Tier 1）、**256 MB / 512 MB**（Tier 2）、**1 GB / 4 GB**（Tier 3）五档硬盘，直接插入原版 OC 机箱、服务器、机器人、平板与 RAID 的 `Slot.HDD` 槽位。
   - 全链路使用 64 位 `long` 容量计算（`4 GB = 4,294,967,296 B` 无 32 位溢出），支持持久化 UUID 与卷标。
+  - **RISC-V VM 模式全硬盘自动挂载（`/dev/vd*`）**：
+    - **托管 OC 硬盘（`filesystem` 组件）**：所有容量 `>= 1 MiB` 的可写宿主机存档硬盘（含原版 OC T1/T2/T3 1/2/4 MB 硬盘与本 Mod 128 MB ～ 4 GB 大容量硬盘，正确兼容 GTNH OC `BufferedFileSystem.fileRoot()` 与 `ReadWriteFileSystem.root()`）无需手动放置 `.img` 文件，开机会自动按硬盘持久 UUID 在 `<世界存档>/ocriscv/disks/<uuid>.svhd` 分配并挂载为可读写 **VirtIO-Blk** 硬盘；换插到其他电脑自动携带全部系统与数据，且不污染 OC Lua 文件列表或 `Capacity` 统计。自动排除易失 `tmpfs`、只读光盘/战利品软盘及 `< 1 MiB` 软盘。
+    - **非托管 OC 硬盘（`drive` 组件，如扳手切换为 Unmanaged 模式的硬盘）**：自动直连其底层扇区数据与锁定只读状态暴露为 VirtIO-Blk 设备，支持 `VIRTIO_BLK_T_FLUSH` 与世界保存时持久刷盘。
+    - **防膨胀断电安全稀疏虚拟磁盘（`SparseDiskBlockBackend` / `.svhd`）**：采用两级 L1/L2 + 64 KiB 按需分配块与全零块自动回收设计，即使在 4 GB 硬盘上执行 GPT 分区（写入磁盘末尾 Backup GPT）也仅占用 **< 256 KiB** 宿主机空间，跨 Windows NTFS / Linux / macOS 零卡顿；同时完全向后兼容已有 `/virtio-disk.img`、`/disk.img`、`/rootfs.img` 原始镜像。
+    - **真实光盘安装 -> 硬盘直启闭环**：同时插入安装 ISO 光盘与空白 OC 硬盘时，UEFI POST 会列出全部设备（如 `VirtIO0: [CD-ROM] ... (RO)` 与 `VirtIO1: [HDD] ... (512 MiB, RW)`），优先从光盘引导进入 Linux，在系统内直接对 `/dev/vdb` 分区、格式化、安装系统与 `/EFI/BOOT/BOOTRISCV64.EFI`；弹出光盘重启后，UEFI 固件自动从硬盘的 GPT/MBR ESP 直接引导已安装的 RISC-V Linux！
 - **大容量 OpenComputers 内存条（16 MB ～ 512 MB）与按需分页稀疏内存**：
   - 提供 **16 MB / 32 MB**（Tier 1）、**64 MB / 128 MB**（Tier 2）、**256 MB / 512 MB**（Tier 3）六档内存条，直接插入原版 OC `Slot.Memory` 槽位。
   - `RamMemory` 采用 **64 KiB 稀疏按需分页（Demand-Paged）** 架构：即使装配 512 MB ～ 1 GB 内存，未触及页面零 JVM 堆占用，且 NBT 持久化仅压缩已分配页面（同时向后兼容旧版 `ramZlib` 存档），默认最大内存上限提升至 **1 GiB**（最高可在配置中调整至 **1.5 GiB**）。
@@ -187,8 +192,8 @@ make -C native
    - （可选联网）插入 OpenComputers **因特网卡（Internet Card）** 并确保 OC 配置允许联网，系统将自动挂载 `VirtIO-Net`（`eth0`，`10.0.2.15/24`，网关/DNS `10.0.2.2`，支持 `udhcpc`/`dhclient`/`apk`/`wget`/`curl`）；
    - 机箱 EEPROM 槽放入 **`EEPROM (RISC-V Linux)`**（合成：`空 EEPROM + 指南针`）。
 2. **准备内核与镜像（任选其一）**：
-   - **方式一（标准 UEFI 光盘 ISO — 真实虚拟机引导）**：将官方 `riscv64` Linux `.iso`（如 `alpine-standard-*-riscv64.iso`）放入服务端 `config/ocriscv/isos/`，使用光盘刻录机刻录到 CD/DVD/EVD 后插入光驱。内置 RISC-V64 UEFI 固件会自动将光盘挂载为只读 VirtIO-Blk（`/dev/vda`），按 El Torito / GPT 找到 FAT ESP 并原生运行 **`/EFI/BOOT/BOOTRISCV64.EFI`**（GNU GRUB 2 菜单 -> Linux PE32+ EFI Stub -> `ExitBootServices()` -> Linux 挂载 `/dev/vda` ISO 9660）。
-   - **方式二（OC 硬盘 / 非 UEFI 镜像回退）**：在硬盘放入持久化虚拟磁盘镜像（`/virtio-disk.img`、`/disk.img`、`/boot/rootfs.img`）或直接放入 `/boot/vmlinuz-*` / `/boot/Image(.gz)`（支持 gzip 与 EFI `zimg` 容器）、可选 `initramfs*`/`initrd*` 与 `/boot/cmdline.txt` 直接引导。
+   - **方式一（标准 UEFI 光盘 ISO + OC 硬盘 — 真实虚拟机引导与安装）**：将官方 `riscv64` Linux `.iso`（如 `alpine-standard-*-riscv64.iso`）放入服务端 `config/ocriscv/isos/`，使用光盘刻录机刻录到 CD/DVD/EVD 后插入光驱，并在机箱插入任意 OC 硬盘（推荐本 Mod 的 `512 MB ~ 4 GB` 硬盘）。内置 RISC-V64 UEFI 固件会自动将光盘挂载为 `/dev/vda`（RO）、OC 硬盘挂载为 `/dev/vdb`（RW，持久化至 `<世界存档>/ocriscv/disks/<uuid>.svhd`），按 El Torito / GPT 找到 FAT ESP 并原生运行 **`/EFI/BOOT/BOOTRISCV64.EFI`**；将系统安装至 `/dev/vdb` 并弹出光盘后，下次开机自动从硬盘 UEFI ESP 启动。
+   - **方式二（OC 硬盘显式镜像 / 非 UEFI 镜像回退）**：在硬盘放入持久化虚拟磁盘镜像（`/virtio-disk.img`、`/disk.img`、`/boot/rootfs.img`）或直接放入 `/boot/vmlinuz-*` / `/boot/Image(.gz)`（支持 gzip 与 EFI `zimg` 容器）、可选 `initramfs*`/`initrd*` 与 `/boot/cmdline.txt` 直接引导。
 3. **默认内核启动参数**：
    - 存在 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi rdinit=/init`
    - 无 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi root=/dev/vda rw`
