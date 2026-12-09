@@ -546,6 +546,133 @@ public class VirtioNetStackTest {
     }
 
     @Test
+    public void testExternalIcmpEchoForwardingPolicyBlockAndTtlExceeded() throws Exception {
+        final int reachableIp = NetPacketUtil.ipToInt(1, 1, 1, 1);
+        final int unreachableIp = NetPacketUtil.ipToInt(8, 8, 4, 4);
+        final int blockedIp = NetPacketUtil.ipToInt(192, 168, 1, 1);
+
+        UserModeNetStack.IcmpProber fakeProber = new UserModeNetStack.IcmpProber() {
+
+            @Override
+            public boolean isReachable(InetAddress addr, int timeoutMs) {
+                int ip = NetPacketUtil.ipv4BytesToInt(addr.getAddress());
+                return ip == reachableIp;
+            }
+        };
+
+        NetAccessPolicy policy = new NetAccessPolicy() {
+
+            @Override
+            public boolean isTcpAllowed(InetAddress addr, int port) {
+                return OcInternetAccessPolicy.isPublicUnicastAddress(addr);
+            }
+
+            @Override
+            public boolean isUdpAllowed(InetAddress addr, int port) {
+                return OcInternetAccessPolicy.isPublicUnicastAddress(addr);
+            }
+
+            @Override
+            public boolean isDnsAllowed(String hostname) {
+                return true;
+            }
+        };
+
+        UserModeNetStack stack = new UserModeNetStack(policy, TEST_GUEST_MAC, null, fakeProber);
+        try {
+            // 1. Reachable external host -> async ICMP Echo Reply preserving id, seq, and payload!
+            byte[] payload = "ping-external-1.1.1.1".getBytes(StandardCharsets.US_ASCII);
+            byte[] reqFrame = buildIcmpEchoRequestFrame(reachableIp, 0x4321, 9, payload, 64);
+            stack.onGuestTxFrame(reqFrame);
+
+            byte[] reply = waitForRxFrame(stack, 2000L);
+            assertNotNull("Expected external ICMP Echo Reply", reply);
+            assertEquals(0, NetPacketUtil.internetChecksum(reply, 14, 20));
+            assertEquals(NetPacketUtil.IP_PROTO_ICMP, reply[23] & 0xFF);
+            assertEquals(reachableIp, NetPacketUtil.getU32(reply, 26));
+            assertEquals(UserModeNetStack.GUEST_IP, NetPacketUtil.getU32(reply, 30));
+
+            int icmpOff = 34;
+            int icmpLen = NetPacketUtil.getU16(reply, 16) - 20;
+            assertEquals(NetPacketUtil.ICMP_TYPE_ECHO_REPLY, reply[icmpOff] & 0xFF);
+            assertEquals(0, reply[icmpOff + 1] & 0xFF);
+            assertEquals(0, NetPacketUtil.internetChecksum(reply, icmpOff, icmpLen));
+            assertEquals(0x4321, NetPacketUtil.getU16(reply, icmpOff + 4));
+            assertEquals(9, NetPacketUtil.getU16(reply, icmpOff + 6));
+            assertArrayEquals(payload, Arrays.copyOfRange(reply, icmpOff + 8, icmpOff + icmpLen));
+
+            // 2. Policy-blocked IP (private LAN) -> ICMP Destination Unreachable / Administratively Prohibited (3/13)
+            byte[] blockedFrame = buildIcmpEchoRequestFrame(blockedIp, 0x1111, 2, payload, 64);
+            stack.onGuestTxFrame(blockedFrame);
+
+            byte[] unreach = waitForRxFrame(stack, 1000L);
+            assertNotNull("Expected ICMP Type 3 Code 13 for policy-blocked ping", unreach);
+            assertEquals(0, NetPacketUtil.internetChecksum(unreach, 14, 20));
+            assertEquals(NetPacketUtil.IP_PROTO_ICMP, unreach[23] & 0xFF);
+            assertEquals(UserModeNetStack.GATEWAY_IP, NetPacketUtil.getU32(unreach, 26));
+            assertEquals(UserModeNetStack.GUEST_IP, NetPacketUtil.getU32(unreach, 30));
+            int uLen = NetPacketUtil.getU16(unreach, 16) - 20;
+            assertEquals(NetPacketUtil.ICMP_TYPE_DEST_UNREACHABLE, unreach[34] & 0xFF);
+            assertEquals(NetPacketUtil.ICMP_CODE_ADMIN_PROHIBITED, unreach[35] & 0xFF);
+            assertEquals(0, NetPacketUtil.internetChecksum(unreach, 34, uLen));
+            // Embedded original IP header + first 8 bytes of ICMP request
+            assertEquals(20 + 8, uLen - 8);
+            assertEquals(blockedIp, NetPacketUtil.getU32(unreach, 34 + 8 + 16));
+            assertEquals(0x1111, NetPacketUtil.getU16(unreach, 34 + 8 + 20 + 4));
+
+            // 3. TTL <= 1 to external destination -> ICMP Time Exceeded (Type 11, Code 0)
+            byte[] ttl1Frame = buildIcmpEchoRequestFrame(reachableIp, 0x2222, 3, payload, 1);
+            stack.onGuestTxFrame(ttl1Frame);
+
+            byte[] timeExc = waitForRxFrame(stack, 1000L);
+            assertNotNull("Expected ICMP Time Exceeded (11/0) for TTL=1", timeExc);
+            assertEquals(0, NetPacketUtil.internetChecksum(timeExc, 14, 20));
+            assertEquals(NetPacketUtil.IP_PROTO_ICMP, timeExc[23] & 0xFF);
+            assertEquals(UserModeNetStack.GATEWAY_IP, NetPacketUtil.getU32(timeExc, 26));
+            assertEquals(UserModeNetStack.GUEST_IP, NetPacketUtil.getU32(timeExc, 30));
+            int teLen = NetPacketUtil.getU16(timeExc, 16) - 20;
+            assertEquals(NetPacketUtil.ICMP_TYPE_TIME_EXCEEDED, timeExc[34] & 0xFF);
+            assertEquals(NetPacketUtil.ICMP_CODE_TTL_EXCEEDED, timeExc[35] & 0xFF);
+            assertEquals(0, NetPacketUtil.internetChecksum(timeExc, 34, teLen));
+            assertEquals(reachableIp, NetPacketUtil.getU32(timeExc, 34 + 8 + 16));
+            assertEquals(0x2222, NetPacketUtil.getU16(timeExc, 34 + 8 + 20 + 4));
+
+            // 4. Unreachable external host -> no spurious reply
+            stack.onGuestTxFrame(buildIcmpEchoRequestFrame(unreachableIp, 0x3333, 4, payload, 64));
+            assertNull("Unreachable external host must not produce ICMP Echo Reply", waitForRxFrame(stack, 150L));
+        } finally {
+            stack.close();
+        }
+    }
+
+    private static byte[] buildIcmpEchoRequestFrame(int dstIp, int id, int seq, byte[] payload, int ttl) {
+        byte[] icmp = new byte[8 + payload.length];
+        icmp[0] = (byte) NetPacketUtil.ICMP_TYPE_ECHO_REQUEST;
+        icmp[1] = 0;
+        NetPacketUtil.putU16(icmp, 4, id);
+        NetPacketUtil.putU16(icmp, 6, seq);
+        System.arraycopy(payload, 0, icmp, 8, payload.length);
+        NetPacketUtil.putU16(icmp, 2, NetPacketUtil.internetChecksum(icmp, 0, icmp.length));
+
+        byte[] frame = NetPacketUtil.buildIpv4Frame(
+            UserModeNetStack.GATEWAY_MAC,
+            TEST_GUEST_MAC,
+            UserModeNetStack.GUEST_IP,
+            dstIp,
+            NetPacketUtil.IP_PROTO_ICMP,
+            100 + seq,
+            icmp,
+            0,
+            icmp.length);
+        if (ttl != 64) {
+            frame[14 + 8] = (byte) (ttl & 0xFF);
+            NetPacketUtil.putU16(frame, 14 + 10, 0);
+            NetPacketUtil.putU16(frame, 14 + 10, NetPacketUtil.internetChecksum(frame, 14, 20));
+        }
+        return frame;
+    }
+
+    @Test
     public void testAsyncDnsForwarderAllowBlockAndNxdomain() throws Exception {
         final InetAddress publicV4 = InetAddress.getByAddress(new byte[] { 93, (byte) 184, (byte) 216, 34 });
         final InetAddress publicV6 = InetAddress.getByName("2606:2800:220:1:248:1893:25c8:1946");
@@ -973,6 +1100,123 @@ public class VirtioNetStackTest {
     }
 
     @Test
+    public void testUdpZeroChecksumAcceptanceAndExternalDnsStyleNatWithZeroTcp() throws Exception {
+        final DatagramSocket udpServer = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        final int udpPort = udpServer.getLocalPort();
+        final CountDownLatch serverDone = new CountDownLatch(1);
+
+        Thread serverThread = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                try {
+                    udpServer.setSoTimeout(3000);
+                    byte[] buf = new byte[512];
+                    for (int i = 0; i < 2; i++) {
+                        DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                        udpServer.receive(pkt);
+                        byte[] data = Arrays
+                            .copyOfRange(pkt.getData(), pkt.getOffset(), pkt.getOffset() + pkt.getLength());
+                        // Echo back with first byte incremented (simulating external UDP/DNS reply)
+                        if (data.length > 0) {
+                            data[0] = (byte) ((data[0] & 0xFF) + 1);
+                        }
+                        udpServer.send(new DatagramPacket(data, data.length, pkt.getSocketAddress()));
+                    }
+                } catch (Exception ignored) {
+                    // Checked by assertions below
+                } finally {
+                    serverDone.countDown();
+                }
+            }
+        }, "test-udp-zero-csum");
+        serverThread.setDaemon(true);
+        serverThread.start();
+
+        NetAccessPolicy udpOnlyPolicy = new NetAccessPolicy() {
+
+            @Override
+            public boolean isTcpAllowed(InetAddress addr, int port) {
+                return false;
+            }
+
+            @Override
+            public boolean isUdpAllowed(InetAddress addr, int port) {
+                return addr.isLoopbackAddress() && port == udpPort;
+            }
+
+            @Override
+            public boolean isDnsAllowed(String hostname) {
+                return false;
+            }
+        };
+
+        UserModeNetStack stack = new UserModeNetStack(udpOnlyPolicy, TEST_GUEST_MAC);
+        try {
+            assertEquals("Must have 0 active TCP connections", 0, stack.getActiveTcpCount());
+
+            // 1. Send UDP frame with checksum = 0 (valid optional checksum in IPv4!)
+            byte[] payload1 = new byte[] { 0x10, 0x20, 0x30, 0x40 };
+            byte[] txZeroCsum = NetPacketUtil.buildUdpFrame(
+                UserModeNetStack.GATEWAY_MAC,
+                TEST_GUEST_MAC,
+                UserModeNetStack.GUEST_IP,
+                55555,
+                LOOPBACK_IP,
+                udpPort,
+                1,
+                payload1,
+                0,
+                payload1.length);
+            // Explicitly zero UDP checksum field (offset 14 + 20 + 6 = 40)
+            NetPacketUtil.putU16(txZeroCsum, 40, 0);
+            stack.onGuestTxFrame(txZeroCsum);
+
+            assertEquals(0, stack.getActiveTcpCount());
+            assertEquals(1, stack.getActiveUdpCount());
+
+            byte[] rx1 = waitForRxFrame(stack, 3000L);
+            assertNotNull("Expected UDP reply for checksum=0 request with 0 TCP sessions", rx1);
+            int udpLen1 = NetPacketUtil.getU16(rx1, 38);
+            assertEquals(
+                0,
+                NetPacketUtil.transportChecksum(
+                    LOOPBACK_IP,
+                    UserModeNetStack.GUEST_IP,
+                    NetPacketUtil.IP_PROTO_UDP,
+                    rx1,
+                    34,
+                    udpLen1));
+            assertArrayEquals(new byte[] { 0x11, 0x20, 0x30, 0x40 }, Arrays.copyOfRange(rx1, 42, 42 + udpLen1 - 8));
+
+            // 2. Second datagram on the same NAT binding (reuses single DatagramChannel)
+            byte[] payload2 = new byte[] { 0x50, 0x60, 0x70 };
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildUdpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    55555,
+                    LOOPBACK_IP,
+                    udpPort,
+                    2,
+                    payload2,
+                    0,
+                    payload2.length));
+            assertEquals("Existing guest port must reuse UDP NAT binding", 1, stack.getActiveUdpCount());
+
+            byte[] rx2 = waitForRxFrame(stack, 3000L);
+            assertNotNull("Expected second UDP reply on reused NAT binding", rx2);
+            int udpLen2 = NetPacketUtil.getU16(rx2, 38);
+            assertArrayEquals(new byte[] { 0x51, 0x60, 0x70 }, Arrays.copyOfRange(rx2, 42, 42 + udpLen2 - 8));
+            assertTrue(serverDone.await(3L, TimeUnit.SECONDS));
+        } finally {
+            stack.close();
+            udpServer.close();
+        }
+    }
+
+    @Test
     public void testNetAccessPolicyBlocksDisallowedTargets() {
         UserModeNetStack stack = new UserModeNetStack(denyAllPolicy(), TEST_GUEST_MAC);
         try {
@@ -1035,6 +1279,7 @@ public class VirtioNetStackTest {
         assertFalse(nullPolicy.isNetworkingEnabled());
         assertFalse(nullPolicy.isTcpAllowed(publicIp, 443));
         assertFalse(nullPolicy.isUdpAllowed(publicIp, 53));
+        assertFalse(nullPolicy.isIcmpAllowed(publicIp, null));
         assertFalse(nullPolicy.isDnsAllowed("example.com"));
 
         // 2. Machine WITHOUT Internet Card -> always denied even when OC settings allow everything
@@ -1044,6 +1289,8 @@ public class VirtioNetStackTest {
         assertFalse(OcInternetAccessPolicy.hasInternetCard(noCardMachine));
         assertFalse(noCardPolicy.isNetworkingEnabled());
         assertFalse(noCardPolicy.isTcpAllowed(publicIp, 443));
+        assertFalse(noCardPolicy.isUdpAllowed(publicIp, 53));
+        assertFalse(noCardPolicy.isIcmpAllowed(publicIp, "example.com"));
         assertFalse(noCardPolicy.isDnsAllowed("example.com"));
 
         // 3. Machine WITH Internet Card + OC settings disabled -> denied
@@ -1054,6 +1301,8 @@ public class VirtioNetStackTest {
             fakeSettings(true, false, true, true, true));
         assertFalse(disabledSettingsPolicy.isNetworkingEnabled());
         assertFalse(disabledSettingsPolicy.isTcpAllowed(publicIp, 443));
+        assertFalse(disabledSettingsPolicy.isUdpAllowed(publicIp, 53));
+        assertFalse(disabledSettingsPolicy.isIcmpAllowed(publicIp, null));
 
         // 4. Machine WITH Internet Card + HTTP-only mode (tcpEnabled=false, httpEnabled=true)
         OcInternetAccessPolicy httpOnlyPolicy = new OcInternetAccessPolicy(
@@ -1064,6 +1313,7 @@ public class VirtioNetStackTest {
         assertTrue(httpOnlyPolicy.isTcpAllowed(publicIp, 443));
         assertFalse(httpOnlyPolicy.isTcpAllowed(publicIp, 22));
         assertFalse(httpOnlyPolicy.isUdpAllowed(publicIp, 123));
+        assertTrue(httpOnlyPolicy.isIcmpAllowed(publicIp, "dl-cdn.alpinelinux.org"));
         assertTrue(httpOnlyPolicy.isDnsAllowed("dl-cdn.alpinelinux.org"));
 
         // 5. Machine WITH Internet Card + OC host filter rejecting target
@@ -1072,6 +1322,8 @@ public class VirtioNetStackTest {
             fakeSettings(true, true, true, true, false));
         assertTrue(hostFilteredPolicy.isNetworkingEnabled());
         assertFalse(hostFilteredPolicy.isTcpAllowed(publicIp, 443, "blocked.example"));
+        assertFalse(hostFilteredPolicy.isUdpAllowed(publicIp, 53, "blocked.example"));
+        assertFalse(hostFilteredPolicy.isIcmpAllowed(publicIp, "blocked.example"));
         assertFalse(hostFilteredPolicy.isResolvedHostAllowed(publicIp, "blocked.example"));
 
         // 6. Offline fallback (OC Settings unavailable, probed via component callbacks)
@@ -1082,6 +1334,13 @@ public class VirtioNetStackTest {
         assertTrue(offlinePolicy.isNetworkingEnabled());
         assertTrue(offlinePolicy.isTcpAllowed(publicIp, 443));
         assertTrue(offlinePolicy.isUdpAllowed(publicIp, 123));
+        assertTrue(offlinePolicy.isIcmpAllowed(publicIp, null));
+        assertFalse(offlinePolicy.isIcmpAllowed(loopback, null));
+        assertFalse(offlinePolicy.isIcmpAllowed(privateLan, null));
+        assertFalse(offlinePolicy.isIcmpAllowed(private10, null));
+        assertFalse(offlinePolicy.isIcmpAllowed(linkLocal, null));
+        assertFalse(offlinePolicy.isUdpAllowed(loopback, 53));
+        assertFalse(offlinePolicy.isUdpAllowed(privateLan, 53));
         assertFalse(offlinePolicy.isTcpAllowed(loopback, 80));
         assertFalse(offlinePolicy.isTcpAllowed(privateLan, 80));
         assertFalse(offlinePolicy.isTcpAllowed(private10, 80));

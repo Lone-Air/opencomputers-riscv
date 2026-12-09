@@ -364,6 +364,14 @@ public final class OcInternetAccessPolicy implements NetAccessPolicy {
         return checkAddressAllowed(addr, hostname);
     }
 
+    @Override
+    public boolean isIcmpAllowed(InetAddress addr, String hostname) {
+        if (addr == null || !hasInternetCard(machine) || !isNetworkingEnabled()) {
+            return false;
+        }
+        return checkAddressAllowed(addr, hostname);
+    }
+
     /**
      * Returns {@code true} only for globally routable unicast IPv4/IPv6 addresses,
      * rejecting loopback, RFC 1918 private LAN, link-local, CGNAT, multicast, broadcast,

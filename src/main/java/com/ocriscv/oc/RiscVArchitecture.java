@@ -634,12 +634,25 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.sbiHandler = new SbiHandler(clint, uart);
         this.uefiFirmware = null;
         this.consoleBridge = new OcConsoleBridge();
-        this.consoleBridge.setReplyUart(this.uart);
+        wireConsoleAndUart();
         registerCoreDevices();
         this.cpu = new RiscVCpu(physicalBus);
         this.clint.attachCsrs(cpu.getCsrs());
         this.linuxMode = false;
         syncCpuToNativeIfActive();
+    }
+
+    private void wireConsoleAndUart() {
+        if (consoleBridge != null && uart != null) {
+            consoleBridge.setReplyUart(uart);
+            uart.setTxQueryListener(new Runnable() {
+
+                @Override
+                public void run() {
+                    drainUartToConsole();
+                }
+            });
+        }
     }
 
     private void registerCoreDevices() {
@@ -2834,6 +2847,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         plic.reset();
         uart.reset();
         consoleBridge.reset();
+        wireConsoleAndUart();
 
         boolean netEnabled = (this.virtioNet != null);
         byte[] netMac = netEnabled ? this.virtioNet.getMacAddress() : null;
@@ -2882,6 +2896,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         plic.reset();
         uart.reset();
         consoleBridge.reset();
+        wireConsoleAndUart();
 
         LinuxBootLoader.loadLinux(cfg, cpu);
         if (this.installedMemoryBytes > (long) this.memoryBytes) {
@@ -3763,6 +3778,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (consoleBridge != null && tag.hasKey("console")) {
             consoleBridge.load(tag.getCompoundTag("console"));
         }
+        wireConsoleAndUart();
         if (virtioNet != null && tag.hasKey("virtioNet")) {
             virtioNet.load(tag.getCompoundTag("virtioNet"));
         }

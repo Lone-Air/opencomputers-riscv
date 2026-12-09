@@ -75,6 +75,8 @@ public final class Uart16550Device implements MmioDevice {
     private int dlm;
     private boolean fifoEnabled;
     private boolean txIrqPending;
+    private int txEscState; // 0=normal, 1=ESC, 2=CSI
+    private volatile Runnable txQueryListener;
 
     public Uart16550Device() {
         this(null);
@@ -82,6 +84,16 @@ public final class Uart16550Device implements MmioDevice {
 
     public Uart16550Device(PlicDevice plic) {
         this.plic = plic;
+    }
+
+    /**
+     * Registers an optional callback invoked immediately after a CSI terminal query terminator
+     * ({@code ESC[...n}, {@code ESC[...t}, {@code ESC[...c}) is written to UART TX so host-side
+     * VT100 replies (e.g. BusyBox {@code resize} {@code ESC[6n}) enter RX without waiting for the
+     * end of an execution chunk.
+     */
+    public void setTxQueryListener(Runnable listener) {
+        this.txQueryListener = listener;
     }
 
     @Override
@@ -128,7 +140,7 @@ public final class Uart16550Device implements MmioDevice {
         return b;
     }
 
-    private void enqueueTxLocked(int b) {
+    private boolean enqueueTxLocked(int b) {
         if (txCount >= TX_BUFFER_SIZE) {
             txHead = (txHead + 1) % TX_BUFFER_SIZE;
             txCount--;
@@ -136,6 +148,37 @@ public final class Uart16550Device implements MmioDevice {
         txBuf[txTail] = (byte) b;
         txTail = (txTail + 1) % TX_BUFFER_SIZE;
         txCount++;
+        return trackTxQueryByteLocked(b);
+    }
+
+    private boolean trackTxQueryByteLocked(int b) {
+        if (b == 0x1B) {
+            txEscState = 1;
+            return false;
+        }
+        if (txEscState == 1) {
+            txEscState = (b == '[') ? 2 : 0;
+            return false;
+        }
+        if (txEscState == 2) {
+            if (b >= 0x40 && b <= 0x7E) {
+                txEscState = 0;
+                return b == 'n' || b == 't' || b == 'c';
+            }
+            if (b < 0x20 || b > 0x3F) {
+                txEscState = 0;
+            }
+        }
+        return false;
+    }
+
+    private void notifyTxQueryIfTriggered(boolean triggered) {
+        if (triggered) {
+            Runnable listener = this.txQueryListener;
+            if (listener != null) {
+                listener.run();
+            }
+        }
     }
 
     public synchronized void pushRxByte(int b) {
@@ -185,8 +228,12 @@ public final class Uart16550Device implements MmioDevice {
     /**
      * Direct TX output hook for Host SBI console calls.
      */
-    public synchronized void writeTxByte(int b) {
-        enqueueTxLocked(b);
+    public void writeTxByte(int b) {
+        boolean queryTriggered;
+        synchronized (this) {
+            queryTriggered = enqueueTxLocked(b & 0xFF);
+        }
+        notifyTxQueryIfTriggered(queryTriggered);
     }
 
     /**
@@ -265,82 +312,86 @@ public final class Uart16550Device implements MmioDevice {
     }
 
     @Override
-    public synchronized void write8(long offset, int value) {
-        if (offset < 0L || offset > 7L) {
-            return;
-        }
-        int v = value & 0xFF;
-        int reg = (int) offset;
-        boolean dlab = (lcr & LCR_DLAB) != 0;
-        switch (reg) {
-            case REG_RBR_THR_DLL:
-                if (dlab) {
-                    dll = v;
-                } else {
-                    txIrqPending = false;
-                    if ((mcr & MCR_LOOP) != 0) {
-                        enqueueRxLocked(v);
-                    } else {
-                        enqueueTxLocked(v);
-                    }
-                    // Virtual transmitter finishes immediately, so THR returns to empty.
-                    if ((ier & IER_THR_EMPTY) != 0) {
-                        txIrqPending = true;
-                    }
-                    updateIrq();
-                }
-                break;
-            case REG_IER_DLM:
-                if (dlab) {
-                    dlm = v;
-                } else {
-                    int oldIer = ier;
-                    ier = v & 0x0F;
-                    if ((ier & IER_THR_EMPTY) != 0) {
-                        if ((oldIer & IER_THR_EMPTY) == 0) {
-                            txIrqPending = true;
-                        }
+    public void write8(long offset, int value) {
+        boolean queryTriggered = false;
+        synchronized (this) {
+            if (offset < 0L || offset > 7L) {
+                return;
+            }
+            int v = value & 0xFF;
+            int reg = (int) offset;
+            boolean dlab = (lcr & LCR_DLAB) != 0;
+            switch (reg) {
+                case REG_RBR_THR_DLL:
+                    if (dlab) {
+                        dll = v;
                     } else {
                         txIrqPending = false;
+                        if ((mcr & MCR_LOOP) != 0) {
+                            enqueueRxLocked(v);
+                        } else {
+                            queryTriggered = enqueueTxLocked(v);
+                        }
+                        // Virtual transmitter finishes immediately, so THR returns to empty.
+                        if ((ier & IER_THR_EMPTY) != 0) {
+                            txIrqPending = true;
+                        }
+                        updateIrq();
+                    }
+                    break;
+                case REG_IER_DLM:
+                    if (dlab) {
+                        dlm = v;
+                    } else {
+                        int oldIer = ier;
+                        ier = v & 0x0F;
+                        if ((ier & IER_THR_EMPTY) != 0) {
+                            if ((oldIer & IER_THR_EMPTY) == 0) {
+                                txIrqPending = true;
+                            }
+                        } else {
+                            txIrqPending = false;
+                        }
+                        updateIrq();
+                    }
+                    break;
+                case REG_IIR_FCR:
+                    fifoEnabled = (v & 0x01) != 0;
+                    if ((v & 0x02) != 0) {
+                        rxHead = 0;
+                        rxTail = 0;
+                        rxCount = 0;
                     }
                     updateIrq();
-                }
-                break;
-            case REG_IIR_FCR:
-                fifoEnabled = (v & 0x01) != 0;
-                if ((v & 0x02) != 0) {
-                    rxHead = 0;
-                    rxTail = 0;
-                    rxCount = 0;
-                }
-                updateIrq();
-                break;
-            case REG_LCR:
-                lcr = v;
-                break;
-            case REG_MCR:
-                mcr = v & 0x1F;
-                break;
-            case REG_SCR:
-                scr = v;
-                break;
-            default:
-                break;
+                    break;
+                case REG_LCR:
+                    lcr = v;
+                    break;
+                case REG_MCR:
+                    mcr = v & 0x1F;
+                    break;
+                case REG_SCR:
+                    scr = v;
+                    break;
+                default:
+                    break;
+            }
         }
+        notifyTxQueryIfTriggered(queryTriggered);
     }
 
     @Override
-    public synchronized void write16(long offset, int value) {
+    public void write16(long offset, int value) {
         write8(offset, value & 0xFF);
     }
 
     @Override
-    public synchronized void write32(long offset, int value) {
+    public void write32(long offset, int value) {
         write8(offset, value & 0xFF);
     }
 
     @Override
-    public synchronized void write64(long offset, long value) {
+    public void write64(long offset, long value) {
         write8(offset, (int) (value & 0xFFL));
     }
 
@@ -360,6 +411,7 @@ public final class Uart16550Device implements MmioDevice {
         dlm = 0;
         fifoEnabled = false;
         txIrqPending = false;
+        txEscState = 0;
         updateIrq();
     }
 

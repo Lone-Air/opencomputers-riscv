@@ -2,14 +2,17 @@ package com.ocriscv.net;
 
 import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
+import java.io.File;
 import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
+import java.net.StandardProtocolFamily;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
 import java.nio.channels.DatagramChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
@@ -23,6 +26,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -81,6 +85,9 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
     private static final int DNS_MAX_PENDING = 32;
     private static final int DNS_TTL_SECONDS = 60;
     private static final int DNS_MAX_UDP_BYTES = 512;
+    private static final int ICMP_MAX_THREADS = 8;
+    private static final int ICMP_MAX_PENDING = 32;
+    private static final int ICMP_TIMEOUT_MS = 2_000;
     private static final int MAX_UDP_PAYLOAD = NetPacketUtil.MTU - NetPacketUtil.IPV4_MIN_HEADER_LEN
         - NetPacketUtil.UDP_HEADER_LEN;
     private static final int IP_HOST_CACHE_MAX = 256;
@@ -112,6 +119,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         (byte) (TCP_MSS & 0xFF) };
 
     private static final AtomicInteger DNS_THREAD_COUNTER = new AtomicInteger(1);
+    private static final AtomicInteger ICMP_THREAD_COUNTER = new AtomicInteger(1);
 
     /**
      * Pluggable DNS resolver interface (defaults to {@link InetAddress#getAllByName(String)}).
@@ -121,11 +129,68 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         InetAddress[] resolveAll(String hostname) throws UnknownHostException;
     }
 
+    /**
+     * Pluggable ICMP Echo reachability prober for external IPv4 hosts.
+     */
+    public interface IcmpProber {
+
+        boolean isReachable(InetAddress addr, int timeoutMs) throws IOException;
+    }
+
     private static final DnsResolver SYSTEM_DNS_RESOLVER = new DnsResolver() {
 
         @Override
         public InetAddress[] resolveAll(String hostname) throws UnknownHostException {
             return InetAddress.getAllByName(hostname);
+        }
+    };
+
+    private static final IcmpProber SYSTEM_ICMP_PROBER = new IcmpProber() {
+
+        @Override
+        public boolean isReachable(InetAddress addr, int timeoutMs) throws IOException {
+            if (addr == null) {
+                return false;
+            }
+            int clampedMs = Math.max(200, Math.min(timeoutMs, 10_000));
+            String os = System.getProperty("os.name", "")
+                .toLowerCase(Locale.ROOT);
+            if (os.contains("win")) {
+                // On Windows, JDK calls Win32 IcmpSendEcho natively (real unprivileged ICMP).
+                return addr.isReachable(clampedMs);
+            }
+            if (addr instanceof Inet4Address) {
+                String ipLiteral = NetPacketUtil.ipv4IntToString(NetPacketUtil.ipv4BytesToInt(addr.getAddress()));
+                int timeoutSec = Math.max(1, (clampedMs + 999) / 1000);
+                ProcessBuilder pb = os.contains("mac")
+                    ? new ProcessBuilder("ping", "-c", "1", "-t", String.valueOf(timeoutSec), "-n", ipLiteral)
+                    : new ProcessBuilder("ping", "-c", "1", "-W", String.valueOf(timeoutSec), "-n", ipLiteral);
+                File devNull = new File("/dev/null");
+                if (devNull.exists()) {
+                    pb.redirectOutput(devNull);
+                    pb.redirectError(devNull);
+                } else {
+                    pb.redirectErrorStream(true);
+                }
+                Process proc = null;
+                try {
+                    proc = pb.start();
+                    boolean finished = proc.waitFor(clampedMs + 500L, TimeUnit.MILLISECONDS);
+                    return finished && proc.exitValue() == 0;
+                } catch (InterruptedException e) {
+                    Thread.currentThread()
+                        .interrupt();
+                    return false;
+                } catch (IOException e) {
+                    // Fallback when the system ping binary is unavailable.
+                    return addr.isReachable(clampedMs);
+                } finally {
+                    if (proc != null) {
+                        proc.destroyForcibly();
+                    }
+                }
+            }
+            return addr.isReachable(clampedMs);
         }
     };
 
@@ -252,6 +317,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
 
     private final NetAccessPolicy policy;
     private final DnsResolver dnsResolver;
+    private final IcmpProber icmpProber;
     private final byte[] guestMac = new byte[6];
     private final ConcurrentLinkedQueue<byte[]> rxQueue = new ConcurrentLinkedQueue<byte[]>();
     private final AtomicInteger rxQueueSize = new AtomicInteger(0);
@@ -276,23 +342,29 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
 
     private final Selector selector;
     private final ExecutorService dnsExecutor;
+    private final ExecutorService icmpExecutor;
     private long lastCleanupMs = System.currentTimeMillis();
     private volatile boolean closed;
 
     public UserModeNetStack(NetAccessPolicy policy) {
-        this(policy, VirtioNetDevice.DEFAULT_MAC, SYSTEM_DNS_RESOLVER);
+        this(policy, VirtioNetDevice.DEFAULT_MAC, SYSTEM_DNS_RESOLVER, SYSTEM_ICMP_PROBER);
     }
 
     public UserModeNetStack(NetAccessPolicy policy, byte[] guestMac) {
-        this(policy, guestMac, SYSTEM_DNS_RESOLVER);
+        this(policy, guestMac, SYSTEM_DNS_RESOLVER, SYSTEM_ICMP_PROBER);
     }
 
     public UserModeNetStack(NetAccessPolicy policy, byte[] guestMac, DnsResolver dnsResolver) {
+        this(policy, guestMac, dnsResolver, SYSTEM_ICMP_PROBER);
+    }
+
+    public UserModeNetStack(NetAccessPolicy policy, byte[] guestMac, DnsResolver dnsResolver, IcmpProber icmpProber) {
         if (policy == null) {
             throw new IllegalArgumentException("policy must not be null");
         }
         this.policy = policy;
         this.dnsResolver = dnsResolver != null ? dnsResolver : SYSTEM_DNS_RESOLVER;
+        this.icmpProber = icmpProber != null ? icmpProber : SYSTEM_ICMP_PROBER;
         if (guestMac != null && guestMac.length == 6) {
             System.arraycopy(guestMac, 0, this.guestMac, 0, 6);
         } else {
@@ -308,7 +380,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         this.selector = sel;
 
         ThreadPoolExecutor exec = new ThreadPoolExecutor(
-            0,
+            DNS_THREADS,
             DNS_THREADS,
             30L,
             TimeUnit.SECONDS,
@@ -324,6 +396,24 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             });
         exec.allowCoreThreadTimeOut(true);
         this.dnsExecutor = exec;
+
+        ThreadPoolExecutor icmpExec = new ThreadPoolExecutor(
+            ICMP_MAX_THREADS,
+            ICMP_MAX_THREADS,
+            30L,
+            TimeUnit.SECONDS,
+            new LinkedBlockingQueue<Runnable>(ICMP_MAX_PENDING),
+            new ThreadFactory() {
+
+                @Override
+                public Thread newThread(Runnable r) {
+                    Thread t = new Thread(r, "ocriscv-net-icmp-" + ICMP_THREAD_COUNTER.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                }
+            });
+        icmpExec.allowCoreThreadTimeOut(true);
+        this.icmpExecutor = icmpExec;
     }
 
     public int getActiveTcpCount() {
@@ -450,14 +540,40 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         if ((fragField & 0x3FFF) != 0) {
             return;
         }
+        int ttl = frame[ipOff + 8] & 0xFF;
         int proto = frame[ipOff + 9] & 0xFF;
         int srcIp = NetPacketUtil.getU32(frame, ipOff + 12);
         int dstIp = NetPacketUtil.getU32(frame, ipOff + 16);
         int l4Off = ipOff + ihl;
         int l4Len = totalLen - ihl;
 
+        // Per RFC 1812: forwarded packets with TTL <= 1 expire at the gateway -> ICMP Time Exceeded (11/0).
+        if (ttl <= 1 && dstIp != GATEWAY_IP
+            && dstIp != BROADCAST_IP
+            && dstIp != SUBNET_BROADCAST_IP
+            && dstIp != 0
+            && srcIp != 0) {
+            boolean isIcmpError = (proto == NetPacketUtil.IP_PROTO_ICMP) && l4Len >= 1
+                && (frame[l4Off] & 0xFF) != NetPacketUtil.ICMP_TYPE_ECHO_REQUEST;
+            if (!isIcmpError) {
+                enqueueRxFrame(
+                    NetPacketUtil.buildIcmpErrorFrame(
+                        guestMac,
+                        GATEWAY_MAC,
+                        GATEWAY_IP,
+                        srcIp,
+                        nextIpId(),
+                        NetPacketUtil.ICMP_TYPE_TIME_EXCEEDED,
+                        NetPacketUtil.ICMP_CODE_TTL_EXCEEDED,
+                        frame,
+                        ipOff,
+                        totalLen));
+            }
+            return;
+        }
+
         if (proto == NetPacketUtil.IP_PROTO_ICMP) {
-            handleIcmp(srcIp, dstIp, frame, l4Off, l4Len);
+            handleIcmp(srcIp, dstIp, frame, ipOff, totalLen, l4Off, l4Len);
         } else if (proto == NetPacketUtil.IP_PROTO_UDP) {
             handleUdp(srcIp, dstIp, frame, l4Off, l4Len);
         } else if (proto == NetPacketUtil.IP_PROTO_TCP) {
@@ -466,37 +582,93 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
     }
 
     // -------------------------------------------------------------------------
-    // ICMP
+    // ICMP (Local Gateway Echo, Async Policy-Gated External Echo, ICMP Errors)
     // -------------------------------------------------------------------------
 
-    private void handleIcmp(int srcIp, int dstIp, byte[] frame, int l4Off, int l4Len) {
-        if (l4Len < NetPacketUtil.ICMP_HEADER_LEN || dstIp != GATEWAY_IP) {
+    private void handleIcmp(final int srcIp, final int dstIp, byte[] frame, int ipOff, int ipTotalLen, int l4Off,
+        int l4Len) {
+        if (l4Len < NetPacketUtil.ICMP_HEADER_LEN) {
             return;
         }
         int type = frame[l4Off] & 0xFF;
         int code = frame[l4Off + 1] & 0xFF;
-        if (type != 8 || code != 0) {
+        if (type != NetPacketUtil.ICMP_TYPE_ECHO_REQUEST || code != 0) {
             return;
         }
-        byte[] reply = Arrays.copyOfRange(frame, l4Off, l4Off + l4Len);
-        reply[0] = 0; // Echo Reply
-        reply[1] = 0;
-        reply[2] = 0;
-        reply[3] = 0;
-        int csum = NetPacketUtil.internetChecksum(reply, 0, reply.length);
-        NetPacketUtil.putU16(reply, 2, csum);
 
-        enqueueRxFrame(
-            NetPacketUtil.buildIpv4Frame(
-                guestMac,
-                GATEWAY_MAC,
-                GATEWAY_IP,
-                srcIp,
-                NetPacketUtil.IP_PROTO_ICMP,
-                nextIpId(),
-                reply,
-                0,
-                reply.length));
+        // Instant local Echo Reply for virtual gateway 10.0.2.2
+        if (dstIp == GATEWAY_IP) {
+            enqueueRxFrame(
+                NetPacketUtil.buildIcmpEchoReplyFrame(
+                    guestMac,
+                    GATEWAY_MAC,
+                    GATEWAY_IP,
+                    srcIp,
+                    nextIpId(),
+                    frame,
+                    l4Off,
+                    l4Len));
+            return;
+        }
+
+        // Ignore broadcast, unspecified, or loopback-to-guest-self targets
+        if (dstIp == 0 || dstIp == BROADCAST_IP || dstIp == SUBNET_BROADCAST_IP || dstIp == srcIp) {
+            return;
+        }
+
+        final InetAddress remoteAddr = NetPacketUtil.intToInetAddress(dstIp);
+        String knownHost = ipToHostname.get(Integer.valueOf(dstIp));
+        if (!policy.isIcmpAllowed(remoteAddr, knownHost)) {
+            enqueueRxFrame(
+                NetPacketUtil.buildIcmpErrorFrame(
+                    guestMac,
+                    GATEWAY_MAC,
+                    GATEWAY_IP,
+                    srcIp,
+                    nextIpId(),
+                    NetPacketUtil.ICMP_TYPE_DEST_UNREACHABLE,
+                    NetPacketUtil.ICMP_CODE_ADMIN_PROHIBITED,
+                    frame,
+                    ipOff,
+                    ipTotalLen));
+            return;
+        }
+
+        final byte[] dstMacCopy = Arrays.copyOf(guestMac, 6);
+        final byte[] reqIcmpCopy = Arrays.copyOfRange(frame, l4Off, l4Off + l4Len);
+        try {
+            icmpExecutor.execute(new Runnable() {
+
+                @Override
+                public void run() {
+                    probeIcmpAsync(dstMacCopy, srcIp, dstIp, remoteAddr, reqIcmpCopy);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Bounded ICMP probe queue saturated; drop cleanly like congested network.
+        }
+    }
+
+    private void probeIcmpAsync(byte[] dstMac, int guestIp, int remoteIp, InetAddress remoteAddr, byte[] reqIcmp) {
+        if (closed) {
+            return;
+        }
+        try {
+            if (icmpProber.isReachable(remoteAddr, ICMP_TIMEOUT_MS) && !closed) {
+                enqueueRxFrame(
+                    NetPacketUtil.buildIcmpEchoReplyFrame(
+                        dstMac,
+                        GATEWAY_MAC,
+                        remoteIp,
+                        guestIp,
+                        nextIpId(),
+                        reqIcmp,
+                        0,
+                        reqIcmp.length));
+            }
+        } catch (Throwable ignored) {
+            // Host unreachable / probe failure -> guest ping times out cleanly.
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -924,7 +1096,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             }
             DatagramChannel ch = null;
             try {
-                ch = DatagramChannel.open();
+                ch = openIpv4DatagramChannel();
                 ch.configureBlocking(false);
                 ch.socket()
                     .bind(new InetSocketAddress(0));
@@ -941,9 +1113,44 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         try {
             binding.channel
                 .send(ByteBuffer.wrap(frame, dataOff, dataLen), new InetSocketAddress(remoteAddr, remotePort));
+        } catch (ClosedChannelException e) {
+            closeUdpBinding(binding);
         } catch (IOException ignored) {
-            // Drop datagram on send failure; UDP is best-effort.
+            // Drop datagram on transient send failure; UDP is best-effort.
+            if (!binding.channel.isOpen()) {
+                closeUdpBinding(binding);
+            }
         }
+    }
+
+    private static DatagramChannel openIpv4DatagramChannel() throws IOException {
+        try {
+            return DatagramChannel.open(StandardProtocolFamily.INET);
+        } catch (UnsupportedOperationException e) {
+            return DatagramChannel.open();
+        }
+    }
+
+    private static int extractIpv4Int(InetAddress addr) {
+        if (addr instanceof Inet4Address) {
+            return NetPacketUtil.ipv4BytesToInt(addr.getAddress());
+        }
+        if (addr instanceof Inet6Address) {
+            byte[] b = addr.getAddress();
+            if (b.length == 16) {
+                boolean mapped = true;
+                for (int i = 0; i < 10; i++) {
+                    if (b[i] != 0) {
+                        mapped = false;
+                        break;
+                    }
+                }
+                if (mapped && (b[10] & 0xFF) == 0xFF && (b[11] & 0xFF) == 0xFF) {
+                    return ((b[12] & 0xFF) << 24) | ((b[13] & 0xFF) << 16) | ((b[14] & 0xFF) << 8) | (b[15] & 0xFF);
+                }
+            }
+        }
+        return 0;
     }
 
     private void handleUdpReadable(UdpBinding binding) {
@@ -967,15 +1174,14 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
                 continue;
             }
             InetSocketAddress isa = (InetSocketAddress) sender;
-            InetAddress senderAddr = isa.getAddress();
-            if (!(senderAddr instanceof Inet4Address)) {
+            int remoteIp = extractIpv4Int(isa.getAddress());
+            if (remoteIp == 0) {
                 continue;
             }
             udpReadBuf.flip();
             int len = Math.min(udpReadBuf.remaining(), MAX_UDP_PAYLOAD);
             byte[] payload = new byte[len];
             udpReadBuf.get(payload, 0, len);
-            int remoteIp = NetPacketUtil.ipv4BytesToInt(senderAddr.getAddress());
             int remotePort = isa.getPort();
             enqueueRxFrame(
                 NetPacketUtil.buildUdpFrame(
@@ -1656,6 +1862,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             }
         }
         dnsExecutor.shutdownNow();
+        icmpExecutor.shutdownNow();
     }
 
     private static void closeQuietly(Closeable c) {

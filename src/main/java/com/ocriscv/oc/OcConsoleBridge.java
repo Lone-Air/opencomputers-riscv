@@ -666,6 +666,10 @@ public final class OcConsoleBridge {
             executePrivateCsi(finalChar);
             return;
         }
+        if (csiPrefix == '>') {
+            executeSecondaryCsi(finalChar);
+            return;
+        }
         if (csiPrefix != 0) {
             return;
         }
@@ -798,9 +802,15 @@ public final class OcConsoleBridge {
             }
             case 't': { // XTWINOPS: window manipulation / size query
                 int op = csiParamRaw(0, 0);
-                if (op == 18) {
+                if (op == 14) {
+                    // Report text area size in pixels (standard 8x16 character cell): ESC[4;<heightPx>;<widthPx>t
+                    emitTerminalReply("\033[4;" + (height * 16) + ";" + (width * 8) + "t");
+                } else if (op == 18) {
                     // Report text area size in characters: ESC[8;<rows>;<cols>t
                     emitTerminalReply("\033[8;" + height + ";" + width + "t");
+                } else if (op == 19) {
+                    // Report screen size in characters: ESC[9;<rows>;<cols>t
+                    emitTerminalReply("\033[9;" + height + ";" + width + "t");
                 }
                 break;
             }
@@ -833,6 +843,16 @@ public final class OcConsoleBridge {
     }
 
     private void executePrivateCsi(char finalChar) {
+        if (finalChar == 'n') {
+            int mode = csiParamRaw(0, 0);
+            if (mode == 6) {
+                // DECXCPR: Extended Cursor Position Report (1-based row;col)
+                emitTerminalReply("\033[?" + (cursorY + 1) + ";" + (cursorX + 1) + "R");
+            } else if (mode == 5) {
+                emitTerminalReply("\033[?0n");
+            }
+            return;
+        }
         if (finalChar != 'h' && finalChar != 'l') {
             return;
         }
@@ -845,6 +865,13 @@ public final class OcConsoleBridge {
                     markCursorRowsDirty();
                 }
             }
+        }
+    }
+
+    private void executeSecondaryCsi(char finalChar) {
+        if (finalChar == 'c' && csiParamRaw(0, 0) == 0) {
+            // DA2: Secondary Device Attributes (VT100/xterm-compatible terminal)
+            emitTerminalReply("\033[>0;10;1c");
         }
     }
 
@@ -1203,6 +1230,12 @@ public final class OcConsoleBridge {
             if (!bindAndQueryResolution(machine, gpuAddr, screenAddr)) {
                 return;
             }
+        } else if (!queryLiveGpuDimensions(machine, gpuAddr)) {
+            // Screen may have been disconnected or replaced; re-bind cleanly.
+            gpuBound = false;
+            if (!bindAndQueryResolution(machine, gpuAddr, screenAddr)) {
+                return;
+            }
         }
 
         if (hasCursorRenderChanged()) {
@@ -1271,6 +1304,11 @@ public final class OcConsoleBridge {
 
     private boolean bindAndQueryResolution(Machine machine, String gpuAddr, String screenAddr) {
         try {
+            // Ensure active buffer is the screen (index 0) rather than an off-screen VRAM buffer.
+            try {
+                machine.invoke(gpuAddr, "setActiveBuffer", new Object[] { Integer.valueOf(0) });
+            } catch (Exception ignored) {}
+
             // Prefer the GPU's already-active bound screen when present so custom resolutions
             // or multi-screen setups are respected; otherwise bind the discovered screen.
             String activeScreen = null;
@@ -1285,14 +1323,24 @@ public final class OcConsoleBridge {
             } catch (Exception ignored) {}
 
             String targetScreen = activeScreen;
-            if (targetScreen == null && screenAddr != null && !screenAddr.isEmpty()) {
-                machine.invoke(gpuAddr, "bind", new Object[] { screenAddr });
-                targetScreen = screenAddr;
+            boolean resized = false;
+            if (targetScreen != null) {
+                resized = queryLiveGpuDimensions(machine, gpuAddr);
             }
 
-            boolean resized = queryAndApplyGpuResolution(machine, gpuAddr, "getResolution");
+            if (!resized && screenAddr != null && !screenAddr.isEmpty()) {
+                machine.invoke(gpuAddr, "bind", new Object[] { screenAddr });
+                targetScreen = screenAddr;
+                resized = queryLiveGpuDimensions(machine, gpuAddr);
+            }
+
             if (!resized) {
-                queryAndApplyGpuResolution(machine, gpuAddr, "maxResolution");
+                resized = queryLiveGpuDimensions(machine, gpuAddr);
+            }
+
+            if (!resized) {
+                gpuBound = false;
+                return false;
             }
 
             gpuBound = true;
@@ -1308,19 +1356,45 @@ public final class OcConsoleBridge {
         }
     }
 
-    private boolean queryAndApplyGpuResolution(Machine machine, String gpuAddr, String method) {
+    private boolean queryLiveGpuDimensions(Machine machine, String gpuAddr) {
+        int[] res = queryGpuDimensions(machine, gpuAddr, "getResolution");
+        if (res == null) {
+            res = queryGpuDimensions(machine, gpuAddr, "maxResolution");
+        }
+        int[] viewport = queryGpuDimensions(machine, gpuAddr, "getViewport");
+        int effectiveW;
+        int effectiveH;
+        if (res != null && viewport != null) {
+            effectiveW = Math.min(res[0], viewport[0]);
+            effectiveH = Math.min(res[1], viewport[1]);
+        } else if (res != null) {
+            effectiveW = res[0];
+            effectiveH = res[1];
+        } else if (viewport != null) {
+            effectiveW = viewport[0];
+            effectiveH = viewport[1];
+        } else {
+            return false;
+        }
+        if (effectiveW <= 0 || effectiveH <= 0) {
+            return false;
+        }
+        resize(effectiveW, effectiveH);
+        return true;
+    }
+
+    private static int[] queryGpuDimensions(Machine machine, String gpuAddr, String method) {
         try {
             Object[] res = machine.invoke(gpuAddr, method, new Object[0]);
             if (res != null && res.length >= 2 && res[0] instanceof Number && res[1] instanceof Number) {
                 int gpuW = ((Number) res[0]).intValue();
                 int gpuH = ((Number) res[1]).intValue();
                 if (gpuW > 0 && gpuH > 0) {
-                    resize(gpuW, gpuH);
-                    return true;
+                    return new int[] { gpuW, gpuH };
                 }
             }
         } catch (Exception ignored) {}
-        return false;
+        return null;
     }
 
     private void flushRow(Machine machine, String gpuAddr, int y, StringBuilder runBuf) throws Exception {

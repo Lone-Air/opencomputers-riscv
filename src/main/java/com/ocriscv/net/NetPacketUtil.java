@@ -23,6 +23,13 @@ public final class NetPacketUtil {
     public static final int IP_PROTO_TCP = 6;
     public static final int IP_PROTO_UDP = 17;
 
+    public static final int ICMP_TYPE_ECHO_REPLY = 0;
+    public static final int ICMP_TYPE_DEST_UNREACHABLE = 3;
+    public static final int ICMP_CODE_ADMIN_PROHIBITED = 13;
+    public static final int ICMP_TYPE_ECHO_REQUEST = 8;
+    public static final int ICMP_TYPE_TIME_EXCEEDED = 11;
+    public static final int ICMP_CODE_TTL_EXCEEDED = 0;
+
     public static final int TCP_FIN = 0x01;
     public static final int TCP_SYN = 0x02;
     public static final int TCP_RST = 0x04;
@@ -75,6 +82,13 @@ public final class NetPacketUtil {
         } catch (UnknownHostException e) {
             throw new IllegalStateException("4-byte IPv4 address should never fail", e);
         }
+    }
+
+    /**
+     * Formats a 32-bit IPv4 address as a strict numeric dotted-quad literal ({@code a.b.c.d}).
+     */
+    public static String ipv4IntToString(int ip) {
+        return ((ip >>> 24) & 0xFF) + "." + ((ip >>> 16) & 0xFF) + "." + ((ip >>> 8) & 0xFF) + "." + (ip & 0xFF);
     }
 
     /**
@@ -167,6 +181,52 @@ public final class NetPacketUtil {
             System.arraycopy(l4Payload, l4Off, frame, ipOff + IPV4_MIN_HEADER_LEN, l4Len);
         }
         return frame;
+    }
+
+    /**
+     * Builds an Ethernet II + IPv4 + ICMP Echo Reply (Type 0, Code 0) preserving the request's
+     * identifier, sequence number, and payload bytes with valid IPv4 and ICMP checksums.
+     */
+    public static byte[] buildIcmpEchoReplyFrame(byte[] dstMac, byte[] srcMac, int srcIp, int dstIp, int ipId,
+        byte[] reqIcmp, int reqOff, int reqLen) {
+        byte[] reply = new byte[reqLen];
+        System.arraycopy(reqIcmp, reqOff, reply, 0, reqLen);
+        reply[0] = (byte) ICMP_TYPE_ECHO_REPLY;
+        reply[1] = 0;
+        reply[2] = 0;
+        reply[3] = 0;
+        int csum = internetChecksum(reply, 0, reply.length);
+        putU16(reply, 2, csum);
+        return buildIpv4Frame(dstMac, srcMac, srcIp, dstIp, IP_PROTO_ICMP, ipId, reply, 0, reply.length);
+    }
+
+    /**
+     * Builds an Ethernet II + IPv4 + ICMP Error frame (RFC 792: Type 3 Destination Unreachable or
+     * Type 11 Time Exceeded) embedding the original IPv4 header plus up to the first 8 bytes of
+     * original transport payload.
+     */
+    public static byte[] buildIcmpErrorFrame(byte[] dstMac, byte[] srcMac, int srcIp, int dstIp, int ipId, int icmpType,
+        int icmpCode, byte[] origFrame, int origIpOff, int origIpTotalLen) {
+        int origIhl = IPV4_MIN_HEADER_LEN;
+        if (origFrame != null && origIpOff >= 0 && origIpOff < origFrame.length) {
+            int parsedIhl = (origFrame[origIpOff] & 0x0F) * 4;
+            if (parsedIhl >= IPV4_MIN_HEADER_LEN) {
+                origIhl = parsedIhl;
+            }
+        }
+        int maxQuote = origIhl + 8;
+        int avail = (origFrame != null && origIpOff >= 0) ? Math.max(0, origFrame.length - origIpOff) : 0;
+        int quoteLen = Math.min(Math.min(origIpTotalLen, maxQuote), avail);
+        byte[] icmp = new byte[ICMP_HEADER_LEN + quoteLen];
+        icmp[0] = (byte) (icmpType & 0xFF);
+        icmp[1] = (byte) (icmpCode & 0xFF);
+        // bytes 2..3 checksum, bytes 4..7 unused (zero)
+        if (quoteLen > 0) {
+            System.arraycopy(origFrame, origIpOff, icmp, ICMP_HEADER_LEN, quoteLen);
+        }
+        int csum = internetChecksum(icmp, 0, icmp.length);
+        putU16(icmp, 2, csum);
+        return buildIpv4Frame(dstMac, srcMac, srcIp, dstIp, IP_PROTO_ICMP, ipId, icmp, 0, icmp.length);
     }
 
     /**

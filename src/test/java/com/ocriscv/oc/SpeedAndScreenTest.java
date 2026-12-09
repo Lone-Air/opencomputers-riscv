@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Queue;
 
 import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NBTTagCompound;
 
 import org.junit.After;
 import org.junit.Before;
@@ -305,6 +306,16 @@ public class SpeedAndScreenTest {
         preboundBridge.feedOutput("\033[18t");
         assertEquals("\033[8;16;50t", drainUartRx(uart));
 
+        // ESC[14t (pixel size 8x16) and ESC[19t (screen size in chars)
+        preboundBridge.feedOutput("\033[14t");
+        assertEquals("\033[4;256;400t", drainUartRx(uart));
+        preboundBridge.feedOutput("\033[19t");
+        assertEquals("\033[9;16;50t", drainUartRx(uart));
+
+        // ESC[?6n (DECXCPR) -> ESC[?row;colR
+        preboundBridge.feedOutput("\033[?6n");
+        assertEquals("\033[?16;50R", drainUartRx(uart));
+
         // ESC[5n (Device Status) -> ESC[0n
         preboundBridge.feedOutput("\033[5n");
         assertEquals("\033[0n", drainUartRx(uart));
@@ -315,9 +326,164 @@ public class SpeedAndScreenTest {
         preboundBridge.feedOutput("\033[0c");
         assertEquals("\033[?1;2c", drainUartRx(uart));
 
-        // Secondary DA (ESC[>c) must NOT falsely trigger Primary DA!
+        // Secondary DA (ESC[>c) replies with Secondary DA (NOT Primary DA!)
         preboundBridge.feedOutput("\033[>c");
-        assertEquals("", drainUartRx(uart));
+        String da2 = drainUartRx(uart);
+        assertEquals("\033[>0;10;1c", da2);
+        assertFalse("Secondary DA must not return Primary DA", "\033[?1;2c".equals(da2));
+    }
+
+    @Test
+    public void testFreshUnboundGpuBindViewportAndRetryResolutionSync() {
+        // 1. Fresh GPU returns "no screen" until bind(screenAddr) is invoked (matching real GTNH OC GraphicsCard!).
+        StrictBindGpuEnv freshEnv = new StrictBindGpuEnv(160, 50, 160, 50);
+        OcConsoleBridge bridge = new OcConsoleBridge();
+        assertTrue(bridge.syncResolutionFromGpu(freshEnv.machine, "gpu-1", "screen-1"));
+        assertTrue("Fresh GPU must be bound before querying resolution", freshEnv.bound);
+        assertEquals(160, bridge.getWidth());
+        assertEquals(50, bridge.getHeight());
+        assertTrue(bridge.isGpuBound());
+
+        // 2. Viewport smaller than backing resolution (e.g., 120x40 viewport on 160x50 screen) uses visible viewport.
+        StrictBindGpuEnv vpEnv = new StrictBindGpuEnv(160, 50, 120, 40);
+        OcConsoleBridge vpBridge = new OcConsoleBridge();
+        assertTrue(vpBridge.syncResolutionFromGpu(vpEnv.machine, "gpu-1", "screen-1"));
+        assertEquals(120, vpBridge.getWidth());
+        assertEquals(40, vpBridge.getHeight());
+
+        // 3. When no screen is available during initial sync, gpuBound stays false so later flushToGpu retries!
+        StrictBindGpuEnv delayedEnv = new StrictBindGpuEnv(160, 50, 160, 50);
+        OcConsoleBridge delayedBridge = new OcConsoleBridge();
+        assertFalse(delayedBridge.syncResolutionFromGpu(delayedEnv.machine, "gpu-1", null));
+        assertFalse("gpuBound must remain false when resolution query failed", delayedBridge.isGpuBound());
+        assertEquals(OcConsoleBridge.DEFAULT_WIDTH, delayedBridge.getWidth());
+        assertEquals(OcConsoleBridge.DEFAULT_HEIGHT, delayedBridge.getHeight());
+
+        // Once screen appears, flushToGpu binds and picks up live 160x50 resolution.
+        delayedBridge.flushToGpu(delayedEnv.machine, "gpu-1", "screen-1");
+        assertTrue(delayedBridge.isGpuBound());
+        assertEquals(160, delayedBridge.getWidth());
+        assertEquals(50, delayedBridge.getHeight());
+    }
+
+    @Test
+    public void testHddUefiBootQueryModeMatchesLiveTier3AndTier1AndPreservesAcrossNbtLoadAndResize() throws Exception {
+        byte[] efiApp = buildQueryModeUefiPe();
+        byte[] fat12Esp = buildMinimalFat12Esp("bootriscv64.efi", efiApp);
+        byte[] gptHdd = buildGptHddImage(fat12Esp);
+
+        // Verify both Tier 3 (160x50) and Tier 1 (50x16) HDD UEFI boot with a fresh unbound GPU!
+        int[][] cases = new int[][] { { 160, 50 }, { 50, 16 } };
+        for (int c = 0; c < cases.length; c++) {
+            int cols = cases[c][0];
+            int rows = cases[c][1];
+
+            File hddDir = new File(tempDir, "hdd_" + cols + "x" + rows);
+            assertTrue(hddDir.mkdirs());
+            File diskImg = new File(hddDir, "disk.img");
+            try (FileOutputStream fos = new FileOutputStream(diskImg)) {
+                fos.write(gptHdd);
+            }
+
+            OcRiscVConfig.enableNativeAccelerator = false;
+            HddUefiScreenSimEnv env = new HddUefiScreenSimEnv(hddDir, cols, rows);
+            RiscVArchitecture arch = env.createArch(32 * 1024 * 1024);
+            assertTrue(arch.initialize());
+            try {
+                ExecutionResult waitRes = runUntilSleep(arch, 60);
+                String errDetail = (waitRes instanceof ExecutionResult.Error)
+                    ? ((ExecutionResult.Error) waitRes).message
+                    : String.valueOf(waitRes);
+                assertTrue(
+                    "Expected WFI Sleep(1) on HDD boot, got " + errDetail,
+                    waitRes instanceof ExecutionResult.Sleep);
+                assertTrue("Fresh GPU must be bound on HDD UEFI boot", env.gpuBound);
+                assertEquals(
+                    cols,
+                    arch.getConsoleBridge()
+                        .getWidth());
+                assertEquals(
+                    rows,
+                    arch.getConsoleBridge()
+                        .getHeight());
+
+                UefiFirmware fw = arch.getUefiFirmware();
+                assertNotNull("Expected UEFI firmware active for HDD boot", fw);
+                assertEquals(cols, fw.getConsoleCols());
+                assertEquals(rows, fw.getConsoleRows());
+
+                RamMemory ram = arch.getCpu()
+                    .getRam();
+                assertEquals("HDD UEFI QueryMode(0) cols", (long) cols, ram.read64(0x8030_0000L));
+                assertEquals("HDD UEFI QueryMode(0) rows", (long) rows, ram.read64(0x8030_0008L));
+
+                // Verify BusyBox `resize` sequence written directly to UART TX replies immediately!
+                OcConsoleBridge bridge = arch.getConsoleBridge();
+                bridge.feedOutput("\033[3;5H");
+                assertEquals(4, bridge.getCursorX());
+                assertEquals(2, bridge.getCursorY());
+
+                byte[] resizeSeq = "\0337\033[r\033[999;999H\033[6n\0338".getBytes(StandardCharsets.US_ASCII);
+                for (int i = 0; i < resizeSeq.length; i++) {
+                    arch.getUart()
+                        .write8(Uart16550Device.REG_RBR_THR_DLL, resizeSeq[i] & 0xFF);
+                }
+                assertEquals(
+                    "Immediate UART reply must report live OC screen dimensions",
+                    "\033[" + rows + ";" + cols + "R",
+                    drainUartRx(arch.getUart()));
+                // Flush trailing ESC 8 to restore cursor
+                bridge.feedOutput(
+                    arch.getUart()
+                        .drainTxBytes(),
+                    arch.getUart());
+                assertEquals(4, bridge.getCursorX());
+                assertEquals(2, bridge.getCursorY());
+
+                // Verify NBT save/load preserves real OC screen dimensions AND replyUart / txQueryListener wiring!
+                NBTTagCompound saved = new NBTTagCompound();
+                arch.save(saved);
+
+                RiscVArchitecture restored = env.createArch(32 * 1024 * 1024);
+                assertTrue(restored.initialize());
+                try {
+                    restored.load(saved);
+                    assertEquals(
+                        cols,
+                        restored.getConsoleBridge()
+                            .getWidth());
+                    assertEquals(
+                        rows,
+                        restored.getConsoleBridge()
+                            .getHeight());
+                    assertNotNull(
+                        "replyUart must remain wired after NBT load",
+                        restored.getConsoleBridge()
+                            .getReplyUart());
+
+                    byte[] resizeProbe = "\0337\033[r\033[999;999H\033[6n\0338".getBytes(StandardCharsets.US_ASCII);
+                    for (int i = 0; i < resizeProbe.length; i++) {
+                        restored.getUart()
+                            .write8(Uart16550Device.REG_RBR_THR_DLL, resizeProbe[i] & 0xFF);
+                    }
+                    assertEquals(
+                        "Post-load immediate UART reply must preserve live OC screen dimensions",
+                        "\033[" + rows + ";" + cols + "R",
+                        drainUartRx(restored.getUart()));
+                } finally {
+                    restored.close();
+                }
+
+                // Finish cleanly after pushing wake key
+                env.pushKeyDown(' ', 57);
+                ExecutionResult stopRes = runUntilStop(arch, 60);
+                assertTrue(
+                    "Expected clean HDD UEFI shutdown, got " + stopRes,
+                    stopRes instanceof ExecutionResult.Shutdown);
+            } finally {
+                arch.close();
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -749,6 +915,395 @@ public class SpeedAndScreenTest {
 
         System.arraycopy(espBytes, 0, iso, espStartIsoSector * isoSector, espBytes.length);
         return iso;
+    }
+
+    /** Builds a raw 512B-sector GPT HDD image containing a single EFI System Partition with {@code espBytes}. */
+    private static byte[] buildGptHddImage(byte[] espBytes) {
+        int sectorSize = 512;
+        int espStartLba = 34;
+        int espSectors = (espBytes.length + sectorSize - 1) / sectorSize;
+        int totalSectors = espStartLba + espSectors + 34;
+        byte[] disk = new byte[totalSectors * sectorSize];
+        ByteBuffer bb = ByteBuffer.wrap(disk)
+            .order(ByteOrder.LITTLE_ENDIAN);
+
+        // Protective MBR (LBA 0)
+        int p0 = 446;
+        disk[p0 + 4] = (byte) 0xEE;
+        bb.putInt(p0 + 8, 1);
+        bb.putInt(p0 + 12, totalSectors - 1);
+        disk[510] = 0x55;
+        disk[511] = (byte) 0xAA;
+
+        // GPT Header (LBA 1)
+        int hdr = sectorSize;
+        System.arraycopy("EFI PART".getBytes(StandardCharsets.US_ASCII), 0, disk, hdr, 8);
+        bb.putInt(hdr + 8, 0x0001_0000);
+        bb.putInt(hdr + 12, 92);
+        bb.putLong(hdr + 24, 1L); // MyLBA
+        bb.putLong(hdr + 32, totalSectors - 1L); // AlternateLBA
+        bb.putLong(hdr + 40, 34L); // FirstUsableLBA
+        bb.putLong(hdr + 48, totalSectors - 34L); // LastUsableLBA
+        bb.putLong(hdr + 72, 2L); // PartitionEntryLBA
+        bb.putInt(hdr + 80, 128); // NumberOfPartitionEntries
+        bb.putInt(hdr + 84, 128); // SizeOfPartitionEntry
+
+        // GPT Partition Entry 0 (LBA 2): EFI System Partition GUID C12A7328-F81F-11D2-BA4B-00A0C93EC93B
+        int ent = 2 * sectorSize;
+        byte[] espTypeGuid = new byte[] { 0x28, 0x73, 0x2A, (byte) 0xC1, 0x1F, (byte) 0xF8, (byte) 0xD2, 0x11,
+            (byte) 0xBA, 0x4B, 0x00, (byte) 0xA0, (byte) 0xC9, 0x3E, (byte) 0xC9, 0x3B };
+        System.arraycopy(espTypeGuid, 0, disk, ent, 16);
+        disk[ent + 16] = 0x42; // non-zero unique GUID
+        bb.putLong(ent + 32, espStartLba);
+        bb.putLong(ent + 40, espStartLba + espSectors - 1L);
+
+        // Copy FAT12 ESP image
+        System.arraycopy(espBytes, 0, disk, espStartLba * sectorSize, espBytes.length);
+        return disk;
+    }
+
+    /** Mock OC Machine simulating real GTNH GraphicsCard: getResolution fails until bind(screen) is called. */
+    private static final class StrictBindGpuEnv {
+
+        final Machine machine;
+        final int resW;
+        final int resH;
+        final int vpW;
+        final int vpH;
+        boolean bound;
+        String boundScreen;
+        int activeBuffer = 1; // intentionally non-zero to verify setActiveBuffer(0)
+
+        StrictBindGpuEnv(int resW, int resH, int vpW, int vpH) {
+            this.resW = resW;
+            this.resH = resH;
+            this.vpW = vpW;
+            this.vpH = vpH;
+            this.machine = (Machine) Proxy.newProxyInstance(
+                Machine.class.getClassLoader(),
+                new Class<?>[] { Machine.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String n = method.getName();
+                        if ("worldTime".equals(n)) return Long.valueOf(300L);
+                        if ("invoke".equals(n) && args != null && args.length == 3 && "gpu-1".equals(args[0])) {
+                            String cb = (String) args[1];
+                            Object[] cbArgs = (Object[]) args[2];
+                            if ("setActiveBuffer".equals(cb) && cbArgs.length >= 1 && cbArgs[0] instanceof Number) {
+                                activeBuffer = ((Number) cbArgs[0]).intValue();
+                                return new Object[] { Integer.valueOf(activeBuffer) };
+                            }
+                            if ("getScreen".equals(cb)) {
+                                return bound ? new Object[] { boundScreen } : new Object[] { null, "no screen" };
+                            }
+                            if ("bind".equals(cb) && cbArgs.length >= 1 && cbArgs[0] instanceof String) {
+                                bound = true;
+                                boundScreen = (String) cbArgs[0];
+                                return new Object[] { Boolean.TRUE };
+                            }
+                            if ("getResolution".equals(cb)) {
+                                if (!bound || activeBuffer != 0) {
+                                    return new Object[] { null, "no screen" };
+                                }
+                                return new Object[] { Integer.valueOf(StrictBindGpuEnv.this.resW),
+                                    Integer.valueOf(StrictBindGpuEnv.this.resH) };
+                            }
+                            if ("getViewport".equals(cb)) {
+                                if (!bound || activeBuffer != 0) {
+                                    return new Object[] { null, "no screen" };
+                                }
+                                return new Object[] { Integer.valueOf(StrictBindGpuEnv.this.vpW),
+                                    Integer.valueOf(StrictBindGpuEnv.this.vpH) };
+                            }
+                            if ("maxResolution".equals(cb)) {
+                                if (!bound) {
+                                    return new Object[] { null, "no screen" };
+                                }
+                                return new Object[] { Integer.valueOf(StrictBindGpuEnv.this.resW),
+                                    Integer.valueOf(StrictBindGpuEnv.this.resH) };
+                            }
+                            return new Object[] { Boolean.TRUE };
+                        }
+                        return null;
+                    }
+                });
+        }
+    }
+
+    /** Mock OC Machine with host-backed HDD filesystem (no CD-ROM) and strict-bind fresh GPU. */
+    private static final class HddUefiScreenSimEnv {
+
+        final Machine machine;
+        final Map<String, String> components = new LinkedHashMap<String, String>();
+        final Queue<Signal> signals = new ArrayDeque<Signal>();
+        final int gpuWidth;
+        final int gpuHeight;
+        boolean gpuBound;
+        String boundScreen;
+        long worldTime = 400L;
+
+        HddUefiScreenSimEnv(final File hostHddDir, int gpuWidth, int gpuHeight) {
+            this.gpuWidth = gpuWidth;
+            this.gpuHeight = gpuHeight;
+            components.put("eeprom-1", "eeprom");
+            components.put("hdd-1", "filesystem");
+            components.put("gpu-1", "gpu");
+            components.put("screen-1", "screen");
+
+            final FileSystem mockHddFs = (FileSystem) Proxy.newProxyInstance(
+                FileSystem.class.getClassLoader(),
+                new Class<?>[] { FileSystem.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String n = method.getName();
+                        if ("isReadOnly".equals(n)) return Boolean.FALSE;
+                        if ("spaceTotal".equals(n)) return Long.valueOf(128L * 1024L * 1024L);
+                        if ("exists".equals(n)) return Boolean.FALSE;
+                        if ("list".equals(n)) return new String[0];
+                        return null;
+                    }
+                });
+
+            final HostDirFileSystemWrapper hddHostWithRoot = new HostDirFileSystemWrapper(mockHddFs, hostHddDir);
+
+            final Component hddComp = (Component) Proxy.newProxyInstance(
+                Component.class.getClassLoader(),
+                new Class<?>[] { Component.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String n = method.getName();
+                        if ("host".equals(n)) return hddHostWithRoot;
+                        if ("canBeSeenFrom".equals(n)) return Boolean.TRUE;
+                        if ("address".equals(n)) return "hdd-1";
+                        if ("name".equals(n)) return "filesystem";
+                        return null;
+                    }
+                });
+
+            final Network network = (Network) Proxy.newProxyInstance(
+                Network.class.getClassLoader(),
+                new Class<?>[] { Network.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("node".equals(method.getName()) && "hdd-1".equals(args[0])) return hddComp;
+                        return null;
+                    }
+                });
+
+            final Node selfNode = (Node) Proxy
+                .newProxyInstance(Node.class.getClassLoader(), new Class<?>[] { Node.class }, new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("network".equals(method.getName())) return network;
+                        if ("address".equals(method.getName())) return "computer-hdd-uefi";
+                        return null;
+                    }
+                });
+
+            final MachineHost host = (MachineHost) Proxy.newProxyInstance(
+                MachineHost.class.getClassLoader(),
+                new Class<?>[] { MachineHost.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("internalComponents".equals(method.getName())) return Collections.<ItemStack>emptyList();
+                        return Integer.valueOf(0);
+                    }
+                });
+
+            this.machine = (Machine) Proxy.newProxyInstance(
+                Machine.class.getClassLoader(),
+                new Class<?>[] { Machine.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String n = method.getName();
+                        if ("host".equals(n)) return host;
+                        if ("node".equals(n)) return selfNode;
+                        if ("components".equals(n)) return components;
+                        if ("upTime".equals(n)) return Double.valueOf(worldTime / 20.0);
+                        if ("worldTime".equals(n)) return Long.valueOf(worldTime);
+                        if ("popSignal".equals(n)) return signals.poll();
+                        if ("methods".equals(n)) return Collections.<String, Callback>emptyMap();
+                        if ("invoke".equals(n) && args.length == 3 && args[0] instanceof String) {
+                            return invokeComp((String) args[0], (String) args[1], (Object[]) args[2]);
+                        }
+                        return null;
+                    }
+                });
+        }
+
+        private Object[] invokeComp(String addr, String method, Object[] args) {
+            if ("eeprom-1".equals(addr) && "get".equals(method)) {
+                return new Object[] { RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII) };
+            }
+            if ("gpu-1".equals(addr)) {
+                if ("getScreen".equals(method)) {
+                    return gpuBound ? new Object[] { boundScreen } : new Object[] { null, "no screen" };
+                }
+                if ("bind".equals(method) && args.length >= 1 && args[0] instanceof String) {
+                    gpuBound = true;
+                    boundScreen = (String) args[0];
+                    return new Object[] { Boolean.TRUE };
+                }
+                if ("getResolution".equals(method)) {
+                    if (!gpuBound) {
+                        return new Object[] { null, "no screen" };
+                    }
+                    return new Object[] { Integer.valueOf(gpuWidth), Integer.valueOf(gpuHeight) };
+                }
+                if ("setForeground".equals(method) || "setBackground".equals(method) || "set".equals(method)) {
+                    return new Object[] { Boolean.TRUE };
+                }
+            }
+            return null;
+        }
+
+        void pushKeyDown(final int charCode, final int keyCode) {
+            signals.add(new Signal() {
+
+                @Override
+                public String name() {
+                    return "key_down";
+                }
+
+                @Override
+                public Object[] args() {
+                    return new Object[] { "kb-1", Integer.valueOf(charCode), Integer.valueOf(keyCode), "Tester" };
+                }
+            });
+        }
+
+        RiscVArchitecture createArch(final int ramBytes) {
+            return new RiscVArchitecture(machine) {
+
+                @Override
+                protected int computeMemoryBytes(Iterable<ItemStack> comps) {
+                    return ramBytes;
+                }
+            };
+        }
+    }
+
+    /** Minimal FileSystem wrapper exposing {@code fileRoot()} like GTNH OC BufferedFileSystem. */
+    public static final class HostDirFileSystemWrapper implements FileSystem, Environment {
+
+        private final FileSystem delegate;
+        private final File rootDir;
+
+        HostDirFileSystemWrapper(FileSystem delegate, File rootDir) {
+            this.delegate = delegate;
+            this.rootDir = rootDir;
+        }
+
+        @SuppressWarnings("unused")
+        public File fileRoot() {
+            return rootDir;
+        }
+
+        @Override
+        public Node node() {
+            return null;
+        }
+
+        @Override
+        public void onConnect(Node node) {}
+
+        @Override
+        public void onDisconnect(Node node) {}
+
+        @Override
+        public void onMessage(Message message) {}
+
+        @Override
+        public boolean isReadOnly() {
+            return delegate.isReadOnly();
+        }
+
+        @Override
+        public long spaceTotal() {
+            return delegate.spaceTotal();
+        }
+
+        @Override
+        public long spaceUsed() {
+            return 0L;
+        }
+
+        @Override
+        public boolean exists(String path) {
+            return delegate.exists(path);
+        }
+
+        @Override
+        public long size(String path) {
+            return 0L;
+        }
+
+        @Override
+        public boolean isDirectory(String path) {
+            return false;
+        }
+
+        @Override
+        public long lastModified(String path) {
+            return 0L;
+        }
+
+        @Override
+        public String[] list(String path) {
+            return delegate.list(path);
+        }
+
+        @Override
+        public boolean delete(String path) {
+            return false;
+        }
+
+        @Override
+        public boolean makeDirectory(String path) {
+            return false;
+        }
+
+        @Override
+        public boolean rename(String from, String to) {
+            return false;
+        }
+
+        @Override
+        public boolean setLastModified(String path, long time) {
+            return false;
+        }
+
+        @Override
+        public int open(String path, li.cil.oc.api.fs.Mode mode) {
+            return -1;
+        }
+
+        @Override
+        public li.cil.oc.api.fs.Handle getHandle(int handle) {
+            return null;
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public void load(NBTTagCompound nbt) {}
+
+        @Override
+        public void save(NBTTagCompound nbt) {}
     }
 
     private static void deleteDir(File dir) {

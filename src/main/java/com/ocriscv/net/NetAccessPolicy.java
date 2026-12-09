@@ -52,4 +52,12 @@ public interface NetAccessPolicy {
     default boolean isUdpAllowed(InetAddress addr, int port, String hostname) {
         return isUdpAllowed(addr, port);
     }
+
+    /**
+     * Returns whether an outbound ICMP probe (e.g. Echo Request / {@code ping}) to {@code addr}
+     * is permitted. Default delegates to {@link #isResolvedHostAllowed(InetAddress, String)}.
+     */
+    default boolean isIcmpAllowed(InetAddress addr, String hostname) {
+        return isResolvedHostAllowed(addr, hostname);
+    }
 }
