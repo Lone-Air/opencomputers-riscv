@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-- **双引擎 RV64GC + Sv39 仿真器（原生 C11 JNI 加速 + 纯 Java 自动回退）**：编译为 Java 8 字节码，兼容 GTNH 1.7.10（Java 8 及 lwjgl3ify Java 17/21/25），内置 **Linux x86_64（`.so`）** 与 **Windows x86_64（`.dll`）** 零外部依赖原生 C11 JNI 加速引擎；在不支持的架构或手动关闭配置项时无缝回退纯 Java 解释器，且跨后端 NBT 存档完全兼容。
+- **三档执行引擎 RV64GC + Sv39 仿真器（JNI x86_64 TCG-JIT + JNI C11 解释器 + 纯 Java 自动回退）**：编译为 Java 8 字节码，兼容 GTNH 1.7.10（Java 8 及 lwjgl3ify Java 17/21/25），内置 **Linux x86_64（`.so`，最高仅依赖 `GLIBC_2.14`）** 与 **Windows x86_64（`.dll`，仅依赖系统 `KERNEL32.dll`/`msvcrt.dll`）** 零外部依赖原生加速库，默认启用 **QEMU TCG 风格 x86_64 动态二进制翻译（JIT）**（实测 **~3,100 MIPS**，较纯 Java 加速 **21x+**）；在非 x86_64 平台或手动关闭配置项时无缝回退 JNI C 解释器或纯 Java 解释器，且跨后端 NBT 存档完全互通。
   - `RV64I` / `RV64M` / `RV64A` / `RV64C`：完整 64 位整数、乘除法（含精确 128 位高位乘法）、`LR/SC` 与全部 `AMO*` 原子指令、16 位压缩指令（含 `C.FLD`/`C.FSD`/`C.FLDSP`/`C.FSDSP`）
   - `RV64F` / `RV64D`：完整单/双精度 IEEE 754 浮点单元（含 NaN-boxing、精确 FMA、舍入/饱和转换、`FCLASS`、`fcsr`/`frm`/`fflags` 及 `mstatus.FS` 脏位追踪）
   - **M/S/U 特权级 + Sv39 MMU**：完整 Machine / Supervisor / User 三态特权级、`medeleg`/`mideleg` 异常与中断委派、Sv39 三级页表（4 KiB / 2 MiB / 1 GiB 大页 + 256 项直映 TLB + `SFENCE.VMA`）、`SRET`/`MRET`/`WFI`
@@ -43,14 +43,28 @@
 - **双格式 EEPROM 启动 & Lua 脚本防误插提示**：开机自动读取安装的 OC `eeprom` 组件，支持 **ELF64 RISC-V** 与 **Raw Flat Binary**；若误插了默认 Lua BIOS 文本脚本，会直接给出清晰错误提示。
 - **ECALL 系统调用 ABI**：完整覆盖组件枚举/方法查询/直接与主线程同步调用（自动处理 `Callback.direct()` 与 `LimitReachedException`）、信号收发（含阻塞休眠唤醒）、`Value` userdata 句柄管理、蜂鸣器、内存/能量/时间查询与关机重启。
 
-## 原生 JNI 加速引擎（Linux & Windows x86_64）
+## 原生 JNI 加速与 QEMU TCG 风格 x86_64 JIT 引擎（Linux & Windows x86_64）
 
-- **开箱即用**：Mod JAR 内已随包附带零第三方运行库依赖的原生 C11 RV64GC + Sv39 加速库：
-  - Linux x86_64：`/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so`
-  - Windows x86_64：`/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll`
-- **自动检测与无感回退**：`NativeLoader` 在首次启动 RISC-V 计算机时自动按 `os.name`/`os.arch` 解压并加载对应动态库；在其他操作系统/CPU 架构或加载失败时自动静默回退至纯 Java 解释器，永不崩溃。
-- **配置开关**：可在 `config/ocriscv.cfg` 的 `general` 分类下设置 `B:enableNativeAccelerator=true`（默认开启）或 `false`（强制使用纯 Java 引擎），两种引擎的 NBT 存档格式（含稀疏分页内存 `ramSparseZlib`）完全互通。
-- **重新编译原生库**：源码位于 `native/`，可通过以下命令重新编译：
+- **三档执行架构（自动选择与无感回退）**：
+  1. **JNI x86_64 TCG-JIT（默认，`enableNativeAccelerator=true`, `enableNativeJit=true`）**：内置 QEMU TCG 风格的动态二进制翻译器（4 MiB 可执行代码缓冲、8192 项 32B Translation Block 缓存、直接与自循环 TB 链式跳转、内联 `JALR` TB 查找、完整 `RV64IM+C` 机器码生成、Bare RAM 与 Sv39 256 项软件 TLB 访存快路径、4 KiB 物理页粒度自修改代码 SMC 自动失效、精确指令与 CLINT 时钟计数，以及 Linux SysV AMD64 / Windows Win64 双 ABI 兼容跳板）。
+  2. **JNI C11 解释器（`enableNativeAccelerator=true`, `enableNativeJit=false`）**：完整 RV64GC + Sv39 纯 C11 解释执行，JIT 遇到浮点/原子/CSR/MMIO/异常时也由该层无缝衔接。
+  3. **纯 Java RV64GC 解释器（`enableNativeAccelerator=false` 或非 x86_64 平台自动回退）**：`NativeLoader` 在不支持的操作系统/CPU 架构或加载失败时自动静默回退，永不崩溃。三档引擎的 NBT 存档格式（含稀疏分页内存 `ramSparseZlib`）完全互通。
+- **开箱即用的跨平台原生库**：Mod JAR 内已随包附带零第三方运行库依赖的编译产物：
+  - Linux x86_64：`/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so`（动态符号版本上限 `GLIBC_2.14`，兼容所有主流与老旧 Linux 发行版）
+  - Windows x86_64：`/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll`（仅导入系统 `KERNEL32.dll` 与 `msvcrt.dll`，无需 VC++ 运行库）
+- **配置开关（`config/ocriscv.cfg` -> `general`）**：
+  - `B:enableNativeAccelerator=true`：启用随包原生 C11 JNI 加速器（设为 `false` 强制使用纯 Java 引擎）。
+  - `B:enableNativeJit=true`：在原生 JNI 加速器内部启用 QEMU TCG 风格 x86_64 动态二进制翻译（JIT，需开启 `enableNativeAccelerator=true`）。
+  - `I:linuxInstructionsPerTickSlice=1000000`（范围 `10,000` ～ `20,000,000`）：Linux 模式单 tick 指令预算；配合 TCG-JIT 每 tick 100 万条指令仅需 `< 1 ms`，可在不拖累服务端 TPS 的前提下大幅加快真实 `riscv64` Linux 启动速度。
+- **实测三方对比基准（20,000,000 条 RV64 指令循环，`NativeCpuParityTest`）**：
+
+| 执行引擎 | 20M 指令耗时 | 实测吞吐量 | 相对纯 Java 加速 | 相对 JNI 解释器加速 |
+|---|---|---|---|---|
+| **纯 Java RV64GC 解释器** | `137.92 ms` | `145.0 MIPS` | `1.00x` | — |
+| **JNI C11 解释器** (`enableNativeJit=false`) | `95.43 ms` | `209.6 MIPS` | `1.45x` | `1.00x` |
+| **JNI x86_64 TCG-JIT** (`enableNativeJit=true`) | **`6.43 ms`** | **`3,112.2 MIPS`** | **`21.46x`** | **`14.85x`** |
+
+- **重新编译原生库**：源码位于 `native/`（含 `ocriscv_native.{h,c}` 与 `ocriscv_jit.{h,c}`），可通过以下命令重新编译：
 
 ```bash
 make -C native
@@ -170,7 +184,7 @@ make -C native
 3. **默认内核启动参数**：
    - 存在 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi rdinit=/init`
    - 无 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi root=/dev/vda rw`
-   - 可在 `config/ocriscv.cfg` 中调整 `linuxInstructionsPerTickSlice`（默认 `250000`）以平衡 Linux 启动速度与服务器 TPS。
+   - 可在 `config/ocriscv.cfg` 中调整 `linuxInstructionsPerTickSlice`（默认 `1000000`，最高 `20000000`）以平衡 Linux 启动速度与服务器 TPS。
 
 ## 游戏内快速上手
 

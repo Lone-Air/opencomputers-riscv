@@ -128,4 +128,11 @@ public final class NativeCpuBridge {
     public static native void advancePcAfterEcall(long handle);
 
     public static native void setMip(long handle, long mip);
+
+    // Dynamic binary translation (JIT) control & telemetry
+    public static native void setJitEnabled(long handle, boolean enabled);
+
+    public static native boolean isJitActive(long handle);
+
+    public static native int getJitCompiledBlocks(long handle);
 }

@@ -5,6 +5,12 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.util.Collections;
+
+import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 
 import org.junit.Test;
@@ -12,10 +18,15 @@ import org.junit.Test;
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.oc.BiosAndRiscOsBootTest;
 import com.ocriscv.oc.RealLinuxBootTest;
+import com.ocriscv.oc.RiscVArchitecture;
+
+import li.cil.oc.api.machine.Machine;
+import li.cil.oc.api.machine.MachineHost;
 
 /**
- * Differential parity, cross-backend NBT persistence, full-architecture boot, and performance tests
- * comparing the pure-Java RV64GC interpreter against the bundled native C11 JNI accelerator.
+ * 3-way differential parity (Pure-Java vs JNI C-Interpreter vs JNI x86_64 TCG-JIT),
+ * self-modifying code (SMC) invalidation, cross-backend NBT persistence, full-architecture boot,
+ * and 20M-instruction performance benchmark tests.
  */
 public class NativeCpuParityTest {
 
@@ -150,9 +161,9 @@ public class NativeCpuParityTest {
         void setup(RamMemory ram, RiscVCpu cpu) throws Exception;
     }
 
-    private static void runDifferentialTest(String label, int ramSize, int maxSteps, long checkAddr, int checkLen,
+    private static RiscVCpu runDifferentialTest(String label, int ramSize, int maxSteps, long checkAddr, int checkLen,
         ProgramSetup setup) throws Exception {
-        // Pure-Java run
+        // 1. Pure-Java run
         RamMemory javaRam = new RamMemory(BASE, ramSize);
         RiscVCpu javaCpu = new RiscVCpu(javaRam);
         setup.setup(javaRam, javaCpu);
@@ -165,30 +176,67 @@ public class NativeCpuParityTest {
             }
         }
 
-        // JNI Native run
-        NativeExecutionSession session = new NativeExecutionSession(BASE, ramSize);
+        // 2. JNI C-Interpreter run (enableNativeJit = false)
+        NativeExecutionSession interpSession = new NativeExecutionSession(BASE, ramSize);
         try {
-            RamMemory nativeRam = new RamMemory(BASE, ramSize);
-            nativeRam.attachNativeHandle(session.getHandle());
-            RiscVCpu nativeCpu = new RiscVCpu(nativeRam);
-            setup.setup(nativeRam, nativeCpu);
-            session.pushCpuStateToNative(nativeCpu);
+            interpSession.setJitEnabled(false);
+            assertFalse(label + " JNI-Interp must have JIT inactive", interpSession.isJitActive());
 
-            NativeExecutionSession.SliceResult res = session
-                .runBatch(nativeCpu, nativeCpu.getBus(), null, null, maxSteps, 0L);
+            RamMemory interpRam = new RamMemory(BASE, ramSize);
+            interpRam.attachNativeHandle(interpSession.getHandle());
+            RiscVCpu interpCpu = new RiscVCpu(interpRam);
+            setup.setup(interpRam, interpCpu);
+            interpSession.pushCpuStateToNative(interpCpu);
 
-            assertEquals(label + " exitCode", javaExit, res.exitCode);
-            assertCpuStateEquals(label, javaCpu, nativeCpu);
+            NativeExecutionSession.SliceResult res = interpSession
+                .runBatch(interpCpu, interpCpu.getBus(), null, null, maxSteps, 0L);
+
+            assertEquals(label + " [JNI-Interp] exitCode", javaExit, res.exitCode);
+            assertCpuStateEquals(label + " [JNI-Interp]", javaCpu, interpCpu);
             if (checkLen > 0) {
                 assertArrayEquals(
-                    label + " RAM",
+                    label + " [JNI-Interp] RAM",
                     javaRam.readBytes(checkAddr, checkLen),
-                    nativeRam.readBytes(checkAddr, checkLen));
+                    interpRam.readBytes(checkAddr, checkLen));
             }
-            nativeRam.detachNativeHandle();
+            interpRam.detachNativeHandle();
         } finally {
-            session.close();
+            interpSession.close();
         }
+
+        // 3. JNI x86_64 TCG-JIT run (enableNativeJit = true)
+        NativeExecutionSession jitSession = new NativeExecutionSession(BASE, ramSize);
+        try {
+            jitSession.setJitEnabled(true);
+            assertTrue(label + " JNI-JIT must be active on x86_64", jitSession.isJitActive());
+
+            RamMemory jitRam = new RamMemory(BASE, ramSize);
+            jitRam.attachNativeHandle(jitSession.getHandle());
+            RiscVCpu jitCpu = new RiscVCpu(jitRam);
+            setup.setup(jitRam, jitCpu);
+            jitSession.pushCpuStateToNative(jitCpu);
+
+            NativeExecutionSession.SliceResult res = jitSession
+                .runBatch(jitCpu, jitCpu.getBus(), null, null, maxSteps, 0L);
+
+            assertTrue(label + " JNI-JIT must remain active", jitSession.isJitActive());
+            assertTrue(
+                label + " JNI-JIT must compile at least 1 translation block, got " + jitSession.getJitCompiledBlocks(),
+                jitSession.getJitCompiledBlocks() > 0);
+            assertEquals(label + " [JNI-JIT] exitCode", javaExit, res.exitCode);
+            assertCpuStateEquals(label + " [JNI-JIT]", javaCpu, jitCpu);
+            if (checkLen > 0) {
+                assertArrayEquals(
+                    label + " [JNI-JIT] RAM",
+                    javaRam.readBytes(checkAddr, checkLen),
+                    jitRam.readBytes(checkAddr, checkLen));
+            }
+            jitRam.detachNativeHandle();
+        } finally {
+            jitSession.close();
+        }
+
+        return javaCpu;
     }
 
     // -------------------------------------------------------------------------
@@ -200,6 +248,92 @@ public class NativeCpuParityTest {
         assertTrue("Native JNI library must load cleanly on Linux x86_64", NativeLoader.isAvailable());
         String info = NativeLoader.getLoadedLibraryInfo();
         assertTrue("Expected JNI backend info, got: " + info, info.contains("JNI"));
+    }
+
+    @Test
+    public void testRiscVArchitectureNativeJitFlag() {
+        final MachineHost host = (MachineHost) Proxy.newProxyInstance(
+            MachineHost.class.getClassLoader(),
+            new Class<?>[] { MachineHost.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("internalComponents".equals(method.getName())) {
+                        return Collections.<ItemStack>emptyList();
+                    }
+                    return null;
+                }
+            });
+        final Machine machine = (Machine) Proxy.newProxyInstance(
+            Machine.class.getClassLoader(),
+            new Class<?>[] { Machine.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("host".equals(method.getName())) {
+                        return host;
+                    }
+                    return null;
+                }
+            });
+
+        boolean prevAccel = OcRiscVConfig.enableNativeAccelerator;
+        boolean prevJit = OcRiscVConfig.enableNativeJit;
+        try {
+            // Mode 1: JNI + TCG-JIT
+            OcRiscVConfig.enableNativeAccelerator = true;
+            OcRiscVConfig.enableNativeJit = true;
+            RiscVArchitecture archJit = new RiscVArchitecture(machine) {
+
+                @Override
+                protected int computeMemoryBytes(Iterable<ItemStack> components) {
+                    return 64 * 1024;
+                }
+            };
+            assertTrue(archJit.initialize());
+            assertTrue(archJit.isNativeAccelerated());
+            assertTrue(archJit.isNativeJitActive());
+            NBTTagCompound saved = new NBTTagCompound();
+            archJit.save(saved);
+            archJit.close();
+            assertFalse(archJit.isNativeAccelerated());
+            assertFalse(archJit.isNativeJitActive());
+
+            // Mode 2: JNI C-Interpreter (JIT disabled) + load() applies enableNativeJit=false
+            OcRiscVConfig.enableNativeAccelerator = true;
+            OcRiscVConfig.enableNativeJit = false;
+            RiscVArchitecture archInterp = new RiscVArchitecture(machine) {
+
+                @Override
+                protected int computeMemoryBytes(Iterable<ItemStack> components) {
+                    return 64 * 1024;
+                }
+            };
+            archInterp.load(saved);
+            assertTrue(archInterp.isNativeAccelerated());
+            assertFalse(archInterp.isNativeJitActive());
+            archInterp.close();
+
+            // Mode 3: Pure-Java
+            OcRiscVConfig.enableNativeAccelerator = false;
+            OcRiscVConfig.enableNativeJit = true;
+            RiscVArchitecture archJava = new RiscVArchitecture(machine) {
+
+                @Override
+                protected int computeMemoryBytes(Iterable<ItemStack> components) {
+                    return 64 * 1024;
+                }
+            };
+            assertTrue(archJava.initialize());
+            assertFalse(archJava.isNativeAccelerated());
+            assertFalse(archJava.isNativeJitActive());
+            archJava.close();
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevAccel;
+            OcRiscVConfig.enableNativeJit = prevJit;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -449,38 +583,121 @@ public class NativeCpuParityTest {
     }
 
     // -------------------------------------------------------------------------
-    // 5. Full RiscVArchitecture boot parity (Linux + BIOS/RiscOS) under Native & Java
+    // 5. Differential parity: Self-Modifying Code (SMC) TB invalidation
     // -------------------------------------------------------------------------
 
     @Test
-    public void testRealLinuxBootParityNativeAndPureJava() throws Exception {
-        boolean prev = OcRiscVConfig.enableNativeAccelerator;
+    public void testDifferentialParitySelfModifyingCode() throws Exception {
+        final long patchAddr = BASE + 0x100L; // Same 4 KiB code page as BASE!
+        final int insnAdd1 = encI(0x13, 10, 0, 10, 1); // addi x10, x10, 1
+        final int insnAdd100 = encI(0x13, 10, 0, 10, 100); // addi x10, x10, 100
+        final int insnSub7 = encI(0x13, 10, 0, 10, -7); // addi x10, x10, -7
+        final int insnRet = encI(0x67, 0, 0, 1, 0); // jalr x0, x1, 0
+
+        RiscVCpu refCpu = runDifferentialTest("SMC", 64 * 1024, 2000, patchAddr, 16, new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                cpu.setReg(5, patchAddr);
+                cpu.setReg(6, insnAdd100 & 0xFFFF_FFFFL);
+                cpu.setReg(7, insnSub7 & 0xFFFF_FFFFL);
+                cpu.setReg(10, 0L);
+
+                // Initial target routine on the same 4 KiB code page
+                writeWords(ram, patchAddr, insnAdd1, insnRet);
+
+                // Caller:
+                // Phase 1: call patchAddr 5 times -> x10 = 5
+                // Phase 2: overwrite instruction at patchAddr with `addi x10, x10, 100` (NO FENCE.I!)
+                // call patchAddr 5 times -> x10 = 505
+                // Phase 3: overwrite instruction at patchAddr with `addi x10, x10, -7` (NO FENCE.I!)
+                // call patchAddr 3 times -> x10 = 484
+                writeWords(
+                    ram,
+                    BASE,
+                    encI(0x13, 11, 0, 0, 5), // addi x11, x0, 5
+                    // loop1 (BASE + 4):
+                    encI(0x67, 1, 0, 5, 0), // jalr x1, x5, 0
+                    encI(0x13, 11, 0, 11, -1), // addi x11, x11, -1
+                    encB(1, 11, 0, -8), // bne x11, x0, -8
+                    // Self-modify patchAddr -> addi x10, x10, 100
+                    encS(0x23, 2, 5, 6, 0), // sw x6, 0(x5)
+                    encI(0x13, 11, 0, 0, 5), // addi x11, x0, 5
+                    // loop2 (BASE + 24):
+                    encI(0x67, 1, 0, 5, 0), // jalr x1, x5, 0
+                    encI(0x13, 11, 0, 11, -1), // addi x11, x11, -1
+                    encB(1, 11, 0, -8), // bne x11, x0, -8
+                    // Self-modify patchAddr -> addi x10, x10, -7
+                    encS(0x23, 2, 5, 7, 0), // sw x7, 0(x5)
+                    encI(0x13, 11, 0, 0, 3), // addi x11, x0, 3
+                    // loop3 (BASE + 44):
+                    encI(0x67, 1, 0, 5, 0), // jalr x1, x5, 0
+                    encI(0x13, 11, 0, 11, -1), // addi x11, x11, -1
+                    encB(1, 11, 0, -8), // bne x11, x0, -8
+                    0x0000_0073 // ecall
+                );
+            }
+        });
+
+        assertEquals("SMC final accumulator x10", 484L, refCpu.getReg(10));
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Full RiscVArchitecture boot parity (Linux + BIOS/RiscOS) across all 3 modes
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testRealLinuxBootParityAllThreeModes() throws Exception {
+        boolean prevAccel = OcRiscVConfig.enableNativeAccelerator;
+        boolean prevJit = OcRiscVConfig.enableNativeJit;
         RealLinuxBootTest linuxTests = new RealLinuxBootTest();
         try {
+            // Mode 1: JNI x86_64 TCG-JIT
             OcRiscVConfig.enableNativeAccelerator = true;
+            OcRiscVConfig.enableNativeJit = true;
             linuxTests.testFullRv64gcLinuxImageBootUartPlicVirtioAndSbiShutdown();
             linuxTests.testGzippedImageInitrdCmdlineAndSysconReboot();
 
+            // Mode 2: JNI C-Interpreter
+            OcRiscVConfig.enableNativeAccelerator = true;
+            OcRiscVConfig.enableNativeJit = false;
+            linuxTests.testFullRv64gcLinuxImageBootUartPlicVirtioAndSbiShutdown();
+            linuxTests.testGzippedImageInitrdCmdlineAndSysconReboot();
+
+            // Mode 3: Pure-Java
             OcRiscVConfig.enableNativeAccelerator = false;
+            OcRiscVConfig.enableNativeJit = false;
             linuxTests.testFullRv64gcLinuxImageBootUartPlicVirtioAndSbiShutdown();
             linuxTests.testGzippedImageInitrdCmdlineAndSysconReboot();
         } finally {
-            OcRiscVConfig.enableNativeAccelerator = prev;
+            OcRiscVConfig.enableNativeAccelerator = prevAccel;
+            OcRiscVConfig.enableNativeJit = prevJit;
         }
     }
 
     @Test
-    public void testBiosAndRiscOsBootParityNativeAndPureJava() {
-        boolean prev = OcRiscVConfig.enableNativeAccelerator;
+    public void testBiosAndRiscOsBootParityAllThreeModes() {
+        boolean prevAccel = OcRiscVConfig.enableNativeAccelerator;
+        boolean prevJit = OcRiscVConfig.enableNativeJit;
         BiosAndRiscOsBootTest biosTests = new BiosAndRiscOsBootTest();
         try {
+            // Mode 1: JNI x86_64 TCG-JIT
             OcRiscVConfig.enableNativeAccelerator = true;
+            OcRiscVConfig.enableNativeJit = true;
             biosTests.testEndToEndBiosBootsRiscOsAndRunsShellCommands();
 
+            // Mode 2: JNI C-Interpreter
+            OcRiscVConfig.enableNativeAccelerator = true;
+            OcRiscVConfig.enableNativeJit = false;
+            biosTests.testEndToEndBiosBootsRiscOsAndRunsShellCommands();
+
+            // Mode 3: Pure-Java
             OcRiscVConfig.enableNativeAccelerator = false;
+            OcRiscVConfig.enableNativeJit = false;
             biosTests.testEndToEndBiosBootsRiscOsAndRunsShellCommands();
         } finally {
-            OcRiscVConfig.enableNativeAccelerator = prev;
+            OcRiscVConfig.enableNativeAccelerator = prevAccel;
+            OcRiscVConfig.enableNativeJit = prevJit;
         }
     }
 
@@ -609,14 +826,15 @@ public class NativeCpuParityTest {
     }
 
     // -------------------------------------------------------------------------
-    // 7. Performance benchmark: 5,000,000-instruction RV64 loop (Java vs JNI)
+    // 8. 3-way performance benchmark: 20,000,000-instruction RV64 loop
+    // (Pure-Java vs JNI C-Interpreter vs JNI x86_64 TCG-JIT)
     // -------------------------------------------------------------------------
 
     @Test
-    public void testPerformanceBenchmark5MillionInstructions() throws Exception {
-        // 5-instruction loop body * 1,000,000 iterations + 3 setup/ecall = 5,000,003 instructions!
-        final int iterations = 1_000_000;
-        final int maxSteps = 5_000_100;
+    public void testPerformanceBenchmark20MillionInstructions() throws Exception {
+        // 5-instruction loop body * 4,000,000 iterations = 20,000,000 instructions!
+        final int iterations = 4_000_000;
+        final int maxSteps = 20_000_100;
         final int ramSize = 64 * 1024;
 
         // Loop body (5 instructions per iteration):
@@ -633,16 +851,16 @@ public class NativeCpuParityTest {
             0x0000_0073 // ecall
         };
 
-        // Warmup JIT briefly (100k insns) so Java benchmark is fair
+        // Warmup JVM C2 briefly (200k insns) so Pure-Java timing is fair
         {
             RamMemory wRam = new RamMemory(BASE, ramSize);
             RiscVCpu wCpu = new RiscVCpu(wRam);
             writeWords(wRam, BASE, benchProg);
-            wCpu.setReg(1, 20_000L);
+            wCpu.setReg(1, 40_000L);
             while (wCpu.step() == RiscVCpu.StepOutcome.CONTINUE) {}
         }
 
-        // Timed Pure-Java run (5,000,000 instructions)
+        // 1. Timed Pure-Java run (20,000,000 instructions)
         RamMemory javaRam = new RamMemory(BASE, ramSize);
         RiscVCpu javaCpu = new RiscVCpu(javaRam);
         writeWords(javaRam, BASE, benchProg);
@@ -656,50 +874,93 @@ public class NativeCpuParityTest {
         long javaNs = System.nanoTime() - javaStart;
         assertEquals(RiscVCpu.StepOutcome.ECALL, javaOut);
 
-        // Timed JNI Native run (5,000,000 instructions)
-        NativeExecutionSession session = new NativeExecutionSession(BASE, ramSize);
-        long nativeNs;
-        RiscVCpu nativeCpu;
+        // 2. Timed JNI C-Interpreter run (enableNativeJit = false)
+        NativeExecutionSession interpSession = new NativeExecutionSession(BASE, ramSize);
+        long interpNs;
         try {
-            RamMemory nativeRam = new RamMemory(BASE, ramSize);
-            nativeRam.attachNativeHandle(session.getHandle());
-            nativeCpu = new RiscVCpu(nativeRam);
-            writeWords(nativeRam, BASE, benchProg);
-            nativeCpu.setReg(1, iterations);
-            session.pushCpuStateToNative(nativeCpu);
+            interpSession.setJitEnabled(false);
+            assertFalse("JNI C-Interpreter must have JIT disabled", interpSession.isJitActive());
 
-            long nativeStart = System.nanoTime();
-            NativeExecutionSession.SliceResult res = session
-                .runBatch(nativeCpu, nativeCpu.getBus(), null, null, maxSteps, 0L);
-            nativeNs = System.nanoTime() - nativeStart;
+            RamMemory interpRam = new RamMemory(BASE, ramSize);
+            interpRam.attachNativeHandle(interpSession.getHandle());
+            RiscVCpu interpCpu = new RiscVCpu(interpRam);
+            writeWords(interpRam, BASE, benchProg);
+            interpCpu.setReg(1, iterations);
+            interpSession.pushCpuStateToNative(interpCpu);
+
+            long interpStart = System.nanoTime();
+            NativeExecutionSession.SliceResult res = interpSession
+                .runBatch(interpCpu, interpCpu.getBus(), null, null, maxSteps, 0L);
+            interpNs = System.nanoTime() - interpStart;
 
             assertEquals(NativeCpuBridge.EXIT_ECALL, res.exitCode);
-            assertCpuStateEquals("Benchmark5M", javaCpu, nativeCpu);
-            nativeRam.detachNativeHandle();
+            assertCpuStateEquals("Benchmark20M [JNI-Interp]", javaCpu, interpCpu);
+            interpRam.detachNativeHandle();
         } finally {
-            session.close();
+            interpSession.close();
+        }
+
+        // 3. Timed JNI x86_64 TCG-JIT run (enableNativeJit = true)
+        NativeExecutionSession jitSession = new NativeExecutionSession(BASE, ramSize);
+        long jitNs;
+        int compiledBlocks;
+        try {
+            jitSession.setJitEnabled(true);
+            assertTrue("JNI TCG-JIT must be active on x86_64", jitSession.isJitActive());
+
+            RamMemory jitRam = new RamMemory(BASE, ramSize);
+            jitRam.attachNativeHandle(jitSession.getHandle());
+            RiscVCpu jitCpu = new RiscVCpu(jitRam);
+            writeWords(jitRam, BASE, benchProg);
+            jitCpu.setReg(1, iterations);
+            jitSession.pushCpuStateToNative(jitCpu);
+
+            long jitStart = System.nanoTime();
+            NativeExecutionSession.SliceResult res = jitSession
+                .runBatch(jitCpu, jitCpu.getBus(), null, null, maxSteps, 0L);
+            jitNs = System.nanoTime() - jitStart;
+
+            compiledBlocks = jitSession.getJitCompiledBlocks();
+            assertTrue("Expected compiled JIT blocks > 0", compiledBlocks > 0);
+            assertEquals(NativeCpuBridge.EXIT_ECALL, res.exitCode);
+            assertCpuStateEquals("Benchmark20M [JNI-JIT]", javaCpu, jitCpu);
+            jitRam.detachNativeHandle();
+        } finally {
+            jitSession.close();
         }
 
         long totalInsns = javaCpu.getCsrs()
             .getMinstret();
-        assertEquals(5_000_000L, totalInsns);
+        assertEquals(20_000_000L, totalInsns);
         double javaMips = (totalInsns / 1e6) / (javaNs / 1e9);
-        double nativeMips = (totalInsns / 1e6) / (nativeNs / 1e9);
-        double speedup = (double) javaNs / (double) Math.max(1L, nativeNs);
+        double interpMips = (totalInsns / 1e6) / (interpNs / 1e9);
+        double jitMips = (totalInsns / 1e6) / (jitNs / 1e9);
+        double interpVsJava = (double) javaNs / (double) Math.max(1L, interpNs);
+        double jitVsInterp = (double) interpNs / (double) Math.max(1L, jitNs);
+        double jitVsJava = (double) javaNs / (double) Math.max(1L, jitNs);
 
         System.out.printf(
-            "[NativeCpuParityTest] 5M RV64 insns: Pure-Java=%.2f ms (%.1f MIPS) | JNI-Native=%.2f ms (%.1f MIPS) | Speedup=%.2fx%n",
+            "[NativeCpuParityTest] 20M RV64 insns: Pure-Java=%.2f ms (%.1f MIPS) | JNI-Interp=%.2f ms (%.1f MIPS, %.2fx vs Java) | JNI-TCG-JIT=%.2f ms (%.1f MIPS, %.2fx vs Interp, %.2fx vs Java, TBs=%d)%n",
             javaNs / 1e6,
             javaMips,
-            nativeNs / 1e6,
-            nativeMips,
-            speedup);
+            interpNs / 1e6,
+            interpMips,
+            interpVsJava,
+            jitNs / 1e6,
+            jitMips,
+            jitVsInterp,
+            jitVsJava,
+            compiledBlocks);
 
         assertTrue(
             String.format(
-                "Expected JNI Native (%.2f ms) to outperform Pure-Java (%.2f ms)",
-                nativeNs / 1e6,
-                javaNs / 1e6),
-            nativeNs < javaNs);
+                "Expected JNI TCG-JIT (%.2f ms) to outperform JNI C-Interpreter (%.2f ms)",
+                jitNs / 1e6,
+                interpNs / 1e6),
+            jitNs < interpNs);
+        assertTrue(
+            String
+                .format("Expected JNI TCG-JIT (%.2f ms) to outperform Pure-Java (%.2f ms)", jitNs / 1e6, javaNs / 1e6),
+            jitNs < javaNs);
     }
 }

@@ -183,6 +183,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return nativeSession != null && nativeSession.isOpen();
     }
 
+    public boolean isNativeJitActive() {
+        return nativeSession != null && nativeSession.isOpen() && nativeSession.isJitActive();
+    }
+
     private void closeNativeSession() {
         if (cpu != null && cpu.getRam() != null) {
             cpu.getRam()
@@ -204,11 +208,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         closeNativeSession();
         closeVirtioBlocks();
         if (OcRiscVConfig.enableNativeAccelerator && NativeLoader.isAvailable()) {
+            NativeExecutionSession session = null;
             try {
-                NativeExecutionSession session = new NativeExecutionSession(ram.getBaseAddress(), ram.getSize());
+                session = new NativeExecutionSession(ram.getBaseAddress(), ram.getSize());
+                session.setJitEnabled(OcRiscVConfig.enableNativeJit);
                 ram.attachNativeHandle(session.getHandle());
                 this.nativeSession = session;
             } catch (Throwable t) {
+                if (session != null) {
+                    session.close();
+                }
                 OcRiscVMod.LOG
                     .warn("Failed to initialize native RV64GC session; falling back to pure Java: {}", t.toString());
                 this.nativeSession = null;
@@ -1941,6 +1950,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         if (consoleBridge != null && tag.hasKey("console")) {
             consoleBridge.load(tag.getCompoundTag("console"));
+        }
+        if (nativeSession != null && nativeSession.isOpen()) {
+            nativeSession.setJitEnabled(OcRiscVConfig.enableNativeJit);
         }
         syncCpuToNativeIfActive();
     }

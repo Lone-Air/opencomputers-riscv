@@ -123,6 +123,18 @@ public final class NativeExecutionSession implements AutoCloseable {
         NativeCpuBridge.setMip(requireOpenHandle(), mip);
     }
 
+    public void setJitEnabled(boolean enabled) {
+        NativeCpuBridge.setJitEnabled(requireOpenHandle(), enabled);
+    }
+
+    public boolean isJitActive() {
+        return NativeCpuBridge.isJitActive(requireOpenHandle());
+    }
+
+    public int getJitCompiledBlocks() {
+        return NativeCpuBridge.getJitCompiledBlocks(requireOpenHandle());
+    }
+
     /**
      * Copies integer registers, floating-point registers, PC, privilege state, and CSRs from
      * the Java {@link RiscVCpu} into the native execution context (and flushes the native TLB).

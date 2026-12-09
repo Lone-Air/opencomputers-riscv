@@ -10,12 +10,13 @@ import net.minecraftforge.common.config.Configuration;
 public final class OcRiscVConfig {
 
     public static int instructionsPerTickSlice = 50000;
-    public static int linuxInstructionsPerTickSlice = 250000;
+    public static int linuxInstructionsPerTickSlice = 1_000_000;
     public static int maxRamBytes = 1024 * 1024 * 1024;
     public static int minRamBytes = 64 * 1024;
     public static int maxValueHandles = 256;
     public static boolean enableDebugLogging = false;
     public static boolean enableNativeAccelerator = true;
+    public static boolean enableNativeJit = true;
 
     private OcRiscVConfig() {}
 
@@ -35,7 +36,7 @@ public final class OcRiscVConfig {
             Configuration.CATEGORY_GENERAL,
             linuxInstructionsPerTickSlice,
             10_000,
-            5_000_000,
+            20_000_000,
             "Maximum RV64GC instructions executed per OpenComputers worker slice in Linux mode.");
 
         maxRamBytes = cfg.getInt(
@@ -73,6 +74,12 @@ public final class OcRiscVConfig {
             Configuration.CATEGORY_GENERAL,
             enableNativeAccelerator,
             "If true, uses the bundled native C11 JNI RV64GC accelerator when available (falls back to pure Java otherwise).");
+
+        enableNativeJit = cfg.getBoolean(
+            "enableNativeJit",
+            Configuration.CATEGORY_GENERAL,
+            enableNativeJit,
+            "Enable QEMU TCG-style x86_64 dynamic binary translation (JIT) inside the JNI native accelerator (requires enableNativeAccelerator=true).");
 
         if (cfg.hasChanged()) {
             cfg.save();
