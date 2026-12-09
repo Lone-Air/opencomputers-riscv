@@ -41,6 +41,8 @@ import com.ocriscv.firmware.FatEspReader;
 import com.ocriscv.firmware.Pe32PlusLoader;
 import com.ocriscv.firmware.UefiConstants;
 import com.ocriscv.firmware.UefiFirmware;
+import com.ocriscv.net.NetAccessPolicy;
+import com.ocriscv.net.UserModeNetStack;
 import com.ocriscv.optical.Iso9660FileSystem;
 import com.ocriscv.optical.ReadOnlyFileSystem;
 import com.ocriscv.platform.ClintDevice;
@@ -50,6 +52,7 @@ import com.ocriscv.platform.SbiHandler;
 import com.ocriscv.platform.SysconDevice;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
+import com.ocriscv.platform.VirtioNetDevice;
 
 import li.cil.oc.api.fs.FileSystem;
 import li.cil.oc.api.machine.ExecutionResult;
@@ -284,8 +287,10 @@ public class UefiVmIsoBootTest {
             nativeSession.pushCpuStateToNative(cpu);
 
             StringBuilder consoleOut = new StringBuilder();
-            long deadline = System.currentTimeMillis() + 20_000L;
+            long startWallMs = System.currentTimeMillis();
+            long deadline = startWallMs + 20_000L;
             long postEbsSteps = 0L;
+            long ecallSyncs = 0L;
 
             while (System.currentTimeMillis() < deadline && postEbsSteps < 400_000_000L) {
                 if (uart.hasTxData()) {
@@ -299,8 +304,9 @@ public class UefiVmIsoBootTest {
                 if (res.exitCode == NativeCpuBridge.EXIT_BUDGET) {
                     clint.tick(5_000L, cpu.getCsrs());
                     plic.updateCsrs(cpu.getCsrs());
-                    nativeSession.pushCpuStateToNative(cpu);
+                    nativeSession.pushCpuRegsToNative(cpu);
                 } else if (res.exitCode == NativeCpuBridge.EXIT_SBI_ECALL) {
+                    boolean wasEbs = uefi.isBootServicesExited();
                     if (uefi.isStubPc(cpu.getPc())) {
                         UefiFirmware.Action act = uefi.handleEcall(cpu);
                         if (act == UefiFirmware.Action.YIELD_WFI) {
@@ -315,11 +321,16 @@ public class UefiVmIsoBootTest {
                             break;
                         }
                     }
-                    nativeSession.pushCpuStateToNative(cpu);
+                    ecallSyncs++;
+                    if (!wasEbs && uefi.isBootServicesExited()) {
+                        nativeSession.pushCpuStateToNative(cpu);
+                    } else {
+                        nativeSession.pushCpuRegsToNative(cpu);
+                    }
                 } else if (res.exitCode == NativeCpuBridge.EXIT_WFI) {
                     clint.tick(500_000L, cpu.getCsrs());
                     plic.updateCsrs(cpu.getCsrs());
-                    nativeSession.pushCpuStateToNative(cpu);
+                    nativeSession.pushCpuRegsToNative(cpu);
                 } else {
                     fail(
                         "Unexpected trap during real Alpine UEFI boot: exitCode=" + res.exitCode
@@ -327,6 +338,15 @@ public class UefiVmIsoBootTest {
                             + Long.toHexString(cpu.getPc()));
                 }
             }
+            long elapsedMs = System.currentTimeMillis() - startWallMs;
+            System.out.println(
+                "[Alpine Live Boot] wallMs=" + elapsedMs
+                    + " ecallSyncs="
+                    + ecallSyncs
+                    + " jitFlushes="
+                    + nativeSession.getJitFlushCount()
+                    + " jitBlocks="
+                    + nativeSession.getJitCompiledBlocks());
 
             if (uart.hasTxData()) {
                 consoleOut.append(new String(uart.drainTxBytes(), StandardCharsets.ISO_8859_1));
@@ -422,8 +442,10 @@ public class UefiVmIsoBootTest {
             nativeSession.pushCpuStateToNative(cpu);
 
             StringBuilder consoleOut = new StringBuilder();
-            long deadline = System.currentTimeMillis() + 60_000L;
+            long startWallMs = System.currentTimeMillis();
+            long deadline = startWallMs + 60_000L;
             long postEbsSteps = 0L;
+            long ecallSyncs = 0L;
             boolean sentEnter = false;
 
             while (System.currentTimeMillis() < deadline && postEbsSteps < 500_000_000L) {
@@ -442,8 +464,9 @@ public class UefiVmIsoBootTest {
                 if (res.exitCode == NativeCpuBridge.EXIT_BUDGET) {
                     clint.tick(5_000L, cpu.getCsrs());
                     plic.updateCsrs(cpu.getCsrs());
-                    nativeSession.pushCpuStateToNative(cpu);
+                    nativeSession.pushCpuRegsToNative(cpu);
                 } else if (res.exitCode == NativeCpuBridge.EXIT_SBI_ECALL) {
+                    boolean wasEbs = uefi.isBootServicesExited();
                     if (uefi.isStubPc(cpu.getPc())) {
                         UefiFirmware.Action act = uefi.handleEcall(cpu);
                         if (act == UefiFirmware.Action.YIELD_WFI) {
@@ -458,11 +481,16 @@ public class UefiVmIsoBootTest {
                             break;
                         }
                     }
-                    nativeSession.pushCpuStateToNative(cpu);
+                    ecallSyncs++;
+                    if (!wasEbs && uefi.isBootServicesExited()) {
+                        nativeSession.pushCpuStateToNative(cpu);
+                    } else {
+                        nativeSession.pushCpuRegsToNative(cpu);
+                    }
                 } else if (res.exitCode == NativeCpuBridge.EXIT_WFI) {
                     clint.tick(500_000L, cpu.getCsrs());
                     plic.updateCsrs(cpu.getCsrs());
-                    nativeSession.pushCpuStateToNative(cpu);
+                    nativeSession.pushCpuRegsToNative(cpu);
                 } else {
                     fail(
                         "Unexpected trap during real Debian UEFI boot: exitCode=" + res.exitCode
@@ -472,6 +500,15 @@ public class UefiVmIsoBootTest {
                             + consoleOut);
                 }
             }
+            long elapsedMs = System.currentTimeMillis() - startWallMs;
+            System.out.println(
+                "[Debian Live Boot] wallMs=" + elapsedMs
+                    + " ecallSyncs="
+                    + ecallSyncs
+                    + " jitFlushes="
+                    + nativeSession.getJitFlushCount()
+                    + " jitBlocks="
+                    + nativeSession.getJitCompiledBlocks());
 
             if (uart.hasTxData()) {
                 consoleOut.append(new String(uart.drainTxBytes(), StandardCharsets.ISO_8859_1));
@@ -568,6 +605,232 @@ public class UefiVmIsoBootTest {
             OcRiscVConfig.maxRamBytes = prevMaxRam;
             OcRiscVConfig.enableNativeAccelerator = prevNative;
             isoFs.close();
+        }
+    }
+
+    @Test
+    public void testRiscVArchitectureVirtioNetGatingAndCleanClose() throws Exception {
+        byte[] efiApp = buildSyntheticUefiTestAppPe();
+        byte[] fat12Esp = buildMinimalFat12Esp("bootriscv64.efi", efiApp);
+        byte[] isoBytes = buildHybridElToritoGptIso(fat12Esp);
+
+        File isoFile = new File(this.tempDir, "virtionet_gating_uefi.iso");
+        try (FileOutputStream fos = new FileOutputStream(isoFile)) {
+            fos.write(isoBytes);
+        }
+
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        Iso9660FileSystem isoFs = new Iso9660FileSystem(isoFile);
+        try {
+            ReadOnlyFileSystem roFs = new ReadOnlyFileSystem(isoFs);
+
+            // 1. Without OC Internet Card -> VirtIO-Net must NOT be attached or advertised.
+            UefiArchSimEnv envNoCard = new UefiArchSimEnv(roFs);
+            RiscVArchitecture archNoCard = envNoCard.createArch(32 * 1024 * 1024);
+            assertTrue(archNoCard.initialize());
+            ExecutionResult resNoCard = runUntilStop(archNoCard, 60);
+            assertTrue(
+                "Expected clean shutdown without Internet Card, got: " + describe(resNoCard),
+                resNoCard instanceof ExecutionResult.Shutdown);
+            assertFalse("VirtIO-Net must not be attached without OC Internet Card", archNoCard.isVirtioNetAttached());
+            String screenNoCard = archNoCard.getConsoleBridge()
+                .getScreenText();
+            assertFalse(
+                "POST banner must not list VirtIO-Net without card:\n" + screenNoCard,
+                screenNoCard.contains("VirtIO-Net:"));
+            archNoCard.close();
+
+            // 2. With OC Internet Card installed but TCP & HTTP disabled -> must NOT be attached.
+            UefiArchSimEnv envDisabledCard = new UefiArchSimEnv(roFs, true, false, false);
+            RiscVArchitecture archDisabled = envDisabledCard.createArch(32 * 1024 * 1024);
+            assertTrue(archDisabled.initialize());
+            ExecutionResult resDisabled = runUntilStop(archDisabled, 60);
+            assertTrue(
+                "Expected clean shutdown with disabled Internet Card, got: " + describe(resDisabled),
+                resDisabled instanceof ExecutionResult.Shutdown);
+            assertFalse(
+                "VirtIO-Net must not be attached when OC disables TCP & HTTP",
+                archDisabled.isVirtioNetAttached());
+            archDisabled.close();
+
+            // 3. With OC Internet Card installed & enabled -> VirtIO-Net attached, in POST banner, closed cleanly.
+            UefiArchSimEnv envWithCard = new UefiArchSimEnv(roFs, true, true, true);
+            RiscVArchitecture archWithCard = envWithCard.createArch(32 * 1024 * 1024);
+            assertTrue(archWithCard.initialize());
+            ExecutionResult resWithCard = runUntilStop(archWithCard, 60);
+            assertTrue(
+                "Expected clean shutdown with Internet Card, got: " + describe(resWithCard),
+                resWithCard instanceof ExecutionResult.Shutdown);
+            assertTrue("VirtIO-Net MUST be attached with OC Internet Card", archWithCard.isVirtioNetAttached());
+            assertNotNull(archWithCard.getVirtioNet());
+            assertEquals(
+                VirtioNetDevice.BASE_ADDR,
+                archWithCard.getVirtioNet()
+                    .getBaseAddress());
+            assertEquals(
+                VirtioNetDevice.IRQ_NUM,
+                archWithCard.getVirtioNet()
+                    .getIrqNumber());
+            String screenWithCard = archWithCard.getConsoleBridge()
+                .getScreenText()
+                .replace("\n", "");
+            assertTrue(
+                "POST banner must advertise VirtIO-Net with OC Internet Card:\n" + screenWithCard,
+                screenWithCard.contains("VirtIO-Net: eth0 (MAC 52:54:00:12:34:56, OC Internet Card)"));
+            archWithCard.close();
+            assertFalse("VirtIO-Net must be cleared on close()", archWithCard.isVirtioNetAttached());
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+            isoFs.close();
+        }
+    }
+
+    @Test
+    public void testLiveAlpineUefiBootWithVirtioNetDeviceAttached() throws Exception {
+        Assume.assumeTrue("Real Alpine ISO not present on host", REAL_ALPINE_ISO.isFile());
+        Assume.assumeTrue("Native TCG-JIT v2 not available on host", NativeLoader.isAvailable());
+
+        int ramSize = 256 * 1024 * 1024;
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, ramSize);
+        NativeExecutionSession nativeSession = new NativeExecutionSession(ram.getBaseAddress(), ram.getSize());
+        VirtioBlockDevice.FileBlockBackend isoBackend = new VirtioBlockDevice.FileBlockBackend(REAL_ALPINE_ISO, true);
+        NetAccessPolicy offlineDenyAll = new NetAccessPolicy() {
+
+            @Override
+            public boolean isTcpAllowed(java.net.InetAddress addr, int port) {
+                return false;
+            }
+
+            @Override
+            public boolean isUdpAllowed(java.net.InetAddress addr, int port) {
+                return false;
+            }
+
+            @Override
+            public boolean isDnsAllowed(String hostname) {
+                return false;
+            }
+        };
+        UserModeNetStack netStack = new UserModeNetStack(offlineDenyAll, VirtioNetDevice.DEFAULT_MAC);
+        VirtioNetDevice vnet = null;
+
+        try {
+            nativeSession.setJitEnabled(true);
+            ram.attachNativeHandle(nativeSession.getHandle());
+
+            PhysicalBus bus = new PhysicalBus(ram);
+            SysconDevice syscon = new SysconDevice();
+            ClintDevice clint = new ClintDevice();
+            PlicDevice plic = new PlicDevice();
+            Uart16550Device uart = new Uart16550Device(plic);
+            SbiHandler sbi = new SbiHandler(clint, uart);
+            VirtioBlockDevice vblk = new VirtioBlockDevice(0, ram, plic, isoBackend);
+            vnet = new VirtioNetDevice(ram, plic, netStack, VirtioNetDevice.DEFAULT_MAC);
+
+            bus.registerDevice(syscon);
+            bus.registerDevice(clint);
+            bus.registerDevice(plic);
+            bus.registerDevice(uart);
+            bus.registerDevice(vblk);
+            bus.registerDevice(vnet);
+
+            RiscVCpu cpu = new RiscVCpu(bus);
+            clint.attachCsrs(cpu.getCsrs());
+
+            List<UefiFirmware.DriveDescriptor> drives = Collections
+                .singletonList(new UefiFirmware.DriveDescriptor(0, isoBackend, true, REAL_ALPINE_ISO.getName()));
+            UefiFirmware.BootCandidate cand = UefiFirmware.findBootableEfi(drives);
+            assertNotNull("Real Alpine ISO must be detected as UEFI-bootable", cand);
+
+            UefiFirmware uefi = UefiFirmware.boot(
+                cand,
+                drives,
+                cpu,
+                clint,
+                uart,
+                ramSize,
+                UefiFirmware.DEFAULT_CONSOLE_COLS,
+                UefiFirmware.DEFAULT_CONSOLE_ROWS,
+                true,
+                VirtioNetDevice.DEFAULT_MAC);
+            clint.attachCsrs(cpu.getCsrs());
+            plic.updateCsrs(cpu.getCsrs());
+            nativeSession.pushCpuStateToNative(cpu);
+
+            StringBuilder consoleOut = new StringBuilder();
+            long deadline = System.currentTimeMillis() + 20_000L;
+            long postEbsSteps = 0L;
+
+            while (System.currentTimeMillis() < deadline && postEbsSteps < 400_000_000L) {
+                if (uart.hasTxData()) {
+                    consoleOut.append(new String(uart.drainTxBytes(), StandardCharsets.ISO_8859_1));
+                }
+                NativeExecutionSession.SliceResult res = nativeSession
+                    .runBatch(cpu, bus, clint, plic, syscon, 5_000_000, 16L);
+                vnet.poll();
+                if (uefi.isBootServicesExited()) {
+                    postEbsSteps += res.stepsExecuted;
+                }
+                if (res.exitCode == NativeCpuBridge.EXIT_BUDGET) {
+                    clint.tick(5_000L, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    nativeSession.pushCpuRegsToNative(cpu);
+                } else if (res.exitCode == NativeCpuBridge.EXIT_SBI_ECALL) {
+                    boolean wasEbs = uefi.isBootServicesExited();
+                    if (uefi.isStubPc(cpu.getPc())) {
+                        UefiFirmware.Action act = uefi.handleEcall(cpu);
+                        if (act == UefiFirmware.Action.YIELD_WFI) {
+                            clint.tick(500_000L, cpu.getCsrs());
+                            plic.updateCsrs(cpu.getCsrs());
+                        } else if (act != UefiFirmware.Action.CONTINUE) {
+                            break;
+                        }
+                    } else {
+                        SbiHandler.Action act = sbi.handle(cpu);
+                        if (act != SbiHandler.Action.CONTINUE) {
+                            break;
+                        }
+                    }
+                    if (!wasEbs && uefi.isBootServicesExited()) {
+                        nativeSession.pushCpuStateToNative(cpu);
+                    } else {
+                        nativeSession.pushCpuRegsToNative(cpu);
+                    }
+                } else if (res.exitCode == NativeCpuBridge.EXIT_WFI) {
+                    clint.tick(500_000L, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    nativeSession.pushCpuRegsToNative(cpu);
+                } else {
+                    fail(
+                        "Unexpected trap during Alpine+VirtioNet UEFI boot: exitCode=" + res.exitCode
+                            + " pc=0x"
+                            + Long.toHexString(cpu.getPc()));
+                }
+            }
+            if (uart.hasTxData()) {
+                consoleOut.append(new String(uart.drainTxBytes(), StandardCharsets.ISO_8859_1));
+            }
+
+            String consoleText = consoleOut.toString();
+            assertTrue(
+                "Expected VirtIO-Net in Alpine VM POST banner:\n" + consoleText,
+                consoleText.contains("VirtIO-Net: eth0 (MAC 52:54:00:12:34:56, OC Internet Card)"));
+            assertTrue("Expected Alpine EFI stub ExitBootServices() with VirtIO-Net", uefi.isBootServicesExited());
+            String dmesg = extractDmesgFromRam(ram, ramSize);
+            assertTrue("Expected Linux version 7.3.7 in dmesg with VirtIO-Net", dmesg.contains("Linux version 7.3.7"));
+            assertTrue(
+                "Expected ttyS0 16550A console enabled in dmesg with VirtIO-Net",
+                dmesg.contains("console [ttyS0] enabled"));
+        } finally {
+            if (vnet != null) {
+                vnet.close();
+            } else {
+                netStack.close();
+            }
+            ram.detachNativeHandle();
+            nativeSession.close();
+            isoBackend.close();
         }
     }
 
@@ -1210,11 +1473,23 @@ public class UefiVmIsoBootTest {
 
         final FileSystem directFs;
         final Map<String, String> components = new LinkedHashMap<String, String>();
+        final boolean internetTcpEnabled;
+        final boolean internetHttpEnabled;
 
         UefiArchSimEnv(FileSystem directFs) {
+            this(directFs, false, false, false);
+        }
+
+        UefiArchSimEnv(FileSystem directFs, boolean withInternetCard, boolean internetTcpEnabled,
+            boolean internetHttpEnabled) {
             this.directFs = directFs;
+            this.internetTcpEnabled = internetTcpEnabled;
+            this.internetHttpEnabled = internetHttpEnabled;
             this.components.put("eeprom-1", "eeprom");
             this.components.put("fs-iso", "filesystem");
+            if (withInternetCard) {
+                this.components.put("inet-1", "internet");
+            }
         }
 
         RiscVArchitecture createArch(final int ramBytes) {
@@ -1293,6 +1568,10 @@ public class UefiVmIsoBootTest {
                             if ("eeprom-1".equals(args[0]) && "get".equals(args[1])) return new Object[] { eeprom };
                             if ("eeprom-1".equals(args[0]) && "getData".equals(args[1]))
                                 return new Object[] { new byte[0] };
+                            if ("inet-1".equals(args[0]) && "isTcpEnabled".equals(args[1]))
+                                return new Object[] { Boolean.valueOf(internetTcpEnabled) };
+                            if ("inet-1".equals(args[0]) && "isHttpEnabled".equals(args[1]))
+                                return new Object[] { Boolean.valueOf(internetHttpEnabled) };
                         }
                         return null;
                     }

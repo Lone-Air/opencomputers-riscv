@@ -19,10 +19,12 @@ import com.ocriscv.cpu.CsrFile;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.RiscVCpu;
 import com.ocriscv.cpu.TrapException;
+import com.ocriscv.oc.OcConsoleBridge;
 import com.ocriscv.platform.ClintDevice;
 import com.ocriscv.platform.DeviceTreeBuilder;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
+import com.ocriscv.platform.VirtioNetDevice;
 
 /**
  * Minimal real RISC-V 64-bit UEFI 2.10 Boot Services firmware executing unmodified PE32+
@@ -54,8 +56,8 @@ public final class UefiFirmware {
     private static final int STUB_STRIDE = 8; // 4B ecall + 4B ret
     private static final int MAX_CONFIG_TABLES = 32;
     private static final int MAX_BOOT_EFI_BYTES = 32 * 1024 * 1024;
-    private static final int CONSOLE_COLS = 80;
-    private static final int CONSOLE_ROWS = 25;
+    public static final int DEFAULT_CONSOLE_COLS = 80;
+    public static final int DEFAULT_CONSOLE_ROWS = 25;
 
     private static final int INSN_ECALL = 0x0000_0073;
     private static final int INSN_RET = 0x0000_8067;
@@ -343,6 +345,8 @@ public final class UefiFirmware {
     private final long ramSize;
     private final long installedRamBytes;
     private final long ramEnd;
+    private final boolean virtioNetEnabled;
+    private final byte[] virtioNetMac;
 
     private final long firmwareBase;
     private final long stubBase;
@@ -372,7 +376,9 @@ public final class UefiFirmware {
     private long nextHandleId = 0x1000L;
     private long nextEventId = 0x2000L;
 
-    // Console cursor & ANSI escape state
+    // Console dimensions, cursor & ANSI escape state
+    private int consoleCols = DEFAULT_CONSOLE_COLS;
+    private int consoleRows = DEFAULT_CONSOLE_ROWS;
     private int cursorCol;
     private int cursorRow;
     private int consoleAttr = 0x07;
@@ -395,7 +401,8 @@ public final class UefiFirmware {
     private final Map<Long, EventEntry> events = new HashMap<Long, EventEntry>();
     private final List<StartImageFrame> callStack = new ArrayList<StartImageFrame>();
 
-    private UefiFirmware(RamMemory ram, ClintDevice clint, Uart16550Device uart, long installedRamBytes) {
+    private UefiFirmware(RamMemory ram, ClintDevice clint, Uart16550Device uart, long installedRamBytes,
+        int consoleCols, int consoleRows, boolean virtioNetEnabled, byte[] virtioNetMac) {
         this.ram = ram;
         this.clint = clint;
         this.uart = uart;
@@ -403,6 +410,8 @@ public final class UefiFirmware {
         this.ramSize = ram.getSize();
         this.installedRamBytes = Math.max(this.ramSize, installedRamBytes);
         this.ramEnd = ramBase + ramSize;
+        this.virtioNetEnabled = virtioNetEnabled;
+        this.virtioNetMac = (virtioNetMac != null && virtioNetMac.length == 6) ? Arrays.copyOf(virtioNetMac, 6) : null;
         this.firmwareBase = alignDown(ramEnd - FIRMWARE_RESERVE_BYTES, UefiConstants.PAGE_SIZE);
         this.stubBase = firmwareBase + STUB_PAGE_OFFSET;
         this.stubEnd = stubBase + (long) MAX_SERVICE_ID * STUB_STRIDE;
@@ -410,6 +419,8 @@ public final class UefiFirmware {
         this.dataEnd = firmwareBase + DATA_AREA_LIMIT;
         this.fdtBase = firmwareBase + FDT_AREA_OFFSET;
         this.initialStackTop = alignDown(ramEnd - 16L, 16L);
+        this.consoleCols = clampConsoleDim(consoleCols, DEFAULT_CONSOLE_COLS, OcConsoleBridge.MAX_WIDTH);
+        this.consoleRows = clampConsoleDim(consoleRows, DEFAULT_CONSOLE_ROWS, OcConsoleBridge.MAX_HEIGHT);
     }
 
     /**
@@ -470,6 +481,43 @@ public final class UefiFirmware {
      */
     public static UefiFirmware boot(BootCandidate bootCandidate, List<DriveDescriptor> allDrives, RiscVCpu cpu,
         ClintDevice clint, Uart16550Device uart, long installedRamBytes) {
+        return boot(
+            bootCandidate,
+            allDrives,
+            cpu,
+            clint,
+            uart,
+            installedRamBytes,
+            DEFAULT_CONSOLE_COLS,
+            DEFAULT_CONSOLE_ROWS);
+    }
+
+    /**
+     * Initializes the UEFI firmware environment in guest RAM with live OpenComputers screen
+     * dimensions propagated to {@code EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL}.
+     */
+    public static UefiFirmware boot(BootCandidate bootCandidate, List<DriveDescriptor> allDrives, RiscVCpu cpu,
+        ClintDevice clint, Uart16550Device uart, long installedRamBytes, int consoleCols, int consoleRows) {
+        return boot(
+            bootCandidate,
+            allDrives,
+            cpu,
+            clint,
+            uart,
+            installedRamBytes,
+            consoleCols,
+            consoleRows,
+            false,
+            null);
+    }
+
+    /**
+     * Initializes the UEFI firmware environment in guest RAM with live OpenComputers screen
+     * dimensions and optional {@link VirtioNetDevice} FDT/POST banner advertisement.
+     */
+    public static UefiFirmware boot(BootCandidate bootCandidate, List<DriveDescriptor> allDrives, RiscVCpu cpu,
+        ClintDevice clint, Uart16550Device uart, long installedRamBytes, int consoleCols, int consoleRows,
+        boolean virtioNetEnabled, byte[] virtioNetMac) {
         if (bootCandidate == null || cpu == null || cpu.getRam() == null) {
             throw new IllegalArgumentException("BootCandidate and initialized RiscVCpu are required");
         }
@@ -482,13 +530,57 @@ public final class UefiFirmware {
                     Math.max(1L, ram.getSize() / (1024L * 1024L))));
         }
 
-        UefiFirmware fw = new UefiFirmware(ram, clint, uart, installedRamBytes);
+        UefiFirmware fw = new UefiFirmware(
+            ram,
+            clint,
+            uart,
+            installedRamBytes,
+            consoleCols,
+            consoleRows,
+            virtioNetEnabled,
+            virtioNetMac);
         try {
             fw.initializeAndLoad(bootCandidate, allDrives, cpu);
         } catch (TrapException e) {
             throw new IllegalArgumentException("Failed to initialize UEFI firmware in RAM: " + e.getMessage(), e);
         }
         return fw;
+    }
+
+    public int getConsoleCols() {
+        return consoleCols;
+    }
+
+    public int getConsoleRows() {
+        return consoleRows;
+    }
+
+    /**
+     * Updates the live console geometry reported by {@code EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL}
+     * ({@code QueryMode} and {@code Mode}) when the attached OpenComputers screen is bound or resized.
+     */
+    public void setConsoleSize(int cols, int rows) {
+        int nextCols = clampConsoleDim(cols, consoleCols, OcConsoleBridge.MAX_WIDTH);
+        int nextRows = clampConsoleDim(rows, consoleRows, OcConsoleBridge.MAX_HEIGHT);
+        if (nextCols == this.consoleCols && nextRows == this.consoleRows) {
+            return;
+        }
+        this.consoleCols = nextCols;
+        this.consoleRows = nextRows;
+        this.cursorCol = Math.max(0, Math.min(this.consoleCols - 1, this.cursorCol));
+        this.cursorRow = Math.max(0, Math.min(this.consoleRows - 1, this.cursorRow));
+        if (!bootServicesExited && conOutModeAddr != 0L) {
+            try {
+                syncConOutMode();
+            } catch (TrapException ignored) {}
+        }
+    }
+
+    private static int clampConsoleDim(int value, int fallback, int max) {
+        if (value <= 0) {
+            return fallback;
+        }
+        return Math.max(1, Math.min(max, value));
     }
 
     public boolean isBootServicesExited() {
@@ -675,8 +767,8 @@ public final class UefiFirmware {
                     long colsPtr = cpu.getReg(RiscVCpu.REG_A2);
                     long rowsPtr = cpu.getReg(RiscVCpu.REG_A3);
                     if (modeNum != 0L) return retVal(cpu, UefiConstants.EFI_UNSUPPORTED);
-                    if (colsPtr != 0L) ram.write64(colsPtr, CONSOLE_COLS);
-                    if (rowsPtr != 0L) ram.write64(rowsPtr, CONSOLE_ROWS);
+                    if (colsPtr != 0L) ram.write64(colsPtr, consoleCols);
+                    if (rowsPtr != 0L) ram.write64(rowsPtr, consoleRows);
                     return retVal(cpu, UefiConstants.EFI_SUCCESS);
                 }
                 case SVC_CONOUT_SET_MODE:
@@ -691,8 +783,8 @@ public final class UefiFirmware {
                 case SVC_CONOUT_SET_CURSOR_POS: {
                     int col = (int) cpu.getReg(RiscVCpu.REG_A1);
                     int row = (int) cpu.getReg(RiscVCpu.REG_A2);
-                    cursorCol = Math.max(0, Math.min(CONSOLE_COLS - 1, col));
-                    cursorRow = Math.max(0, Math.min(CONSOLE_ROWS - 1, row));
+                    cursorCol = Math.max(0, Math.min(consoleCols - 1, col));
+                    cursorRow = Math.max(0, Math.min(consoleRows - 1, row));
                     emitAnsi("\033[" + (cursorRow + 1) + ";" + (cursorCol + 1) + "H");
                     syncConOutMode();
                     return retVal(cpu, UefiConstants.EFI_SUCCESS);
@@ -796,7 +888,7 @@ public final class UefiFirmware {
 
         // 3. Build FDT (without bootargs/initrd — GRUB2 & Linux EFI stub populate them dynamically!).
         int blkCount = (allDrives != null) ? allDrives.size() : 0;
-        byte[] dtb = DeviceTreeBuilder.build(ramBase, ramSize, 0L, 0L, null, blkCount);
+        byte[] dtb = DeviceTreeBuilder.build(ramBase, ramSize, 0L, 0L, null, blkCount, virtioNetEnabled);
         ram.writeBytes(fdtBase, dtb);
         configTables.put(UefiConstants.GUID_DTB_TABLE, Long.valueOf(fdtBase));
 
@@ -1120,6 +1212,19 @@ public final class UefiFirmware {
                     .append(" MiB")
                     .append(d.backend.isReadOnly() ? ", RO)\r\n" : ", RW)\r\n");
             }
+        }
+        if (virtioNetEnabled) {
+            byte[] mac = (virtioNetMac != null && virtioNetMac.length == 6) ? virtioNetMac
+                : VirtioNetDevice.DEFAULT_MAC;
+            sb.append(
+                String.format(
+                    "VirtIO-Net: eth0 (MAC %02x:%02x:%02x:%02x:%02x:%02x, OC Internet Card)\r\n",
+                    mac[0] & 0xFF,
+                    mac[1] & 0xFF,
+                    mac[2] & 0xFF,
+                    mac[3] & 0xFF,
+                    mac[4] & 0xFF,
+                    mac[5] & 0xFF));
         }
         sb.append("Booting UEFI: ")
             .append(bootCandidate.drive.label)
@@ -2225,14 +2330,14 @@ public final class UefiFirmware {
             if (mapped == '\r') {
                 cursorCol = 0;
             } else if (mapped == '\n') {
-                cursorRow = Math.min(CONSOLE_ROWS - 1, cursorRow + 1);
+                cursorRow = Math.min(consoleRows - 1, cursorRow + 1);
             } else if (mapped == '\b') {
                 cursorCol = Math.max(0, cursorCol - 1);
             } else if (mapped >= 0x20) {
                 cursorCol++;
-                if (cursorCol >= CONSOLE_COLS) {
+                if (cursorCol >= consoleCols) {
                     cursorCol = 0;
-                    cursorRow = Math.min(CONSOLE_ROWS - 1, cursorRow + 1);
+                    cursorRow = Math.min(consoleRows - 1, cursorRow + 1);
                 }
             }
         }
@@ -2263,7 +2368,7 @@ public final class UefiFirmware {
     private void syncConOutMode() throws TrapException {
         if (conOutModeAddr == 0L) return;
         ram.write32(conOutModeAddr + 0x00L, 1); // MaxMode = 1
-        ram.write32(conOutModeAddr + 0x04L, 0); // Mode = 0 (80x25)
+        ram.write32(conOutModeAddr + 0x04L, 0); // Mode = 0 (live OC consoleCols x consoleRows)
         ram.write32(conOutModeAddr + 0x08L, consoleAttr);
         ram.write32(conOutModeAddr + 0x0CL, cursorCol);
         ram.write32(conOutModeAddr + 0x10L, cursorRow);

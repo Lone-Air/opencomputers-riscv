@@ -79,16 +79,23 @@ public final class LinuxBootLoader {
         public final byte[] initrdImage;
         public final String bootargs;
         public final int virtioBlkCount;
+        public final boolean virtioNetEnabled;
 
         public BootConfig(byte[] kernelImage) {
-            this(kernelImage, null, null, 0);
+            this(kernelImage, null, null, 0, false);
         }
 
         public BootConfig(byte[] kernelImage, byte[] initrdImage, String bootargs, int virtioBlkCount) {
+            this(kernelImage, initrdImage, bootargs, virtioBlkCount, false);
+        }
+
+        public BootConfig(byte[] kernelImage, byte[] initrdImage, String bootargs, int virtioBlkCount,
+            boolean virtioNetEnabled) {
             this.kernelImage = kernelImage;
             this.initrdImage = initrdImage;
             this.bootargs = bootargs;
             this.virtioBlkCount = virtioBlkCount;
+            this.virtioNetEnabled = virtioNetEnabled;
         }
 
         public byte[] getKernelImage() {
@@ -105,6 +112,10 @@ public final class LinuxBootLoader {
 
         public int getVirtioBlkCount() {
             return virtioBlkCount;
+        }
+
+        public boolean isVirtioNetEnabled() {
+            return virtioNetEnabled;
         }
     }
 
@@ -393,8 +404,14 @@ public final class LinuxBootLoader {
         int blkCount = Math.max(0, cfg.virtioBlkCount);
         boolean hasInitrd = cfg.initrdImage != null && cfg.initrdImage.length > 0;
 
-        byte[] probeDtb = DeviceTreeBuilder
-            .build(ramBase, ramSize, hasInitrd ? ramBase : 0L, hasInitrd ? ramBase + 1L : 0L, bootargs, blkCount);
+        byte[] probeDtb = DeviceTreeBuilder.build(
+            ramBase,
+            ramSize,
+            hasInitrd ? ramBase : 0L,
+            hasInitrd ? ramBase + 1L : 0L,
+            bootargs,
+            blkCount,
+            cfg.virtioNetEnabled);
         long dtbReserve = alignUp(probeDtb.length, PAGE_SIZE);
         long dtbAddr = alignDown(ramEnd - dtbReserve, PAGE_SIZE);
 
@@ -429,7 +446,8 @@ public final class LinuxBootLoader {
                     kernelEnd));
         }
 
-        byte[] dtb = DeviceTreeBuilder.build(ramBase, ramSize, initrdStart, initrdEnd, bootargs, blkCount);
+        byte[] dtb = DeviceTreeBuilder
+            .build(ramBase, ramSize, initrdStart, initrdEnd, bootargs, blkCount, cfg.virtioNetEnabled);
         if ((long) dtb.length > ramEnd - dtbAddr) {
             throw new IllegalArgumentException(
                 String.format("Generated FDT (%d bytes) exceeds reserved top-of-RAM space", dtb.length));

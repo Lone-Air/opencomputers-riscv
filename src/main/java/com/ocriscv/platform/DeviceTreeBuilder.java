@@ -34,10 +34,20 @@ public final class DeviceTreeBuilder {
 
     /**
      * Builds a complete FDT v17 binary {@code .dtb} blob for a QEMU-{@code virt}-compatible
-     * single-hart RV64GC Linux machine.
+     * single-hart RV64GC Linux machine without a VirtIO-Net device.
      */
     public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
         int virtioBlkCount) {
+        return build(ramBase, ramSize, initrdStart, initrdEnd, bootargs, virtioBlkCount, false);
+    }
+
+    /**
+     * Builds a complete FDT v17 binary {@code .dtb} blob for a QEMU-{@code virt}-compatible
+     * single-hart RV64GC Linux machine, optionally advertising {@link VirtioNetDevice}
+     * at {@code 0x10009000} (PLIC IRQ 9) when {@code virtioNetEnabled} is {@code true}.
+     */
+    public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
+        int virtioBlkCount, boolean virtioNetEnabled) {
         if (ramSize < 0L) {
             throw new IllegalArgumentException("ramSize must be non-negative: " + ramSize);
         }
@@ -149,6 +159,16 @@ public final class DeviceTreeBuilder {
             w.propU64Array("reg", base, VirtioBlockDevice.SIZE);
             w.propU32("interrupt-parent", PHANDLE_PLIC);
             w.propU32("interrupts", irq);
+            w.endNode();
+        }
+
+        // /soc/virtio_mmio@10009000 (VirtIO-Net, PLIC IRQ 9 — only when OC Internet Card enabled)
+        if (virtioNetEnabled) {
+            w.beginNode("virtio_mmio@" + Long.toHexString(VirtioNetDevice.BASE_ADDR));
+            w.propString("compatible", "virtio,mmio");
+            w.propU64Array("reg", VirtioNetDevice.BASE_ADDR, VirtioNetDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", VirtioNetDevice.IRQ_NUM);
             w.endNode();
         }
 

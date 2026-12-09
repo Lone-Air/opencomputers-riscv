@@ -17,6 +17,9 @@ public final class ClintDevice implements MmioDevice {
     public static final long BASE_ADDR = 0x0200_0000L;
     public static final long SIZE = 0x10000L;
     public static final long TIMEBASE_HZ = 10_000_000L;
+    public static final long NANOS_PER_TICK = 1_000_000_000L / TIMEBASE_HZ;
+    private static final long MAX_WALL_STEP_NANOS = 1_000_000_000L;
+    private static final long MAX_WALL_DEBT_TICKS = 500_000L;
 
     public static final long MSIP_OFFSET = 0x0000L;
     public static final long MTIMECMP_OFFSET = 0x4000L;
@@ -37,6 +40,9 @@ public final class ClintDevice implements MmioDevice {
     private boolean sbiIpiPending;
 
     private CsrFile attachedCsrs;
+    private long lastWallClockNanos = Long.MIN_VALUE;
+    private long wallRemainderNanos;
+    private long wallDebtTicks;
 
     @Override
     public long getBaseAddress() {
@@ -91,6 +97,87 @@ public final class ClintDevice implements MmioDevice {
             attachedCsrs = csrs;
             syncCsrs(csrs);
         }
+    }
+
+    /**
+     * Resets the monotonic wall-clock anchor used by {@link #advanceFromWallClock} and
+     * {@link #reconcileWallClock}.
+     */
+    public void resetWallClock() {
+        resetWallClock(Long.MIN_VALUE);
+    }
+
+    public void resetWallClock(long anchorNanos) {
+        this.lastWallClockNanos = anchorNanos;
+        this.wallRemainderNanos = 0L;
+        this.wallDebtTicks = 0L;
+    }
+
+    /**
+     * Advances {@code mtime} at 10 MHz from monotonic elapsed wall-clock time, enforcing an optional
+     * minimal monotonic floor so rapid deterministic test loops continue progressing.
+     */
+    public long advanceFromWallClock(long nowNanos, long minTicks, CsrFile csrs) {
+        return reconcileWallClock(nowNanos, 0L, minTicks, csrs);
+    }
+
+    /**
+     * Reconciles {@code mtime} with monotonic 10 MHz wall-clock time after a chunk that may have
+     * already applied {@code alreadyAppliedTicks} instruction-driven ticks. Ensures {@code mtime}
+     * never goes backward, stays locked to 10 MHz independent of instruction slice budgets, and
+     * advances by at least {@code minTotalTicks} across the chunk.
+     */
+    public long reconcileWallClock(long nowNanos, long alreadyAppliedTicks, long minTotalTicks, CsrFile csrs) {
+        long applied = Math.max(0L, alreadyAppliedTicks);
+        long floor = Math.max(0L, minTotalTicks);
+
+        if (lastWallClockNanos == Long.MIN_VALUE) {
+            lastWallClockNanos = nowNanos;
+            wallRemainderNanos = 0L;
+            wallDebtTicks = 0L;
+            long extra = Math.max(0L, floor - applied);
+            tick(extra, csrs);
+            return applied + extra;
+        }
+
+        long deltaNanos = nowNanos - lastWallClockNanos;
+        lastWallClockNanos = nowNanos;
+        if (deltaNanos < 0L) {
+            deltaNanos = 0L;
+        } else if (deltaNanos > MAX_WALL_STEP_NANOS) {
+            deltaNanos = MAX_WALL_STEP_NANOS;
+        }
+
+        long totalNanos = wallRemainderNanos + deltaNanos;
+        long wallTicks = totalNanos / NANOS_PER_TICK;
+        wallRemainderNanos = totalNanos % NANOS_PER_TICK;
+
+        if (wallDebtTicks > 0L) {
+            long paid = Math.min(wallDebtTicks, wallTicks);
+            wallDebtTicks -= paid;
+            wallTicks -= paid;
+        }
+
+        long extra = 0L;
+        if (wallTicks >= applied) {
+            extra = wallTicks - applied;
+            if (applied + extra < floor) {
+                long boost = floor - (applied + extra);
+                extra += boost;
+                wallDebtTicks = Math.min(MAX_WALL_DEBT_TICKS, wallDebtTicks + boost);
+            }
+        } else {
+            long overshoot = applied - wallTicks;
+            wallDebtTicks = Math.min(MAX_WALL_DEBT_TICKS, wallDebtTicks + overshoot);
+            if (applied < floor) {
+                long boost = floor - applied;
+                extra = boost;
+                wallDebtTicks = Math.min(MAX_WALL_DEBT_TICKS, wallDebtTicks + boost);
+            }
+        }
+
+        tick(extra, csrs);
+        return applied + extra;
     }
 
     /**
@@ -233,8 +320,10 @@ public final class ClintDevice implements MmioDevice {
             mtimecmp = (mtimecmp & 0x0000_0000_FFFF_FFFFL) | ((value & 0xFFFF_FFFFL) << 32);
         } else if (offset == MTIME_OFFSET) {
             mtime = (mtime & 0xFFFF_FFFF_0000_0000L) | (value & 0xFFFF_FFFFL);
+            resetWallClock();
         } else if (offset == MTIME_OFFSET + 4L) {
             mtime = (mtime & 0x0000_0000_FFFF_FFFFL) | ((value & 0xFFFF_FFFFL) << 32);
+            resetWallClock();
         } else {
             return;
         }
@@ -251,6 +340,7 @@ public final class ClintDevice implements MmioDevice {
             mtimecmp = value;
         } else if (offset == MTIME_OFFSET) {
             mtime = value;
+            resetWallClock();
         } else {
             return;
         }
@@ -267,6 +357,7 @@ public final class ClintDevice implements MmioDevice {
         stimecmp = -1L;
         sbiTimerArmed = false;
         sbiIpiPending = false;
+        resetWallClock();
         if (attachedCsrs != null) {
             attachedCsrs.setTimeValue(0L);
             attachedCsrs.clearMipBits(CsrFile.MIP_MSIP | CsrFile.MIP_MTIP | CsrFile.MIP_STIP | CsrFile.MIP_SSIP);
@@ -291,6 +382,7 @@ public final class ClintDevice implements MmioDevice {
         stimecmp = nbt.hasKey(NBT_STIMECMP) ? nbt.getLong(NBT_STIMECMP) : -1L;
         sbiTimerArmed = nbt.getBoolean(NBT_SBI_TIMER_ARMED);
         sbiIpiPending = nbt.getBoolean(NBT_SBI_IPI);
+        resetWallClock();
         if (attachedCsrs != null) {
             syncCsrs(attachedCsrs);
         }

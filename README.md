@@ -8,8 +8,9 @@
   - `RV64I` / `RV64M` / `RV64A` / `RV64C`：完整 64 位整数、乘除法（含精确 128 位高位乘法）、`LR/SC` 与全部 `AMO*` 原子指令、16 位压缩指令（含 `C.FLD`/`C.FSD`/`C.FLDSP`/`C.FSDSP`）
   - `RV64F` / `RV64D`：完整单/双精度 IEEE 754 浮点单元（含 NaN-boxing、精确 FMA、舍入/饱和转换、`FCLASS`、`fcsr`/`frm`/`fflags` 及 `mstatus.FS` 脏位追踪）
   - **M/S/U 特权级 + Sv39 MMU**：完整 Machine / Supervisor / User 三态特权级、`medeleg`/`mideleg` 异常与中断委派、Sv39 三级页表（4 KiB / 2 MiB / 1 GiB 大页 + 1024 项直映软件 TLB + `SFENCE.VMA`）、`SRET`/`MRET`/`WFI`
-  - **QEMU `virt` 兼容硬件平台 + Host SBI v1.0 + FDT `.dtb` 生成器**：内置 SiFive CLINT（10 MHz 定时器）、PLIC（31 路外部中断）、NS16550A 串口（`ttyS0`，`0x10000000` IRQ 10）、SiFive Syscon（`0x00100000` 关机/重启）、Modern VirtIO-MMIO v2 块设备（`0x10001000+`，`/dev/vda`..）、Host SBI v1.0（Base/TIME/sPI/RFNC/HSM/SRST/DBCN + Legacy v0.1）与纯 Java 二进制设备树（`.dtb`）构建器
-  - **VT100/ANSI 终端桥接（`OcConsoleBridge`）**：将 Linux `ttyS0` 串口输出实时解析为 16 色/256 色 ANSI 字符帧缓冲，按脏行合并同色段高效刷新至 OC 显卡与屏幕，并将 OC 键盘（含方向键/Home/End/Delete/Ctrl+C/D）与剪贴板输入转发至 UART RX
+  - **QEMU `virt` 兼容硬件平台 + Host SBI v1.0 + FDT `.dtb` 生成器**：内置 SiFive CLINT（精确 10 MHz 墙钟时间基准，与指令预算解耦）、PLIC（31 路外部中断）、NS16550A 串口（`ttyS0`，`0x10000000` IRQ 10）、SiFive Syscon（`0x00100000` 关机/重启）、Modern VirtIO-MMIO v2 块设备（`0x10001000..0x10008000` IRQ `1..8`，`/dev/vda`..）、**Modern VirtIO-MMIO v2 网卡 + 纯 Java 用户态 NAT 网络协议栈（`0x10009000` IRQ 9，`eth0`）**、Host SBI v1.0（Base/TIME/sPI/RFNC/HSM/SRST/DBCN + Legacy v0.1）与纯 Java 二进制设备树（`.dtb`）构建器
+  - **VirtIO-Net 虚拟网卡（严格依赖 OpenComputers 网卡组件）**：仅当计算机连入 OpenComputers **因特网卡（`internet` 组件）** 且 OC 配置允许联网时自动挂载 `virtio-net`（`0x10009000`，PLIC IRQ 9，虚拟局域网 `10.0.2.0/24`、网关/DHCP/DNS `10.0.2.2`、租约 `10.0.2.15`）；内置非阻塞 ARP、DHCP（DORA）、ICMP Ping、异步守护线程 DNS 转发及 NIO `Selector` TCP/UDP NAT 代理，并完整遵循 OC 的 `internetAccessAllowed`、`tcpEnabled`/`httpEnabled` 及主机/IP 过滤规则；未插 OC 因特网卡时默认离线不暴露网卡设备
+  - **VT100/ANSI 终端桥接与 OC 屏幕自适应（`OcConsoleBridge` + UEFI `QueryMode`）**：开机自动同步所连 OC 显卡/屏幕实际分辨率（兼容 T1/T2/T3 及多方块拼接大屏）并实时响应 `screen_resized` 事件同步更新 UEFI `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` `QueryMode`/`Mode`；将 Linux `ttyS0` 串口输出实时解析为 16 色/256 色 ANSI 帧缓冲按脏行刷新，完整响应 VT100 终端尺寸/状态查询（`ESC[6n]`、`ESC[18t]`、`ESC[5n]`、`ESC[c]`），并将 OC 键盘（含方向键/Home/End/Delete/Ctrl+C/D）与剪贴板输入转发至 UART RX
 - **无缝接入原版 OC CPU**：在 `FMLInitializationEvent` 中通过 `li.cil.oc.api.Machine.add(RiscVArchitecture.class)` 注册，游戏中**手持任意原版 OC CPU 潜行右键**即可切换为 `RISC-V (RV64GC)` 架构。
 - **内置 RISC-V BIOS、Linux 引导 EEPROM 与默认 RiscOS 系统软盘**：
   - `EEPROM (RISC-V BIOS)`：内置 < 4 KiB 的原生 RV64IMAC 引导程序，自动绑定显卡与屏幕输出 POST 信息，扫描已挂载磁盘/光盘上的 `/boot/kernel.elf`、`/boot/kernel.bin`、`/init.elf`、`/init.bin` 加载启动；无启动盘时等待插盘或按键重试。支持创造/NEI 获取或使用 **空 EEPROM + 红石火把** 合成。
@@ -54,10 +55,13 @@
 - **开箱即用的跨平台原生库**：Mod JAR 内已随包附带零第三方运行库依赖的编译产物：
   - Linux x86_64：`/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so`（动态符号版本上限 `GLIBC_2.14`，兼容所有主流与老旧 Linux 发行版）
   - Windows x86_64：`/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll`（仅导入系统 `KERNEL32.dll` 与 `msvcrt.dll`，无需 VC++ 运行库）
-- **配置开关（`config/ocriscv.cfg` -> `general`）**：
+- **配置开关（`config/ocriscv.cfg` -> `general`，Config v3 自动迁移）**：
   - `B:enableNativeAccelerator=true`：启用随包原生 C11 JNI 加速器（设为 `false` 强制使用纯 Java 引擎）。
   - `B:enableNativeJit=true`：在原生 JNI 加速器内部启用 QEMU TCG 风格 x86_64 动态二进制翻译（JIT v2，需开启 `enableNativeAccelerator=true`）。
-  - `I:linuxInstructionsPerTickSlice=1000000`（范围 `10,000` ～ `20,000,000`）：Linux 模式单 tick 指令预算；配合 TCG-JIT v2 每 tick 100 万条指令仅需 `< 0.5 ms`，可在不拖累服务端 TPS 的前提下大幅加快真实 `riscv64` Linux 启动速度。
+  - `B:unlimitedExecutionSpeed=false`：解除每 tick 指令数上限，仅受 `maxSliceMillis` 协作让出时间片保护（满速全核发挥 TCG-JIT v2 性能）。
+  - `I:maxSliceMillis=40`（范围 `5` ～ `500`）：单次运行切片的最大墙钟毫秒数，配合分块协作让出避免卡顿与 MC 线程阻塞；同时 CLINT 10 MHz 定时器已与指令预算完全解耦，不会随预算提高变慢。
+  - `I:linuxInstructionsPerTickSlice=20000000`（范围 `10,000` ～ `1,000,000,000`，旧版 v1/v2 默认 `1,000,000` 自动迁移至 `20,000,000`）：Linux 模式单 tick 指令预算；配合轻量级原生寄存器同步（消除常规 ECALL 不必要的 JIT 缓存清空），真实 Alpine/Debian `riscv64` UEFI 启动大幅提速。
+  - `I:instructionsPerTickSlice=100000`（范围 `1,000` ～ `100,000,000`）：M-mode 固件/BIOS 单 tick 指令预算上限提升至 1 亿条。
 - **实测三方多负载对比基准（`NativeCpuParityTest`，3 引擎位级精确一致）**：
 
 | 测试负载 | 纯 Java 解释器 | JNI C11 解释器 | JNI x86_64 TCG-JIT v2 | 相对纯 Java 加速 | 相对 JNI 解释器加速 |
@@ -179,7 +183,8 @@ make -C native
 1. **硬件配置建议**：
    - CPU 切换为 `RISC-V (RV64GC)`；
    - 装配 **128 MB ～ 512 MB** 本 Mod 提供的按需分页大容量内存条（UEFI 固件最低 16 MB，官方 Alpine/Debian `riscv64` ISO 推荐 256 MB ～ 512 MB）；
-   - 安装显卡、屏幕与键盘（UEFI `ConOut`/`ConIn` 与 Linux `ttyS0` 自动桥接至 OC 屏幕与键盘）；
+   - 安装显卡、屏幕与键盘（UEFI `ConOut`/`ConIn` 与 Linux `ttyS0` 自动同步 OC 屏幕实际分辨率与 `screen_resized` 事件）；
+   - （可选联网）插入 OpenComputers **因特网卡（Internet Card）** 并确保 OC 配置允许联网，系统将自动挂载 `VirtIO-Net`（`eth0`，`10.0.2.15/24`，网关/DNS `10.0.2.2`，支持 `udhcpc`/`dhclient`/`apk`/`wget`/`curl`）；
    - 机箱 EEPROM 槽放入 **`EEPROM (RISC-V Linux)`**（合成：`空 EEPROM + 指南针`）。
 2. **准备内核与镜像（任选其一）**：
    - **方式一（标准 UEFI 光盘 ISO — 真实虚拟机引导）**：将官方 `riscv64` Linux `.iso`（如 `alpine-standard-*-riscv64.iso`）放入服务端 `config/ocriscv/isos/`，使用光盘刻录机刻录到 CD/DVD/EVD 后插入光驱。内置 RISC-V64 UEFI 固件会自动将光盘挂载为只读 VirtIO-Blk（`/dev/vda`），按 El Torito / GPT 找到 FAT ESP 并原生运行 **`/EFI/BOOT/BOOTRISCV64.EFI`**（GNU GRUB 2 菜单 -> Linux PE32+ EFI Stub -> `ExitBootServices()` -> Linux 挂载 `/dev/vda` ISO 9660）。
@@ -187,7 +192,7 @@ make -C native
 3. **默认内核启动参数**：
    - 存在 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi rdinit=/init`
    - 无 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi root=/dev/vda rw`
-   - 可在 `config/ocriscv.cfg` 中调整 `linuxInstructionsPerTickSlice`（默认 `1000000`，最高 `20000000`）以平衡 Linux 启动速度与服务器 TPS。
+   - 可在 `config/ocriscv.cfg` 中调整 `linuxInstructionsPerTickSlice`（默认 `20000000`，最高 `1000000000`）、`unlimitedExecutionSpeed` 与 `maxSliceMillis`（默认 `40` ms）以按需调节 Linux 性能上限与服务器 TPS 占用。
 
 ## 游戏内快速上手
 

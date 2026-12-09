@@ -10,18 +10,24 @@ import net.minecraftforge.common.config.Property;
  */
 public final class OcRiscVConfig {
 
-    public static final int CURRENT_CONFIG_VERSION = 2;
+    public static final int CURRENT_CONFIG_VERSION = 3;
     public static final int LEGACY_DEFAULT_MAX_RAM_BYTES = 16 * 1024 * 1024;
     public static final int DEFAULT_MAX_RAM_BYTES = 1024 * 1024 * 1024;
+    public static final int LEGACY_DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE = 1_000_000;
+    public static final int DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE = 20_000_000;
+    public static final int DEFAULT_MAX_SLICE_MILLIS = 40;
+    public static final int MIN_SLICE_MILLIS = 5;
+    public static final int MAX_SLICE_MILLIS = 500;
 
     private static final int DEFAULT_INSTRUCTIONS_PER_TICK_SLICE = 50000;
-    private static final int DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE = 1_000_000;
     private static final int DEFAULT_MIN_RAM_BYTES = 64 * 1024;
     private static final int DEFAULT_MAX_VALUE_HANDLES = 256;
 
     public static int configVersion = CURRENT_CONFIG_VERSION;
     public static int instructionsPerTickSlice = DEFAULT_INSTRUCTIONS_PER_TICK_SLICE;
     public static int linuxInstructionsPerTickSlice = DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE;
+    public static boolean unlimitedExecutionSpeed = false;
+    public static int maxSliceMillis = DEFAULT_MAX_SLICE_MILLIS;
     public static int maxRamBytes = DEFAULT_MAX_RAM_BYTES;
     public static int minRamBytes = DEFAULT_MIN_RAM_BYTES;
     public static int maxValueHandles = DEFAULT_MAX_VALUE_HANDLES;
@@ -47,7 +53,7 @@ public final class OcRiscVConfig {
             Configuration.CATEGORY_GENERAL,
             DEFAULT_INSTRUCTIONS_PER_TICK_SLICE,
             1000,
-            2_000_000,
+            100_000_000,
             "Maximum RV64 instructions executed per OpenComputers worker slice before yielding.");
 
         linuxInstructionsPerTickSlice = cfg.getInt(
@@ -55,8 +61,22 @@ public final class OcRiscVConfig {
             Configuration.CATEGORY_GENERAL,
             DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE,
             10_000,
-            20_000_000,
+            1_000_000_000,
             "Maximum RV64GC instructions executed per OpenComputers worker slice in Linux mode.");
+
+        unlimitedExecutionSpeed = cfg.getBoolean(
+            "unlimitedExecutionSpeed",
+            Configuration.CATEGORY_GENERAL,
+            false,
+            "If true, disables the per-tick instruction cap so the RISC-V CPU runs at full host/JIT speed bounded only by cooperative maxSliceMillis yield slices.");
+
+        maxSliceMillis = cfg.getInt(
+            "maxSliceMillis",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_MAX_SLICE_MILLIS,
+            MIN_SLICE_MILLIS,
+            MAX_SLICE_MILLIS,
+            "Maximum wall-clock milliseconds per cooperative CPU execution slice before yielding for screen refresh, keyboard signals, and server shutdown.");
 
         maxRamBytes = cfg.getInt(
             "maxRamBytes",
@@ -102,7 +122,7 @@ public final class OcRiscVConfig {
 
         boolean migrated = false;
         if (readConfigVersion < CURRENT_CONFIG_VERSION) {
-            if (maxRamBytes == LEGACY_DEFAULT_MAX_RAM_BYTES) {
+            if (readConfigVersion < 2 && maxRamBytes == LEGACY_DEFAULT_MAX_RAM_BYTES) {
                 maxRamBytes = DEFAULT_MAX_RAM_BYTES;
                 Property maxRamProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
                     .get("maxRamBytes");
@@ -113,6 +133,19 @@ public final class OcRiscVConfig {
                     "Migrated legacy ocriscv.cfg maxRamBytes from {} (16 MiB) to {} (1024 MiB) for UEFI/Linux compatibility.",
                     LEGACY_DEFAULT_MAX_RAM_BYTES,
                     DEFAULT_MAX_RAM_BYTES);
+            }
+            if (readConfigVersion < 3
+                && linuxInstructionsPerTickSlice == LEGACY_DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE) {
+                linuxInstructionsPerTickSlice = DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE;
+                Property linuxSliceProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
+                    .get("linuxInstructionsPerTickSlice");
+                if (linuxSliceProp != null) {
+                    linuxSliceProp.set(DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE);
+                }
+                OcRiscVMod.LOG.info(
+                    "Migrated legacy ocriscv.cfg linuxInstructionsPerTickSlice from {} to {} for smooth native/JIT Linux performance.",
+                    LEGACY_DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE,
+                    DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE);
             }
             Property versionProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
                 .get("configVersion");

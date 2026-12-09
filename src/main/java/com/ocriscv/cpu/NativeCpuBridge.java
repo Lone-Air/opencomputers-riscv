@@ -113,6 +113,8 @@ public final class NativeCpuBridge {
     // CPU register / CSR state synchronization
     public static native void syncStateToNative(long handle, long[] regs, long[] fregs, long[] csrs);
 
+    public static native void syncCpuRegsToNative(long handle, long[] regs, long[] fregs, long[] csrs);
+
     public static native void syncStateFromNative(long handle, long[] regs, long[] fregs, long[] csrs);
 
     // Sparse RAM snapshot export / import
@@ -135,4 +137,6 @@ public final class NativeCpuBridge {
     public static native boolean isJitActive(long handle);
 
     public static native int getJitCompiledBlocks(long handle);
+
+    public static native long getJitFlushCount(long handle);
 }

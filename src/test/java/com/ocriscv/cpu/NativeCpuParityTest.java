@@ -1544,4 +1544,132 @@ public class NativeCpuParityTest {
             }
         });
     }
+
+    /**
+     * Verifies lightweight {@link NativeExecutionSession#pushCpuRegsToNative(RiscVCpu)} preserves
+     * compiled TCG-JIT translation blocks (zero JIT flushes across routine ECALLs) while
+     * maintaining exact 3-way parity (Pure Java vs JNI-Interp vs JNI-JIT) across GPRs, FPRs, CSRs,
+     * PC, privilege, FCSR, and LR/SC reservation state.
+     */
+    @Test
+    public void testLightweightCpuRegsSyncPreservesJitBlocksAndMaintains3WayParity() throws Exception {
+        if (!NativeLoader.isAvailable()) {
+            return;
+        }
+        int ramSize = 64 * 1024;
+        // Program executes a hot loop, hits ECALL (host updates a0/a1/f1/mscratch/pc), loops again,
+        // repeats 5 times, then finishes on a final ECALL.
+        int[] prog = new int[] { encI(0x13, 5, 0, 0, 10), // 0: addi x5, x0, 10
+            encR(0x33, 6, 0, 6, 10, 0x00), // 4: add x6, x6, a0
+            encR(0x53, 2, 0, 2, 1, 0x01), // 8: fadd.d f2, f2, f1
+            encI(0x13, 5, 0, 5, -1), // 12: addi x5, x5, -1
+            encB(1, 5, 0, -12), // 16: bne x5, x0, -12
+            0x0000_0073, // 20: ecall (host returns new a0, f1, mscratch and advances PC)
+            encCsr(2, 7, 0, CsrFile.CSR_MSCRATCH), // 24: csrr x7, mscratch
+            encR(0x33, 6, 0, 6, 7, 0x00), // 28: add x6, x6, x7
+            encI(0x13, 11, 0, 11, -1), // 32: addi a1, a1, -1
+            encB(1, 11, 0, -36), // 36: bne a1, x0, -36 (loop back to 0!)
+            0x0000_0073 // 40: final ecall
+        };
+
+        // 1. Pure-Java reference
+        RamMemory javaRam = new RamMemory(BASE, ramSize);
+        RiscVCpu javaCpu = new RiscVCpu(javaRam);
+        initRegsSyncProgram(javaRam, javaCpu, prog);
+        for (int round = 0; round < 5; round++) {
+            RiscVCpu.StepOutcome out = RiscVCpu.StepOutcome.CONTINUE;
+            for (int i = 0; i < 1000 && out == RiscVCpu.StepOutcome.CONTINUE; i++) {
+                out = javaCpu.step();
+            }
+            assertEquals(RiscVCpu.StepOutcome.ECALL, out);
+            applyHostEcallMutation(javaCpu, round);
+        }
+        RiscVCpu.StepOutcome javaEnd = RiscVCpu.StepOutcome.CONTINUE;
+        for (int i = 0; i < 1000 && javaEnd == RiscVCpu.StepOutcome.CONTINUE; i++) {
+            javaEnd = javaCpu.step();
+        }
+        assertEquals(RiscVCpu.StepOutcome.ECALL, javaEnd);
+
+        // 2. JNI C-Interpreter + 3. JNI x86_64 TCG-JIT
+        boolean[] jitModes = new boolean[] { false, true };
+        for (int m = 0; m < jitModes.length; m++) {
+            boolean useJit = jitModes[m];
+            String tag = useJit ? "RegsSync-JIT" : "RegsSync-Interp";
+            NativeExecutionSession session = new NativeExecutionSession(BASE, ramSize);
+            try {
+                session.setJitEnabled(useJit);
+                RamMemory ram = new RamMemory(BASE, ramSize);
+                ram.attachNativeHandle(session.getHandle());
+                RiscVCpu cpu = new RiscVCpu(ram);
+                initRegsSyncProgram(ram, cpu, prog);
+                session.pushCpuStateToNative(cpu);
+
+                long flushesAfterBoot = session.getJitFlushCount();
+                int blocksAfterRound0 = 0;
+
+                for (int round = 0; round < 5; round++) {
+                    NativeExecutionSession.SliceResult res = session.runBatch(cpu, cpu.getBus(), null, null, 1000, 0L);
+                    assertEquals(tag + " round " + round, NativeCpuBridge.EXIT_ECALL, res.exitCode);
+                    if (useJit && round == 0) {
+                        blocksAfterRound0 = session.getJitCompiledBlocks();
+                        assertTrue("Expected compiled JIT TBs after round 0", blocksAfterRound0 > 0);
+                    }
+                    applyHostEcallMutation(cpu, round);
+                    session.pushCpuRegsToNative(cpu);
+                    if (useJit) {
+                        assertEquals(
+                            "pushCpuRegsToNative must NOT flush TCG-JIT cache",
+                            flushesAfterBoot,
+                            session.getJitFlushCount());
+                        assertTrue(
+                            "pushCpuRegsToNative must preserve compiled JIT TBs",
+                            session.getJitCompiledBlocks() >= blocksAfterRound0);
+                    }
+                }
+
+                NativeExecutionSession.SliceResult endRes = session.runBatch(cpu, cpu.getBus(), null, null, 1000, 0L);
+                assertEquals(tag + " final", NativeCpuBridge.EXIT_ECALL, endRes.exitCode);
+                assertCpuStateEquals(tag, javaCpu, cpu);
+
+                if (useJit) {
+                    // Contrast: full pushCpuStateToNative MUST flush the JIT cache.
+                    session.pushCpuStateToNative(cpu);
+                    assertEquals(
+                        "Full pushCpuStateToNative must reset compiled TB count",
+                        0,
+                        session.getJitCompiledBlocks());
+                    assertEquals(
+                        "Full pushCpuStateToNative must increment flush count",
+                        flushesAfterBoot + 1L,
+                        session.getJitFlushCount());
+                }
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    private static void initRegsSyncProgram(RamMemory ram, RiscVCpu cpu, int[] prog) throws TrapException {
+        writeWords(ram, BASE, prog);
+        cpu.reset(BASE);
+        cpu.getCsrs()
+            .setMisa(CsrFile.MISA_RV64GC);
+        cpu.setReg(10, 3L); // a0 = 3
+        cpu.setReg(11, 5L); // a1 = 5 outer rounds
+        cpu.setReg(6, 0L);
+        cpu.getFpUnit()
+            .setDouble(1, 0.5);
+        cpu.getFpUnit()
+            .setDouble(2, 1.0);
+    }
+
+    private static void applyHostEcallMutation(RiscVCpu cpu, int round) {
+        cpu.setReg(10, 7L + round);
+        cpu.getFpUnit()
+            .setDouble(1, 1.25 + round);
+        cpu.getCsrs()
+            .setMscratch(0x100L + round * 17L);
+        cpu.setReservation(true, BASE + 0x1000L + (long) round * 8L);
+        cpu.advancePcAfterEcall();
+    }
 }

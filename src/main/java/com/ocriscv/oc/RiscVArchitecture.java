@@ -31,6 +31,8 @@ import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.RiscVCpu;
 import com.ocriscv.cpu.TrapException;
 import com.ocriscv.firmware.UefiFirmware;
+import com.ocriscv.net.OcInternetAccessPolicy;
+import com.ocriscv.net.UserModeNetStack;
 import com.ocriscv.optical.Iso9660FileSystem;
 import com.ocriscv.optical.ReadOnlyFileSystem;
 import com.ocriscv.optical.TileEntityOpticalBurner;
@@ -42,6 +44,7 @@ import com.ocriscv.platform.SbiHandler;
 import com.ocriscv.platform.SysconDevice;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
+import com.ocriscv.platform.VirtioNetDevice;
 
 import li.cil.oc.api.Driver;
 import li.cil.oc.api.driver.Item;
@@ -81,9 +84,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     /** Maximum auto-attached VirtIO-Blk slots (IRQs 1..8, avoiding PLIC collision with UART IRQ 10). */
     private static final int MAX_VIRTIO_BLK_DEVICES = VirtioBlockDevice.MAX_SLOTS;
 
-    /** 50 ms per Minecraft tick at 10 MHz CLINT timebase = 500,000 ticks. */
-    private static final long CLINT_TICKS_PER_MC_TICK = 500_000L;
-    private static final int CLINT_SYNC_INTERVAL_INSNS = 256;
+    /** Snappy inner execution chunk sizes for cooperative wall-clock yielding and 10 MHz CLINT sync. */
+    private static final int NATIVE_CHUNK_INSNS = 262_144;
+    private static final int JAVA_CHUNK_INSNS = 16_384;
 
     private static final String[] LINUX_BOOT_CONFIG_PATHS = new String[] { "/boot/grub/grub.cfg", "/grub/grub.cfg",
         "/boot/extlinux.conf", "/boot/extlinux/extlinux.conf", "/extlinux.conf", "/boot/syslinux/syslinux.cfg",
@@ -102,7 +105,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private static final String[] LINUX_ROOTFS_PATHS = new String[] { "/virtio-disk.img", "/disk.img",
         "/boot/rootfs.ext2", "/boot/rootfs.img", "/rootfs.img" };
 
-    private static final String ALPINE_DEFAULT_BOOTARGS = "console=ttyS0 earlycon=sbi modules=loop,squashfs,sd-mod,usb-storage,virtio_mmio,virtio_blk,isofs";
+    private static final String ALPINE_DEFAULT_BOOTARGS = "console=ttyS0 earlycon=sbi modules=loop,squashfs,sd-mod,usb-storage,virtio_mmio,virtio_blk,virtio_net,isofs";
 
     private final Machine machine;
 
@@ -117,6 +120,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private UefiFirmware uefiFirmware;
     private OcConsoleBridge consoleBridge;
     private final List<VirtioBlockDevice> virtioBlocks = new ArrayList<VirtioBlockDevice>();
+    private VirtioNetDevice virtioNet;
 
     private int memoryBytes;
     private long installedMemoryBytes;
@@ -234,8 +238,28 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return uart;
     }
 
+    public ClintDevice getClint() {
+        return clint;
+    }
+
+    public NativeExecutionSession getNativeSession() {
+        return nativeSession;
+    }
+
     public int getVirtioBlockCount() {
         return virtioBlocks.size();
+    }
+
+    public VirtioNetDevice getVirtioNet() {
+        return virtioNet;
+    }
+
+    public boolean isVirtioNetAttached() {
+        return virtioNet != null;
+    }
+
+    protected OcInternetAccessPolicy createInternetAccessPolicy() {
+        return new OcInternetAccessPolicy(machine);
     }
 
     public boolean isNativeAccelerated() {
@@ -290,6 +314,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.sbiHandler = new SbiHandler(clint, uart);
         this.uefiFirmware = null;
         this.consoleBridge = new OcConsoleBridge();
+        this.consoleBridge.setReplyUart(this.uart);
         registerCoreDevices();
         this.cpu = new RiscVCpu(physicalBus);
         this.clint.attachCsrs(cpu.getCsrs());
@@ -308,7 +333,21 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         physicalBus.registerDevice(uart);
     }
 
+    private void closeVirtioNet() {
+        if (virtioNet != null) {
+            virtioNet.close();
+            virtioNet = null;
+        }
+    }
+
+    private void pollVirtioNet() {
+        if (virtioNet != null) {
+            virtioNet.poll();
+        }
+    }
+
     private void closeVirtioBlocks() {
+        closeVirtioNet();
         for (int i = 0; i < virtioBlocks.size(); i++) {
             VirtioBlockDevice dev = virtioBlocks.get(i);
             if (dev != null && dev.getBackend() != null) {
@@ -393,6 +432,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 case FLUSH_CONSOLE:
                     if (consoleBridge != null) {
                         consoleBridge.flushToGpu(machine, pendingSync.address, pendingSync.screenAddress);
+                        if (uefiFirmware != null && !uefiFirmware.isBootServicesExited()) {
+                            uefiFirmware.setConsoleSize(consoleBridge.getWidth(), consoleBridge.getHeight());
+                        }
                     }
                     break;
                 case COMPONENT_INVOKE:
@@ -471,39 +513,52 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
 
         // 4. Execute a slice of M-mode RV64GC instructions (preserving full RV64IMAC compatibility).
-        int sliceBudget = Math.max(1000, OcRiscVConfig.instructionsPerTickSlice);
-        for (int i = 0; i < sliceBudget; i++) {
-            RiscVCpu.StepOutcome outcome = cpu.step();
-            switch (outcome) {
-                case CONTINUE:
-                    break;
-                case WFI:
-                    return new ExecutionResult.Sleep(1);
-                case UNHANDLED_TRAP: {
-                    return unhandledTrapError();
+        boolean unlimited = OcRiscVConfig.unlimitedExecutionSpeed;
+        long remaining = unlimited ? Long.MAX_VALUE : Math.max(1000L, (long) OcRiscVConfig.instructionsPerTickSlice);
+        long sliceStartNanos = System.nanoTime();
+        long sliceLimitNanos = maxSliceNanos();
+
+        while (remaining > 0L) {
+            int chunkLimit = (int) Math.min(remaining, JAVA_CHUNK_INSNS);
+            for (int i = 0; i < chunkLimit; i++) {
+                RiscVCpu.StepOutcome outcome = cpu.step();
+                switch (outcome) {
+                    case CONTINUE:
+                        break;
+                    case WFI:
+                        return new ExecutionResult.Sleep(1);
+                    case UNHANDLED_TRAP: {
+                        return unhandledTrapError();
+                    }
+                    case SBI_ECALL: {
+                        SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                        if (sbiAction == SbiHandler.Action.SHUTDOWN) {
+                            return new ExecutionResult.Shutdown(false);
+                        }
+                        if (sbiAction == SbiHandler.Action.REBOOT) {
+                            return new ExecutionResult.Shutdown(true);
+                        }
+                        break;
+                    }
+                    case ECALL: {
+                        ExecutionResult yieldResult = handleEcall();
+                        if (yieldResult != null) {
+                            return yieldResult;
+                        }
+                        if (linuxMode) {
+                            return runLinuxSlice();
+                        }
+                        break;
+                    }
+                    default:
+                        return new ExecutionResult.Error("Unexpected CPU step outcome");
                 }
-                case SBI_ECALL: {
-                    SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
-                    if (sbiAction == SbiHandler.Action.SHUTDOWN) {
-                        return new ExecutionResult.Shutdown(false);
-                    }
-                    if (sbiAction == SbiHandler.Action.REBOOT) {
-                        return new ExecutionResult.Shutdown(true);
-                    }
-                    break;
-                }
-                case ECALL: {
-                    ExecutionResult yieldResult = handleEcall();
-                    if (yieldResult != null) {
-                        return yieldResult;
-                    }
-                    if (linuxMode) {
-                        return runLinuxSlice();
-                    }
-                    break;
-                }
-                default:
-                    return new ExecutionResult.Error("Unexpected CPU step outcome");
+            }
+            if (!unlimited) {
+                remaining -= chunkLimit;
+            }
+            if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                break;
             }
         }
 
@@ -511,18 +566,48 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return new ExecutionResult.Sleep(0);
     }
 
-    private ExecutionResult runNativeMModeSlice() {
-        int remaining = Math.max(1000, OcRiscVConfig.instructionsPerTickSlice);
-        nativeSession.pushCpuStateToNative(cpu);
+    private static long maxSliceNanos() {
+        int ms = OcRiscVConfig.maxSliceMillis;
+        if (ms < OcRiscVConfig.MIN_SLICE_MILLIS) {
+            ms = OcRiscVConfig.MIN_SLICE_MILLIS;
+        } else if (ms > OcRiscVConfig.MAX_SLICE_MILLIS) {
+            ms = OcRiscVConfig.MAX_SLICE_MILLIS;
+        }
+        return (long) ms * 1_000_000L;
+    }
 
-        while (remaining > 0) {
+    private boolean hasPendingWakeupIrq() {
+        if (cpu == null) {
+            return false;
+        }
+        return (cpu.getCsrs()
+            .getMip()
+            & cpu.getCsrs()
+                .getMie())
+            != 0L;
+    }
+
+    private ExecutionResult runNativeMModeSlice() {
+        boolean unlimited = OcRiscVConfig.unlimitedExecutionSpeed;
+        long remaining = unlimited ? Long.MAX_VALUE : Math.max(1000L, (long) OcRiscVConfig.instructionsPerTickSlice);
+        long sliceStartNanos = System.nanoTime();
+        long sliceLimitNanos = maxSliceNanos();
+        nativeSession.pushCpuRegsToNative(cpu);
+
+        while (remaining > 0L) {
+            int chunkLimit = (int) Math.min(remaining, NATIVE_CHUNK_INSNS);
             NativeExecutionSession.SliceResult res = nativeSession
-                .runBatch(cpu, physicalBus, null, null, null, remaining, 0L);
-            remaining -= res.stepsExecuted;
+                .runBatch(cpu, physicalBus, null, null, null, chunkLimit, 0L);
+            if (!unlimited) {
+                remaining -= res.stepsExecuted;
+            }
 
             switch (res.exitCode) {
                 case NativeCpuBridge.EXIT_BUDGET:
-                    return new ExecutionResult.Sleep(0);
+                    if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                        return new ExecutionResult.Sleep(0);
+                    }
+                    break;
                 case NativeCpuBridge.EXIT_WFI:
                     return new ExecutionResult.Sleep(1);
                 case NativeCpuBridge.EXIT_UNHANDLED_TRAP:
@@ -535,8 +620,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     if (sbiAction == SbiHandler.Action.REBOOT) {
                         return new ExecutionResult.Shutdown(true);
                     }
-                    nativeSession.pushCpuStateToNative(cpu);
-                    remaining--;
+                    nativeSession.pushCpuRegsToNative(cpu);
+                    if (!unlimited) {
+                        remaining--;
+                    }
+                    if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                        return new ExecutionResult.Sleep(0);
+                    }
                     break;
                 }
                 case NativeCpuBridge.EXIT_ECALL: {
@@ -547,8 +637,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     if (linuxMode) {
                         return runLinuxSlice();
                     }
-                    nativeSession.pushCpuStateToNative(cpu);
-                    remaining--;
+                    nativeSession.pushCpuRegsToNative(cpu);
+                    if (!unlimited) {
+                        remaining--;
+                    }
+                    if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                        return new ExecutionResult.Sleep(0);
+                    }
                     break;
                 }
                 default:
@@ -563,92 +658,116 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (nativeSession != null && nativeSession.isOpen()) {
             return runNativeLinuxSlice();
         }
+        long sliceStartNanos = System.nanoTime();
+        long sliceLimitNanos = maxSliceNanos();
+        clint.advanceFromWallClock(sliceStartNanos, 0L, cpu.getCsrs());
         drainLinuxSignals();
+        pollVirtioNet();
+        plic.updateCsrs(cpu.getCsrs());
 
-        int sliceBudget = Math.max(10_000, OcRiscVConfig.linuxInstructionsPerTickSlice);
-        long clintStep = Math.max(1L, (CLINT_TICKS_PER_MC_TICK * CLINT_SYNC_INTERVAL_INSNS) / sliceBudget);
-        long clintAccumulated = 0L;
+        boolean unlimited = OcRiscVConfig.unlimitedExecutionSpeed;
+        long remaining = unlimited ? Long.MAX_VALUE
+            : Math.max(10_000L, (long) OcRiscVConfig.linuxInstructionsPerTickSlice);
 
-        for (int i = 0; i < sliceBudget; i++) {
-            if (i > 0 && (i & (CLINT_SYNC_INTERVAL_INSNS - 1)) == 0) {
-                clint.tick(clintStep, cpu.getCsrs());
-                clintAccumulated += clintStep;
-                plic.updateCsrs(cpu.getCsrs());
-            }
+        sliceLoop: while (remaining > 0L) {
+            int chunkLimit = (int) Math.min(remaining, JAVA_CHUNK_INSNS);
+            int chunkSteps = 0;
 
-            RiscVCpu.StepOutcome outcome = cpu.step();
+            for (int i = 0; i < chunkLimit; i++) {
+                RiscVCpu.StepOutcome outcome = cpu.step();
+                chunkSteps++;
 
-            int sysconAction = syscon.getRequestedAction();
-            if (sysconAction != SysconDevice.ACTION_NONE) {
-                syscon.clearRequestedAction();
-                boolean reboot = (sysconAction == SysconDevice.ACTION_REBOOT);
-                return finishLinuxShutdown(reboot);
-            }
+                int sysconAction = syscon.getRequestedAction();
+                if (sysconAction != SysconDevice.ACTION_NONE) {
+                    syscon.clearRequestedAction();
+                    boolean reboot = (sysconAction == SysconDevice.ACTION_REBOOT);
+                    return finishLinuxShutdown(reboot);
+                }
 
-            switch (outcome) {
-                case CONTINUE:
-                    break;
-                case SBI_ECALL: {
-                    if (uefiFirmware != null && uefiFirmware.isStubPc(cpu.getPc())) {
-                        UefiFirmware.Action uefiAct = uefiFirmware.handleEcall(cpu);
-                        if (uefiAct == UefiFirmware.Action.SHUTDOWN || uefiAct == UefiFirmware.Action.IMAGE_EXITED) {
+                switch (outcome) {
+                    case CONTINUE:
+                        break;
+                    case SBI_ECALL: {
+                        if (uefiFirmware != null && uefiFirmware.isStubPc(cpu.getPc())) {
+                            UefiFirmware.Action uefiAct = uefiFirmware.handleEcall(cpu);
+                            if (uefiAct == UefiFirmware.Action.SHUTDOWN
+                                || uefiAct == UefiFirmware.Action.IMAGE_EXITED) {
+                                return finishLinuxShutdown(false);
+                            }
+                            if (uefiAct == UefiFirmware.Action.REBOOT) {
+                                return finishLinuxShutdown(true);
+                            }
+                            if (uefiAct == UefiFirmware.Action.YIELD_WFI) {
+                                clint.advanceFromWallClock(System.nanoTime(), 1L, cpu.getCsrs());
+                                drainLinuxSignals();
+                                drainUartToConsole();
+                                plic.updateCsrs(cpu.getCsrs());
+                                ExecutionResult flushRes = finishLinuxSlice(true);
+                                if (flushRes != null) {
+                                    return flushRes;
+                                }
+                                return new ExecutionResult.Sleep(1);
+                            }
+                            break;
+                        }
+                        SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                        if (sbiAction == SbiHandler.Action.SHUTDOWN) {
                             return finishLinuxShutdown(false);
                         }
-                        if (uefiAct == UefiFirmware.Action.REBOOT) {
+                        if (sbiAction == SbiHandler.Action.REBOOT) {
                             return finishLinuxShutdown(true);
-                        }
-                        if (uefiAct == UefiFirmware.Action.YIELD_WFI) {
-                            long rem = Math.max(1L, CLINT_TICKS_PER_MC_TICK - clintAccumulated);
-                            clint.tick(rem, cpu.getCsrs());
-                            plic.updateCsrs(cpu.getCsrs());
-                            ExecutionResult flushRes = finishLinuxSlice(true);
-                            if (flushRes != null) {
-                                return flushRes;
-                            }
-                            return new ExecutionResult.Sleep(1);
                         }
                         break;
                     }
-                    SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
-                    if (sbiAction == SbiHandler.Action.SHUTDOWN) {
-                        return finishLinuxShutdown(false);
+                    case ECALL: {
+                        ExecutionResult yieldResult = handleEcall();
+                        if (yieldResult != null) {
+                            return yieldResult;
+                        }
+                        break;
                     }
-                    if (sbiAction == SbiHandler.Action.REBOOT) {
-                        return finishLinuxShutdown(true);
+                    case WFI: {
+                        long nowNanos = System.nanoTime();
+                        clint.advanceFromWallClock(nowNanos, 1L, cpu.getCsrs());
+                        drainLinuxSignals();
+                        drainUartToConsole();
+                        pollVirtioNet();
+                        plic.updateCsrs(cpu.getCsrs());
+                        if (hasPendingWakeupIrq()) {
+                            if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                                break sliceLoop;
+                            }
+                            break;
+                        }
+                        ExecutionResult flushRes = finishLinuxSlice(true);
+                        if (flushRes != null) {
+                            return flushRes;
+                        }
+                        return new ExecutionResult.Sleep(1);
                     }
-                    break;
-                }
-                case ECALL: {
-                    ExecutionResult yieldResult = handleEcall();
-                    if (yieldResult != null) {
-                        return yieldResult;
+                    case UNHANDLED_TRAP: {
+                        drainUartToConsole();
+                        return unhandledTrapError();
                     }
-                    break;
+                    default:
+                        return new ExecutionResult.Error("Unexpected CPU step outcome");
                 }
-                case WFI: {
-                    long rem = Math.max(1L, CLINT_TICKS_PER_MC_TICK - clintAccumulated);
-                    clint.tick(rem, cpu.getCsrs());
-                    plic.updateCsrs(cpu.getCsrs());
-                    ExecutionResult flushRes = finishLinuxSlice(true);
-                    if (flushRes != null) {
-                        return flushRes;
-                    }
-                    return new ExecutionResult.Sleep(1);
-                }
-                case UNHANDLED_TRAP: {
-                    drainUartToConsole();
-                    return unhandledTrapError();
-                }
-                default:
-                    return new ExecutionResult.Error("Unexpected CPU step outcome");
+            }
+
+            if (!unlimited) {
+                remaining -= chunkSteps;
+            }
+            long nowNanos = System.nanoTime();
+            clint.advanceFromWallClock(nowNanos, chunkSteps > 0 ? 1L : 0L, cpu.getCsrs());
+            drainLinuxSignals();
+            drainUartToConsole();
+            pollVirtioNet();
+            plic.updateCsrs(cpu.getCsrs());
+
+            if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                break;
             }
         }
-
-        long rem = CLINT_TICKS_PER_MC_TICK - clintAccumulated;
-        if (rem > 0L) {
-            clint.tick(rem, cpu.getCsrs());
-        }
-        plic.updateCsrs(cpu.getCsrs());
 
         ExecutionResult flushRes = finishLinuxSlice(false);
         if (flushRes != null) {
@@ -658,19 +777,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private ExecutionResult runNativeLinuxSlice() {
+        long sliceStartNanos = System.nanoTime();
+        long sliceLimitNanos = maxSliceNanos();
+        clint.advanceFromWallClock(sliceStartNanos, 0L, cpu.getCsrs());
         drainLinuxSignals();
+        pollVirtioNet();
+        plic.updateCsrs(cpu.getCsrs());
 
-        int sliceBudget = Math.max(10_000, OcRiscVConfig.linuxInstructionsPerTickSlice);
-        long clintStep = Math.max(1L, (CLINT_TICKS_PER_MC_TICK * CLINT_SYNC_INTERVAL_INSNS) / sliceBudget);
-        long startMtime = clint.getMtime();
+        nativeSession.pushCpuRegsToNative(cpu);
 
-        nativeSession.pushCpuStateToNative(cpu);
+        boolean unlimited = OcRiscVConfig.unlimitedExecutionSpeed;
+        long remaining = unlimited ? Long.MAX_VALUE
+            : Math.max(10_000L, (long) OcRiscVConfig.linuxInstructionsPerTickSlice);
 
-        int remaining = sliceBudget;
-        while (remaining > 0) {
+        sliceLoop: while (remaining > 0L) {
+            int chunkLimit = (int) Math.min(remaining, NATIVE_CHUNK_INSNS);
             NativeExecutionSession.SliceResult res = nativeSession
-                .runBatch(cpu, physicalBus, clint, plic, syscon, remaining, clintStep);
-            remaining -= res.stepsExecuted;
+                .runBatch(cpu, physicalBus, clint, plic, syscon, chunkLimit, 0L);
+            if (!unlimited) {
+                remaining -= res.stepsExecuted;
+            }
 
             int sysconAction = syscon.getRequestedAction();
             if (sysconAction != SysconDevice.ACTION_NONE) {
@@ -679,12 +805,25 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 return finishLinuxShutdown(reboot);
             }
 
+            long nowNanos = System.nanoTime();
+            clint.advanceFromWallClock(nowNanos, res.stepsExecuted > 0 ? 1L : 0L, cpu.getCsrs());
+            drainLinuxSignals();
+            drainUartToConsole();
+            pollVirtioNet();
+            plic.updateCsrs(cpu.getCsrs());
+            nativeSession.setMip(
+                cpu.getCsrs()
+                    .getMip());
+
             switch (res.exitCode) {
                 case NativeCpuBridge.EXIT_BUDGET:
-                    remaining = 0;
+                    if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                        break sliceLoop;
+                    }
                     break;
                 case NativeCpuBridge.EXIT_SBI_ECALL: {
                     if (uefiFirmware != null && uefiFirmware.isStubPc(cpu.getPc())) {
+                        boolean wasEbs = uefiFirmware.isBootServicesExited();
                         UefiFirmware.Action uefiAct = uefiFirmware.handleEcall(cpu);
                         if (uefiAct == UefiFirmware.Action.SHUTDOWN || uefiAct == UefiFirmware.Action.IMAGE_EXITED) {
                             return finishLinuxShutdown(false);
@@ -693,9 +832,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                             return finishLinuxShutdown(true);
                         }
                         if (uefiAct == UefiFirmware.Action.YIELD_WFI) {
-                            long elapsed = clint.getMtime() - startMtime;
-                            long rem = Math.max(1L, CLINT_TICKS_PER_MC_TICK - Math.max(0L, elapsed));
-                            clint.tick(rem, cpu.getCsrs());
+                            drainUartToConsole();
                             plic.updateCsrs(cpu.getCsrs());
                             ExecutionResult flushRes = finishLinuxSlice(true);
                             if (flushRes != null) {
@@ -703,8 +840,17 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                             }
                             return new ExecutionResult.Sleep(1);
                         }
-                        nativeSession.pushCpuStateToNative(cpu);
-                        remaining--;
+                        if (!wasEbs && uefiFirmware.isBootServicesExited()) {
+                            nativeSession.pushCpuStateToNative(cpu);
+                        } else {
+                            nativeSession.pushCpuRegsToNative(cpu);
+                        }
+                        if (!unlimited) {
+                            remaining--;
+                        }
+                        if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                            break sliceLoop;
+                        }
                         break;
                     }
                     SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
@@ -714,8 +860,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     if (sbiAction == SbiHandler.Action.REBOOT) {
                         return finishLinuxShutdown(true);
                     }
-                    nativeSession.pushCpuStateToNative(cpu);
-                    remaining--;
+                    nativeSession.pushCpuRegsToNative(cpu);
+                    if (!unlimited) {
+                        remaining--;
+                    }
+                    if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                        break sliceLoop;
+                    }
                     break;
                 }
                 case NativeCpuBridge.EXIT_ECALL: {
@@ -723,15 +874,22 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     if (yieldResult != null) {
                         return yieldResult;
                     }
-                    nativeSession.pushCpuStateToNative(cpu);
-                    remaining--;
+                    nativeSession.pushCpuRegsToNative(cpu);
+                    if (!unlimited) {
+                        remaining--;
+                    }
+                    if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                        break sliceLoop;
+                    }
                     break;
                 }
                 case NativeCpuBridge.EXIT_WFI: {
-                    long elapsed = clint.getMtime() - startMtime;
-                    long rem = Math.max(1L, CLINT_TICKS_PER_MC_TICK - Math.max(0L, elapsed));
-                    clint.tick(rem, cpu.getCsrs());
-                    plic.updateCsrs(cpu.getCsrs());
+                    if (hasPendingWakeupIrq()) {
+                        if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                            break sliceLoop;
+                        }
+                        break;
+                    }
                     ExecutionResult flushRes = finishLinuxSlice(true);
                     if (flushRes != null) {
                         return flushRes;
@@ -746,13 +904,6 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     return new ExecutionResult.Error("Unexpected native CPU exit code: " + res.exitCode);
             }
         }
-
-        long elapsed = clint.getMtime() - startMtime;
-        long rem = CLINT_TICKS_PER_MC_TICK - Math.max(0L, elapsed);
-        if (rem > 0L) {
-            clint.tick(rem, cpu.getCsrs());
-        }
-        plic.updateCsrs(cpu.getCsrs());
 
         ExecutionResult flushRes = finishLinuxSlice(false);
         if (flushRes != null) {
@@ -794,7 +945,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (uart.hasTxData()) {
             byte[] tx = uart.drainTxBytes();
             if (tx.length > 0) {
-                consoleBridge.feedOutput(tx);
+                int rxBefore = uart.getRxCount();
+                consoleBridge.feedOutput(tx, uart);
+                if (uart.getRxCount() > rxBefore && plic != null && cpu != null) {
+                    plic.updateCsrs(cpu.getCsrs());
+                }
             }
         }
         if (consoleBridge.consumeBell()) {
@@ -821,6 +976,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             } else if ("clipboard".equals(name) && args != null && args.length >= 2 && args[1] != null) {
                 consoleBridge.feedClipboard(uart, String.valueOf(args[1]));
                 pushedAny = true;
+            } else if ("screen_resized".equals(name) && args != null && args.length >= 3) {
+                String resizedScreen = args[0] != null ? String.valueOf(args[0]) : null;
+                int newW = toIntArg(args[1]);
+                int newH = toIntArg(args[2]);
+                if (consoleBridge.handleScreenResized(resizedScreen, newW, newH) && uefiFirmware != null
+                    && !uefiFirmware.isBootServicesExited()) {
+                    uefiFirmware.setConsoleSize(consoleBridge.getWidth(), consoleBridge.getHeight());
+                }
             }
         }
         if (pushedAny && plic != null) {
@@ -937,9 +1100,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 : image;
             if (LinuxBootLoader.isLinuxImage(maybeUnzipped)) {
                 recognizedLinux = true;
+                OcInternetAccessPolicy netPolicy = createInternetAccessPolicy();
+                OcInternetAccessPolicy activeNetPolicy = netPolicy.isNetworkingEnabled() ? netPolicy : null;
                 activateLinuxBoot(
-                    new LinuxBootLoader.BootConfig(maybeUnzipped, null, null, 0),
-                    Collections.<VirtioBlockDevice.BlockBackend>emptyList());
+                    new LinuxBootLoader.BootConfig(maybeUnzipped, null, null, 0, activeNetPolicy != null),
+                    Collections.<VirtioBlockDevice.BlockBackend>emptyList(),
+                    activeNetPolicy);
                 return null;
             }
         } catch (IllegalArgumentException e) {
@@ -975,6 +1141,22 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private LinuxScanResult performLinuxBootScan(String eepromAddr, String eepromCmdline) {
+        // Synchronize live OC GPU/Screen resolution on the server thread before UEFI/Linux boots
+        // so UEFI ConOut QueryMode and the initial console grid match the real OC screen immediately.
+        if (consoleBridge != null) {
+            String gpuAddr = findFirstComponentOfType("gpu");
+            if (gpuAddr != null) {
+                String screenAddr = findFirstComponentOfType("screen");
+                consoleBridge.syncResolutionFromGpu(machine, gpuAddr, screenAddr);
+            }
+        }
+
+        // Probe OpenComputers Internet Card on the synchronized server thread; networking is ONLY enabled
+        // when an OC "internet" component is installed AND permitted by OC internet settings.
+        OcInternetAccessPolicy probedNetPolicy = createInternetAccessPolicy();
+        probedNetPolicy.probeInternetComponent();
+        OcInternetAccessPolicy activeNetPolicy = probedNetPolicy.isNetworkingEnabled() ? probedNetPolicy : null;
+
         List<String> allFs = findComponentsOfType("filesystem");
         String tmpAddr = machine.tmpAddress();
         List<String> orderedFsAddrs = new ArrayList<String>(allFs.size());
@@ -1013,7 +1195,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 UefiFirmware.BootCandidate uefiCandidate = UefiFirmware.findBootableEfi(vmDrives);
                 if (uefiCandidate != null) {
                     ownershipTransferred = true;
-                    return LinuxScanResult.uefi(uefiCandidate, vmDrives, openedBackends);
+                    return LinuxScanResult.uefi(uefiCandidate, vmDrives, openedBackends, activeNetPolicy);
                 }
             }
 
@@ -1207,7 +1389,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
 
             ownershipTransferred = true;
-            return LinuxScanResult.direct(kernelBytes, initrdBytes, cmdline, openedBackends);
+            return LinuxScanResult.direct(kernelBytes, initrdBytes, cmdline, openedBackends, activeNetPolicy);
         } finally {
             if (!ownershipTransferred) {
                 closeBackendsQuietly(openedBackends);
@@ -1947,9 +2129,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         if (scan.uefiCandidate != null) {
             try {
-                activateUefiBoot(scan.uefiCandidate, scan.drives, scan.backends);
+                activateUefiBoot(scan.uefiCandidate, scan.drives, scan.backends, scan.netPolicy);
                 return null;
             } catch (IllegalArgumentException e) {
+                closeVirtioNet();
                 closeBackendsQuietly(scan.backends);
                 return new ExecutionResult.Error("UEFI boot error: " + e.getMessage());
             }
@@ -1964,17 +2147,28 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 scan.kernelBytes,
                 scan.initrdBytes,
                 scan.cmdline,
-                scan.backends.size());
-            activateLinuxBoot(cfg, scan.backends);
+                scan.backends.size(),
+                scan.netPolicy != null && scan.netPolicy.isNetworkingEnabled());
+            activateLinuxBoot(cfg, scan.backends, scan.netPolicy);
             return null;
         } catch (IllegalArgumentException e) {
+            closeVirtioNet();
             closeBackendsQuietly(scan.backends);
             return new ExecutionResult.Error("Linux boot error: " + e.getMessage());
         }
     }
 
+    private void attachVirtioNetIfAllowed(OcInternetAccessPolicy netPolicy) {
+        closeVirtioNet();
+        if (netPolicy != null && netPolicy.isNetworkingEnabled()) {
+            UserModeNetStack netStack = new UserModeNetStack(netPolicy, VirtioNetDevice.DEFAULT_MAC);
+            this.virtioNet = new VirtioNetDevice(cpu.getRam(), plic, netStack, VirtioNetDevice.DEFAULT_MAC);
+            physicalBus.registerDevice(this.virtioNet);
+        }
+    }
+
     private void activateUefiBoot(UefiFirmware.BootCandidate candidate, List<UefiFirmware.DriveDescriptor> drives,
-        List<VirtioBlockDevice.BlockBackend> newBackends) {
+        List<VirtioBlockDevice.BlockBackend> newBackends, OcInternetAccessPolicy netPolicy) {
         if (newBackends != null) {
             closeVirtioBlocks();
             for (int i = 0; i < newBackends.size(); i++) {
@@ -1983,13 +2177,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 physicalBus.registerDevice(dev);
             }
         }
+        attachVirtioNetIfAllowed(netPolicy);
         syscon.reset();
         clint.reset();
         plic.reset();
         uart.reset();
         consoleBridge.reset();
 
-        this.uefiFirmware = UefiFirmware.boot(candidate, drives, cpu, clint, uart, this.installedMemoryBytes);
+        boolean netEnabled = (this.virtioNet != null);
+        byte[] netMac = netEnabled ? this.virtioNet.getMacAddress() : null;
+        this.uefiFirmware = UefiFirmware.boot(
+            candidate,
+            drives,
+            cpu,
+            clint,
+            uart,
+            this.installedMemoryBytes,
+            consoleBridge.getWidth(),
+            consoleBridge.getHeight(),
+            netEnabled,
+            netMac);
         if (this.installedMemoryBytes > (long) this.memoryBytes) {
             OcRiscVMod.LOG.warn(
                 "Installed RAM ({} MiB) clamped to {} MiB by config/ocriscv.cfg (maxRamBytes).",
@@ -2007,7 +2214,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.initialized = true;
     }
 
-    private void activateLinuxBoot(LinuxBootLoader.BootConfig cfg, List<VirtioBlockDevice.BlockBackend> newBackends) {
+    private void activateLinuxBoot(LinuxBootLoader.BootConfig cfg, List<VirtioBlockDevice.BlockBackend> newBackends,
+        OcInternetAccessPolicy netPolicy) {
         this.uefiFirmware = null;
         if (newBackends != null) {
             closeVirtioBlocks();
@@ -2017,6 +2225,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 physicalBus.registerDevice(dev);
             }
         }
+        attachVirtioNetIfAllowed(netPolicy);
         syscon.reset();
         clint.reset();
         plic.reset();
@@ -2305,12 +2514,15 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             byte[] initrdBytes = (initrdPtr != 0L && initrdLen > 0L) ? ram.readBytes(initrdPtr, (int) initrdLen) : null;
             String cmdline = (cmdlinePtr != 0L && cmdlineLen > 0L) ? readGuestString(cmdlinePtr, cmdlineLen) : null;
 
+            OcInternetAccessPolicy netPolicy = createInternetAccessPolicy();
+            OcInternetAccessPolicy activeNetPolicy = netPolicy.isNetworkingEnabled() ? netPolicy : null;
             LinuxBootLoader.BootConfig cfg = new LinuxBootLoader.BootConfig(
                 kernelBytes,
                 initrdBytes,
                 cmdline,
-                virtioBlocks.size());
-            activateLinuxBoot(cfg, null);
+                virtioBlocks.size(),
+                activeNetPolicy != null);
+            activateLinuxBoot(cfg, null, activeNetPolicy);
             return null;
         } catch (TrapException e) {
             cpu.setReg(RiscVCpu.REG_A0, SyscallNumbers.ERR_FAULT);
@@ -2845,6 +3057,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             consoleBridge.save(consoleTag);
             tag.setTag("console", consoleTag);
         }
+        if (virtioNet != null) {
+            NBTTagCompound netTag = new NBTTagCompound();
+            virtioNet.save(netTag);
+            tag.setTag("virtioNet", netTag);
+        }
 
         nbt.setTag(NBT_ROOT, tag);
     }
@@ -2893,6 +3110,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         if (consoleBridge != null && tag.hasKey("console")) {
             consoleBridge.load(tag.getCompoundTag("console"));
+        }
+        if (virtioNet != null && tag.hasKey("virtioNet")) {
+            virtioNet.load(tag.getCompoundTag("virtioNet"));
         }
         if (nativeSession != null && nativeSession.isOpen()) {
             nativeSession.setJitEnabled(OcRiscVConfig.enableNativeJit);
@@ -3007,25 +3227,28 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         final byte[] initrdBytes;
         final String cmdline;
         final List<VirtioBlockDevice.BlockBackend> backends;
+        final OcInternetAccessPolicy netPolicy;
 
         private LinuxScanResult(UefiFirmware.BootCandidate uefiCandidate, List<UefiFirmware.DriveDescriptor> drives,
-            byte[] kernelBytes, byte[] initrdBytes, String cmdline, List<VirtioBlockDevice.BlockBackend> backends) {
+            byte[] kernelBytes, byte[] initrdBytes, String cmdline, List<VirtioBlockDevice.BlockBackend> backends,
+            OcInternetAccessPolicy netPolicy) {
             this.uefiCandidate = uefiCandidate;
             this.drives = drives;
             this.kernelBytes = kernelBytes;
             this.initrdBytes = initrdBytes;
             this.cmdline = cmdline;
             this.backends = backends;
+            this.netPolicy = netPolicy;
         }
 
         static LinuxScanResult uefi(UefiFirmware.BootCandidate candidate, List<UefiFirmware.DriveDescriptor> drives,
-            List<VirtioBlockDevice.BlockBackend> backends) {
-            return new LinuxScanResult(candidate, drives, null, null, null, backends);
+            List<VirtioBlockDevice.BlockBackend> backends, OcInternetAccessPolicy netPolicy) {
+            return new LinuxScanResult(candidate, drives, null, null, null, backends, netPolicy);
         }
 
         static LinuxScanResult direct(byte[] kernelBytes, byte[] initrdBytes, String cmdline,
-            List<VirtioBlockDevice.BlockBackend> backends) {
-            return new LinuxScanResult(null, null, kernelBytes, initrdBytes, cmdline, backends);
+            List<VirtioBlockDevice.BlockBackend> backends, OcInternetAccessPolicy netPolicy) {
+            return new LinuxScanResult(null, null, kernelBytes, initrdBytes, cmdline, backends, netPolicy);
         }
     }
 

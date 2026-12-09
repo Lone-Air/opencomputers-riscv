@@ -135,16 +135,11 @@ public final class NativeExecutionSession implements AutoCloseable {
         return NativeCpuBridge.getJitCompiledBlocks(requireOpenHandle());
     }
 
-    /**
-     * Copies integer registers, floating-point registers, PC, privilege state, and CSRs from
-     * the Java {@link RiscVCpu} into the native execution context (and flushes the native TLB).
-     */
-    public void pushCpuStateToNative(RiscVCpu cpu) {
-        long h = requireOpenHandle();
-        if (cpu == null) {
-            throw new IllegalArgumentException("cpu must not be null");
-        }
+    public long getJitFlushCount() {
+        return NativeCpuBridge.getJitFlushCount(requireOpenHandle());
+    }
 
+    private void packCpuState(RiscVCpu cpu) {
         regsBuf[0] = 0L;
         for (int i = 1; i < 32; i++) {
             regsBuf[i] = cpu.getReg(i);
@@ -185,8 +180,34 @@ public final class NativeExecutionSession implements AutoCloseable {
         csrsBuf[NativeCpuBridge.CSR_IDX_SATP] = csrs.getSatp();
         csrsBuf[NativeCpuBridge.CSR_IDX_FCSR] = csrs.getFcsr() & 0xFFL;
         csrsBuf[NativeCpuBridge.CSR_IDX_TIME_VALUE] = csrs.getTimeValue();
+    }
 
+    /**
+     * Copies integer registers, floating-point registers, PC, privilege state, and CSRs from
+     * the Java {@link RiscVCpu} into the native execution context and flushes both the native
+     * TLB and the TCG-JIT code cache (use at boot, reset, ExitBootServices, or RAM reloads).
+     */
+    public void pushCpuStateToNative(RiscVCpu cpu) {
+        long h = requireOpenHandle();
+        if (cpu == null) {
+            throw new IllegalArgumentException("cpu must not be null");
+        }
+        packCpuState(cpu);
         NativeCpuBridge.syncStateToNative(h, regsBuf, fregsBuf, csrsBuf);
+    }
+
+    /**
+     * Lightweight sync copying integer registers, floating-point registers, PC, privilege state,
+     * reservation state, and CSRs into the native execution context WITHOUT flushing the TCG-JIT
+     * code cache (only flushes the native TLB if {@code satp} changed).
+     */
+    public void pushCpuRegsToNative(RiscVCpu cpu) {
+        long h = requireOpenHandle();
+        if (cpu == null) {
+            throw new IllegalArgumentException("cpu must not be null");
+        }
+        packCpuState(cpu);
+        NativeCpuBridge.syncCpuRegsToNative(h, regsBuf, fregsBuf, csrsBuf);
     }
 
     /**

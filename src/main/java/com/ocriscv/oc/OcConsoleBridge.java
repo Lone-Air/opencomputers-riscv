@@ -23,8 +23,8 @@ public final class OcConsoleBridge {
 
     public static final int DEFAULT_WIDTH = 80;
     public static final int DEFAULT_HEIGHT = 25;
-    public static final int MAX_WIDTH = 160;
-    public static final int MAX_HEIGHT = 50;
+    public static final int MAX_WIDTH = 320;
+    public static final int MAX_HEIGHT = 120;
 
     public static final int DEFAULT_FG = 0xFFFFFF;
     public static final int DEFAULT_BG = 0x000000;
@@ -111,7 +111,11 @@ public final class OcConsoleBridge {
     private int csiParamCount;
     private int csiCurrentParam;
     private boolean csiHasCurrentParam;
-    private boolean csiPrivateMode;
+    private char csiPrefix;
+
+    // Optional UART RX sink for VT100/ANSI terminal query replies (ESC[6n, ESC[18t, ESC[5n, ESC[c).
+    private Uart16550Device replyUart;
+    private Uart16550Device activeReplyUart;
 
     // Incremental UTF-8 decoder state.
     private int utf8CodePoint;
@@ -188,7 +192,7 @@ public final class OcConsoleBridge {
         this.csiParamCount = 0;
         this.csiCurrentParam = 0;
         this.csiHasCurrentParam = false;
-        this.csiPrivateMode = false;
+        this.csiPrefix = 0;
         this.utf8CodePoint = 0;
         this.utf8Remaining = 0;
     }
@@ -316,6 +320,23 @@ public final class OcConsoleBridge {
         return gpuBound;
     }
 
+    public String getBoundScreenAddress() {
+        return boundScreenAddr;
+    }
+
+    /**
+     * Attaches a {@link Uart16550Device} RX sink so standard VT100/ANSI terminal queries
+     * ({@code ESC[6n}, {@code ESC[18t}, {@code ESC[5n}, {@code ESC[c}) feed replies directly into
+     * guest UART RX.
+     */
+    public void setReplyUart(Uart16550Device uart) {
+        this.replyUart = uart;
+    }
+
+    public Uart16550Device getReplyUart() {
+        return replyUart;
+    }
+
     public void invalidateGpuBinding() {
         this.gpuBound = false;
         this.lastGpuFg = -1;
@@ -356,10 +377,15 @@ public final class OcConsoleBridge {
      * Convenience wrapper feeding a UTF-8 string into the terminal parser.
      */
     public void feedOutput(String text) {
+        feedOutput(text, null);
+    }
+
+    public void feedOutput(String text, Uart16550Device replySink) {
         if (text == null || text.isEmpty()) {
             return;
         }
-        feedOutput(text.getBytes(StandardCharsets.UTF_8));
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        feedOutput(bytes, 0, bytes.length, replySink);
     }
 
     /**
@@ -367,19 +393,40 @@ public final class OcConsoleBridge {
      * Safe and fast to call inside {@code runThreaded()} with zero OpenComputers invocations.
      */
     public void feedOutput(byte[] bytes) {
+        feedOutput(bytes, null);
+    }
+
+    public void feedOutput(byte[] bytes, Uart16550Device replySink) {
         if (bytes == null || bytes.length == 0) {
             return;
         }
-        feedOutput(bytes, 0, bytes.length);
+        feedOutput(bytes, 0, bytes.length, replySink);
     }
 
     public void feedOutput(byte[] bytes, int offset, int length) {
+        feedOutput(bytes, offset, length, null);
+    }
+
+    public void feedOutput(byte[] bytes, int offset, int length, Uart16550Device replySink) {
         if (bytes == null || length <= 0) {
             return;
         }
-        int end = Math.min(bytes.length, offset + length);
-        for (int i = Math.max(0, offset); i < end; i++) {
-            processByte(bytes[i] & 0xFF);
+        Uart16550Device prevSink = this.activeReplyUart;
+        this.activeReplyUart = (replySink != null) ? replySink : this.replyUart;
+        try {
+            int end = Math.min(bytes.length, offset + length);
+            for (int i = Math.max(0, offset); i < end; i++) {
+                processByte(bytes[i] & 0xFF);
+            }
+        } finally {
+            this.activeReplyUart = prevSink;
+        }
+    }
+
+    private void emitTerminalReply(String reply) {
+        Uart16550Device sink = (activeReplyUart != null) ? activeReplyUart : replyUart;
+        if (sink != null && reply != null && !reply.isEmpty()) {
+            sink.pushRxBytes(reply.getBytes(StandardCharsets.US_ASCII));
         }
     }
 
@@ -490,7 +537,7 @@ public final class OcConsoleBridge {
                 csiParamCount = 0;
                 csiCurrentParam = 0;
                 csiHasCurrentParam = false;
-                csiPrivateMode = false;
+                csiPrefix = 0;
                 break;
             case ']':
                 parserState = ParserState.OSC;
@@ -566,20 +613,16 @@ public final class OcConsoleBridge {
             return;
         }
 
-        if (b == '?') {
-            if (csiParamCount == 0 && !csiHasCurrentParam) {
-                csiPrivateMode = true;
+        if (b >= 0x3C && b <= 0x3F) {
+            // Private/secondary parameter prefix bytes ('<', '=', '>', '?').
+            if (csiParamCount == 0 && !csiHasCurrentParam && csiPrefix == 0) {
+                csiPrefix = (char) b;
             }
             return;
         }
 
         if (b >= 0x20 && b <= 0x2F) {
             // Intermediate bytes: ignore safely while staying in CSI.
-            return;
-        }
-
-        if (b >= 0x3C && b <= 0x3F) {
-            // Other private parameter prefix bytes ('<', '=', '>'): ignore safely.
             return;
         }
 
@@ -619,8 +662,11 @@ public final class OcConsoleBridge {
     }
 
     private void executeCsi(char finalChar) {
-        if (csiPrivateMode) {
+        if (csiPrefix == '?') {
             executePrivateCsi(finalChar);
+            return;
+        }
+        if (csiPrefix != 0) {
             return;
         }
 
@@ -737,6 +783,31 @@ public final class OcConsoleBridge {
             }
             case 'u': { // RCP: restore cursor position
                 restoreCursor();
+                break;
+            }
+            case 'n': { // DSR: Device Status Report
+                int mode = csiParamRaw(0, 0);
+                if (mode == 6) {
+                    // CPR: Cursor Position Report (1-based row;col)
+                    emitTerminalReply("\033[" + (cursorY + 1) + ";" + (cursorX + 1) + "R");
+                } else if (mode == 5) {
+                    // Device Status OK
+                    emitTerminalReply("\033[0n");
+                }
+                break;
+            }
+            case 't': { // XTWINOPS: window manipulation / size query
+                int op = csiParamRaw(0, 0);
+                if (op == 18) {
+                    // Report text area size in characters: ESC[8;<rows>;<cols>t
+                    emitTerminalReply("\033[8;" + height + ";" + width + "t");
+                }
+                break;
+            }
+            case 'c': { // DA1: Primary Device Attributes (VT100 with AVO)
+                if (csiParamRaw(0, 0) == 0) {
+                    emitTerminalReply("\033[?1;2c");
+                }
                 break;
             }
             case 'r': { // DECSTBM: set top and bottom scroll margins
@@ -1127,7 +1198,7 @@ public final class OcConsoleBridge {
         }
 
         boolean needsBind = !gpuBound || !gpuAddr.equals(boundGpuAddr)
-            || (screenAddr != null && !screenAddr.equals(boundScreenAddr));
+            || (boundScreenAddr == null && screenAddr != null && !screenAddr.isEmpty());
         if (needsBind) {
             if (!bindAndQueryResolution(machine, gpuAddr, screenAddr)) {
                 return;
@@ -1166,22 +1237,67 @@ public final class OcConsoleBridge {
         }
     }
 
+    /**
+     * Binds the GPU (if not already bound to an active screen) and synchronizes this console's
+     * dimensions from the live OC GPU/Screen resolution. Safe to invoke on the server thread
+     * before booting UEFI/Linux so firmware and kernel output match the real OC screen immediately.
+     */
+    public boolean syncResolutionFromGpu(Machine machine, String gpuAddr, String screenAddr) {
+        if (machine == null || gpuAddr == null || gpuAddr.isEmpty()) {
+            return false;
+        }
+        return bindAndQueryResolution(machine, gpuAddr, screenAddr);
+    }
+
+    /**
+     * Applies a live OpenComputers {@code screen_resized(screenAddress, newWidth, newHeight)}
+     * signal, resizing the internal terminal buffer and marking all rows dirty for repaint.
+     *
+     * @return {@code true} if the signal applied to the active screen and dimensions are valid
+     */
+    public boolean handleScreenResized(String screenAddr, int newWidth, int newHeight) {
+        if (newWidth <= 0 || newHeight <= 0) {
+            return false;
+        }
+        if (boundScreenAddr != null && !boundScreenAddr.isEmpty()
+            && screenAddr != null
+            && !screenAddr.isEmpty()
+            && !boundScreenAddr.equals(screenAddr)) {
+            return false;
+        }
+        resize(newWidth, newHeight);
+        return true;
+    }
+
     private boolean bindAndQueryResolution(Machine machine, String gpuAddr, String screenAddr) {
         try {
-            if (screenAddr != null && !screenAddr.isEmpty()) {
-                machine.invoke(gpuAddr, "bind", new Object[] { screenAddr });
-            }
-            Object[] res = machine.invoke(gpuAddr, "getResolution", new Object[0]);
-            if (res != null && res.length >= 2 && res[0] instanceof Number && res[1] instanceof Number) {
-                int gpuW = ((Number) res[0]).intValue();
-                int gpuH = ((Number) res[1]).intValue();
-                if (gpuW > 0 && gpuH > 0) {
-                    resize(gpuW, gpuH);
+            // Prefer the GPU's already-active bound screen when present so custom resolutions
+            // or multi-screen setups are respected; otherwise bind the discovered screen.
+            String activeScreen = null;
+            try {
+                Object[] screenRes = machine.invoke(gpuAddr, "getScreen", new Object[0]);
+                if (screenRes != null && screenRes.length >= 1 && screenRes[0] instanceof String) {
+                    String s = (String) screenRes[0];
+                    if (!s.isEmpty()) {
+                        activeScreen = s;
+                    }
                 }
+            } catch (Exception ignored) {}
+
+            String targetScreen = activeScreen;
+            if (targetScreen == null && screenAddr != null && !screenAddr.isEmpty()) {
+                machine.invoke(gpuAddr, "bind", new Object[] { screenAddr });
+                targetScreen = screenAddr;
             }
+
+            boolean resized = queryAndApplyGpuResolution(machine, gpuAddr, "getResolution");
+            if (!resized) {
+                queryAndApplyGpuResolution(machine, gpuAddr, "maxResolution");
+            }
+
             gpuBound = true;
             boundGpuAddr = gpuAddr;
-            boundScreenAddr = screenAddr;
+            boundScreenAddr = targetScreen;
             lastGpuFg = -1;
             lastGpuBg = -1;
             markAllDirty();
@@ -1190,6 +1306,21 @@ public final class OcConsoleBridge {
             gpuBound = false;
             return false;
         }
+    }
+
+    private boolean queryAndApplyGpuResolution(Machine machine, String gpuAddr, String method) {
+        try {
+            Object[] res = machine.invoke(gpuAddr, method, new Object[0]);
+            if (res != null && res.length >= 2 && res[0] instanceof Number && res[1] instanceof Number) {
+                int gpuW = ((Number) res[0]).intValue();
+                int gpuH = ((Number) res[1]).intValue();
+                if (gpuW > 0 && gpuH > 0) {
+                    resize(gpuW, gpuH);
+                    return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     private void flushRow(Machine machine, String gpuAddr, int y, StringBuilder runBuf) throws Exception {
