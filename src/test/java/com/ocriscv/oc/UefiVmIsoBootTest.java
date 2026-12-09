@@ -1,0 +1,1000 @@
+package com.ocriscv.oc;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+
+import net.minecraft.item.ItemStack;
+
+import org.junit.After;
+import org.junit.Assume;
+import org.junit.Before;
+import org.junit.Test;
+
+import com.ocriscv.OcRiscVConfig;
+import com.ocriscv.cpu.NativeCpuBridge;
+import com.ocriscv.cpu.NativeExecutionSession;
+import com.ocriscv.cpu.NativeLoader;
+import com.ocriscv.cpu.RamMemory;
+import com.ocriscv.cpu.RiscVCpu;
+import com.ocriscv.firmware.ElToritoGptScanner;
+import com.ocriscv.firmware.FatEspReader;
+import com.ocriscv.firmware.Pe32PlusLoader;
+import com.ocriscv.firmware.UefiConstants;
+import com.ocriscv.firmware.UefiFirmware;
+import com.ocriscv.optical.Iso9660FileSystem;
+import com.ocriscv.optical.ReadOnlyFileSystem;
+import com.ocriscv.platform.ClintDevice;
+import com.ocriscv.platform.PhysicalBus;
+import com.ocriscv.platform.PlicDevice;
+import com.ocriscv.platform.SbiHandler;
+import com.ocriscv.platform.SysconDevice;
+import com.ocriscv.platform.Uart16550Device;
+import com.ocriscv.platform.VirtioBlockDevice;
+
+import li.cil.oc.api.fs.FileSystem;
+import li.cil.oc.api.machine.ExecutionResult;
+import li.cil.oc.api.machine.Machine;
+import li.cil.oc.api.machine.MachineHost;
+import li.cil.oc.api.network.Component;
+import li.cil.oc.api.network.Environment;
+import li.cil.oc.api.network.Message;
+import li.cil.oc.api.network.Network;
+import li.cil.oc.api.network.Node;
+
+/**
+ * Unit and end-to-end VM integration tests for real virtual-machine Linux ISO booting:
+ * <ul>
+ * <li>{@link ElToritoGptScanner} (ISO 9660 El Torito Platform {@code 0xEF}, GPT ESP, MBR {@code 0xEF})</li>
+ * <li>{@link FatEspReader} (FAT12/FAT16 + VFAT LFN lookup for {@code /EFI/BOOT/BOOTRISCV64.EFI})</li>
+ * <li>{@link Pe32PlusLoader} (PE32+ {@code 0x5064} sections, BSS zeroing, {@code DIR64} relocations)</li>
+ * <li>{@link UefiFirmware} (ConOut, {@code RISCV_EFI_BOOT_PROTOCOL}, {@code AllocatePages}/{@code GetMemoryMap}/
+ * {@code ExitBootServices}, {@code ResetSystem})</li>
+ * <li>{@link RiscVArchitecture} Virtual Storage Bus + automatic UEFI VM boot with zero host kernel peeking</li>
+ * <li>Guarded live boot test of real unmodified {@code alpine-standard-3.25.0-riscv64.iso} through unmodified
+ * GNU GRUB 2.16 -&gt; Linux 7.3.7-1-lts PE32+ EFI stub -&gt; {@code ExitBootServices()} -&gt; Linux kernel</li>
+ * </ul>
+ */
+public class UefiVmIsoBootTest {
+
+    private static final int ISO_SECTOR = 2048;
+    private static final int BLK_SECTOR = 512;
+    private static final File REAL_ALPINE_ISO = new File(
+        "/mnt/d/GT_New_Horizons_2.9.0_Server_Java_17-26/config/ocriscv/isos/alpine-standard-3.25.0-riscv64.iso");
+
+    private File tempDir;
+
+    @Before
+    public void setUp() throws IOException {
+        this.tempDir = Files.createTempDirectory("ocriscv_uefi_vm_test")
+            .toFile();
+    }
+
+    @After
+    public void tearDown() {
+        deleteDir(this.tempDir);
+    }
+
+    @Test
+    public void testElToritoGptAndMbrScannerWithFat12EspReader() throws Exception {
+        byte[] efiPayload = "SYNTHETIC_BOOTRISCV64_PAYLOAD_DATA".getBytes(StandardCharsets.US_ASCII);
+        byte[] fat12Esp = buildMinimalFat12Esp("bootriscv64.efi", efiPayload);
+
+        // 1. Test hybrid GPT + El Torito ISO image.
+        byte[] isoBytes = buildHybridElToritoGptIso(fat12Esp);
+        VirtioBlockDevice.MemoryBlockBackend isoBackend = new VirtioBlockDevice.MemoryBlockBackend(isoBytes, true);
+        ElToritoGptScanner.ScanResult scan = ElToritoGptScanner.scan(isoBackend);
+
+        assertTrue("Expected ISO 9660 detection", scan.hasIso9660);
+        assertTrue("Expected GPT detection", scan.hasGpt);
+        assertNotNull("Expected El Torito ESP", scan.elToritoEsp);
+        assertNotNull("Expected preferred ESP", scan.preferredEsp);
+        assertTrue(scan.preferredEsp.esp);
+        assertEquals(ElToritoGptScanner.PartitionScheme.EL_TORITO, scan.preferredEsp.scheme);
+
+        ElToritoGptScanner.SliceBlockBackend espSlice = new ElToritoGptScanner.SliceBlockBackend(
+            isoBackend,
+            scan.preferredEsp.byteOffset,
+            scan.preferredEsp.byteLength,
+            true);
+        assertTrue(espSlice.isReadOnly());
+        FatEspReader fat = FatEspReader.open(espSlice);
+        assertNotNull("Expected valid FAT12 ESP", fat);
+        assertEquals(FatEspReader.FatType.FAT12, fat.getFatType());
+        assertTrue(fat.exists("/EFI/BOOT/BOOTRISCV64.EFI"));
+        assertTrue(fat.exists("\\efi\\boot\\bootriscv64.efi"));
+        assertArrayEquals(efiPayload, fat.readFile("/EFI/BOOT/BOOTRISCV64.EFI", 1024 * 1024));
+
+        // 2. Test legacy MBR partition type 0xEF ESP.
+        byte[] mbrDisk = new byte[64 * BLK_SECTOR + fat12Esp.length];
+        mbrDisk[510] = 0x55;
+        mbrDisk[511] = (byte) 0xAA;
+        int pOff = 446;
+        mbrDisk[pOff + 4] = (byte) 0xEF; // EFI System Partition
+        putU32LE(mbrDisk, pOff + 8, 64);
+        putU32LE(mbrDisk, pOff + 12, fat12Esp.length / BLK_SECTOR);
+        System.arraycopy(fat12Esp, 0, mbrDisk, 64 * BLK_SECTOR, fat12Esp.length);
+
+        ElToritoGptScanner.ScanResult mbrScan = ElToritoGptScanner
+            .scan(new VirtioBlockDevice.MemoryBlockBackend(mbrDisk, false));
+        assertTrue(mbrScan.hasMbr);
+        assertFalse(mbrScan.hasGpt);
+        assertNotNull(mbrScan.preferredEsp);
+        assertEquals(ElToritoGptScanner.PartitionScheme.MBR, mbrScan.preferredEsp.scheme);
+        assertEquals(64L * BLK_SECTOR, mbrScan.preferredEsp.byteOffset);
+    }
+
+    @Test
+    public void testPe32PlusLoaderSectionsBssAndDir64Relocations() throws Exception {
+        byte[] textCode = new byte[] { 0x13, 0x00, 0x00, 0x00, 0x67, (byte) 0x80, 0x00, 0x00 }; // nop; ret
+        byte[] dataSec = new byte[16];
+        long origBase = 0x0000_0000_0010_0000L;
+        putU64LE(dataSec, 0, origBase + 0x2008L); // Pointer to be DIR64-relocated!
+        putU64LE(dataSec, 8, 0x1122_3344_5566_7788L);
+
+        byte[] pe = buildSyntheticPe32Plus(origBase, textCode, dataSec, new int[] { 0x2000 });
+        assertTrue(Pe32PlusLoader.isRiscV64Pe(pe));
+
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, 16 * 1024 * 1024);
+        long loadAddr = RamMemory.RAM_BASE + 0x0040_0000L;
+        Pe32PlusLoader.LoadedPe loaded = Pe32PlusLoader.load(pe, ram, loadAddr);
+
+        assertEquals(loadAddr, loaded.loadAddress);
+        assertEquals(loadAddr + 0x1000L, loaded.entryPc);
+        assertEquals(Pe32PlusLoader.SUBSYSTEM_EFI_APPLICATION, loaded.subsystem);
+
+        // Verify .text loaded cleanly and DIR64 relocation adjusted pointer by (loadAddr - origBase).
+        assertEquals(0x0000_0013, ram.read32(loadAddr + 0x1000L));
+        assertEquals(0x0000_8067, ram.read32(loadAddr + 0x1004L));
+        assertEquals(loadAddr + 0x2008L, ram.read64(loadAddr + 0x2000L));
+        assertEquals(0x1122_3344_5566_7788L, ram.read64(loadAddr + 0x2008L));
+
+        // Invalid machine architecture must be rejected.
+        byte[] badPe = pe.clone();
+        int peOff = readU32LE(badPe, 0x3C);
+        badPe[peOff + 4] = (byte) 0x64;
+        badPe[peOff + 5] = (byte) 0x86; // x86_64
+        assertFalse(Pe32PlusLoader.isRiscV64Pe(badPe));
+        try {
+            Pe32PlusLoader.inspect(badPe);
+            fail("Expected IllegalArgumentException for non-RISCV64 PE32+");
+        } catch (IllegalArgumentException expected) {}
+    }
+
+    @Test
+    public void testUefiFirmwareExecutesSyntheticPe32PlusAndBootsThroughRiscVArchitecture() throws Exception {
+        // Build a synthetic RV64 PE32+ UEFI application that exercises:
+        // 1) ConOut->OutputString(L"UEFI-VM-OK\r\n")
+        // 2) BS->LocateProtocol(RISCV_EFI_BOOT_PROTOCOL) -> GetBootHartid() == 0
+        // 3) BS->AllocatePages() -> BS->GetMemoryMap() -> BS->ExitBootServices() (testing wrong MapKey first!)
+        // 4) RS->ResetSystem(EfiResetShutdown)
+        byte[] efiApp = buildSyntheticUefiTestAppPe();
+        byte[] fat12Esp = buildMinimalFat12Esp("bootriscv64.efi", efiApp);
+        byte[] isoBytes = buildHybridElToritoGptIso(fat12Esp);
+
+        File isoFile = new File(this.tempDir, "synthetic_uefi_vm.iso");
+        try (FileOutputStream fos = new FileOutputStream(isoFile)) {
+            fos.write(isoBytes);
+        }
+
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        Iso9660FileSystem isoFs = new Iso9660FileSystem(isoFile);
+        try {
+            ReadOnlyFileSystem roFs = new ReadOnlyFileSystem(isoFs);
+            UefiArchSimEnv env = new UefiArchSimEnv(roFs);
+            RiscVArchitecture arch = env.createArch(32 * 1024 * 1024);
+            assertTrue(arch.initialize());
+
+            ExecutionResult res = runUntilStop(arch, 60);
+            assertTrue(
+                "Expected clean UEFI ResetSystem Shutdown, got: " + describe(res),
+                res instanceof ExecutionResult.Shutdown);
+            assertFalse("Expected shutdown (not reboot)", ((ExecutionResult.Shutdown) res).reboot);
+            assertTrue("Architecture must enter Linux/VM mode", arch.isLinuxMode());
+            assertEquals("VirtIO-Blk CD-ROM slot must be attached", 1, arch.getVirtioBlockCount());
+            assertNotNull("UefiFirmware instance must be active", arch.getUefiFirmware());
+            assertTrue(
+                "ExitBootServices() must have succeeded",
+                arch.getUefiFirmware()
+                    .isBootServicesExited());
+
+            String screen = arch.getConsoleBridge()
+                .getScreenText();
+            assertTrue("Expected VM POST banner on OC screen:\n" + screen, screen.contains("OC-RISC-V UEFI Firmware"));
+            assertTrue("Expected VirtIO0 CD-ROM in POST:\n" + screen, screen.contains("VirtIO0: [CD-ROM]"));
+            assertTrue("Expected PE32+ ConOut output 'UEFI-VM-OK':\n" + screen, screen.contains("UEFI-VM-OK"));
+            assertTrue("Expected ExitBootServices confirmation 'EBS-OK':\n" + screen, screen.contains("EBS-OK"));
+
+            arch.close();
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+            isoFs.close();
+        }
+    }
+
+    /**
+     * Guarded live integration test booting the real unmodified {@code alpine-standard-3.25.0-riscv64.iso}
+     * through real unmodified GNU GRUB 2.16 ({@code /EFI/BOOT/bootriscv64.efi}) -&gt; Linux 7.3.7-1-lts
+     * PE32+ EFI stub -&gt; {@code ExitBootServices()} -&gt; {@code SetVirtualAddressMap()} -&gt; Linux kernel
+     * under TCG-JIT v2. Skipped cleanly on machines where {@code /mnt/d/.../alpine-standard-3.25.0-riscv64.iso}
+     * is not present.
+     */
+    @Test
+    public void testLiveRealAlpineIsoBootsThroughUnmodifiedGrub2AndLinuxEfiStub() throws Exception {
+        Assume.assumeTrue("Real Alpine ISO not present on host", REAL_ALPINE_ISO.isFile());
+        Assume.assumeTrue("Native TCG-JIT v2 not available on host", NativeLoader.isAvailable());
+
+        int ramSize = 256 * 1024 * 1024;
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, ramSize);
+        NativeExecutionSession nativeSession = new NativeExecutionSession(ram.getBaseAddress(), ram.getSize());
+        VirtioBlockDevice.FileBlockBackend isoBackend = new VirtioBlockDevice.FileBlockBackend(REAL_ALPINE_ISO, true);
+
+        try {
+            nativeSession.setJitEnabled(true);
+            ram.attachNativeHandle(nativeSession.getHandle());
+
+            PhysicalBus bus = new PhysicalBus(ram);
+            SysconDevice syscon = new SysconDevice();
+            ClintDevice clint = new ClintDevice();
+            PlicDevice plic = new PlicDevice();
+            Uart16550Device uart = new Uart16550Device(plic);
+            SbiHandler sbi = new SbiHandler(clint, uart);
+            VirtioBlockDevice vblk = new VirtioBlockDevice(0, ram, plic, isoBackend);
+
+            bus.registerDevice(syscon);
+            bus.registerDevice(clint);
+            bus.registerDevice(plic);
+            bus.registerDevice(uart);
+            bus.registerDevice(vblk);
+
+            RiscVCpu cpu = new RiscVCpu(bus);
+            clint.attachCsrs(cpu.getCsrs());
+
+            List<UefiFirmware.DriveDescriptor> drives = Collections
+                .singletonList(new UefiFirmware.DriveDescriptor(0, isoBackend, true, REAL_ALPINE_ISO.getName()));
+            UefiFirmware.BootCandidate cand = UefiFirmware.findBootableEfi(drives);
+            assertNotNull("Real Alpine ISO must be detected as UEFI-bootable", cand);
+            assertEquals(ElToritoGptScanner.PartitionScheme.EL_TORITO, cand.espPartition.scheme);
+
+            UefiFirmware uefi = UefiFirmware.boot(cand, drives, cpu, clint, uart);
+            clint.attachCsrs(cpu.getCsrs());
+            plic.updateCsrs(cpu.getCsrs());
+            nativeSession.pushCpuStateToNative(cpu);
+
+            StringBuilder consoleOut = new StringBuilder();
+            long deadline = System.currentTimeMillis() + 20_000L;
+            long postEbsSteps = 0L;
+
+            while (System.currentTimeMillis() < deadline && postEbsSteps < 400_000_000L) {
+                if (uart.hasTxData()) {
+                    consoleOut.append(new String(uart.drainTxBytes(), StandardCharsets.ISO_8859_1));
+                }
+                NativeExecutionSession.SliceResult res = nativeSession
+                    .runBatch(cpu, bus, clint, plic, syscon, 5_000_000, 16L);
+                if (uefi.isBootServicesExited()) {
+                    postEbsSteps += res.stepsExecuted;
+                }
+                if (res.exitCode == NativeCpuBridge.EXIT_BUDGET) {
+                    clint.tick(5_000L, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    nativeSession.pushCpuStateToNative(cpu);
+                } else if (res.exitCode == NativeCpuBridge.EXIT_SBI_ECALL) {
+                    if (uefi.isStubPc(cpu.getPc())) {
+                        UefiFirmware.Action act = uefi.handleEcall(cpu);
+                        if (act == UefiFirmware.Action.YIELD_WFI) {
+                            clint.tick(500_000L, cpu.getCsrs());
+                            plic.updateCsrs(cpu.getCsrs());
+                        } else if (act != UefiFirmware.Action.CONTINUE) {
+                            break;
+                        }
+                    } else {
+                        SbiHandler.Action act = sbi.handle(cpu);
+                        if (act != SbiHandler.Action.CONTINUE) {
+                            break;
+                        }
+                    }
+                    nativeSession.pushCpuStateToNative(cpu);
+                } else if (res.exitCode == NativeCpuBridge.EXIT_WFI) {
+                    clint.tick(500_000L, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    nativeSession.pushCpuStateToNative(cpu);
+                } else {
+                    fail(
+                        "Unexpected trap during real Alpine UEFI boot: exitCode=" + res.exitCode
+                            + " pc=0x"
+                            + Long.toHexString(cpu.getPc()));
+                }
+            }
+
+            if (uart.hasTxData()) {
+                consoleOut.append(new String(uart.drainTxBytes(), StandardCharsets.ISO_8859_1));
+            }
+            String consoleText = consoleOut.toString();
+            assertTrue("Expected VM POST banner in console output", consoleText.contains("OC-RISC-V UEFI Firmware"));
+            assertTrue("Expected real GNU GRUB banner in console output", consoleText.contains("GNU GRUB"));
+            assertTrue("Expected GRUB menu booting Linux lts", consoleText.contains("Booting `Linux lts'"));
+            assertTrue("Expected Linux EFI stub to complete ExitBootServices()", uefi.isBootServicesExited());
+
+            // Verify live Linux 7.3.7-1-lts kernel printk buffer in guest RAM.
+            String dmesg = extractDmesgFromRam(ram, ramSize);
+            assertTrue("Expected Linux version 7.3.7 in kernel dmesg", dmesg.contains("Linux version 7.3.7"));
+            assertTrue("Expected EFI v2.10 by OC-RISC-V UEFI in dmesg", dmesg.contains("EFI v2.10 by OC-RISC-V UEFI"));
+            assertTrue(
+                "Expected efivars registration in dmesg",
+                dmesg.contains("efivars: Registered efivars operations"));
+            assertTrue("Expected ttyS0 16550A console enabled in dmesg", dmesg.contains("console [ttyS0] enabled"));
+        } finally {
+            ram.detachNativeHandle();
+            nativeSession.close();
+            isoBackend.close();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Synthetic UEFI PE32+ app, FAT12 ESP, and Hybrid El Torito + GPT builders
+    // -------------------------------------------------------------------------
+
+    /**
+     * Builds a real RV64 PE32+ UEFI application (code in .text at RVA 0x1000, data/strings in .data at RVA 0x2000)
+     * that exercises ConOut, RISCV_EFI_BOOT_PROTOCOL, AllocatePages, GetMemoryMap, ExitBootServices (wrong key
+     * rejection + valid key success), and ResetSystem(Shutdown).
+     */
+    private static byte[] buildSyntheticUefiTestAppPe() {
+        // .data layout (RVA 0x2000):
+        // +0x000: UTF-16LE "UEFI-VM-OK\r\n"
+        // +0x040: UTF-16LE "EBS-OK\r\n"
+        // +0x080: GUID_RISCV_EFI_BOOT (16 bytes)
+        // +0x0A0: scratch out ptrs (protoPtr, hartId, pageAddr, mapSize, mapKey, descSize, descVer)
+        // +0x100: memory map buffer (3584 bytes)
+        byte[] data = new byte[4096];
+        writeUtf16(data, 0x000, "UEFI-VM-OK\r\n");
+        writeUtf16(data, 0x040, "EBS-OK\r\n");
+        System.arraycopy(UefiConstants.GUID_RISCV_EFI_BOOT.bytes, 0, data, 0x080, 16);
+
+        RvAsm a = new RvAsm();
+        // Entry: a0 = ImageHandle, a1 = SystemTable
+        // s0 = ImageHandle, s1 = SystemTable, s2 = BootServices, s3 = RuntimeServices, s4 = ConOut, s5 = .data base
+        a.mv(8, 10); // s0 = ImageHandle
+        a.mv(9, 11); // s1 = SystemTable
+        a.ld(18, 9, 0x60); // s2 = SystemTable->BootServices
+        a.ld(19, 9, 0x58); // s3 = SystemTable->RuntimeServices
+        a.ld(20, 9, 0x40); // s4 = SystemTable->ConOut
+
+        // Compute s5 = PC-relative address of .data (at RVA 0x2000; current offset is a.size() inside .text at RVA
+        // 0x1000)
+        int auipcPos = a.size();
+        int dataRel = 0x1000 - auipcPos; // (0x2000 - (0x1000 + auipcPos))
+        int hi = (dataRel + 0x800) & ~0xFFF;
+        int lo = dataRel - hi;
+        a.auipc(21, hi); // s5 = pc + hi
+        a.addi(21, 21, lo); // s5 = .data base
+
+        // 1. ConOut->OutputString(ConOut, L"UEFI-VM-OK\r\n")
+        a.mv(10, 20);
+        a.addi(11, 21, 0x000);
+        a.ld(5, 20, 0x08); // ConOut->OutputString
+        a.jalr(1, 5, 0);
+
+        // 2. BS->LocateProtocol(&GUID_RISCV_EFI_BOOT, NULL, &protoPtr)
+        a.addi(10, 21, 0x080);
+        a.addi(11, 0, 0);
+        a.addi(12, 21, 0x0A0);
+        a.ld(5, 18, 0x140); // BS->LocateProtocol
+        a.jalr(1, 5, 0);
+        // Call proto->GetBootHartid(proto, &hartId)
+        a.ld(10, 21, 0x0A0);
+        a.addi(11, 21, 0x0A8);
+        a.ld(5, 10, 0x08);
+        a.jalr(1, 5, 0);
+
+        // 3. BS->AllocatePages(ALLOCATE_ANY_PAGES=0, EFI_LOADER_DATA=2, 2 pages, &pageAddr)
+        a.addi(10, 0, 0);
+        a.addi(11, 0, 2);
+        a.addi(12, 0, 2);
+        a.addi(13, 21, 0x0B0);
+        a.ld(5, 18, 0x28); // BS->AllocatePages
+        a.jalr(1, 5, 0);
+
+        // 4. BS->GetMemoryMap(&mapSize, mapBuf, &mapKey, &descSize, &descVer)
+        a.addi(6, 0, 2047);
+        a.sd(6, 21, 0x0B8); // mapSize = 2047
+        a.addi(10, 21, 0x0B8);
+        a.addi(11, 21, 0x100);
+        a.addi(12, 21, 0x0C0);
+        a.addi(13, 21, 0x0C8);
+        a.addi(14, 21, 0x0D0);
+        a.ld(5, 18, 0x38); // BS->GetMemoryMap
+        a.jalr(1, 5, 0);
+
+        // 5a. Call ExitBootServices with wrong key (mapKey + 1) -> must NOT exit yet!
+        a.mv(10, 8);
+        a.ld(11, 21, 0x0C0);
+        a.addi(11, 11, 1);
+        a.ld(5, 18, 0xE8); // BS->ExitBootServices
+        a.jalr(1, 5, 0);
+
+        // Print "EBS-OK\r\n" while ConOut is still alive (proves wrong MapKey was rejected!)
+        a.mv(10, 20);
+        a.addi(11, 21, 0x040);
+        a.ld(5, 20, 0x08);
+        a.jalr(1, 5, 0);
+
+        // 5b. Call ExitBootServices with real mapKey -> succeeds!
+        a.mv(10, 8);
+        a.ld(11, 21, 0x0C0);
+        a.ld(5, 18, 0xE8);
+        a.jalr(1, 5, 0);
+
+        // 6. RS->ResetSystem(EFI_RESET_SHUTDOWN=2, 0, 0, NULL)
+        a.addi(10, 0, UefiConstants.EFI_RESET_SHUTDOWN);
+        a.addi(11, 0, 0);
+        a.addi(12, 0, 0);
+        a.addi(13, 0, 0);
+        a.ld(5, 19, 0x68); // RS->ResetSystem
+        a.jalr(1, 5, 0);
+
+        // Fallback loop
+        a.emit(0x0000_006F);
+
+        return buildSyntheticPe32Plus(0L, a.toBytes(), data, null);
+    }
+
+    private static byte[] buildSyntheticPe32Plus(long imageBase, byte[] textBytes, byte[] dataBytes,
+        int[] dir64RelocRvas) {
+        int headersSize = 0x1000;
+        int textRva = 0x1000;
+        int textRawSize = alignUp(Math.max(16, textBytes.length), 0x1000);
+        int dataRva = textRva + textRawSize;
+        int dataRawSize = alignUp(Math.max(16, dataBytes.length), 0x1000);
+        boolean hasReloc = dir64RelocRvas != null && dir64RelocRvas.length > 0;
+        int relocRva = dataRva + dataRawSize;
+        byte[] relocBuf = hasReloc ? buildDir64RelocBlock(dir64RelocRvas) : new byte[0];
+        int relocRawSize = hasReloc ? alignUp(relocBuf.length, 0x1000) : 0;
+        int totalSize = headersSize + textRawSize + dataRawSize + relocRawSize;
+
+        byte[] pe = new byte[totalSize];
+        pe[0] = 'M';
+        pe[1] = 'Z';
+        int peOff = 0x40;
+        putU32LE(pe, 0x3C, peOff);
+
+        pe[peOff] = 'P';
+        pe[peOff + 1] = 'E';
+        putU16LE(pe, peOff + 4, Pe32PlusLoader.IMAGE_FILE_MACHINE_RISCV64);
+        int numSections = hasReloc ? 3 : 2;
+        putU16LE(pe, peOff + 6, numSections);
+        int optSize = 112 + 16 * 8;
+        putU16LE(pe, peOff + 20, optSize);
+        putU16LE(pe, peOff + 22, 0x022E); // characteristics
+
+        int opt = peOff + 24;
+        putU16LE(pe, opt + 0, Pe32PlusLoader.PE32_PLUS_MAGIC);
+        putU32LE(pe, opt + 16, textRva); // AddressOfEntryPoint
+        putU64LE(pe, opt + 24, imageBase);
+        putU32LE(pe, opt + 32, 0x1000); // SectionAlignment
+        putU32LE(pe, opt + 36, 0x200); // FileAlignment
+        putU32LE(pe, opt + 56, totalSize); // SizeOfImage
+        putU32LE(pe, opt + 60, headersSize); // SizeOfHeaders
+        putU16LE(pe, opt + 68, Pe32PlusLoader.SUBSYSTEM_EFI_APPLICATION);
+        putU32LE(pe, opt + 108, 16); // NumberOfRvaAndSizes
+        if (hasReloc) {
+            putU32LE(pe, opt + 112 + 5 * 8, relocRva);
+            putU32LE(pe, opt + 112 + 5 * 8 + 4, relocBuf.length);
+        }
+
+        int sec = opt + optSize;
+        writeSectionHeader(pe, sec, ".text", textBytes.length, textRva, textRawSize, textRva);
+        writeSectionHeader(pe, sec + 40, ".data", dataBytes.length, dataRva, dataRawSize, dataRva);
+        if (hasReloc) {
+            writeSectionHeader(pe, sec + 80, ".reloc", relocBuf.length, relocRva, relocRawSize, relocRva);
+        }
+
+        System.arraycopy(textBytes, 0, pe, textRva, textBytes.length);
+        System.arraycopy(dataBytes, 0, pe, dataRva, dataBytes.length);
+        if (hasReloc) {
+            System.arraycopy(relocBuf, 0, pe, relocRva, relocBuf.length);
+        }
+        return pe;
+    }
+
+    private static byte[] buildDir64RelocBlock(int[] rvas) {
+        int pageRva = rvas[0] & ~0xFFF;
+        int entryCount = rvas.length + ((rvas.length & 1) != 0 ? 1 : 0);
+        int blockSize = 8 + entryCount * 2;
+        byte[] out = new byte[blockSize];
+        putU32LE(out, 0, pageRva);
+        putU32LE(out, 4, blockSize);
+        for (int i = 0; i < rvas.length; i++) {
+            int entry = (10 << 12) | (rvas[i] & 0xFFF); // IMAGE_REL_BASED_DIR64
+            putU16LE(out, 8 + i * 2, entry);
+        }
+        return out;
+    }
+
+    private static void writeSectionHeader(byte[] pe, int off, String name, int vSize, int vAddr, int rawSize,
+        int rawPtr) {
+        byte[] nb = name.getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(nb, 0, pe, off, Math.min(8, nb.length));
+        putU32LE(pe, off + 8, vSize);
+        putU32LE(pe, off + 12, vAddr);
+        putU32LE(pe, off + 16, rawSize);
+        putU32LE(pe, off + 20, rawPtr);
+    }
+
+    private static byte[] buildMinimalFat12Esp(String efiFileName, byte[] efiData) {
+        int bps = 512;
+        int totalSectors = 256; // 128 KiB FAT12 ESP
+        int spf = 1;
+        int rootEnts = 64;
+        int rootSectors = (rootEnts * 32) / bps; // 4
+        int fatOff = 1 * bps;
+        int rootOff = (1 + 2 * spf) * bps;
+        int dataOff = rootOff + rootSectors * bps;
+        byte[] img = new byte[totalSectors * bps];
+
+        // BPB
+        img[0] = (byte) 0xEB;
+        img[1] = 0x3C;
+        img[2] = (byte) 0x90;
+        putU16LE(img, 11, bps);
+        img[13] = 1; // sectors per cluster
+        putU16LE(img, 14, 1); // reserved sectors
+        img[16] = 2; // 2 FATs
+        putU16LE(img, 17, rootEnts);
+        putU16LE(img, 19, totalSectors);
+        img[21] = (byte) 0xF0;
+        putU16LE(img, 22, spf);
+        img[510] = 0x55;
+        img[511] = (byte) 0xAA;
+
+        // FAT12 media descriptors + directory clusters 2 (EFI), 3 (BOOT), file clusters 4..N
+        int fileClusters = Math.max(1, (efiData.length + bps - 1) / bps);
+        setFat12(img, fatOff, 0, 0xFF0);
+        setFat12(img, fatOff, 1, 0xFFF);
+        setFat12(img, fatOff, 2, 0xFFF); // /EFI
+        setFat12(img, fatOff, 3, 0xFFF); // /EFI/BOOT
+        for (int i = 0; i < fileClusters; i++) {
+            int cur = 4 + i;
+            int next = (i + 1 < fileClusters) ? (cur + 1) : 0xFFF;
+            setFat12(img, fatOff, cur, next);
+        }
+        System.arraycopy(img, fatOff, img, fatOff + spf * bps, spf * bps);
+
+        // Root dir -> "EFI" (cluster 2)
+        writeShortDirEntry(img, rootOff, "EFI        ", 0x10, 2, 0);
+
+        // /EFI dir (cluster 2) -> "BOOT" (cluster 3)
+        int efiDirOff = dataOff + (2 - 2) * bps;
+        writeShortDirEntry(img, efiDirOff, "BOOT       ", 0x10, 3, 0);
+
+        // /EFI/BOOT dir (cluster 3) -> VFAT LFN entries + SFN for bootriscv64.efi (cluster 4)
+        int bootDirOff = dataOff + (3 - 2) * bps;
+        int sfnOff = writeLfnEntries(img, bootDirOff, efiFileName, 0x00);
+        writeShortDirEntry(img, sfnOff, "BOOTRI~1EFI", 0x20, 4, efiData.length);
+
+        // File payload at cluster 4
+        int fileOff = dataOff + (4 - 2) * bps;
+        System.arraycopy(efiData, 0, img, fileOff, efiData.length);
+        return img;
+    }
+
+    private static void setFat12(byte[] img, int fatOff, int cluster, int value) {
+        int o = fatOff + (cluster * 3) / 2;
+        if ((cluster & 1) == 0) {
+            img[o] = (byte) (value & 0xFF);
+            img[o + 1] = (byte) ((img[o + 1] & 0xF0) | ((value >>> 8) & 0x0F));
+        } else {
+            img[o] = (byte) ((img[o] & 0x0F) | ((value << 4) & 0xF0));
+            img[o + 1] = (byte) ((value >>> 4) & 0xFF);
+        }
+    }
+
+    private static void writeShortDirEntry(byte[] img, int off, String name11, int attr, int cluster, int size) {
+        byte[] nb = name11.getBytes(StandardCharsets.ISO_8859_1);
+        System.arraycopy(nb, 0, img, off, 11);
+        img[off + 11] = (byte) attr;
+        putU16LE(img, off + 26, cluster & 0xFFFF);
+        putU32LE(img, off + 28, size);
+    }
+
+    private static int writeLfnEntries(byte[] img, int off, String name, int checksum) {
+        int numSlots = Math.max(1, (name.length() + 12) / 13);
+        int curOff = off;
+        for (int slot = numSlots; slot >= 1; slot--) {
+            int order = (slot == numSlots) ? (0x40 | slot) : slot;
+            int start = (slot - 1) * 13;
+            String chunk = (start < name.length()) ? name.substring(start, Math.min(name.length(), start + 13)) : "";
+            writeLfnEntry(img, curOff, order, chunk, checksum);
+            curOff += 32;
+        }
+        return curOff;
+    }
+
+    private static void writeLfnEntry(byte[] img, int off, int order, String name, int checksum) {
+        img[off] = (byte) order;
+        img[off + 11] = 0x0F;
+        img[off + 13] = (byte) checksum;
+        int[] charOffs = new int[] { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+        for (int i = 0; i < charOffs.length; i++) {
+            int val;
+            if (i < name.length()) {
+                val = name.charAt(i);
+            } else if (i == name.length()) {
+                val = 0x0000;
+            } else {
+                val = 0xFFFF;
+            }
+            putU16LE(img, off + charOffs[i], val);
+        }
+    }
+
+    private static byte[] buildHybridElToritoGptIso(byte[] fat12Esp) {
+        int espLba2048 = 24;
+        int espSectors2048 = (fat12Esp.length + ISO_SECTOR - 1) / ISO_SECTOR;
+        int totalSectors2048 = espLba2048 + espSectors2048 + 4;
+        byte[] iso = new byte[totalSectors2048 * ISO_SECTOR];
+
+        // Protective MBR at LBA 0
+        iso[446 + 4] = (byte) 0xEE;
+        putU32LE(iso, 446 + 8, 1);
+        putU32LE(iso, 446 + 12, totalSectors2048 * 4 - 1);
+        iso[510] = 0x55;
+        iso[511] = (byte) 0xAA;
+
+        // GPT Header at 512B LBA 1
+        int gptOff = 512;
+        writeAscii(iso, gptOff, "EFI PART");
+        putU64LE(iso, gptOff + 72, 2L); // partition entry array at LBA 2
+        putU32LE(iso, gptOff + 80, 4); // 4 entries
+        putU32LE(iso, gptOff + 84, 128);
+
+        // GPT Partition 0 = ESP
+        int peOff = 2 * 512;
+        System.arraycopy(ElToritoGptScanner.GPT_ESP_TYPE_GUID, 0, iso, peOff, 16);
+        iso[peOff + 16] = 0x42; // non-zero unique GUID
+        long espFirst512 = (long) espLba2048 * 4L;
+        long espLast512 = espFirst512 + (fat12Esp.length / 512L) - 1L;
+        putU64LE(iso, peOff + 32, espFirst512);
+        putU64LE(iso, peOff + 40, espLast512);
+
+        // ISO 9660 PVD at Sector 16
+        int pvd = 16 * ISO_SECTOR;
+        iso[pvd] = 1;
+        writeAscii(iso, pvd + 1, "CD001");
+        iso[pvd + 6] = 1;
+        putU16LE(iso, pvd + 128, ISO_SECTOR);
+        iso[pvd + 156] = 34;
+        putU32LE(iso, pvd + 156 + 2, 20);
+        putU32LE(iso, pvd + 156 + 10, ISO_SECTOR);
+        iso[pvd + 156 + 25] = 0x02;
+        iso[pvd + 156 + 32] = 1;
+
+        // El Torito Boot Record VD at Sector 17 (Catalog at LBA 21)
+        int brvd = 17 * ISO_SECTOR;
+        iso[brvd] = 0;
+        writeAscii(iso, brvd + 1, "CD001");
+        iso[brvd + 6] = 1;
+        writeAscii(iso, brvd + 7, "EL TORITO SPECIFICATION");
+        putU32LE(iso, brvd + 71, 21);
+
+        // VD Terminator at Sector 18
+        int term = 18 * ISO_SECTOR;
+        iso[term] = (byte) 0xFF;
+        writeAscii(iso, term + 1, "CD001");
+        iso[term + 6] = 1;
+
+        // El Torito Boot Catalog at Sector 21
+        int cat = 21 * ISO_SECTOR;
+        iso[cat] = 0x01; // Validation entry
+        iso[cat + 1] = (byte) 0xEF; // Platform EFI
+        iso[cat + 30] = 0x55;
+        iso[cat + 31] = (byte) 0xAA;
+        // Boot Entry at +32
+        iso[cat + 32] = (byte) 0x88; // Bootable
+        putU16LE(iso, cat + 32 + 6, fat12Esp.length / 512);
+        putU32LE(iso, cat + 32 + 8, espLba2048);
+
+        // Copy FAT12 ESP at espLba2048
+        System.arraycopy(fat12Esp, 0, iso, espLba2048 * ISO_SECTOR, fat12Esp.length);
+        return iso;
+    }
+
+    private static String extractDmesgFromRam(RamMemory ram, int ramSize) throws Exception {
+        byte[] needle = "Booting Linux on hartid 0".getBytes(StandardCharsets.US_ASCII);
+        for (int off = 0; off < ramSize; off += 65536) {
+            byte[] page = ram.readBytes(RamMemory.RAM_BASE + off, 65536);
+            for (int i = 0; i <= page.length - needle.length; i++) {
+                boolean match = true;
+                for (int j = 0; j < needle.length; j++) {
+                    if (page[i + j] != needle[j]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    int len = Math.min(262144, ramSize - (off + i));
+                    byte[] dump = ram.readBytes(RamMemory.RAM_BASE + off + i, len);
+                    StringBuilder sb = new StringBuilder();
+                    int zeroRun = 0;
+                    for (int k = 0; k < dump.length; k++) {
+                        int c = dump[k] & 0xFF;
+                        if (c == 0) {
+                            zeroRun++;
+                            if (zeroRun > 128) break;
+                            if (zeroRun == 1) sb.append('\n');
+                        } else {
+                            zeroRun = 0;
+                            if (c == '\n' || c == '\r' || (c >= 32 && c < 127)) sb.append((char) c);
+                        }
+                    }
+                    return sb.toString();
+                }
+            }
+        }
+        return "";
+    }
+
+    private static final class RvAsm {
+
+        private final ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+        int size() {
+            return out.size();
+        }
+
+        byte[] toBytes() {
+            return out.toByteArray();
+        }
+
+        void emit(int insn) {
+            out.write(insn & 0xFF);
+            out.write((insn >>> 8) & 0xFF);
+            out.write((insn >>> 16) & 0xFF);
+            out.write((insn >>> 24) & 0xFF);
+        }
+
+        void addi(int rd, int rs1, int imm12) {
+            emit(((imm12 & 0xFFF) << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x13);
+        }
+
+        void mv(int rd, int rs1) {
+            addi(rd, rs1, 0);
+        }
+
+        void auipc(int rd, int imm20) {
+            emit((imm20 & 0xFFFF_F000) | (rd << 7) | 0x17);
+        }
+
+        void ld(int rd, int rs1, int imm12) {
+            emit(((imm12 & 0xFFF) << 20) | (rs1 << 15) | (3 << 12) | (rd << 7) | 0x03);
+        }
+
+        void sd(int rs2, int rs1, int imm12) {
+            int hi = (imm12 >>> 5) & 0x7F;
+            int lo = imm12 & 0x1F;
+            emit((hi << 25) | (rs2 << 20) | (rs1 << 15) | (3 << 12) | (lo << 7) | 0x23);
+        }
+
+        void jalr(int rd, int rs1, int imm12) {
+            emit(((imm12 & 0xFFF) << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x67);
+        }
+    }
+
+    private static ExecutionResult runUntilStop(RiscVArchitecture arch, int maxSteps) {
+        boolean syncReturn = false;
+        for (int i = 0; i < maxSteps; i++) {
+            ExecutionResult res = arch.runThreaded(syncReturn);
+            syncReturn = false;
+            if (res instanceof ExecutionResult.SynchronizedCall) {
+                arch.runSynchronized();
+                syncReturn = true;
+            } else if (!(res instanceof ExecutionResult.Sleep)) {
+                return res;
+            }
+        }
+        return new ExecutionResult.Error("timed out waiting for UEFI guest stop");
+    }
+
+    private static String describe(ExecutionResult res) {
+        if (res instanceof ExecutionResult.Error) return "Error(" + ((ExecutionResult.Error) res).message + ")";
+        if (res instanceof ExecutionResult.Shutdown)
+            return "Shutdown(reboot=" + ((ExecutionResult.Shutdown) res).reboot + ")";
+        if (res instanceof ExecutionResult.Sleep) return "Sleep(" + ((ExecutionResult.Sleep) res).ticks + ")";
+        return String.valueOf(res);
+    }
+
+    private static void writeUtf16(byte[] dst, int off, String s) {
+        for (int i = 0; i < s.length(); i++) {
+            putU16LE(dst, off + i * 2, s.charAt(i));
+        }
+        putU16LE(dst, off + s.length() * 2, 0);
+    }
+
+    private static void writeAscii(byte[] dst, int off, String s) {
+        byte[] b = s.getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(b, 0, dst, off, b.length);
+    }
+
+    private static int alignUp(int v, int a) {
+        return (v + a - 1) & ~(a - 1);
+    }
+
+    private static void putU16LE(byte[] dst, int off, int v) {
+        dst[off] = (byte) (v & 0xFF);
+        dst[off + 1] = (byte) ((v >>> 8) & 0xFF);
+    }
+
+    private static void putU32LE(byte[] dst, int off, int v) {
+        dst[off] = (byte) (v & 0xFF);
+        dst[off + 1] = (byte) ((v >>> 8) & 0xFF);
+        dst[off + 2] = (byte) ((v >>> 16) & 0xFF);
+        dst[off + 3] = (byte) ((v >>> 24) & 0xFF);
+    }
+
+    private static void putU64LE(byte[] dst, int off, long v) {
+        ByteBuffer.wrap(dst, off, 8)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .putLong(v);
+    }
+
+    private static int readU32LE(byte[] src, int off) {
+        return (src[off] & 0xFF) | ((src[off + 1] & 0xFF) << 8)
+            | ((src[off + 2] & 0xFF) << 16)
+            | ((src[off + 3] & 0xFF) << 24);
+    }
+
+    private static void deleteDir(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File c : kids) deleteDir(c);
+            }
+        }
+        f.delete();
+    }
+
+    public static final class MockFsHost implements Environment {
+
+        private final FileSystem fs;
+
+        MockFsHost(FileSystem fs) {
+            this.fs = fs;
+        }
+
+        public FileSystem fileSystem() {
+            return fs;
+        }
+
+        @Override
+        public Node node() {
+            return null;
+        }
+
+        @Override
+        public void onConnect(Node node) {}
+
+        @Override
+        public void onDisconnect(Node node) {}
+
+        @Override
+        public void onMessage(Message message) {}
+    }
+
+    private static final class UefiArchSimEnv {
+
+        final FileSystem directFs;
+        final Map<String, String> components = new LinkedHashMap<String, String>();
+
+        UefiArchSimEnv(FileSystem directFs) {
+            this.directFs = directFs;
+            this.components.put("eeprom-1", "eeprom");
+            this.components.put("fs-iso", "filesystem");
+        }
+
+        RiscVArchitecture createArch(final int ramBytes) {
+            final byte[] eeprom = RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII);
+            final Component fsComp = (Component) Proxy.newProxyInstance(
+                Component.class.getClassLoader(),
+                new Class<?>[] { Component.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String n = method.getName();
+                        if ("address".equals(n)) return "fs-iso";
+                        if ("host".equals(n)) return new MockFsHost(directFs);
+                        if ("canBeSeenFrom".equals(n)) return Boolean.TRUE;
+                        if ("name".equals(n)) return "filesystem";
+                        return null;
+                    }
+                });
+            final Network net = (Network) Proxy.newProxyInstance(
+                Network.class.getClassLoader(),
+                new Class<?>[] { Network.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("node".equals(method.getName()) && args != null
+                            && args.length == 1
+                            && "fs-iso".equals(args[0])) {
+                            return fsComp;
+                        }
+                        return null;
+                    }
+                });
+            final Node selfNode = (Node) Proxy
+                .newProxyInstance(Node.class.getClassLoader(), new Class<?>[] { Node.class }, new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("network".equals(method.getName())) return net;
+                        if ("address".equals(method.getName())) return "comp-1";
+                        return null;
+                    }
+                });
+            final MachineHost host = (MachineHost) Proxy.newProxyInstance(
+                MachineHost.class.getClassLoader(),
+                new Class<?>[] { MachineHost.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("internalComponents".equals(method.getName())) return Collections.<ItemStack>emptyList();
+                        return null;
+                    }
+                });
+            final Machine machine = (Machine) Proxy.newProxyInstance(
+                Machine.class.getClassLoader(),
+                new Class<?>[] { Machine.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String n = method.getName();
+                        if ("host".equals(n)) return host;
+                        if ("node".equals(n)) return selfNode;
+                        if ("components".equals(n)) return components;
+                        if ("tmpAddress".equals(n)) return null;
+                        if ("worldTime".equals(n)) return Long.valueOf(100L);
+                        if ("upTime".equals(n)) return Double.valueOf(1.0);
+                        if ("popSignal".equals(n)) return null;
+                        if ("invoke".equals(n) && args != null && args.length == 3) {
+                            if ("eeprom-1".equals(args[0]) && "get".equals(args[1])) return new Object[] { eeprom };
+                            if ("eeprom-1".equals(args[0]) && "getData".equals(args[1]))
+                                return new Object[] { new byte[0] };
+                        }
+                        return null;
+                    }
+                });
+            return new RiscVArchitecture(machine) {
+
+                @Override
+                protected int computeMemoryBytes(Iterable<ItemStack> comps) {
+                    return ramBytes;
+                }
+            };
+        }
+    }
+}

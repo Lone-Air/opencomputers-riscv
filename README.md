@@ -4,16 +4,18 @@
 
 ## 核心特性
 
-- **三档执行引擎 RV64GC + Sv39 仿真器（JNI x86_64 TCG-JIT + JNI C11 解释器 + 纯 Java 自动回退）**：编译为 Java 8 字节码，兼容 GTNH 1.7.10（Java 8 及 lwjgl3ify Java 17/21/25），内置 **Linux x86_64（`.so`，最高仅依赖 `GLIBC_2.14`）** 与 **Windows x86_64（`.dll`，仅依赖系统 `KERNEL32.dll`/`msvcrt.dll`）** 零外部依赖原生加速库，默认启用 **QEMU TCG 风格 x86_64 动态二进制翻译（JIT）**（实测 **~3,100 MIPS**，较纯 Java 加速 **21x+**）；在非 x86_64 平台或手动关闭配置项时无缝回退 JNI C 解释器或纯 Java 解释器，且跨后端 NBT 存档完全互通。
+- **三档执行引擎 RV64GC + Sv39 仿真器（JNI x86_64 TCG-JIT v2 + JNI C11 解释器 + 纯 Java 自动回退）**：编译为 Java 8 字节码，兼容 GTNH 1.7.10（Java 8 及 lwjgl3ify Java 17/21/25），内置 **Linux x86_64（`.so`，最高仅依赖 `GLIBC_2.14`）** 与 **Windows x86_64（`.dll`，仅依赖系统 `KERNEL32.dll`/`msvcrt.dll`）** 零外部依赖原生加速库，默认启用 **QEMU TCG 风格 x86_64 优化动态二进制翻译器（JIT v2）**（整数循环实测 **~10,800 MIPS / 108x vs Java**、Sv39 虚存访存 **~1,500 MIPS**、RV64D FMA3 浮点 **~1,900 MIPS / 916x vs Java**、间接 `JALR` 调用 **~2,200 MIPS**）；在非 x86_64 平台或手动关闭配置项时无缝回退 JNI C 解释器或纯 Java 解释器，且跨后端 NBT 存档完全互通。
   - `RV64I` / `RV64M` / `RV64A` / `RV64C`：完整 64 位整数、乘除法（含精确 128 位高位乘法）、`LR/SC` 与全部 `AMO*` 原子指令、16 位压缩指令（含 `C.FLD`/`C.FSD`/`C.FLDSP`/`C.FSDSP`）
   - `RV64F` / `RV64D`：完整单/双精度 IEEE 754 浮点单元（含 NaN-boxing、精确 FMA、舍入/饱和转换、`FCLASS`、`fcsr`/`frm`/`fflags` 及 `mstatus.FS` 脏位追踪）
-  - **M/S/U 特权级 + Sv39 MMU**：完整 Machine / Supervisor / User 三态特权级、`medeleg`/`mideleg` 异常与中断委派、Sv39 三级页表（4 KiB / 2 MiB / 1 GiB 大页 + 256 项直映 TLB + `SFENCE.VMA`）、`SRET`/`MRET`/`WFI`
+  - **M/S/U 特权级 + Sv39 MMU**：完整 Machine / Supervisor / User 三态特权级、`medeleg`/`mideleg` 异常与中断委派、Sv39 三级页表（4 KiB / 2 MiB / 1 GiB 大页 + 1024 项直映软件 TLB + `SFENCE.VMA`）、`SRET`/`MRET`/`WFI`
   - **QEMU `virt` 兼容硬件平台 + Host SBI v1.0 + FDT `.dtb` 生成器**：内置 SiFive CLINT（10 MHz 定时器）、PLIC（31 路外部中断）、NS16550A 串口（`ttyS0`，`0x10000000` IRQ 10）、SiFive Syscon（`0x00100000` 关机/重启）、Modern VirtIO-MMIO v2 块设备（`0x10001000+`，`/dev/vda`..）、Host SBI v1.0（Base/TIME/sPI/RFNC/HSM/SRST/DBCN + Legacy v0.1）与纯 Java 二进制设备树（`.dtb`）构建器
   - **VT100/ANSI 终端桥接（`OcConsoleBridge`）**：将 Linux `ttyS0` 串口输出实时解析为 16 色/256 色 ANSI 字符帧缓冲，按脏行合并同色段高效刷新至 OC 显卡与屏幕，并将 OC 键盘（含方向键/Home/End/Delete/Ctrl+C/D）与剪贴板输入转发至 UART RX
 - **无缝接入原版 OC CPU**：在 `FMLInitializationEvent` 中通过 `li.cil.oc.api.Machine.add(RiscVArchitecture.class)` 注册，游戏中**手持任意原版 OC CPU 潜行右键**即可切换为 `RISC-V (RV64GC)` 架构。
 - **内置 RISC-V BIOS、Linux 引导 EEPROM 与默认 RiscOS 系统软盘**：
   - `EEPROM (RISC-V BIOS)`：内置 < 4 KiB 的原生 RV64IMAC 引导程序，自动绑定显卡与屏幕输出 POST 信息，扫描已挂载磁盘/光盘上的 `/boot/kernel.elf`、`/boot/kernel.bin`、`/init.elf`、`/init.bin` 加载启动；无启动盘时等待插盘或按键重试。支持创造/NEI 获取或使用 **空 EEPROM + 红石火把** 合成。
-  - `EEPROM (RISC-V Linux Boot)`：内置 `OCLINUX1` 引导头，自动扫描所有已挂载 OC 硬盘与光盘中的真实 `riscv64` Linux 内核（`/boot/Image`、`/boot/Image.gz`、`/Image`、`/Image.gz`、`/boot/vmlinux`、`/boot/vmlinux.gz`、`/boot/vmlinuz`、`/casper/vmlinuz`）、可选 initrd（`/boot/initramfs.cpio.gz`、`/boot/initrd.img` 等）与 `/boot/cmdline.txt`，自动挂载光驱/刻录机中的 `.iso` 及磁盘上的 `/boot/rootfs.ext2`/`rootfs.img` 为 VirtIO-Blk `/dev/vda`..，生成 `.dtb` 并直接以 S-mode + Host SBI v1.0 启动 Linux！支持创造/NEI 获取或使用 **空 EEPROM + 指南针** 合成。
+  - `EEPROM (RISC-V Linux)`：内置 `OCLINUX1` 引导头，模拟真实虚拟机固件（类似 QEMU + OVMF/EDK2 + VirtIO-Blk）：
+    - **真实虚拟机 UEFI 引导主路径**：自动枚举光驱/刻录机中的原始 `.iso`（只读 `VIRTIO_BLK_F_RO`）与 OC 硬盘中的持久化磁盘镜像（`virtio-disk.img`/`disk.img`/`rootfs.img`，可读写）挂载为多槽位 **VirtIO-MMIO v2 块设备**（`0x10001000..0x10008000`，PLIC IRQ `1..8`）；直接从原始块设备扇区解析 **El Torito（Sector 17，Platform `0xEF`）/ GPT / MBR** 与 **FAT12/16/32 ESP**，加载并原生执行未经修改的 PE32+ **`/EFI/BOOT/BOOTRISCV64.EFI`**（如官方 Alpine / Debian / Ubuntu `riscv64` ISO 中的 **GNU GRUB 2** 与 Linux PE32+ EFI Stub），提供完整核心 UEFI 2.10 Boot Services / Runtime Services（`EFI_BLOCK_IO_PROTOCOL`、`EFI_SIMPLE_TEXT_OUTPUT/INPUT`、`EFI_DTB_TABLE_GUID`、`RISCV_EFI_BOOT_PROTOCOL`、`EFI_LOAD_FILE2_PROTOCOL`、`ExitBootServices`、`SetVirtualAddressMap`），在 OC 屏幕上直接呈现真实 GRUB 交互菜单并引导 Linux 内核！
+    - **非 UEFI 镜像无缝回退**：对于不含 UEFI ESP 的精简磁盘或 Buildroot 镜像，自动解析 `grub.cfg`/`extlinux.conf` 或动态扫描 `/boot/` 中的 `vmlinuz*`（含 gzip 与 `CONFIG_EFI_ZBOOT` `"zimg"` 容器）、`Image*`、`vmlinux*` 与配套 `initramfs*`/`initrd*` 直启内核。支持创造/NEI 获取或使用 **空 EEPROM + 指南针** 合成。
   - `RiscOS (RISC-V)` 可启动软盘：默认可选的原生 RV64IMAC 交互式微型操作系统（`/boot/kernel.bin`），支持 `help`、`info`（读取真实 `misa/mcycle/minstret` CSR）、`ls`、`cat`、`lsdev`、`beep`、`echo`、`clear`、`reboot`、`shutdown`。支持创造/NEI、软盘循环合成或使用 **空软盘 + 红石火把** 合成。
 - **光驱（只读）与通电光盘刻录机（CD / DVD / EVD + 服务端 ISO 9660 镜像）**：
   - **`光驱`（`optical_drive` 组件，严格只读）**：支持漏斗/管道自动化（`ISidedInventory`）、比较器输出（插盘为 15，空盘为 0）、右键插盘、空手或潜行右键弹出。插盘后将光盘以只读方式挂载为全网络可见（`Visibility.Network`）的 OpenComputers `filesystem` 组件，用于读取数据与引导启动，**不允许刻录或修改**。
@@ -46,23 +48,24 @@
 ## 原生 JNI 加速与 QEMU TCG 风格 x86_64 JIT 引擎（Linux & Windows x86_64）
 
 - **三档执行架构（自动选择与无感回退）**：
-  1. **JNI x86_64 TCG-JIT（默认，`enableNativeAccelerator=true`, `enableNativeJit=true`）**：内置 QEMU TCG 风格的动态二进制翻译器（4 MiB 可执行代码缓冲、8192 项 32B Translation Block 缓存、直接与自循环 TB 链式跳转、内联 `JALR` TB 查找、完整 `RV64IM+C` 机器码生成、Bare RAM 与 Sv39 256 项软件 TLB 访存快路径、4 KiB 物理页粒度自修改代码 SMC 自动失效、精确指令与 CLINT 时钟计数，以及 Linux SysV AMD64 / Windows Win64 双 ABI 兼容跳板）。
-  2. **JNI C11 解释器（`enableNativeAccelerator=true`, `enableNativeJit=false`）**：完整 RV64GC + Sv39 纯 C11 解释执行，JIT 遇到浮点/原子/CSR/MMIO/异常时也由该层无缝衔接。
+  1. **JNI x86_64 TCG-JIT v2（默认，`enableNativeAccelerator=true`, `enableNativeJit=true`）**：内置 QEMU TCG 风格的现代优化动态二进制翻译器（8 MiB 可执行代码缓冲、16384 项 32B Translation Block 缓存、单 TB 最高 96 条指令、双趟动态寄存器分配器：5 槽 GPR `r9/r10/r11/rsi/rdi` + 3 槽双精度 FP `xmm3..xmm5`、自循环预头固定与单指令预扣预算回边、块内常量传播与 `LUI+ADDI`/`AUIPC+ADDI`/比较-分支 `ZF` 复用/`SLLI+ADD -> LEA` 宏指令融合、同页无条件 `JAL` 跟踪内联、运行时 `CPUID` 检测 `BMI2` (`shlx/shrx/sarx`) 与 `AVX/FMA3` (`vfmadd213*`) 硬件加速、完整 `RV64IMAFDC` 含 SSE2/FMA3 浮点与精确 `fflags`/`mstatus.FS` 同步、内联 `RV64A` 原子指令 `LR/SC/AMO` 与高频 CSR 读写、Bare RAM 与 Sv39 1024 项软件 TLB 访存快路径、4 KiB 物理页粒度 SMC 自动失效，以及 Linux SysV AMD64 / Windows Win64 双 ABI 跳板）。
+  2. **JNI C11 解释器（`enableNativeAccelerator=true`, `enableNativeJit=false`）**：完整 RV64GC + Sv39 纯 C11 解释执行，JIT 遇到特殊舍入模式/特权 CSR/MMIO/异常时也由该层无缝衔接。
   3. **纯 Java RV64GC 解释器（`enableNativeAccelerator=false` 或非 x86_64 平台自动回退）**：`NativeLoader` 在不支持的操作系统/CPU 架构或加载失败时自动静默回退，永不崩溃。三档引擎的 NBT 存档格式（含稀疏分页内存 `ramSparseZlib`）完全互通。
 - **开箱即用的跨平台原生库**：Mod JAR 内已随包附带零第三方运行库依赖的编译产物：
   - Linux x86_64：`/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so`（动态符号版本上限 `GLIBC_2.14`，兼容所有主流与老旧 Linux 发行版）
   - Windows x86_64：`/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll`（仅导入系统 `KERNEL32.dll` 与 `msvcrt.dll`，无需 VC++ 运行库）
 - **配置开关（`config/ocriscv.cfg` -> `general`）**：
   - `B:enableNativeAccelerator=true`：启用随包原生 C11 JNI 加速器（设为 `false` 强制使用纯 Java 引擎）。
-  - `B:enableNativeJit=true`：在原生 JNI 加速器内部启用 QEMU TCG 风格 x86_64 动态二进制翻译（JIT，需开启 `enableNativeAccelerator=true`）。
-  - `I:linuxInstructionsPerTickSlice=1000000`（范围 `10,000` ～ `20,000,000`）：Linux 模式单 tick 指令预算；配合 TCG-JIT 每 tick 100 万条指令仅需 `< 1 ms`，可在不拖累服务端 TPS 的前提下大幅加快真实 `riscv64` Linux 启动速度。
-- **实测三方对比基准（20,000,000 条 RV64 指令循环，`NativeCpuParityTest`）**：
+  - `B:enableNativeJit=true`：在原生 JNI 加速器内部启用 QEMU TCG 风格 x86_64 动态二进制翻译（JIT v2，需开启 `enableNativeAccelerator=true`）。
+  - `I:linuxInstructionsPerTickSlice=1000000`（范围 `10,000` ～ `20,000,000`）：Linux 模式单 tick 指令预算；配合 TCG-JIT v2 每 tick 100 万条指令仅需 `< 0.5 ms`，可在不拖累服务端 TPS 的前提下大幅加快真实 `riscv64` Linux 启动速度。
+- **实测三方多负载对比基准（`NativeCpuParityTest`，3 引擎位级精确一致）**：
 
-| 执行引擎 | 20M 指令耗时 | 实测吞吐量 | 相对纯 Java 加速 | 相对 JNI 解释器加速 |
-|---|---|---|---|---|
-| **纯 Java RV64GC 解释器** | `137.92 ms` | `145.0 MIPS` | `1.00x` | — |
-| **JNI C11 解释器** (`enableNativeJit=false`) | `95.43 ms` | `209.6 MIPS` | `1.45x` | `1.00x` |
-| **JNI x86_64 TCG-JIT** (`enableNativeJit=true`) | **`6.43 ms`** | **`3,112.2 MIPS`** | **`21.46x`** | **`14.85x`** |
+| 测试负载 | 纯 Java 解释器 | JNI C11 解释器 | JNI x86_64 TCG-JIT v2 | 相对纯 Java 加速 | 相对 JNI 解释器加速 |
+|---|---|---|---|---|---|
+| **20M 整数 ALU 循环** | `201.18 ms` (`99.4 MIPS`) | `86.17 ms` (`232.1 MIPS`) | **`1.85 ms` (`10,825.5 MIPS`)** | **`108.89x`** | **`46.64x`** |
+| **10M Sv39 虚存 `ld`/`sd` 循环** | `160.04 ms` (`62.5 MIPS`) | `89.98 ms` (`111.1 MIPS`) | **`6.64 ms` (`1,506.5 MIPS`)** | **`24.11x`** | **`13.56x`** |
+| **10M RV64D 浮点/FMA3 循环** | `4,777.79 ms` (`2.1 MIPS`) | `75.10 ms` (`133.2 MIPS`) | **`5.21 ms` (`1,918.3 MIPS`)** | **`916.52x`** | **`14.41x`** |
+| **5M `JALR` 间接调用/返回** | `46.60 ms` (`107.3 MIPS`) | `27.46 ms` (`182.1 MIPS`) | **`2.27 ms` (`2,199.2 MIPS`)** | **`20.50x`** | **`12.08x`** |
 
 - **重新编译原生库**：源码位于 `native/`（含 `ocriscv_native.{h,c}` 与 `ocriscv_jit.{h,c}`），可通过以下命令重新编译：
 
@@ -175,12 +178,12 @@ make -C native
 
 1. **硬件配置建议**：
    - CPU 切换为 `RISC-V (RV64GC)`；
-   - 装配 **128 MB ～ 512 MB** 本 Mod 提供的按需分页大容量内存条（推荐至少 64 MB，标准发行版建议 128 MB～512 MB）；
-   - 安装显卡、屏幕与键盘（终端自动桥接 `console=ttyS0`）；
-   - 机箱 EEPROM 槽放入 **`EEPROM (RISC-V Linux Boot)`**（合成：`空 EEPROM + 指南针`）。
+   - 装配 **128 MB ～ 512 MB** 本 Mod 提供的按需分页大容量内存条（UEFI 固件最低 16 MB，官方 Alpine/Debian `riscv64` ISO 推荐 256 MB ～ 512 MB）；
+   - 安装显卡、屏幕与键盘（UEFI `ConOut`/`ConIn` 与 Linux `ttyS0` 自动桥接至 OC 屏幕与键盘）；
+   - 机箱 EEPROM 槽放入 **`EEPROM (RISC-V Linux)`**（合成：`空 EEPROM + 指南针`）。
 2. **准备内核与镜像（任选其一）**：
-   - **方式一（光盘 ISO）**：将标准 `riscv64` Linux `.iso` 放入服务端 `config/ocriscv/isos/`，使用光盘刻录机刻录到 CD/DVD/EVD 后插入光驱。引导器会自动从 ISO 9660 文件系统加载内核/initrd，并将整张 ISO 镜像以只读 VirtIO-Blk（`/dev/vda`）暴露给 Linux。
-   - **方式二（OC 硬盘）**：将 `Image` 或 `Image.gz`（或 `vmlinux`）放入已挂载硬盘的 `/boot/Image`（或 `/boot/Image.gz`），可选放入 `/boot/initramfs.cpio.gz`、`/boot/cmdline.txt` 以及 `/boot/rootfs.ext2`（自动挂载为可写 `/dev/vda`）。
+   - **方式一（标准 UEFI 光盘 ISO — 真实虚拟机引导）**：将官方 `riscv64` Linux `.iso`（如 `alpine-standard-*-riscv64.iso`）放入服务端 `config/ocriscv/isos/`，使用光盘刻录机刻录到 CD/DVD/EVD 后插入光驱。内置 RISC-V64 UEFI 固件会自动将光盘挂载为只读 VirtIO-Blk（`/dev/vda`），按 El Torito / GPT 找到 FAT ESP 并原生运行 **`/EFI/BOOT/BOOTRISCV64.EFI`**（GNU GRUB 2 菜单 -> Linux PE32+ EFI Stub -> `ExitBootServices()` -> Linux 挂载 `/dev/vda` ISO 9660）。
+   - **方式二（OC 硬盘 / 非 UEFI 镜像回退）**：在硬盘放入持久化虚拟磁盘镜像（`/virtio-disk.img`、`/disk.img`、`/boot/rootfs.img`）或直接放入 `/boot/vmlinuz-*` / `/boot/Image(.gz)`（支持 gzip 与 EFI `zimg` 容器）、可选 `initramfs*`/`initrd*` 与 `/boot/cmdline.txt` 直接引导。
 3. **默认内核启动参数**：
    - 存在 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi rdinit=/init`
    - 无 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi root=/dev/vda rw`
@@ -189,7 +192,7 @@ make -C native
 ## 游戏内快速上手
 
 1. 手持任意 OpenComputers CPU **潜行右键**，将架构切换为 `RISC-V (RV64GC)`，装入机箱（同时装好内存、显卡、连接屏幕和键盘；如需大内存或大硬盘可直接使用本 Mod 提供的 `16 MB ~ 512 MB` 内存条与 `128 MB ~ 4 GB` 硬盘）。
-2. 在机箱 EEPROM 槽放入 **`EEPROM (RISC-V BIOS)`**（用于 RiscOS / Live CD，合成：`空 EEPROM + 红石火把`）或 **`EEPROM (RISC-V Linux Boot)`**（用于真实 `riscv64` Linux，合成：`空 EEPROM + 指南针`）。
+2. 在机箱 EEPROM 槽放入 **`EEPROM (RISC-V BIOS)`**（用于 RiscOS / Live CD，合成：`空 EEPROM + 红石火把`）或 **`EEPROM (RISC-V Linux)`**（用于真实 `riscv64` Linux / UEFI ISO，合成：`空 EEPROM + 指南针`）。
 3. 选择以下任一启动介质：
    - 在机箱软驱槽或外置磁盘驱动器放入 **`RiscOS (RISC-V)`** 软盘；或
    - 在与机箱相连的 **光驱** 中放入 **`Alpine-RV 3.20`** / **`TinyCore-RV 15`** / **`Debian-RV 12`** Live CD。

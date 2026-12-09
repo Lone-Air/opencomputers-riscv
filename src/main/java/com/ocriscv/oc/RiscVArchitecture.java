@@ -3,13 +3,20 @@ package com.ocriscv.oc;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
@@ -23,8 +30,9 @@ import com.ocriscv.cpu.NativeLoader;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.RiscVCpu;
 import com.ocriscv.cpu.TrapException;
-import com.ocriscv.optical.ItemOpticalDisc;
-import com.ocriscv.optical.ServerIsoRegistry;
+import com.ocriscv.firmware.UefiFirmware;
+import com.ocriscv.optical.Iso9660FileSystem;
+import com.ocriscv.optical.ReadOnlyFileSystem;
 import com.ocriscv.optical.TileEntityOpticalBurner;
 import com.ocriscv.optical.TileEntityOpticalDrive;
 import com.ocriscv.platform.ClintDevice;
@@ -38,6 +46,8 @@ import com.ocriscv.platform.VirtioBlockDevice;
 import li.cil.oc.api.Driver;
 import li.cil.oc.api.driver.Item;
 import li.cil.oc.api.driver.item.Memory;
+import li.cil.oc.api.fs.Handle;
+import li.cil.oc.api.fs.Mode;
 import li.cil.oc.api.machine.Architecture;
 import li.cil.oc.api.machine.Callback;
 import li.cil.oc.api.machine.ExecutionResult;
@@ -65,6 +75,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private static final int MAX_STRING_ARG_LEN = 64 * 1024;
     private static final int MAX_INVOKE_ARGS_LEN = 256 * 1024;
     private static final int MAX_CMDLINE_LEN = 4096;
+    private static final int MAX_BOOT_CONFIG_LEN = 64 * 1024;
     private static final int MAX_MEMORY_ROOTFS_BYTES = 32 * 1024 * 1024;
     private static final int OC_READ_CHUNK_BYTES = 64 * 1024;
     /** Maximum auto-attached VirtIO-Blk slots (IRQs 1..8, avoiding PLIC collision with UART IRQ 10). */
@@ -74,14 +85,24 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private static final long CLINT_TICKS_PER_MC_TICK = 500_000L;
     private static final int CLINT_SYNC_INTERVAL_INSNS = 256;
 
+    private static final String[] LINUX_BOOT_CONFIG_PATHS = new String[] { "/boot/grub/grub.cfg", "/grub/grub.cfg",
+        "/boot/extlinux.conf", "/boot/extlinux/extlinux.conf", "/extlinux.conf", "/boot/syslinux/syslinux.cfg",
+        "/isolinux/isolinux.cfg" };
+
     private static final String[] LINUX_KERNEL_PATHS = new String[] { "/boot/Image", "/boot/Image.gz", "/Image",
-        "/Image.gz", "/boot/vmlinux", "/boot/vmlinux.gz", "/boot/vmlinuz", "/casper/vmlinuz" };
+        "/Image.gz", "/boot/vmlinux", "/boot/vmlinux.gz", "/boot/vmlinuz", "/boot/vmlinuz-lts", "/boot/vmlinuz-virt",
+        "/boot/vmlinuz-edge", "/casper/vmlinuz", "/live/vmlinuz", "/images/pxeboot/vmlinuz" };
 
-    private static final String[] LINUX_INITRD_PATHS = new String[] { "/boot/initramfs.cpio.gz", "/boot/initrd.img",
-        "/boot/initrd", "/initrd.img", "/initramfs.cpio.gz", "/initramfs.cpio" };
+    private static final String[] LINUX_INITRD_PATHS = new String[] { "/boot/initramfs.cpio.gz", "/boot/initramfs-lts",
+        "/boot/initramfs-virt", "/boot/initramfs-edge", "/boot/initrd.img", "/boot/initrd", "/boot/initrd.gz",
+        "/initrd.img", "/initramfs.cpio.gz", "/initramfs.cpio", "/casper/initrd", "/live/initrd.img" };
 
-    private static final String[] LINUX_ROOTFS_PATHS = new String[] { "/boot/rootfs.ext2", "/boot/rootfs.img",
-        "/rootfs.img" };
+    private static final String[] LINUX_SCAN_DIRS = new String[] { "/boot", "/", "/casper", "/live" };
+
+    private static final String[] LINUX_ROOTFS_PATHS = new String[] { "/virtio-disk.img", "/disk.img",
+        "/boot/rootfs.ext2", "/boot/rootfs.img", "/rootfs.img" };
+
+    private static final String ALPINE_DEFAULT_BOOTARGS = "console=ttyS0 earlycon=sbi modules=loop,squashfs,sd-mod,usb-storage,virtio_mmio,virtio_blk,isofs";
 
     private final Machine machine;
 
@@ -93,6 +114,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private PlicDevice plic;
     private Uart16550Device uart;
     private SbiHandler sbiHandler;
+    private UefiFirmware uefiFirmware;
     private OcConsoleBridge consoleBridge;
     private final List<VirtioBlockDevice> virtioBlocks = new ArrayList<VirtioBlockDevice>();
 
@@ -163,6 +185,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return linuxMode;
     }
 
+    public boolean isUefiActive() {
+        return uefiFirmware != null && !uefiFirmware.isBootServicesExited();
+    }
+
+    public UefiFirmware getUefiFirmware() {
+        return uefiFirmware;
+    }
+
     public RiscVCpu getCpu() {
         return cpu;
     }
@@ -229,6 +259,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.plic = new PlicDevice();
         this.uart = new Uart16550Device(plic);
         this.sbiHandler = new SbiHandler(clint, uart);
+        this.uefiFirmware = null;
         this.consoleBridge = new OcConsoleBridge();
         registerCoreDevices();
         this.cpu = new RiscVCpu(physicalBus);
@@ -297,6 +328,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.plic = null;
         this.uart = null;
         this.sbiHandler = null;
+        this.uefiFirmware = null;
         this.consoleBridge = null;
         this.linuxMode = false;
         this.initialized = false;
@@ -528,6 +560,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 case CONTINUE:
                     break;
                 case SBI_ECALL: {
+                    if (uefiFirmware != null && uefiFirmware.isStubPc(cpu.getPc())) {
+                        UefiFirmware.Action uefiAct = uefiFirmware.handleEcall(cpu);
+                        if (uefiAct == UefiFirmware.Action.SHUTDOWN || uefiAct == UefiFirmware.Action.IMAGE_EXITED) {
+                            return finishLinuxShutdown(false);
+                        }
+                        if (uefiAct == UefiFirmware.Action.REBOOT) {
+                            return finishLinuxShutdown(true);
+                        }
+                        if (uefiAct == UefiFirmware.Action.YIELD_WFI) {
+                            long rem = Math.max(1L, CLINT_TICKS_PER_MC_TICK - clintAccumulated);
+                            clint.tick(rem, cpu.getCsrs());
+                            plic.updateCsrs(cpu.getCsrs());
+                            ExecutionResult flushRes = finishLinuxSlice(true);
+                            if (flushRes != null) {
+                                return flushRes;
+                            }
+                            return new ExecutionResult.Sleep(1);
+                        }
+                        break;
+                    }
                     SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
                     if (sbiAction == SbiHandler.Action.SHUTDOWN) {
                         return finishLinuxShutdown(false);
@@ -603,6 +655,29 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     remaining = 0;
                     break;
                 case NativeCpuBridge.EXIT_SBI_ECALL: {
+                    if (uefiFirmware != null && uefiFirmware.isStubPc(cpu.getPc())) {
+                        UefiFirmware.Action uefiAct = uefiFirmware.handleEcall(cpu);
+                        if (uefiAct == UefiFirmware.Action.SHUTDOWN || uefiAct == UefiFirmware.Action.IMAGE_EXITED) {
+                            return finishLinuxShutdown(false);
+                        }
+                        if (uefiAct == UefiFirmware.Action.REBOOT) {
+                            return finishLinuxShutdown(true);
+                        }
+                        if (uefiAct == UefiFirmware.Action.YIELD_WFI) {
+                            long elapsed = clint.getMtime() - startMtime;
+                            long rem = Math.max(1L, CLINT_TICKS_PER_MC_TICK - Math.max(0L, elapsed));
+                            clint.tick(rem, cpu.getCsrs());
+                            plic.updateCsrs(cpu.getCsrs());
+                            ExecutionResult flushRes = finishLinuxSlice(true);
+                            if (flushRes != null) {
+                                return flushRes;
+                            }
+                            return new ExecutionResult.Sleep(1);
+                        }
+                        nativeSession.pushCpuStateToNative(cpu);
+                        remaining--;
+                        break;
+                    }
                     SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
                     if (sbiAction == SbiHandler.Action.SHUTDOWN) {
                         return finishLinuxShutdown(false);
@@ -822,10 +897,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return new ExecutionResult.SynchronizedCall();
         }
 
-        // Path A: Direct RISC-V Linux Image / Image.gz stored directly in EEPROM.
+        // Path A: Direct RISC-V Linux Image / Image.gz / EFI zboot stored directly in EEPROM.
         boolean recognizedLinux = false;
         try {
-            byte[] maybeUnzipped = LinuxBootLoader.isGzipped(image) ? LinuxBootLoader.maybeGunzip(
+            boolean wrapped = LinuxBootLoader.isGzipped(image) || LinuxBootLoader.isEfiZboot(image);
+            byte[] maybeUnzipped = wrapped ? LinuxBootLoader.unwrapKernelImage(
                 image,
                 cpu.getRam()
                     .getSize())
@@ -838,7 +914,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 return null;
             }
         } catch (IllegalArgumentException e) {
-            if (recognizedLinux || LinuxBootLoader.isGzipped(image)) {
+            if (recognizedLinux || LinuxBootLoader.isGzipped(image) || LinuxBootLoader.isEfiZboot(image)) {
                 return new ExecutionResult.Error("Linux boot image error: " + e.getMessage());
             }
         }
@@ -872,156 +948,515 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private LinuxScanResult performLinuxBootScan(String eepromAddr, String eepromCmdline) {
         List<String> allFs = findComponentsOfType("filesystem");
         String tmpAddr = machine.tmpAddress();
-        List<String> orderedFs = new ArrayList<String>(allFs.size());
+        List<String> orderedFsAddrs = new ArrayList<String>(allFs.size());
         for (int i = 0; i < allFs.size(); i++) {
             String fs = allFs.get(i);
             if (tmpAddr == null || !tmpAddr.equals(fs)) {
-                orderedFs.add(fs);
+                orderedFsAddrs.add(fs);
             }
         }
         if (tmpAddr != null && allFs.contains(tmpAddr)) {
-            orderedFs.add(tmpAddr);
+            orderedFsAddrs.add(tmpAddr);
         }
 
-        int ramLimit = Math.max(
-            1024 * 1024,
-            cpu.getRam()
-                .getSize());
-        byte[] kernelBytes = null;
-        String bootFsAddr = null;
+        List<File> opticalIsoFiles = collectOpticalIsoFiles();
+        List<BootFsView> fsViews = new ArrayList<BootFsView>(orderedFsAddrs.size() + opticalIsoFiles.size());
+        List<Iso9660FileSystem> tempIsoFsList = new ArrayList<Iso9660FileSystem>();
+        List<UefiFirmware.DriveDescriptor> vmDrives = new ArrayList<UefiFirmware.DriveDescriptor>();
+        List<VirtioBlockDevice.BlockBackend> openedBackends = new ArrayList<VirtioBlockDevice.BlockBackend>();
+        boolean ownershipTransferred = false;
 
-        outer: for (int i = 0; i < orderedFs.size(); i++) {
-            String fsAddr = orderedFs.get(i);
-            for (int k = 0; k < LINUX_KERNEL_PATHS.length; k++) {
-                byte[] candidate = readOcFile(fsAddr, LINUX_KERNEL_PATHS[k], ramLimit);
-                if (candidate != null && candidate.length > 0) {
-                    kernelBytes = candidate;
-                    bootFsAddr = fsAddr;
-                    break outer;
+        try {
+            for (int i = 0; i < orderedFsAddrs.size(); i++) {
+                String fsAddr = orderedFsAddrs.get(i);
+                fsViews.add(new BootFsView(fsAddr, tryGetDirectFileSystem(fsAddr)));
+            }
+
+            // Build Virtual Storage Bus: expose optical ISOs (CD-ROM, RO) and persistent HDD images (RW) as real
+            // multi-slot VirtIO-MMIO block devices visible to BOTH UEFI firmware and Linux (/dev/vda, /dev/vdb...).
+            enumerateVmBlockDrives(opticalIsoFiles, fsViews, vmDrives, openedBackends);
+
+            // Primary Real-VM Boot Path: scan raw VirtIO block sectors for El Torito / GPT / MBR -> FAT ESP ->
+            // /EFI/BOOT/BOOTRISCV64.EFI and boot natively through RISC-V64 UEFI Boot Services (GRUB2 / Linux EFI stub)
+            // without host peeking into /boot/vmlinuz*!
+            if (cpu.getRam()
+                .getSize() >= UefiFirmware.MIN_UEFI_RAM_BYTES) {
+                UefiFirmware.BootCandidate uefiCandidate = UefiFirmware.findBootableEfi(vmDrives);
+                if (uefiCandidate != null) {
+                    ownershipTransferred = true;
+                    return LinuxScanResult.uefi(uefiCandidate, vmDrives, openedBackends);
                 }
             }
-        }
 
-        if (kernelBytes == null) {
-            throw new IllegalStateException("no Linux kernel found (/boot/Image, /boot/Image.gz, /boot/vmlinux)");
-        }
-
-        // Order filesystems with bootFsAddr first for initrd, cmdline, and rootfs lookup.
-        List<String> searchFs = new ArrayList<String>(orderedFs.size());
-        if (bootFsAddr != null) {
-            searchFs.add(bootFsAddr);
-        }
-        for (int i = 0; i < orderedFs.size(); i++) {
-            String fs = orderedFs.get(i);
-            if (!fs.equals(bootFsAddr)) {
-                searchFs.add(fs);
+            // Fallback Direct-Boot Path (non-UEFI discs, legacy /boot/Image, Buildroot, or mock OC filesystems):
+            // Also expose inserted optical ISO files directly in case their filesystem node is not yet connected.
+            for (int i = 0; i < opticalIsoFiles.size(); i++) {
+                Iso9660FileSystem isoFs = new Iso9660FileSystem(opticalIsoFiles.get(i));
+                tempIsoFsList.add(isoFs);
+                fsViews.add(new BootFsView(null, isoFs));
             }
-        }
 
-        byte[] initrdBytes = null;
-        initrdSearch: for (int i = 0; i < searchFs.size(); i++) {
-            String fsAddr = searchFs.get(i);
-            for (int k = 0; k < LINUX_INITRD_PATHS.length; k++) {
-                byte[] candidate = readOcFile(fsAddr, LINUX_INITRD_PATHS[k], ramLimit);
-                if (candidate != null && candidate.length > 0) {
-                    initrdBytes = candidate;
-                    break initrdSearch;
+            int ramLimit = Math.max(
+                1024 * 1024,
+                cpu.getRam()
+                    .getSize());
+            byte[] kernelBytes = null;
+            String kernelPath = null;
+            BootFsView bootFs = null;
+            BootConfigEntry bootCfg = null;
+            String oversizedKernelHint = null;
+
+            for (int i = 0; i < fsViews.size() && kernelBytes == null; i++) {
+                BootFsView view = fsViews.get(i);
+
+                // 1. Try bootloader configs (grub.cfg / extlinux.conf / syslinux.cfg) first for exact paths & cmdline.
+                BootConfigEntry parsedCfg = findBootloaderConfig(view);
+                if (parsedCfg != null && parsedCfg.kernelPath != null) {
+                    FileReadOutcome outcome = readBootFile(view, parsedCfg.kernelPath, ramLimit);
+                    if (outcome.data != null && outcome.data.length > 0) {
+                        kernelBytes = outcome.data;
+                        kernelPath = parsedCfg.kernelPath;
+                        bootFs = view;
+                        bootCfg = parsedCfg;
+                        break;
+                    } else if (outcome.tooLarge && oversizedKernelHint == null) {
+                        oversizedKernelHint = formatOversizedKernelHint(
+                            parsedCfg.kernelPath,
+                            outcome.fileSize,
+                            ramLimit);
+                    }
                 }
-            }
-        }
 
-        String cmdline = null;
-        for (int i = 0; i < searchFs.size(); i++) {
-            byte[] cmdBytes = readOcFile(searchFs.get(i), "/boot/cmdline.txt", MAX_CMDLINE_LEN);
-            if (cmdBytes != null && cmdBytes.length > 0) {
-                String text = new String(cmdBytes, StandardCharsets.UTF_8).trim();
-                if (!text.isEmpty()) {
-                    cmdline = text;
-                    break;
+                // 2. Try well-known static kernel paths.
+                for (int k = 0; k < LINUX_KERNEL_PATHS.length && kernelBytes == null; k++) {
+                    FileReadOutcome outcome = readBootFile(view, LINUX_KERNEL_PATHS[k], ramLimit);
+                    if (outcome.data != null && outcome.data.length > 0) {
+                        kernelBytes = outcome.data;
+                        kernelPath = LINUX_KERNEL_PATHS[k];
+                        bootFs = view;
+                        bootCfg = parsedCfg;
+                        break;
+                    } else if (outcome.tooLarge && oversizedKernelHint == null) {
+                        oversizedKernelHint = formatOversizedKernelHint(
+                            LINUX_KERNEL_PATHS[k],
+                            outcome.fileSize,
+                            ramLimit);
+                    }
                 }
-            }
-        }
-        if (cmdline == null && eepromCmdline != null && !eepromCmdline.isEmpty()) {
-            cmdline = eepromCmdline;
-        }
-        if (cmdline == null && eepromAddr != null) {
-            try {
-                Object[] dataRes = machine.invoke(eepromAddr, "getData", new Object[0]);
-                if (dataRes != null && dataRes.length > 0 && dataRes[0] != null) {
-                    byte[] dataBytes = toBytes(dataRes[0]);
-                    if (dataBytes != null && dataBytes.length > 0) {
-                        String text = new String(dataBytes, StandardCharsets.UTF_8).trim();
-                        if (!text.isEmpty()) {
-                            cmdline = text;
+
+                // 3. Dynamically scan /boot, /, /casper, /live for versioned/flavored kernels (e.g. vmlinuz-lts,
+                // vmlinuz-6.12.0-riscv64, Image-*).
+                for (int d = 0; d < LINUX_SCAN_DIRS.length && kernelBytes == null; d++) {
+                    String dir = LINUX_SCAN_DIRS[d];
+                    String[] entries = view.list(dir);
+                    if (entries == null || entries.length == 0) {
+                        continue;
+                    }
+                    List<String> candidates = findKernelCandidates(dir, entries);
+                    for (int c = 0; c < candidates.size(); c++) {
+                        String candidatePath = candidates.get(c);
+                        FileReadOutcome outcome = readBootFile(view, candidatePath, ramLimit);
+                        if (outcome.data != null && outcome.data.length > 0
+                            && LinuxBootLoader.isRecognizedKernelImage(outcome.data)) {
+                            kernelBytes = outcome.data;
+                            kernelPath = candidatePath;
+                            bootFs = view;
+                            bootCfg = parsedCfg;
+                            break;
+                        } else if (outcome.tooLarge && oversizedKernelHint == null) {
+                            oversizedKernelHint = formatOversizedKernelHint(candidatePath, outcome.fileSize, ramLimit);
                         }
                     }
                 }
-            } catch (Throwable ignored) {}
-        }
+            }
 
-        List<VirtioBlockDevice.BlockBackend> backends = new ArrayList<VirtioBlockDevice.BlockBackend>();
-        try {
-            // Auto-attach inserted optical ISO images as read-only VirtIO-Blk devices.
-            attachOpticalIsoBackends(backends, "optical_drive");
-            attachOpticalIsoBackends(backends, "optical_burner");
+            if (kernelBytes == null) {
+                if (oversizedKernelHint != null) {
+                    throw new IllegalStateException(oversizedKernelHint);
+                }
+                throw new IllegalStateException(
+                    "no Linux kernel found (UEFI /EFI/BOOT/BOOTRISCV64.EFI, /boot/vmlinuz*, /boot/Image*, or /boot/vmlinux*)");
+            }
 
-            // Auto-attach rootfs disk images (/boot/rootfs.ext2, /boot/rootfs.img, /rootfs.img).
-            for (int i = 0; i < searchFs.size() && backends.size() < MAX_VIRTIO_BLK_DEVICES; i++) {
-                String fsAddr = searchFs.get(i);
-                for (int r = 0; r < LINUX_ROOTFS_PATHS.length && backends.size() < MAX_VIRTIO_BLK_DEVICES; r++) {
-                    byte[] rootfs = readOcFile(fsAddr, LINUX_ROOTFS_PATHS[r], MAX_MEMORY_ROOTFS_BYTES);
-                    if (rootfs != null && rootfs.length >= VirtioBlockDevice.SECTOR_SIZE) {
-                        backends.add(new VirtioBlockDevice.MemoryBlockBackend(rootfs, false));
+            // Order filesystems with bootFs first for initrd, cmdline, and rootfs lookup.
+            List<BootFsView> searchFs = new ArrayList<BootFsView>(fsViews.size());
+            if (bootFs != null) {
+                searchFs.add(bootFs);
+            }
+            for (int i = 0; i < fsViews.size(); i++) {
+                BootFsView view = fsViews.get(i);
+                if (view != bootFs) {
+                    searchFs.add(view);
+                }
+            }
+
+            // Initrd lookup: bootloader config -> kernel-flavor-matched -> static paths -> dynamic scan.
+            byte[] initrdBytes = null;
+            if (bootFs != null && bootCfg != null && bootCfg.initrdPath != null) {
+                FileReadOutcome outcome = readBootFile(bootFs, bootCfg.initrdPath, ramLimit);
+                if (outcome.data != null && outcome.data.length > 0) {
+                    initrdBytes = outcome.data;
+                }
+            }
+
+            String kernelSuffix = extractKernelSuffix(kernelPath);
+            if (initrdBytes == null && bootFs != null && !kernelSuffix.isEmpty()) {
+                String kernelDir = parentDirOf(kernelPath);
+                String[] flavorCandidates = new String[] { joinPath(kernelDir, "initramfs" + kernelSuffix),
+                    joinPath(kernelDir, "initramfs" + kernelSuffix + ".img"),
+                    joinPath(kernelDir, "initrd.img" + kernelSuffix), joinPath(kernelDir, "initrd" + kernelSuffix) };
+                for (int f = 0; f < flavorCandidates.length; f++) {
+                    FileReadOutcome outcome = readBootFile(bootFs, flavorCandidates[f], ramLimit);
+                    if (outcome.data != null && outcome.data.length > 0) {
+                        initrdBytes = outcome.data;
                         break;
                     }
                 }
             }
-        } catch (Throwable t) {
-            closeBackendsQuietly(backends);
-            throw new IllegalStateException("failed to attach VirtIO block devices: " + errorMessage(t), t);
-        }
 
-        return new LinuxScanResult(kernelBytes, initrdBytes, cmdline, backends);
+            initrdSearch: for (int i = 0; i < searchFs.size() && initrdBytes == null; i++) {
+                BootFsView view = searchFs.get(i);
+                for (int k = 0; k < LINUX_INITRD_PATHS.length; k++) {
+                    FileReadOutcome outcome = readBootFile(view, LINUX_INITRD_PATHS[k], ramLimit);
+                    if (outcome.data != null && outcome.data.length > 0) {
+                        initrdBytes = outcome.data;
+                        break initrdSearch;
+                    }
+                }
+                for (int d = 0; d < LINUX_SCAN_DIRS.length; d++) {
+                    String dir = LINUX_SCAN_DIRS[d];
+                    String[] entries = view.list(dir);
+                    if (entries == null || entries.length == 0) {
+                        continue;
+                    }
+                    List<String> candidates = findInitrdCandidates(dir, entries, kernelSuffix);
+                    for (int c = 0; c < candidates.size(); c++) {
+                        FileReadOutcome outcome = readBootFile(view, candidates.get(c), ramLimit);
+                        if (outcome.data != null && outcome.data.length > 0) {
+                            initrdBytes = outcome.data;
+                            break initrdSearch;
+                        }
+                    }
+                }
+            }
+
+            // Resolve kernel cmdline: /boot/cmdline.txt -> EEPROM tail/data -> grub/extlinux config -> Alpine auto.
+            String cmdline = null;
+            for (int i = 0; i < searchFs.size(); i++) {
+                FileReadOutcome cmdOutcome = readBootFile(searchFs.get(i), "/boot/cmdline.txt", MAX_CMDLINE_LEN);
+                if (cmdOutcome.data != null && cmdOutcome.data.length > 0) {
+                    String text = new String(cmdOutcome.data, StandardCharsets.UTF_8).trim();
+                    if (!text.isEmpty()) {
+                        cmdline = text;
+                        break;
+                    }
+                }
+            }
+            if (cmdline == null && eepromCmdline != null && !eepromCmdline.isEmpty()) {
+                cmdline = eepromCmdline;
+            }
+            if (cmdline == null && eepromAddr != null) {
+                try {
+                    Object[] dataRes = machine.invoke(eepromAddr, "getData", new Object[0]);
+                    if (dataRes != null && dataRes.length > 0 && dataRes[0] != null) {
+                        byte[] dataBytes = toBytes(dataRes[0]);
+                        if (dataBytes != null && dataBytes.length > 0) {
+                            String text = new String(dataBytes, StandardCharsets.UTF_8).trim();
+                            if (!text.isEmpty()) {
+                                cmdline = text;
+                            }
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+            boolean hasVirtioBlk = !openedBackends.isEmpty();
+            if (cmdline == null && bootCfg != null && bootCfg.cmdline != null && !bootCfg.cmdline.isEmpty()) {
+                cmdline = adaptBootloaderCmdline(bootCfg.cmdline, hasVirtioBlk);
+            }
+            if (cmdline == null && bootFs != null && hasVirtioBlk && bootFs.exists("/.alpine-release")) {
+                cmdline = ALPINE_DEFAULT_BOOTARGS;
+            }
+
+            ownershipTransferred = true;
+            return LinuxScanResult.direct(kernelBytes, initrdBytes, cmdline, openedBackends);
+        } finally {
+            if (!ownershipTransferred) {
+                closeBackendsQuietly(openedBackends);
+            }
+            for (int i = 0; i < tempIsoFsList.size(); i++) {
+                try {
+                    tempIsoFsList.get(i)
+                        .close();
+                } catch (Throwable ignored) {}
+            }
+        }
     }
 
-    private void attachOpticalIsoBackends(List<VirtioBlockDevice.BlockBackend> backends, String componentType) {
+    private void enumerateVmBlockDrives(List<File> opticalIsoFiles, List<BootFsView> fsViews,
+        List<UefiFirmware.DriveDescriptor> outDrives, List<VirtioBlockDevice.BlockBackend> outBackends) {
+        Set<String> seenFiles = new HashSet<String>();
+
+        // 1. Optical drives / burners (read-only CD-ROMs).
+        for (int i = 0; i < opticalIsoFiles.size() && outBackends.size() < MAX_VIRTIO_BLK_DEVICES; i++) {
+            File isoFile = opticalIsoFiles.get(i);
+            String key = canonicalOrAbsPath(isoFile);
+            if (!seenFiles.add(key)) {
+                continue;
+            }
+            try {
+                VirtioBlockDevice.BlockBackend backend = new VirtioBlockDevice.FileBlockBackend(isoFile, true);
+                int slot = outBackends.size();
+                outBackends.add(backend);
+                outDrives.add(new UefiFirmware.DriveDescriptor(slot, backend, true, isoFile.getName()));
+            } catch (IOException ignored) {}
+        }
+
+        // 2. Any mounted Iso9660FileSystem exposed as an OC filesystem (deduplicated against optical drives).
+        for (int i = 0; i < fsViews.size() && outBackends.size() < MAX_VIRTIO_BLK_DEVICES; i++) {
+            File isoFile = unwrapIsoFile(fsViews.get(i).directFs);
+            if (isoFile != null && isoFile.isFile() && isoFile.length() >= VirtioBlockDevice.SECTOR_SIZE) {
+                String key = canonicalOrAbsPath(isoFile);
+                if (seenFiles.add(key)) {
+                    try {
+                        VirtioBlockDevice.BlockBackend backend = new VirtioBlockDevice.FileBlockBackend(isoFile, true);
+                        int slot = outBackends.size();
+                        outBackends.add(backend);
+                        outDrives.add(new UefiFirmware.DriveDescriptor(slot, backend, true, isoFile.getName()));
+                    } catch (IOException ignored) {}
+                }
+            }
+        }
+
+        // 3. Persistent host-backed HDD images (virtio-disk.img, disk.img, rootfs.img) or in-memory rootfs images.
+        for (int i = 0; i < fsViews.size() && outBackends.size() < MAX_VIRTIO_BLK_DEVICES; i++) {
+            BootFsView view = fsViews.get(i);
+            if (unwrapIsoFile(view.directFs) != null) {
+                continue;
+            }
+            File hostDir = tryGetHostDirectory(view.directFs);
+            boolean attachedFromFs = false;
+            if (hostDir != null && hostDir.isDirectory()) {
+                for (int r = 0; r < LINUX_ROOTFS_PATHS.length && outBackends.size() < MAX_VIRTIO_BLK_DEVICES; r++) {
+                    String rel = LINUX_ROOTFS_PATHS[r].startsWith("/") ? LINUX_ROOTFS_PATHS[r].substring(1)
+                        : LINUX_ROOTFS_PATHS[r];
+                    File imgFile = new File(hostDir, rel);
+                    if (imgFile.isFile() && imgFile.length() >= VirtioBlockDevice.SECTOR_SIZE) {
+                        String key = canonicalOrAbsPath(imgFile);
+                        if (seenFiles.add(key)) {
+                            try {
+                                VirtioBlockDevice.BlockBackend backend = new VirtioBlockDevice.FileBlockBackend(
+                                    imgFile,
+                                    false);
+                                int slot = outBackends.size();
+                                outBackends.add(backend);
+                                outDrives
+                                    .add(new UefiFirmware.DriveDescriptor(slot, backend, false, imgFile.getName()));
+                                attachedFromFs = true;
+                                break;
+                            } catch (IOException ignored) {}
+                        }
+                    }
+                }
+            }
+            if (!attachedFromFs) {
+                for (int r = 0; r < LINUX_ROOTFS_PATHS.length && outBackends.size() < MAX_VIRTIO_BLK_DEVICES; r++) {
+                    FileReadOutcome outcome = readBootFile(view, LINUX_ROOTFS_PATHS[r], MAX_MEMORY_ROOTFS_BYTES);
+                    if (outcome.data != null && outcome.data.length >= VirtioBlockDevice.SECTOR_SIZE) {
+                        VirtioBlockDevice.BlockBackend backend = new VirtioBlockDevice.MemoryBlockBackend(
+                            outcome.data,
+                            false);
+                        int slot = outBackends.size();
+                        outBackends.add(backend);
+                        outDrives.add(new UefiFirmware.DriveDescriptor(slot, backend, false, LINUX_ROOTFS_PATHS[r]));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private static File unwrapIsoFile(li.cil.oc.api.fs.FileSystem fs) {
+        li.cil.oc.api.fs.FileSystem cur = fs;
+        for (int depth = 0; depth < 4 && cur != null; depth++) {
+            if (cur instanceof Iso9660FileSystem) {
+                return ((Iso9660FileSystem) cur).getIsoFile();
+            }
+            if (cur instanceof ReadOnlyFileSystem) {
+                cur = ((ReadOnlyFileSystem) cur).getDelegate();
+            } else {
+                break;
+            }
+        }
+        return null;
+    }
+
+    private static File tryGetHostDirectory(li.cil.oc.api.fs.FileSystem fs) {
+        if (fs == null) {
+            return null;
+        }
+        try {
+            Method m = fs.getClass()
+                .getMethod("root");
+            Object res = m.invoke(fs);
+            if (res instanceof File && ((File) res).isDirectory()) {
+                return (File) res;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static String canonicalOrAbsPath(File file) {
+        try {
+            return file.getCanonicalPath();
+        } catch (IOException ignored) {
+            return file.getAbsolutePath();
+        }
+    }
+
+    private List<File> collectOpticalIsoFiles() {
+        List<File> files = new ArrayList<File>();
+        Set<String> seenPaths = new HashSet<String>();
+        collectOpticalIsoFilesForType(files, seenPaths, "optical_drive");
+        collectOpticalIsoFilesForType(files, seenPaths, "optical_burner");
+        return files;
+    }
+
+    private void collectOpticalIsoFilesForType(List<File> out, Set<String> seenPaths, String componentType) {
         List<String> addrs = findComponentsOfType(componentType);
-        for (int i = 0; i < addrs.size() && backends.size() < MAX_VIRTIO_BLK_DEVICES; i++) {
+        for (int i = 0; i < addrs.size() && out.size() < MAX_VIRTIO_BLK_DEVICES; i++) {
             Component comp = findVisibleComponent(addrs.get(i));
             if (comp == null || comp.host() == null) {
                 continue;
             }
-            ItemStack disc = null;
+            File isoFile = null;
             if (comp.host() instanceof TileEntityOpticalDrive) {
-                disc = ((TileEntityOpticalDrive) comp.host()).getStackInSlot(0);
+                isoFile = ((TileEntityOpticalDrive) comp.host()).getInsertedIsoFile();
             } else if (comp.host() instanceof TileEntityOpticalBurner) {
-                disc = ((TileEntityOpticalBurner) comp.host()).getStackInSlot(0);
+                isoFile = ((TileEntityOpticalBurner) comp.host()).getInsertedIsoFile();
             }
-            if (disc == null) {
-                continue;
-            }
-            String isoName = ItemOpticalDisc.getIsoName(disc);
-            if (isoName == null) {
-                continue;
-            }
-            File isoFile = ServerIsoRegistry.resolveIso(isoName);
             if (isoFile != null && isoFile.isFile() && isoFile.length() >= VirtioBlockDevice.SECTOR_SIZE) {
-                try {
-                    backends.add(new VirtioBlockDevice.FileBlockBackend(isoFile, true));
-                } catch (IOException ignored) {}
+                if (seenPaths.add(canonicalOrAbsPath(isoFile))) {
+                    out.add(isoFile);
+                }
             }
         }
     }
 
-    private byte[] readOcFile(String fsAddr, String path, int maxBytes) {
+    /**
+     * Resolves the underlying {@link li.cil.oc.api.fs.FileSystem} for an attached OpenComputers
+     * {@code filesystem} component so large Linux kernels and initramfs images (10-30+ MiB) can be
+     * read directly in 64 KiB chunks without hitting OpenComputers' 2 KiB {@code maxReadBuffer}
+     * cap or draining thousands of OC energy units via {@code hddReadCost} during boot.
+     */
+    private li.cil.oc.api.fs.FileSystem tryGetDirectFileSystem(String fsAddr) {
+        Component comp = findVisibleComponent(fsAddr);
+        if (comp == null || comp.host() == null) {
+            return null;
+        }
+        Object host = comp.host();
+        if (host instanceof li.cil.oc.api.fs.FileSystem) {
+            return (li.cil.oc.api.fs.FileSystem) host;
+        }
+        try {
+            Method m = host.getClass()
+                .getMethod("fileSystem");
+            Object res = m.invoke(host);
+            if (res instanceof li.cil.oc.api.fs.FileSystem) {
+                return (li.cil.oc.api.fs.FileSystem) res;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private BootConfigEntry findBootloaderConfig(BootFsView view) {
+        for (int i = 0; i < LINUX_BOOT_CONFIG_PATHS.length; i++) {
+            String cfgPath = LINUX_BOOT_CONFIG_PATHS[i];
+            FileReadOutcome outcome = readBootFile(view, cfgPath, MAX_BOOT_CONFIG_LEN);
+            if (outcome.data != null && outcome.data.length > 0) {
+                String text = new String(outcome.data, StandardCharsets.UTF_8);
+                BootConfigEntry parsed = parseBootloaderConfig(text, cfgPath);
+                if (parsed != null && parsed.kernelPath != null) {
+                    return parsed;
+                }
+            }
+        }
+        return null;
+    }
+
+    private FileReadOutcome readBootFile(BootFsView view, String path, int maxBytes) {
+        if (view == null || path == null || path.isEmpty()) {
+            return FileReadOutcome.MISSING;
+        }
+        if (view.directFs != null) {
+            return readDirectFsFile(view.directFs, path, maxBytes);
+        }
+        return readOcFile(view.fsAddr, path, maxBytes);
+    }
+
+    private static FileReadOutcome readDirectFsFile(li.cil.oc.api.fs.FileSystem fs, String path, int maxBytes) {
+        try {
+            if (!fs.exists(path) || fs.isDirectory(path)) {
+                return FileReadOutcome.MISSING;
+            }
+            long sz = fs.size(path);
+            if (sz > (long) maxBytes) {
+                return FileReadOutcome.tooLarge(sz);
+            }
+            int fd = fs.open(path, Mode.Read);
+            Handle handle = fs.getHandle(fd);
+            if (handle == null) {
+                return FileReadOutcome.MISSING;
+            }
+            int initialCap = (sz > 0L && sz <= 1024L * 1024L) ? (int) sz : 65536;
+            ByteArrayOutputStream out = new ByteArrayOutputStream(initialCap);
+            byte[] buf = new byte[OC_READ_CHUNK_BYTES];
+            try {
+                int n;
+                while ((n = handle.read(buf)) > 0) {
+                    if (out.size() + n > maxBytes) {
+                        return FileReadOutcome.tooLarge(Math.max(sz, (long) out.size() + n));
+                    }
+                    out.write(buf, 0, n);
+                }
+            } finally {
+                try {
+                    handle.close();
+                } catch (Throwable ignored) {}
+            }
+            return FileReadOutcome.ok(out.toByteArray());
+        } catch (Throwable ignored) {
+            return FileReadOutcome.MISSING;
+        }
+    }
+
+    private FileReadOutcome readOcFile(String fsAddr, String path, int maxBytes) {
+        if (fsAddr == null) {
+            return FileReadOutcome.MISSING;
+        }
         try {
             Object[] existsRes = machine.invoke(fsAddr, "exists", new Object[] { path });
             if (existsRes == null || existsRes.length == 0 || !Boolean.TRUE.equals(existsRes[0])) {
-                return null;
+                return FileReadOutcome.MISSING;
             }
+            try {
+                Object[] dirRes = machine.invoke(fsAddr, "isDirectory", new Object[] { path });
+                if (dirRes != null && dirRes.length > 0 && Boolean.TRUE.equals(dirRes[0])) {
+                    return FileReadOutcome.MISSING;
+                }
+            } catch (Throwable ignored) {}
+            long knownSize = -1L;
+            try {
+                Object[] sizeRes = machine.invoke(fsAddr, "size", new Object[] { path });
+                if (sizeRes != null && sizeRes.length > 0 && sizeRes[0] instanceof Number) {
+                    knownSize = ((Number) sizeRes[0]).longValue();
+                    if (knownSize > (long) maxBytes) {
+                        return FileReadOutcome.tooLarge(knownSize);
+                    }
+                }
+            } catch (Throwable ignored) {}
             Object[] openRes = machine.invoke(fsAddr, "open", new Object[] { path, "r" });
             if (openRes == null || openRes.length == 0 || openRes[0] == null) {
-                return null;
+                return FileReadOutcome.MISSING;
             }
             Object handle = openRes[0];
             ByteArrayOutputStream out = new ByteArrayOutputStream(4096);
@@ -1037,7 +1472,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         break;
                     }
                     if (out.size() + chunk.length > maxBytes) {
-                        return null;
+                        return FileReadOutcome.tooLarge(Math.max(knownSize, (long) out.size() + chunk.length));
                     }
                     out.write(chunk, 0, chunk.length);
                 }
@@ -1046,10 +1481,427 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     machine.invoke(fsAddr, "close", new Object[] { handle });
                 } catch (Throwable ignored) {}
             }
-            return out.toByteArray();
+            return FileReadOutcome.ok(out.toByteArray());
+        } catch (Throwable ignored) {
+            return FileReadOutcome.MISSING;
+        }
+    }
+
+    private String[] listOcDirectory(String fsAddr, String dirPath) {
+        if (fsAddr == null) {
+            return null;
+        }
+        try {
+            Object[] res = machine.invoke(fsAddr, "list", new Object[] { dirPath });
+            if (res == null || res.length == 0 || res[0] == null) {
+                return null;
+            }
+            Object raw = res[0];
+            if (raw instanceof String[]) {
+                return (String[]) raw;
+            }
+            if (raw instanceof Object[]) {
+                Object[] arr = (Object[]) raw;
+                List<String> out = new ArrayList<String>(arr.length);
+                for (int i = 0; i < arr.length; i++) {
+                    if (arr[i] != null) {
+                        out.add(String.valueOf(arr[i]));
+                    }
+                }
+                return out.toArray(new String[out.size()]);
+            }
+            if (raw instanceof Collection<?>) {
+                Collection<?> col = (Collection<?>) raw;
+                List<String> out = new ArrayList<String>(col.size());
+                for (Object item : col) {
+                    if (item != null) {
+                        out.add(String.valueOf(item));
+                    }
+                }
+                return out.toArray(new String[out.size()]);
+            }
+            if (raw instanceof Map<?, ?>) {
+                Map<?, ?> map = (Map<?, ?>) raw;
+                List<String> out = new ArrayList<String>(map.size());
+                for (Object val : map.values()) {
+                    if (val != null) {
+                        out.add(String.valueOf(val));
+                    }
+                }
+                return out.toArray(new String[out.size()]);
+            }
+            return null;
         } catch (Throwable ignored) {
             return null;
         }
+    }
+
+    private static String formatOversizedKernelHint(String path, long fileSize, int ramLimit) {
+        long fileMiB = Math.max(1L, (fileSize + (1024L * 1024L) - 1L) / (1024L * 1024L));
+        long ramMiB = Math.max(1L, ramLimit / (1024L * 1024L));
+        return String.format(
+            Locale.ROOT,
+            "Linux kernel %s (%d MiB) exceeds guest RAM (%d MiB); install more RAM",
+            path,
+            fileMiB,
+            ramMiB);
+    }
+
+    /**
+     * Parses a GRUB ({@code grub.cfg}) or Syslinux/Extlinux ({@code extlinux.conf}, {@code syslinux.cfg})
+     * bootloader config file and returns the first kernel, optional initrd, and command-line entry.
+     */
+    static BootConfigEntry parseBootloaderConfig(String configText, String configPath) {
+        if (configText == null || configText.isEmpty()) {
+            return null;
+        }
+        String baseDir = parentDirOf(configPath);
+        String kernelPath = null;
+        String initrdPath = null;
+        String cmdline = null;
+        boolean inGrubEntry = false;
+        boolean inExtlinuxEntry = false;
+
+        String[] lines = configText.split("\\r?\\n");
+        for (int i = 0; i < lines.length; i++) {
+            String line = stripConfigComment(lines[i]).trim();
+            if (line.isEmpty()) {
+                continue;
+            }
+            if (inGrubEntry && line.startsWith("}")) {
+                break;
+            }
+            List<String> tokens = splitShellTokens(line);
+            if (tokens.isEmpty()) {
+                continue;
+            }
+            String cmd = tokens.get(0)
+                .toLowerCase(Locale.ROOT);
+
+            // GRUB directives: linux / linuxefi / linux16 + initrd / initrdefi / initrd16
+            if ("menuentry".equals(cmd)) {
+                if (kernelPath != null) {
+                    break;
+                }
+                continue;
+            }
+            if ("linux".equals(cmd) || "linuxefi".equals(cmd) || "linux16".equals(cmd) || "kernel".equals(cmd)) {
+                if (kernelPath != null) {
+                    break;
+                }
+                if (tokens.size() >= 2) {
+                    kernelPath = resolveConfigPath(baseDir, tokens.get(1));
+                    if (tokens.size() > 2) {
+                        cmdline = joinTokens(tokens, 2);
+                    }
+                    if ("kernel".equals(cmd) || (configPath != null && configPath.toLowerCase(Locale.ROOT)
+                        .endsWith(".conf"))) {
+                        inExtlinuxEntry = true;
+                    } else {
+                        inGrubEntry = true;
+                    }
+                }
+                continue;
+            }
+            if ("initrd".equals(cmd) || "initrdefi".equals(cmd) || "initrd16".equals(cmd)) {
+                if (kernelPath != null && tokens.size() >= 2) {
+                    // Prefer the last entry if microcode + initramfs are listed on one line.
+                    initrdPath = resolveConfigPath(baseDir, tokens.get(tokens.size() - 1));
+                }
+                continue;
+            }
+            if ("label".equals(cmd)) {
+                if (inExtlinuxEntry && kernelPath != null) {
+                    break;
+                }
+                continue;
+            }
+            if ("append".equals(cmd) && kernelPath != null && tokens.size() >= 2) {
+                List<String> extra = new ArrayList<String>();
+                for (int t = 1; t < tokens.size(); t++) {
+                    String tok = tokens.get(t);
+                    if (tok.toLowerCase(Locale.ROOT)
+                        .startsWith("initrd=")) {
+                        if (initrdPath == null && tok.length() > 7) {
+                            initrdPath = resolveConfigPath(baseDir, tok.substring(7));
+                        }
+                    } else {
+                        extra.add(tok);
+                    }
+                }
+                if (!extra.isEmpty()) {
+                    String appendArgs = joinTokens(extra, 0);
+                    cmdline = (cmdline == null || cmdline.isEmpty()) ? appendArgs : (cmdline + " " + appendArgs);
+                }
+            }
+        }
+
+        if (kernelPath == null) {
+            return null;
+        }
+        return new BootConfigEntry(kernelPath, initrdPath, cmdline);
+    }
+
+    /**
+     * Adapts a bootloader-supplied kernel command line (such as Alpine's {@code grub.cfg}) for
+     * OpenComputers RISC-V serial console and VirtIO-MMIO ISO/block booting.
+     */
+    static String adaptBootloaderCmdline(String rawCmdline, boolean hasVirtioBlk) {
+        if (rawCmdline == null) {
+            return null;
+        }
+        List<String> tokens = splitShellTokens(rawCmdline);
+        if (tokens.isEmpty()) {
+            return null;
+        }
+
+        boolean hasConsole = false;
+        boolean hasEarlycon = false;
+        List<String> out = new ArrayList<String>(tokens.size() + 2);
+
+        for (int i = 0; i < tokens.size(); i++) {
+            String tok = tokens.get(i);
+            if ("quiet".equals(tok)) {
+                continue;
+            }
+            if (tok.startsWith("console=")) {
+                hasConsole = true;
+            } else if ("earlycon".equals(tok) || tok.startsWith("earlycon=")) {
+                hasEarlycon = true;
+            } else if (hasVirtioBlk && tok.startsWith("modules=")) {
+                tok = ensureAlpineVirtioModules(tok);
+            }
+            out.add(tok);
+        }
+
+        List<String> finalTokens = new ArrayList<String>(out.size() + 2);
+        if (!hasConsole) {
+            finalTokens.add("console=ttyS0");
+        }
+        if (!hasEarlycon) {
+            finalTokens.add("earlycon=sbi");
+        }
+        finalTokens.addAll(out);
+        return joinTokens(finalTokens, 0);
+    }
+
+    private static String ensureAlpineVirtioModules(String modulesArg) {
+        String rawList = modulesArg.substring("modules=".length());
+        String[] parts = rawList.split(",");
+        Set<String> mods = new LinkedHashSet<String>();
+        for (int i = 0; i < parts.length; i++) {
+            String m = parts[i].trim();
+            if (!m.isEmpty()) {
+                mods.add(m);
+            }
+        }
+        mods.add("virtio_mmio");
+        mods.add("virtio_blk");
+        mods.add("isofs");
+
+        StringBuilder sb = new StringBuilder("modules=");
+        boolean first = true;
+        for (String m : mods) {
+            if (!first) {
+                sb.append(',');
+            }
+            sb.append(m);
+            first = false;
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Filters and ranks Linux kernel filename candidates from a directory listing
+     * (supporting Alpine {@code vmlinuz-lts}, Debian/Ubuntu {@code vmlinuz-6.x-riscv64},
+     * {@code Image*}, and {@code vmlinux*}).
+     */
+    static List<String> findKernelCandidates(String dirPath, String[] entries) {
+        if (entries == null || entries.length == 0) {
+            return Collections.emptyList();
+        }
+        List<RankedPath> ranked = new ArrayList<RankedPath>();
+        for (int i = 0; i < entries.length; i++) {
+            String name = entries[i];
+            if (name == null || name.isEmpty() || name.endsWith("/")) {
+                continue;
+            }
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (isIgnoredBootArtifact(lower) || lower.endsWith(".iso") || lower.endsWith(".efi")) {
+                continue;
+            }
+            int priority = -1;
+            if (lower.equals("vmlinuz") || lower.startsWith("vmlinuz-") || lower.startsWith("vmlinuz.")) {
+                priority = 0;
+            } else if (lower.equals("image") || lower.startsWith("image-") || lower.startsWith("image.")) {
+                priority = 1;
+            } else if (lower.equals("vmlinux") || lower.startsWith("vmlinux-") || lower.startsWith("vmlinux.")) {
+                priority = 2;
+            }
+            if (priority >= 0) {
+                ranked.add(new RankedPath(priority, joinPath(dirPath, name)));
+            }
+        }
+        Collections.sort(ranked, RankedPath.COMPARATOR);
+        List<String> result = new ArrayList<String>(ranked.size());
+        for (int i = 0; i < ranked.size(); i++) {
+            result.add(ranked.get(i).path);
+        }
+        return result;
+    }
+
+    /**
+     * Filters and ranks initramfs/initrd candidates from a directory listing, preferring an image
+     * whose flavor suffix matches the selected kernel (e.g. {@code initramfs-lts} for {@code vmlinuz-lts}).
+     */
+    static List<String> findInitrdCandidates(String dirPath, String[] entries, String kernelSuffix) {
+        if (entries == null || entries.length == 0) {
+            return Collections.emptyList();
+        }
+        String lowerSuffix = (kernelSuffix != null) ? kernelSuffix.toLowerCase(Locale.ROOT) : "";
+        List<RankedPath> ranked = new ArrayList<RankedPath>();
+        for (int i = 0; i < entries.length; i++) {
+            String name = entries[i];
+            if (name == null || name.isEmpty() || name.endsWith("/")) {
+                continue;
+            }
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (isIgnoredBootArtifact(lower)) {
+                continue;
+            }
+            boolean isInitramfs = lower.startsWith("initramfs");
+            boolean isInitrd = lower.startsWith("initrd");
+            if (!isInitramfs && !isInitrd) {
+                continue;
+            }
+            int priority;
+            if (!lowerSuffix.isEmpty() && lower.contains(lowerSuffix)) {
+                priority = 0;
+            } else if (isInitramfs) {
+                priority = 1;
+            } else {
+                priority = 2;
+            }
+            ranked.add(new RankedPath(priority, joinPath(dirPath, name)));
+        }
+        Collections.sort(ranked, RankedPath.COMPARATOR);
+        List<String> result = new ArrayList<String>(ranked.size());
+        for (int i = 0; i < ranked.size(); i++) {
+            result.add(ranked.get(i).path);
+        }
+        return result;
+    }
+
+    private static boolean isIgnoredBootArtifact(String lowerName) {
+        return lowerName.endsWith(".sig") || lowerName.endsWith(".asc")
+            || lowerName.endsWith(".sha256")
+            || lowerName.endsWith(".sha512")
+            || lowerName.endsWith(".md5")
+            || lowerName.endsWith(".txt")
+            || lowerName.endsWith(".cfg")
+            || lowerName.endsWith(".conf")
+            || lowerName.endsWith(".dtb")
+            || lowerName.endsWith(".dtbo")
+            || lowerName.endsWith(".old")
+            || lowerName.endsWith(".bak")
+            || lowerName.endsWith(".map")
+            || lowerName.endsWith(".pub");
+    }
+
+    static String extractKernelSuffix(String kernelPath) {
+        if (kernelPath == null || kernelPath.isEmpty()) {
+            return "";
+        }
+        int slash = kernelPath.lastIndexOf('/');
+        String base = (slash >= 0) ? kernelPath.substring(slash + 1) : kernelPath;
+        int dash = base.indexOf('-');
+        if (dash >= 0 && dash + 1 < base.length()) {
+            return base.substring(dash);
+        }
+        return "";
+    }
+
+    private static String parentDirOf(String path) {
+        if (path == null || path.isEmpty()) {
+            return "/";
+        }
+        int slash = path.lastIndexOf('/');
+        if (slash <= 0) {
+            return "/";
+        }
+        return path.substring(0, slash);
+    }
+
+    private static String joinPath(String dir, String name) {
+        if (dir == null || dir.isEmpty() || "/".equals(dir)) {
+            return name.startsWith("/") ? name : ("/" + name);
+        }
+        String cleanDir = dir.endsWith("/") ? dir.substring(0, dir.length() - 1) : dir;
+        String cleanName = name.startsWith("/") ? name.substring(1) : name;
+        return cleanDir + "/" + cleanName;
+    }
+
+    private static String resolveConfigPath(String baseDir, String rawPath) {
+        if (rawPath == null || rawPath.isEmpty()) {
+            return null;
+        }
+        if (rawPath.startsWith("/")) {
+            return rawPath;
+        }
+        return joinPath(baseDir, rawPath);
+    }
+
+    private static String stripConfigComment(String line) {
+        boolean inSingle = false;
+        boolean inDouble = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == '\'' && !inDouble) {
+                inSingle = !inSingle;
+            } else if (c == '"' && !inSingle) {
+                inDouble = !inDouble;
+            } else if (c == '#' && !inSingle && !inDouble) {
+                return line.substring(0, i);
+            }
+        }
+        return line;
+    }
+
+    private static List<String> splitShellTokens(String line) {
+        List<String> tokens = new ArrayList<String>();
+        StringBuilder cur = new StringBuilder();
+        boolean inSingle = false;
+        boolean inDouble = false;
+        for (int i = 0; i < line.length(); i++) {
+            char c = line.charAt(i);
+            if (c == '\'' && !inDouble) {
+                inSingle = !inSingle;
+            } else if (c == '"' && !inSingle) {
+                inDouble = !inDouble;
+            } else if (!inSingle && !inDouble && Character.isWhitespace(c)) {
+                if (cur.length() > 0) {
+                    tokens.add(cur.toString());
+                    cur.setLength(0);
+                }
+            } else {
+                cur.append(c);
+            }
+        }
+        if (cur.length() > 0) {
+            tokens.add(cur.toString());
+        }
+        return tokens;
+    }
+
+    private static String joinTokens(List<String> tokens, int startIdx) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = startIdx; i < tokens.size(); i++) {
+            if (i > startIdx) {
+                sb.append(' ');
+            }
+            sb.append(tokens.get(i));
+        }
+        return sb.toString();
     }
 
     private ExecutionResult finishLinuxBootScan(PendingSync completed) {
@@ -1060,8 +1912,23 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return new ExecutionResult.Error(errorMessage(completed.error));
         }
         LinuxScanResult scan = completed.linuxScan;
-        if (scan == null || scan.kernelBytes == null || scan.kernelBytes.length == 0) {
-            return new ExecutionResult.Error("no Linux kernel found (/boot/Image, /boot/Image.gz, /boot/vmlinux)");
+        if (scan == null) {
+            return new ExecutionResult.Error(
+                "no Linux kernel found (UEFI /EFI/BOOT/BOOTRISCV64.EFI, /boot/vmlinuz*, /boot/Image*, or /boot/vmlinux*)");
+        }
+        if (scan.uefiCandidate != null) {
+            try {
+                activateUefiBoot(scan.uefiCandidate, scan.drives, scan.backends);
+                return null;
+            } catch (IllegalArgumentException e) {
+                closeBackendsQuietly(scan.backends);
+                return new ExecutionResult.Error("UEFI boot error: " + e.getMessage());
+            }
+        }
+        if (scan.kernelBytes == null || scan.kernelBytes.length == 0) {
+            closeBackendsQuietly(scan.backends);
+            return new ExecutionResult.Error(
+                "no Linux kernel found (UEFI /EFI/BOOT/BOOTRISCV64.EFI, /boot/vmlinuz*, /boot/Image*, or /boot/vmlinux*)");
         }
         try {
             LinuxBootLoader.BootConfig cfg = new LinuxBootLoader.BootConfig(
@@ -1077,7 +1944,36 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
+    private void activateUefiBoot(UefiFirmware.BootCandidate candidate, List<UefiFirmware.DriveDescriptor> drives,
+        List<VirtioBlockDevice.BlockBackend> newBackends) {
+        if (newBackends != null) {
+            closeVirtioBlocks();
+            for (int i = 0; i < newBackends.size(); i++) {
+                VirtioBlockDevice dev = new VirtioBlockDevice(i, cpu.getRam(), plic, newBackends.get(i));
+                virtioBlocks.add(dev);
+                physicalBus.registerDevice(dev);
+            }
+        }
+        syscon.reset();
+        clint.reset();
+        plic.reset();
+        uart.reset();
+        consoleBridge.reset();
+
+        this.uefiFirmware = UefiFirmware.boot(candidate, drives, cpu, clint, uart);
+        clint.attachCsrs(cpu.getCsrs());
+        plic.updateCsrs(cpu.getCsrs());
+        syncCpuToNativeIfActive();
+
+        this.waitingForSignal = false;
+        this.bufferedSignal = null;
+        this.pendingOverflowResult = null;
+        this.linuxMode = true;
+        this.initialized = true;
+    }
+
     private void activateLinuxBoot(LinuxBootLoader.BootConfig cfg, List<VirtioBlockDevice.BlockBackend> newBackends) {
+        this.uefiFirmware = null;
         if (newBackends != null) {
             closeVirtioBlocks();
             for (int i = 0; i < newBackends.size(); i++) {
@@ -1957,19 +2853,132 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         syncCpuToNativeIfActive();
     }
 
+    private final class BootFsView {
+
+        final String fsAddr;
+        final li.cil.oc.api.fs.FileSystem directFs;
+
+        BootFsView(String fsAddr, li.cil.oc.api.fs.FileSystem directFs) {
+            this.fsAddr = fsAddr;
+            this.directFs = directFs;
+        }
+
+        boolean exists(String path) {
+            if (directFs != null) {
+                try {
+                    return directFs.exists(path);
+                } catch (Throwable ignored) {
+                    return false;
+                }
+            }
+            if (fsAddr == null) {
+                return false;
+            }
+            try {
+                Object[] res = machine.invoke(fsAddr, "exists", new Object[] { path });
+                return res != null && res.length > 0 && Boolean.TRUE.equals(res[0]);
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+
+        String[] list(String dirPath) {
+            if (directFs != null) {
+                try {
+                    return directFs.list(dirPath);
+                } catch (Throwable ignored) {
+                    return null;
+                }
+            }
+            return listOcDirectory(fsAddr, dirPath);
+        }
+    }
+
+    private static final class FileReadOutcome {
+
+        static final FileReadOutcome MISSING = new FileReadOutcome(null, false, 0L);
+
+        final byte[] data;
+        final boolean tooLarge;
+        final long fileSize;
+
+        private FileReadOutcome(byte[] data, boolean tooLarge, long fileSize) {
+            this.data = data;
+            this.tooLarge = tooLarge;
+            this.fileSize = fileSize;
+        }
+
+        static FileReadOutcome ok(byte[] data) {
+            return new FileReadOutcome(data, false, data != null ? data.length : 0L);
+        }
+
+        static FileReadOutcome tooLarge(long size) {
+            return new FileReadOutcome(null, true, size);
+        }
+    }
+
+    static final class BootConfigEntry {
+
+        final String kernelPath;
+        final String initrdPath;
+        final String cmdline;
+
+        BootConfigEntry(String kernelPath, String initrdPath, String cmdline) {
+            this.kernelPath = kernelPath;
+            this.initrdPath = initrdPath;
+            this.cmdline = cmdline;
+        }
+    }
+
+    private static final class RankedPath {
+
+        static final Comparator<RankedPath> COMPARATOR = new Comparator<RankedPath>() {
+
+            @Override
+            public int compare(RankedPath a, RankedPath b) {
+                if (a.priority != b.priority) {
+                    return a.priority - b.priority;
+                }
+                return a.path.compareTo(b.path);
+            }
+        };
+
+        final int priority;
+        final String path;
+
+        RankedPath(int priority, String path) {
+            this.priority = priority;
+            this.path = path;
+        }
+    }
+
     private static final class LinuxScanResult {
 
+        final UefiFirmware.BootCandidate uefiCandidate;
+        final List<UefiFirmware.DriveDescriptor> drives;
         final byte[] kernelBytes;
         final byte[] initrdBytes;
         final String cmdline;
         final List<VirtioBlockDevice.BlockBackend> backends;
 
-        LinuxScanResult(byte[] kernelBytes, byte[] initrdBytes, String cmdline,
-            List<VirtioBlockDevice.BlockBackend> backends) {
+        private LinuxScanResult(UefiFirmware.BootCandidate uefiCandidate, List<UefiFirmware.DriveDescriptor> drives,
+            byte[] kernelBytes, byte[] initrdBytes, String cmdline, List<VirtioBlockDevice.BlockBackend> backends) {
+            this.uefiCandidate = uefiCandidate;
+            this.drives = drives;
             this.kernelBytes = kernelBytes;
             this.initrdBytes = initrdBytes;
             this.cmdline = cmdline;
             this.backends = backends;
+        }
+
+        static LinuxScanResult uefi(UefiFirmware.BootCandidate candidate, List<UefiFirmware.DriveDescriptor> drives,
+            List<VirtioBlockDevice.BlockBackend> backends) {
+            return new LinuxScanResult(candidate, drives, null, null, null, backends);
+        }
+
+        static LinuxScanResult direct(byte[] kernelBytes, byte[] initrdBytes, String cmdline,
+            List<VirtioBlockDevice.BlockBackend> backends) {
+            return new LinuxScanResult(null, null, kernelBytes, initrdBytes, cmdline, backends);
         }
     }
 

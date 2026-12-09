@@ -126,6 +126,22 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
         return discStack != null;
     }
 
+    /**
+     * Returns the resolved server {@code .iso} {@link File} for the currently inserted disc, or {@code null}
+     * if empty or not backed by a server ISO image.
+     */
+    public File getInsertedIsoFile() {
+        if (discStack == null) {
+            return null;
+        }
+        String isoName = ItemOpticalDisc.getIsoName(discStack);
+        if (isoName == null || isoName.isEmpty()) {
+            return null;
+        }
+        File isoFile = ServerIsoRegistry.resolveIso(isoName);
+        return (isoFile != null && isoFile.isFile()) ? isoFile : null;
+    }
+
     public boolean isBurning() {
         if (worldObj != null && worldObj.isRemote) {
             return clientBurning;

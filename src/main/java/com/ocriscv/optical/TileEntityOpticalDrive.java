@@ -1,5 +1,7 @@
 package com.ocriscv.optical;
 
+import java.io.File;
+
 import net.minecraft.block.Block;
 import net.minecraft.entity.item.EntityItem;
 import net.minecraft.entity.player.EntityPlayer;
@@ -74,6 +76,22 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
             return clientLoaded;
         }
         return discStack != null;
+    }
+
+    /**
+     * Returns the resolved server {@code .iso} {@link File} for the currently inserted disc, or {@code null}
+     * if empty or not backed by a server ISO image.
+     */
+    public File getInsertedIsoFile() {
+        if (discStack == null) {
+            return null;
+        }
+        String isoName = ItemOpticalDisc.getIsoName(discStack);
+        if (isoName == null || isoName.isEmpty()) {
+            return null;
+        }
+        File isoFile = ServerIsoRegistry.resolveIso(isoName);
+        return (isoFile != null && isoFile.isFile()) ? isoFile : null;
     }
 
     /**

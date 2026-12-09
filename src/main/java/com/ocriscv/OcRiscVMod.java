@@ -62,7 +62,7 @@ public class OcRiscVMod {
 
     public static final String BIOS_RESOURCE_PATH = "/assets/" + MODID + "/roms/riscv_bios.bin";
     public static final String BIOS_EEPROM_NAME = "EEPROM (RISC-V BIOS)";
-    public static final String LINUX_BOOT_EEPROM_NAME = "EEPROM (RISC-V Linux Boot)";
+    public static final String LINUX_BOOT_EEPROM_NAME = "EEPROM (RISC-V Linux)";
     public static final String RISCOS_FLOPPY_NAME = "RiscOS (RISC-V)";
 
     public static BlockOpticalDrive blockOpticalDrive;

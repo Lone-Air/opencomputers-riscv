@@ -105,6 +105,13 @@ public class Iso9660FileSystem implements FileSystem {
         return this.validIso9660;
     }
 
+    /**
+     * Returns the backing host {@code .iso} file, or {@code null} if unavailable.
+     */
+    public File getIsoFile() {
+        return this.isoFile;
+    }
+
     @Override
     public boolean isReadOnly() {
         return true;

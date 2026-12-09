@@ -3,6 +3,9 @@ package com.ocriscv.oc;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Locale;
 import java.util.zip.GZIPInputStream;
 
 import com.ocriscv.cpu.CsrFile;
@@ -13,8 +16,9 @@ import com.ocriscv.cpu.TrapException;
 import com.ocriscv.platform.DeviceTreeBuilder;
 
 /**
- * Loads a RISC-V 64-bit Linux kernel ({@code Image}, {@code Image.gz}, {@code vmlinux} ELF64,
- * or {@code vmlinux.gz}), optional initrd/initramfs, and generated Flattened Device Tree
+ * Loads a RISC-V 64-bit Linux kernel ({@code Image}, {@code Image.gz}, {@code vmlinuz-*} including
+ * gzipped {@code Image} and EFI zboot {@code "zimg"} containers, {@code vmlinux} ELF64, or
+ * {@code vmlinux.gz}), optional initrd/initramfs, and generated Flattened Device Tree
  * ({@code .dtb}) into guest RAM and configures {@link RiscVCpu} for Supervisor-mode boot
  * with Host SBI v1.0 enabled.
  */
@@ -37,6 +41,12 @@ public final class LinuxBootLoader {
     private static final int IMAGE_SIZE_POS = 0x10;
     private static final int IMAGE_MAGIC_POS = 0x30;
     private static final int IMAGE_MAGIC2_POS = 0x38;
+
+    private static final int EFI_ZBOOT_HEADER_MIN_SIZE = 0x38;
+    private static final int EFI_ZBOOT_PAYLOAD_OFFSET_POS = 0x08;
+    private static final int EFI_ZBOOT_PAYLOAD_SIZE_POS = 0x0C;
+    private static final int EFI_ZBOOT_COMP_TYPE_POS = 0x18;
+    private static final int EFI_ZBOOT_COMP_TYPE_MAX_LEN = 32;
 
     private static final int PT_LOAD = 1;
 
@@ -169,6 +179,92 @@ public final class LinuxBootLoader {
     }
 
     /**
+     * Detects a Linux {@code CONFIG_EFI_ZBOOT} container: PE/COFF {@code "MZ"} at offset {@code 0x00}
+     * and {@code "zimg"} magic at offset {@code 0x04}.
+     */
+    public static boolean isEfiZboot(byte[] data) {
+        return data != null && data.length >= EFI_ZBOOT_HEADER_MIN_SIZE
+            && data[0] == 'M'
+            && data[1] == 'Z'
+            && data[4] == 'z'
+            && data[5] == 'i'
+            && data[6] == 'm'
+            && data[7] == 'g';
+    }
+
+    /**
+     * Quick magic check for any supported Linux kernel container or image format (RISC-V {@code Image},
+     * ELF64 {@code vmlinux}, gzipped {@code Image.gz}/{@code vmlinuz-*}, or EFI zboot {@code "zimg"}).
+     */
+    public static boolean isRecognizedKernelImage(byte[] data) {
+        return isLinuxImage(data) || ElfLoader.isElf(data) || isEfiZboot(data) || isGzipped(data);
+    }
+
+    /**
+     * Extracts (and decompresses if gzipped) the inner RISC-V kernel payload from a Linux
+     * {@code CONFIG_EFI_ZBOOT} ({@code "zimg"}) container.
+     *
+     * @throws IllegalArgumentException if the zboot header is malformed, compression is unsupported,
+     *                                  or the extracted payload exceeds {@code maxOutBytes}.
+     */
+    public static byte[] unwrapEfiZboot(byte[] data, int maxOutBytes) {
+        if (!isEfiZboot(data)) {
+            return data;
+        }
+        long payloadOffset = readU32(data, EFI_ZBOOT_PAYLOAD_OFFSET_POS) & 0xFFFF_FFFFL;
+        long payloadSize = readU32(data, EFI_ZBOOT_PAYLOAD_SIZE_POS) & 0xFFFF_FFFFL;
+        if (payloadOffset < EFI_ZBOOT_HEADER_MIN_SIZE || payloadSize <= 0L
+            || payloadOffset + payloadSize > (long) data.length) {
+            throw new IllegalArgumentException(
+                String.format(
+                    "Invalid EFI zboot payload range (offset=0x%x, size=%d, fileLen=%d)",
+                    payloadOffset,
+                    payloadSize,
+                    data.length));
+        }
+
+        int compLen = 0;
+        int maxComp = Math.min(EFI_ZBOOT_COMP_TYPE_MAX_LEN, data.length - EFI_ZBOOT_COMP_TYPE_POS);
+        while (compLen < maxComp && data[EFI_ZBOOT_COMP_TYPE_POS + compLen] != 0) {
+            compLen++;
+        }
+        String compType = new String(data, EFI_ZBOOT_COMP_TYPE_POS, compLen, StandardCharsets.US_ASCII).trim()
+            .toLowerCase(Locale.ROOT);
+
+        byte[] payload = Arrays.copyOfRange(data, (int) payloadOffset, (int) (payloadOffset + payloadSize));
+        if ("gzip".equals(compType) || isGzipped(payload)) {
+            return maybeGunzip(payload, maxOutBytes);
+        }
+        if (compType.isEmpty() || "none".equals(compType) || isLinuxImage(payload) || ElfLoader.isElf(payload)) {
+            if (maxOutBytes > 0 && payload.length > maxOutBytes) {
+                throw new IllegalArgumentException(
+                    "EFI zboot kernel payload exceeds maximum allowed size of " + maxOutBytes + " bytes");
+            }
+            return payload;
+        }
+        throw new IllegalArgumentException(
+            "Unsupported EFI zboot compression '" + compType + "' (supported: gzip, uncompressed)");
+    }
+
+    /**
+     * Transparently unwraps a gzipped kernel ({@code Image.gz}, {@code vmlinuz-lts}, {@code vmlinux.gz})
+     * and/or a Linux EFI zboot ({@code "zimg"}) container, enforcing {@code maxOutBytes}.
+     */
+    public static byte[] unwrapKernelImage(byte[] data, int maxOutBytes) {
+        if (data == null) {
+            return null;
+        }
+        byte[] current = data;
+        if (isGzipped(current)) {
+            current = maybeGunzip(current, maxOutBytes);
+        }
+        if (isEfiZboot(current)) {
+            current = unwrapEfiZboot(current, maxOutBytes);
+        }
+        return current;
+    }
+
+    /**
      * Transparently decompresses a gzipped image ({@code Image.gz} / {@code vmlinux.gz}) with a
      * strict maximum output byte cap, or returns {@code data} unchanged if not gzipped.
      *
@@ -245,7 +341,7 @@ public final class LinuxBootLoader {
         long ramSize = (long) ram.getSize();
         long ramEnd = ramBase + ramSize;
 
-        byte[] kernel = isGzipped(cfg.kernelImage) ? maybeGunzip(cfg.kernelImage, ram.getSize()) : cfg.kernelImage;
+        byte[] kernel = unwrapKernelImage(cfg.kernelImage, ram.getSize());
         if (kernel == null || kernel.length == 0) {
             throw new IllegalArgumentException("Decompressed Linux kernel image is empty");
         }
@@ -289,7 +385,7 @@ public final class LinuxBootLoader {
             kernelEnd = loadAddr + footprint;
         } else {
             throw new IllegalArgumentException(
-                "Unsupported Linux kernel format: expected RISC-V Image header or ELF64 executable");
+                "Unsupported Linux kernel format: expected RISC-V Image, EFI zboot (zimg), gzipped Image, or ELF64 executable");
         }
 
         // Place FDT near the top of RAM (4 KiB aligned) and optional initrd right below FDT (4 KiB aligned).

@@ -963,4 +963,585 @@ public class NativeCpuParityTest {
                 .format("Expected JNI TCG-JIT (%.2f ms) to outperform Pure-Java (%.2f ms)", jitNs / 1e6, javaNs / 1e6),
             jitNs < javaNs);
     }
+
+    // -------------------------------------------------------------------------
+    // 9. TCG-JIT v2 Torture Parity: FP FMA3/fflags/NaN-boxing/C.FLD/C.FSD
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testDifferentialParityFpFmaFflagsNanBoxTorture() throws Exception {
+        final long dataAddr = BASE + 0x2000L;
+        runDifferentialTest("FP-FMA-Torture", 64 * 1024, 5000, dataAddr, 128, new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                cpu.getCsrs()
+                    .setMisa(CsrFile.MISA_RV64GC);
+                cpu.setReg(1, 20L); // loop iterations
+                cpu.setReg(2, dataAddr + 64L); // sp for C.FLDSP / C.FSDSP
+                cpu.setReg(8, dataAddr); // s0 for C.FLD / C.FSD
+
+                // Double test vectors (normal, signed zero, Inf, qNaN payload, sNaN)
+                cpu.getFpUnit()
+                    .setDouble(1, 1.5);
+                cpu.getFpUnit()
+                    .setDouble(2, 2.25);
+                cpu.getFpUnit()
+                    .setDouble(3, -0.5);
+                cpu.getFpUnit()
+                    .setRawReg(4, Double.doubleToRawLongBits(-0.0));
+                cpu.getFpUnit()
+                    .setRawReg(5, Double.doubleToRawLongBits(+0.0));
+                cpu.getFpUnit()
+                    .setRawReg(6, Double.doubleToRawLongBits(Double.POSITIVE_INFINITY));
+                cpu.getFpUnit()
+                    .setRawReg(7, Double.doubleToRawLongBits(Double.NEGATIVE_INFINITY));
+                cpu.getFpUnit()
+                    .setRawReg(8, 0x7FF8_0000_1234_5678L); // non-canonical qNaN
+                cpu.getFpUnit()
+                    .setRawReg(9, 0x7FF0_0000_0000_0001L); // sNaN
+                // Single-precision test vectors (boxed & deliberately UNBOXED!)
+                cpu.getFpUnit()
+                    .setFloat(10, 3.5f);
+                cpu.getFpUnit()
+                    .setFloat(11, -1.25f);
+                cpu.getFpUnit()
+                    .setFloat(12, 0.5f);
+                cpu.getFpUnit()
+                    .setRawReg(13, 0x0000_0000_4040_0000L); // UNBOXED float (upper 32 bits != 0xFFFFFFFF -> qNaN!)
+                cpu.getFpUnit()
+                    .setRawReg(14, FpUnit.boxFloatBits(0x7F80_0001)); // sNaN.S
+
+                writeWords(
+                    ram,
+                    BASE,
+                    // Tight FP self-loop (tests XMM3..XMM5 pinning, FMA3, C.FSD/C.FLD, ZF fusion):
+                    // loop (BASE + 0):
+                    encR4(0x43, 1, 0, 1, 2, 1, 3), // fmadd.d f1, f1, f2, f3
+                    encR4(0x47, 1, 0, 1, 3, 1, 2), // fmsub.d f1, f1, f3, f2
+                    encR4(0x4B, 1, 0, 1, 3, 1, 2), // fnmsub.d f1, f1, f3, f2
+                    encR4(0x4F, 1, 0, 1, 3, 1, 2), // fnmadd.d f1, f1, f3, f2
+                    encR(0x53, 1, 0, 1, 2, 0x05), // fsub.d f1, f1, f2
+                    encI(0x13, 1, 0, 1, -1), // addi x1, x1, -1
+                    encB(1, 1, 0, -24), // bne x1, x0, -24
+
+                    // Single-precision FMA3 + NaN-boxing + unboxing torture
+                    encR4(0x43, 15, 0, 10, 11, 0, 12), // fmadd.s f15, f10, f11, f12
+                    encR4(0x47, 16, 0, 10, 11, 0, 12), // fmsub.s f16
+                    encR4(0x4B, 17, 0, 10, 11, 0, 12), // fnmsub.s f17
+                    encR4(0x4F, 18, 0, 10, 11, 0, 12), // fnmadd.s f18
+                    encR(0x53, 19, 0, 10, 13, 0x00), // fadd.s f19, f10, unboxed -> canonical NaN-boxed qNaN
+                    encR(0x53, 20, 0, 10, 11, 0x10), // fsgnj.s f20, f10, f11
+                    encR(0x53, 21, 1, 10, 11, 0x10), // fsgnjn.s f21, f10, f11
+                    encR(0x53, 22, 2, 10, 11, 0x10), // fsgnjx.s f22, f10, f11
+                    encR(0x53, 23, 0, 1, 3, 0x11), // fsgnj.d f23, f1, f3
+                    encR(0x53, 24, 1, 1, 3, 0x11), // fsgnjn.d f24, f1, f3
+                    encR(0x53, 25, 2, 1, 3, 0x11), // fsgnjx.d f25, f1, f3
+                    // Compare ops (FEQ/FLT/FLE on -0.0/+0.0, normal, qNaN, sNaN)
+                    encR(0x53, 10, 2, 4, 5, 0x51), // feq.d x10, -0.0, +0.0 -> 1
+                    encR(0x53, 11, 1, 4, 5, 0x51), // flt.d x11, -0.0, +0.0 -> 0
+                    encR(0x53, 12, 0, 4, 5, 0x51), // fle.d x12, -0.0, +0.0 -> 1
+                    encR(0x53, 13, 2, 8, 8, 0x51), // feq.d x13, qNaN, qNaN -> 0 (no NV)
+                    encR(0x53, 14, 1, 8, 2, 0x51), // flt.d x14, qNaN, 2.25 -> 0 (sets NV!)
+                    encR(0x53, 15, 0, 10, 13, 0x50), // fle.s x15, 3.5f, unboxed -> 0 (sets NV!)
+                    encR(0x53, 16, 2, 10, 11, 0x50), // feq.s x16, 3.5f, -1.25f -> 0
+                    // Non-canonical qNaN output canonicalization & DZ/NV flags
+                    encR(0x53, 26, 0, 8, 2, 0x01), // fadd.d f26, qNaN_payload, 2.25 -> canonical NaN
+                    encR(0x53, 27, 0, 2, 5, 0x0D), // fdiv.d f27, 2.25, +0.0 -> +Inf (sets DZ!)
+                    encR(0x53, 28, 0, 4, 0, 0x2D), // fsqrt.d f28, -0.0 -> -0.0 (exact sign!)
+                    encR(0x53, 29, 0, 3, 0, 0x2D), // fsqrt.d f29, -0.5 -> canonical NaN (sets NV!)
+                    encR(0x53, 30, 0, 6, 7, 0x01), // fadd.d f30, +Inf, -Inf -> canonical NaN (sets NV!)
+                    // Non-RNE rounding mode fallback (RDN=2: -0.0 + +0.0 -> -0.0)
+                    encR(0x53, 31, 2, 4, 5, 0x01), // fadd.d f31, -0.0, +0.0, rdn -> -0.0
+                    // FMV transfers
+                    encR(0x53, 17, 0, 13, 0, 0x70), // fmv.x.w x17, f13 (raw low32 sign-ext)
+                    encR(0x53, 18, 0, 28, 0, 0x71), // fmv.x.d x18, f28 (-0.0 bits)
+                    encR(0x53, 20, 0, 17, 0, 0x78), // fmv.w.x f20, x17 (NaN-boxed!)
+                    encR(0x53, 21, 0, 18, 0, 0x79), // fmv.d.x f21, x18
+                    // FP loads/stores
+                    encS(0x27, 3, 8, 1, 0), // fsd f1, 0(x8)
+                    encI(0x07, 22, 3, 8, 0), // fld f22, 0(x8)
+                    encS(0x27, 2, 8, 15, 8), // fsw f15, 8(x8)
+                    encI(0x07, 23, 2, 8, 8), // flw f23, 8(x8)
+                    0x0000_0073 // ecall
+                );
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. TCG-JIT v2 Torture Parity: Macro-Op Fusion, ConstProp, BMI2, JAL Trace-Inline
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testDifferentialParityMacroFusionConstPropAndTraceInline() throws Exception {
+        final long dataAddr = BASE + 0x1000L;
+        final long leafAddr = BASE + 0x0100L;
+        final long jumpTarget = BASE + 0x0140L;
+        runDifferentialTest("MacroFusion-ConstProp", 64 * 1024, 2000, dataAddr, 64, new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                cpu.setReg(5, 7L); // index
+                cpu.setReg(6, 0x1234_5678_9ABC_DEF0L);
+                cpu.setReg(7, 67L); // shift count >= 64 (tests BMI2 masking!)
+                cpu.setReg(8, 12L); // loop counter
+                cpu.setReg(9, 0x1111L);
+                cpu.setReg(10, 0x2222L);
+                cpu.setReg(11, 0x3333L);
+                cpu.setReg(12, 0x4444L);
+                cpu.setReg(13, 0x5555L);
+                cpu.setReg(14, 0x6666L); // >5 live regs in loop to stress register pinning + spills!
+
+                // Main code at BASE:
+                writeWords(
+                    ram,
+                    BASE,
+                    // LUI + ADDI constant propagation + constant-address SD/LD
+                    encU(0x37, 20, (int) dataAddr), // lui x20, 0x80001000
+                    encI(0x13, 20, 0, 20, 16), // addi x20, x20, 16 -> dataAddr + 16
+                    encS(0x23, 3, 20, 6, 0), // sd x6, 0(x20)
+                    encI(0x03, 21, 3, 20, 0), // ld x21, 0(x20)
+                    // Scaled-index fusion: SLLI tmp, idx, 3 + ADD tmp, base, tmp (tmp == dst)
+                    encI(0x13, 22, 1, 5, 3), // slli x22, x5, 3
+                    encR(0x33, 22, 0, 20, 22, 0x00), // add x22, x20, x22 -> dataAddr + 16 + 56
+                    // Scaled-index with LIVE tmp (tmp != dst, tmp used afterwards -> MUST NOT drop x23!)
+                    encI(0x13, 23, 1, 5, 2), // slli x23, x5, 2 -> 28
+                    encR(0x33, 24, 0, 20, 23, 0x00), // add x24, x20, x23
+                    encR(0x33, 25, 0, 24, 23, 0x00), // add x25, x24, x23 (reads x23!)
+                    // BMI2 variable shifts (count >= 64 and >= 32)
+                    encR(0x33, 26, 1, 6, 7, 0x00), // sll x26, x6, x7 (67 & 63 = 3)
+                    encR(0x33, 27, 5, 6, 7, 0x00), // srl x27, x6, x7
+                    encR(0x33, 28, 5, 6, 7, 0x20), // sra x28, x6, x7
+                    encR(0x3B, 29, 5, 6, 7, 0x20), // sraw x29, x6, x7
+                    // Same-page leaf JAL ra, leafAddr (trace-inlined + constant JALR return!)
+                    encJ(1, (int) (leafAddr - (BASE + 13L * 4L))), // jal x1, leafAddr
+                    // Unconditional JAL x0, jumpTarget (trace-inlined!)
+                    encJ(0, (int) (jumpTarget - (BASE + 14L * 4L))) // jal x0, jumpTarget
+                );
+
+                // Leaf function at leafAddr:
+                writeWords(
+                    ram,
+                    leafAddr,
+                    encI(0x13, 21, 0, 21, 42), // addi x21, x21, 42
+                    encI(0x67, 0, 0, 1, 0) // ret (jalr x0, x1, 0)
+                );
+
+                // Jump target at jumpTarget: tight self-loop with 7 live regs + ZF fusion + hot CSR swap
+                writeWords(
+                    ram,
+                    jumpTarget,
+                    // loop (jumpTarget + 0):
+                    encR(0x33, 9, 0, 9, 10, 0x00), // add x9, x9, x10
+                    encR(0x33, 10, 4, 10, 11, 0x00), // xor x10, x10, x11
+                    encR(0x33, 11, 0, 11, 12, 0x00), // add x11, x11, x12
+                    encR(0x33, 12, 0, 12, 13, 0x00), // add x12, x12, x13
+                    encR(0x33, 13, 0, 13, 14, 0x00), // add x13, x13, x14
+                    encI(0x13, 14, 0, 14, 1), // addi x14, x14, 1
+                    encI(0x13, 8, 0, 8, -1), // addi x8, x8, -1 (ZF fused with bne!)
+                    encB(1, 8, 0, -28), // bne x8, x0, -28
+                    // Inline hot CSR write/read (mscratch & mhartid)
+                    encCsr(1, 30, 9, CsrFile.CSR_MSCRATCH), // csrrw x30, mscratch, x9
+                    encCsr(2, 31, 0, CsrFile.CSR_MSCRATCH), // csrr x31, mscratch
+                    encCsr(2, 15, 0, CsrFile.CSR_MHARTID), // csrr x15, mhartid
+                    0x0000_0073 // ecall
+                );
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. TCG-JIT v2 Torture Parity: Sv39 1024-Entry TLB Sweep + Sv39 Inline Atomics
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testDifferentialParitySv391024TlbAndAtomics() throws Exception {
+        final int ramSize = 4 * 1024 * 1024;
+        final long rootPt = BASE + 0x0010_0000L;
+        final long sCodePa = BASE + 0x0010_4000L;
+        final long arrayPa = BASE + 0x0020_0000L; // 2 MiB region (512 distinct 4 KiB pages!)
+        final long arrayVa = 0x0000_0000_4000_0000L; // Mapped via 1 GiB gigapage or 2 MiB superpage
+
+        runDifferentialTest("Sv39-1024TLB-AMO", ramSize, 20000, arrayPa, 64, new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                cpu.getCsrs()
+                    .setMisa(CsrFile.MISA_RV64GC);
+                long pteFlagsS = Mmu.PTE_V | Mmu.PTE_R | Mmu.PTE_W | Mmu.PTE_X | Mmu.PTE_A | Mmu.PTE_D;
+                long l1Pt = BASE + 0x0010_1000L;
+
+                // Identity map 0x8000_0000 (1 GiB gigapage, vpn2=2)
+                ram.write64(rootPt + 2L * 8L, ((0x8000_0000L >>> 12) << 10) | pteFlagsS);
+                // Map arrayVa (0x4000_0000, vpn2=1) -> l1Pt -> vpn1=0 -> 2 MiB superpage at arrayPa
+                ram.write64(rootPt + 1L * 8L, ((l1Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l1Pt + 0L * 8L, ((arrayPa >>> 12) << 10) | pteFlagsS);
+
+                long satpVal = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPt >>> 12);
+                cpu.setReg(1, sCodePa);
+                cpu.setReg(2, satpVal);
+                cpu.setReg(3, (1L << CsrFile.MSTATUS_MPP_SHIFT) | CsrFile.MSTATUS_FS_INITIAL);
+                cpu.setReg(4, arrayVa);
+
+                // M-mode bootstrap -> S-mode at sCodePa
+                writeWords(
+                    ram,
+                    BASE,
+                    encCsr(1, 0, 2, CsrFile.CSR_SATP), // csrw satp, x2
+                    0x1200_0073, // sfence.vma
+                    encCsr(1, 0, 1, CsrFile.CSR_MEPC), // csrw mepc, x1
+                    encCsr(1, 0, 3, CsrFile.CSR_MSTATUS), // csrw mstatus, x3 (MPP=S)
+                    0x3020_0073 // mret
+                );
+
+                // S-mode: touch 320 distinct 4 KiB pages (exceeds old 256-entry TLB, fits in 1024-entry TLB!)
+                // twice, plus run Sv39 LR.D/SC.D/AMOADD.D/AMOXOR.W/AMOMAX.D + sscratch swap!
+                writeWords(
+                    ram,
+                    sCodePa,
+                    encI(0x13, 5, 0, 0, 320), // addi x5, x0, 320 pages
+                    encI(0x13, 6, 0, 4, 0), // mv x6, x4 (ptr)
+                    encI(0x13, 7, 0, 0, 0), // x7 = sum = 0
+                    // Pass 1 write loop (sCodePa + 12):
+                    encS(0x23, 3, 6, 5, 0), // sd x5, 0(x6)
+                    encU(0x37, 8, 0x1000), // lui x8, 4096
+                    encR(0x33, 6, 0, 6, 8, 0x00), // add x6, x6, 4096
+                    encI(0x13, 5, 0, 5, -1), // addi x5, x5, -1
+                    encB(1, 5, 0, -16), // bne x5, x0, -16
+                    // Pass 2 read loop (all 320 pages hit in 1024-entry TLB!):
+                    encI(0x13, 5, 0, 0, 320), // addi x5, x0, 320
+                    encI(0x13, 6, 0, 4, 0), // mv x6, x4
+                    // loop2 (sCodePa + 40):
+                    encI(0x03, 9, 3, 6, 0), // ld x9, 0(x6)
+                    encR(0x33, 7, 0, 7, 9, 0x00), // add x7, x7, x9
+                    encR(0x33, 6, 0, 6, 8, 0x00), // add x6, x6, 4096
+                    encI(0x13, 5, 0, 5, -1), // addi x5, x5, -1
+                    encB(1, 5, 0, -16), // bne x5, x0, -16
+                    // Sv39 inline atomics on arrayVa:
+                    encAmo(0x02, 3, 10, 4, 0), // lr.d x10, (x4)
+                    encI(0x13, 11, 0, 10, 77), // addi x11, x10, 77
+                    encAmo(0x03, 3, 12, 4, 11), // sc.d x12, x11, (x4) -> 0
+                    encAmo(0x00, 3, 13, 4, 7), // amoadd.d x13, x7, (x4)
+                    encAmo(0x14, 3, 14, 4, 11), // amomax.d x14, x11, (x4)
+                    encAmo(0x04, 2, 15, 4, 13), // amoxor.w x15, x13, (x4)
+                    // Inline sscratch swap in S-mode
+                    encCsr(1, 16, 7, CsrFile.CSR_SSCRATCH), // csrrw x16, sscratch, x7
+                    encCsr(2, 17, 0, CsrFile.CSR_SSCRATCH), // csrr x17, sscratch
+                    0x1050_0073 // wfi
+                );
+            }
+        });
+    }
+
+    // -------------------------------------------------------------------------
+    // 12. Multi-Workload 3-Way Benchmark Suite (Sv39 Memory, RV64D FP/FMA, JALR Call/Ret)
+    // -------------------------------------------------------------------------
+
+    private void runBenchmarkSuiteWorkload(String name, int ramSize, int maxSteps, long expectedMinInsns,
+        ProgramSetup setup) throws Exception {
+        // Warmup Pure-Java briefly? No, keep timings clean and measure all 3 engines identically.
+        // 1. Pure-Java
+        RamMemory javaRam = new RamMemory(BASE, ramSize);
+        RiscVCpu javaCpu = new RiscVCpu(javaRam);
+        setup.setup(javaRam, javaCpu);
+        long javaStart = System.nanoTime();
+        RiscVCpu.StepOutcome javaOut = RiscVCpu.StepOutcome.CONTINUE;
+        for (int i = 0; i < maxSteps && javaOut == RiscVCpu.StepOutcome.CONTINUE; i++) {
+            javaOut = javaCpu.step();
+        }
+        long javaNs = System.nanoTime() - javaStart;
+        int javaExit = outcomeToExitCode(javaOut);
+
+        // 2. JNI C-Interpreter
+        NativeExecutionSession interpSession = new NativeExecutionSession(BASE, ramSize);
+        long interpNs;
+        try {
+            interpSession.setJitEnabled(false);
+            RamMemory interpRam = new RamMemory(BASE, ramSize);
+            interpRam.attachNativeHandle(interpSession.getHandle());
+            RiscVCpu interpCpu = new RiscVCpu(interpRam);
+            setup.setup(interpRam, interpCpu);
+            interpSession.pushCpuStateToNative(interpCpu);
+            long interpStart = System.nanoTime();
+            NativeExecutionSession.SliceResult res = interpSession
+                .runBatch(interpCpu, interpCpu.getBus(), null, null, maxSteps, 0L);
+            interpNs = System.nanoTime() - interpStart;
+            assertEquals(name + " [JNI-Interp] exit", javaExit, res.exitCode);
+            assertCpuStateEquals(name + " [JNI-Interp]", javaCpu, interpCpu);
+            interpRam.detachNativeHandle();
+        } finally {
+            interpSession.close();
+        }
+
+        // 3. JNI x86_64 TCG-JIT v2
+        NativeExecutionSession jitSession = new NativeExecutionSession(BASE, ramSize);
+        long jitNs;
+        int compiledBlocks;
+        try {
+            jitSession.setJitEnabled(true);
+            RamMemory jitRam = new RamMemory(BASE, ramSize);
+            jitRam.attachNativeHandle(jitSession.getHandle());
+            RiscVCpu jitCpu = new RiscVCpu(jitRam);
+            setup.setup(jitRam, jitCpu);
+            jitSession.pushCpuStateToNative(jitCpu);
+            long jitStart = System.nanoTime();
+            NativeExecutionSession.SliceResult res = jitSession
+                .runBatch(jitCpu, jitCpu.getBus(), null, null, maxSteps, 0L);
+            jitNs = System.nanoTime() - jitStart;
+            compiledBlocks = jitSession.getJitCompiledBlocks();
+            assertEquals(name + " [JNI-JIT] exit", javaExit, res.exitCode);
+            assertCpuStateEquals(name + " [JNI-JIT]", javaCpu, jitCpu);
+            jitRam.detachNativeHandle();
+        } finally {
+            jitSession.close();
+        }
+
+        long totalInsns = javaCpu.getCsrs()
+            .getMinstret();
+        assertTrue(
+            name + " expected >= " + expectedMinInsns + " insns, got " + totalInsns,
+            totalInsns >= expectedMinInsns);
+        double javaMips = (totalInsns / 1e6) / (javaNs / 1e9);
+        double interpMips = (totalInsns / 1e6) / (interpNs / 1e9);
+        double jitMips = (totalInsns / 1e6) / (jitNs / 1e9);
+        System.out.printf(
+            "[NativeCpuParityTest] %-18s (%.1fM insns): Pure-Java=%.2f ms (%.1f MIPS) | JNI-Interp=%.2f ms (%.1f MIPS) | JNI-TCG-JIT=%.2f ms (%.1f MIPS, %.2fx vs Interp, %.2fx vs Java, TBs=%d)%n",
+            name,
+            totalInsns / 1e6,
+            javaNs / 1e6,
+            javaMips,
+            interpNs / 1e6,
+            interpMips,
+            jitNs / 1e6,
+            jitMips,
+            (double) interpNs / (double) Math.max(1L, jitNs),
+            (double) javaNs / (double) Math.max(1L, jitNs),
+            compiledBlocks);
+
+        assertTrue(name + ": expected JIT to beat Interp", jitNs < interpNs);
+        assertTrue(name + ": expected JIT to beat Pure-Java", jitNs < javaNs);
+    }
+
+    @Test
+    public void testMultiWorkloadBenchmarks() throws Exception {
+        // Workload 2: 10M-insn Sv39 Memory ld/sd loop (5 insns * 2,000,000 iters = 10M insns)
+        {
+            final int ramSize = 4 * 1024 * 1024;
+            final long rootPt = BASE + 0x0010_0000L;
+            final long sCodePa = BASE + 0x0010_4000L;
+            final long dataPa = BASE + 0x0020_0000L;
+            final long dataVa = 0x0000_0000_4000_0000L;
+            runBenchmarkSuiteWorkload("Sv39-Mem-10M", ramSize, 10_001_000, 10_000_000L, new ProgramSetup() {
+
+                @Override
+                public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                    long pteFlagsS = Mmu.PTE_V | Mmu.PTE_R | Mmu.PTE_W | Mmu.PTE_X | Mmu.PTE_A | Mmu.PTE_D;
+                    long l1Pt = BASE + 0x0010_1000L;
+                    ram.write64(rootPt + 2L * 8L, ((0x8000_0000L >>> 12) << 10) | pteFlagsS);
+                    ram.write64(rootPt + 1L * 8L, ((l1Pt >>> 12) << 10) | Mmu.PTE_V);
+                    ram.write64(l1Pt + 0L * 8L, ((dataPa >>> 12) << 10) | pteFlagsS);
+                    ram.write64(dataPa, 1L);
+
+                    long satpVal = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPt >>> 12);
+                    cpu.setReg(1, sCodePa);
+                    cpu.setReg(2, satpVal);
+                    cpu.setReg(3, (1L << CsrFile.MSTATUS_MPP_SHIFT) | CsrFile.MSTATUS_FS_INITIAL);
+                    cpu.setReg(4, dataVa);
+                    cpu.setReg(5, 2_000_000L);
+
+                    writeWords(
+                        ram,
+                        BASE,
+                        encCsr(1, 0, 2, CsrFile.CSR_SATP),
+                        0x1200_0073,
+                        encCsr(1, 0, 1, CsrFile.CSR_MEPC),
+                        encCsr(1, 0, 3, CsrFile.CSR_MSTATUS),
+                        0x3020_0073);
+
+                    // 5-insn Sv39 memory loop: ld, addi, sd, addi, bne
+                    writeWords(
+                        ram,
+                        sCodePa,
+                        encI(0x03, 6, 3, 4, 0), // ld x6, 0(x4)
+                        encI(0x13, 6, 0, 6, 3), // addi x6, x6, 3
+                        encS(0x23, 3, 4, 6, 0), // sd x6, 0(x4)
+                        encI(0x13, 5, 0, 5, -1), // addi x5, x5, -1
+                        encB(1, 5, 0, -16), // bne x5, x0, -16
+                        0x1050_0073 // wfi
+                    );
+                }
+            });
+        }
+
+        // Workload 3: 10M-insn RV64D FP/FMA loop (5 insns * 2,000,000 iters = 10M insns)
+        {
+            runBenchmarkSuiteWorkload("RV64D-FMA-10M", 64 * 1024, 10_001_000, 10_000_000L, new ProgramSetup() {
+
+                @Override
+                public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                    cpu.getCsrs()
+                        .setMisa(CsrFile.MISA_RV64GC);
+                    cpu.setReg(1, 2_000_000L);
+                    cpu.getFpUnit()
+                        .setDouble(1, 1.0);
+                    cpu.getFpUnit()
+                        .setDouble(2, 1.0000001);
+                    cpu.getFpUnit()
+                        .setDouble(3, 0.25);
+
+                    writeWords(
+                        ram,
+                        BASE,
+                        encR4(0x43, 1, 0, 1, 2, 1, 3), // fmadd.d f1, f1, f2, f3
+                        encR(0x53, 1, 0, 1, 3, 0x05), // fsub.d f1, f1, f3
+                        encR(0x53, 1, 0, 1, 2, 0x01), // fadd.d f1, f1, f2
+                        encI(0x13, 1, 0, 1, -1), // addi x1, x1, -1
+                        encB(1, 1, 0, -16), // bne x1, x0, -16
+                        0x0000_0073 // ecall
+                    );
+                }
+            });
+        }
+
+        // Workload 4: 5M-insn JALR indirect call/ret workload (5 insns * 1,000,000 iters = 5M insns)
+        {
+            final long calleeAddr = BASE + 0x0100L;
+            runBenchmarkSuiteWorkload("JALR-CallRet-5M", 64 * 1024, 5_001_000, 5_000_000L, new ProgramSetup() {
+
+                @Override
+                public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                    cpu.setReg(1, 1_000_000L);
+                    cpu.setReg(2, 0L);
+                    cpu.setReg(5, calleeAddr);
+
+                    // Caller loop: jalr x6, x5, 0; addi x1, x1, -1; bne x1, x0, -8 (3 insns)
+                    // Callee: add x2, x2, x1; jalr x0, x6, 0 (2 insns) -> total 5 insns/iter!
+                    writeWords(
+                        ram,
+                        BASE,
+                        encI(0x67, 6, 0, 5, 0), // jalr x6, x5, 0
+                        encI(0x13, 1, 0, 1, -1), // addi x1, x1, -1
+                        encB(1, 1, 0, -8), // bne x1, x0, -8
+                        0x0000_0073 // ecall
+                    );
+                    writeWords(
+                        ram,
+                        calleeAddr,
+                        encR(0x33, 2, 0, 2, 1, 0x00), // add x2, x2, x1
+                        encI(0x67, 0, 0, 6, 0) // jalr x0, x6, 0
+                    );
+                }
+            });
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 13. TCG-JIT v2 Audit Regression Tests (pinned-rd const, ZF invalidation, mstatus+FP self-loop)
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testDifferentialParityJitV2AuditRegressions() throws Exception {
+        // Case 1a: rd == rs1 with is_const[rs1] on pinned rd
+        runDifferentialTest("Audit-1a-PinnedConstRdEqRs1", 64 * 1024, 500, BASE, 0, new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                cpu.setReg(10, 0x9999L); // stale memory value that must NOT be read!
+                cpu.setReg(11, 0x65L);
+                writeWords(
+                    ram,
+                    BASE,
+                    encI(0x13, 10, 0, 0, 5), // addi x10, x0, 5 (is_const[10]=true)
+                    encR(0x33, 10, 0, 10, 11, 0x00), // add x10, x10, x11 -> 0x6A (x10 score >= 4 -> pinned!)
+                    encI(0x13, 12, 0, 10, 1), // addi x12, x10, 1 -> 0x6B
+                    0x0000_0073 // ecall
+                );
+            }
+        });
+
+        // Case 1b: rd == rs2 && rd != rs1, commutative op, !fit_i32 constant on pinned rd
+        runDifferentialTest("Audit-1b-PinnedConstRdEqRs2", 64 * 1024, 500, BASE, 0, new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                cpu.setReg(10, 0xA5L); // stale value that must NOT be read!
+                cpu.setReg(11, 0x0BL);
+                writeWords(
+                    ram,
+                    BASE,
+                    encU(0x37, 10, 0x8000_0000), // lui x10, 0x80000 (0xFFFF_FFFF_8000_0000)
+                    encI(0x13, 10, 1, 10, 1), // slli x10, x10, 1 (0xFFFF_FFFF_0000_0000 -> !fit_i32!)
+                    encR(0x33, 10, 0, 11, 10, 0x00), // add x10, x11, x10 -> 0xFFFF_FFFF_0000_000B
+                    encI(0x13, 12, 0, 10, 2), // addi x12, x10, 2
+                    0x0000_0073 // ecall
+                );
+            }
+        });
+
+        // Case 2: stale zf_reg on SLL with constant shamt == 0
+        runDifferentialTest("Audit-2-StaleZfSllShamt0", 64 * 1024, 500, BASE, 0, new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                cpu.setReg(10, 1L);
+                cpu.setReg(11, 7L); // non-zero!
+                cpu.setReg(12, 0L);
+                writeWords(
+                    ram,
+                    BASE,
+                    encI(0x13, 10, 0, 10, -1), // addi x10, x10, -1 -> 0 (ZF=1, zf_reg=10)
+                    encR(0x33, 10, 1, 11, 0, 0x00), // sll x10, x11, x0 -> 7 (shamt==0 must invalidate zf_reg!)
+                    encB(0, 10, 0, 8), // beq x10, x0, +8 (must NOT be taken!)
+                    encI(0x13, 12, 0, 0, 1), // addi x12, x0, 1 (executed!)
+                    0x0000_0073 // ecall
+                );
+            }
+        });
+
+        // Case 3: stale zf_reg on inline CSRR / CSRRW
+        runDifferentialTest("Audit-3-StaleZfInlineCsr", 64 * 1024, 500, BASE, 0, new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                cpu.setReg(10, 1L);
+                cpu.setReg(12, 0L);
+                cpu.getCsrs()
+                    .setMscratch(0x1234L); // non-zero!
+                writeWords(
+                    ram,
+                    BASE,
+                    encI(0x13, 10, 0, 10, -1), // addi x10, x10, -1 -> 0 (ZF=1, zf_reg=10)
+                    encCsr(2, 10, 0, CsrFile.CSR_MSCRATCH), // csrr x10, mscratch -> 0x1234 (must invalidate zf_reg!)
+                    encB(0, 10, 0, 8), // beq x10, x0, +8 (must NOT be taken!)
+                    encI(0x13, 12, 0, 0, 1), // addi x12, x0, 1 (executed!)
+                    0x0000_0073 // ecall
+                );
+            }
+        });
+
+        // Case 4: mstatus read BEFORE FP op inside a self-loop TB (iteration 1+ must see FS=DIRTY | SD!)
+        runDifferentialTest("Audit-4-SelfLoopMstatusBeforeFp", 64 * 1024, 500, BASE, 0, new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                cpu.getCsrs()
+                    .setMisa(CsrFile.MISA_RV64GC);
+                cpu.setReg(5, 3L);
+                cpu.getFpUnit()
+                    .setDouble(1, 1.5);
+                cpu.getFpUnit()
+                    .setDouble(2, 2.5);
+                writeWords(
+                    ram,
+                    BASE,
+                    encCsr(2, 10, 0, CsrFile.CSR_MSTATUS), // csrr x10, mstatus
+                    encR(0x53, 1, 0, 1, 2, 0x01), // fadd.d f1, f1, f2 (sets FS=DIRTY | SD!)
+                    encI(0x13, 5, 0, 5, -1), // addi x5, x5, -1
+                    encB(1, 5, 0, -12), // bne x5, x0, -12
+                    0x0000_0073 // ecall
+                );
+            }
+        });
+    }
 }
