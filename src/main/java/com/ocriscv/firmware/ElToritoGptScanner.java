@@ -111,9 +111,12 @@ public final class ElToritoGptScanner {
             if (parent == null) {
                 throw new IllegalArgumentException("parent backend must not be null");
             }
-            if (baseOffset < 0L || sliceLength < 0L || baseOffset + sliceLength > parent.getSizeBytes()) {
+            long parentSize = parent.getSizeBytes();
+            if (baseOffset < 0L || sliceLength < 0L
+                || baseOffset > parentSize
+                || sliceLength > parentSize - baseOffset) {
                 throw new IllegalArgumentException(
-                    "Invalid slice [" + baseOffset + ", +" + sliceLength + ") for size " + parent.getSizeBytes());
+                    "Invalid slice [" + baseOffset + ", +" + sliceLength + ") for size " + parentSize);
             }
             this.parent = parent;
             this.baseOffset = baseOffset;
@@ -133,7 +136,7 @@ public final class ElToritoGptScanner {
 
         @Override
         public void read(long offset, byte[] dst, int dstOff, int len) throws IOException {
-            if (offset < 0L || len < 0 || offset + len > sliceLength) {
+            if (offset < 0L || len < 0 || offset > sliceLength || (long) len > sliceLength - offset) {
                 throw new IOException("Slice read out of range: offset=" + offset + " len=" + len);
             }
             parent.read(baseOffset + offset, dst, dstOff, len);
@@ -144,7 +147,7 @@ public final class ElToritoGptScanner {
             if (readOnly) {
                 throw new IOException("Slice backend is read-only");
             }
-            if (offset < 0L || len < 0 || offset + len > sliceLength) {
+            if (offset < 0L || len < 0 || offset > sliceLength || (long) len > sliceLength - offset) {
                 throw new IOException("Slice write out of range: offset=" + offset + " len=" + len);
             }
             parent.write(baseOffset + offset, src, srcOff, len);
@@ -189,10 +192,13 @@ public final class ElToritoGptScanner {
                 long partEntryLba = readU64LE(gptHdr, 72);
                 int numEntries = (int) Math.min(readU32LE(gptHdr, 80), MAX_GPT_ENTRIES);
                 int entrySize = (int) readU32LE(gptHdr, 84);
-                if (entrySize >= 128 && entrySize <= 1024 && numEntries > 0 && partEntryLba > 0L) {
+                if (entrySize >= 128 && entrySize <= 1024
+                    && numEntries > 0
+                    && partEntryLba > 0L
+                    && partEntryLba <= totalBytes / SECTOR_512) {
                     long tableOffset = partEntryLba * SECTOR_512;
                     long tableBytes = (long) numEntries * entrySize;
-                    if (tableOffset >= 0L && tableOffset + tableBytes <= totalBytes) {
+                    if (tableOffset >= 0L && tableOffset <= totalBytes && tableBytes <= totalBytes - tableOffset) {
                         byte[] table = new byte[(int) tableBytes];
                         backend.read(tableOffset, table, 0, table.length);
                         for (int i = 0; i < numEntries; i++) {
@@ -202,13 +208,13 @@ public final class ElToritoGptScanner {
                             }
                             long firstLba = readU64LE(table, off + 32);
                             long lastLba = readU64LE(table, off + 40);
-                            if (lastLba < firstLba) {
+                            if (firstLba < 0L || lastLba < firstLba || lastLba >= totalBytes / SECTOR_512) {
                                 continue;
                             }
                             long lbaCount = lastLba - firstLba + 1L;
                             long byteOff = firstLba * SECTOR_512;
                             long byteLen = lbaCount * SECTOR_512;
-                            if (byteOff < 0L || byteLen <= 0L || byteOff + byteLen > totalBytes) {
+                            if (byteOff < 0L || byteLen <= 0L || byteLen > totalBytes - byteOff) {
                                 continue;
                             }
                             boolean isEsp = matchesBytes(table, off, GPT_ESP_TYPE_GUID);
@@ -250,7 +256,7 @@ public final class ElToritoGptScanner {
                     }
                     long byteOff = firstLba * SECTOR_512;
                     long byteLen = count * SECTOR_512;
-                    if (byteOff < 0L || byteLen <= 0L || byteOff + byteLen > totalBytes) {
+                    if (byteOff < 0L || byteLen <= 0L || byteOff > totalBytes || byteLen > totalBytes - byteOff) {
                         continue;
                     }
                     hasMbr = true;

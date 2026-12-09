@@ -119,6 +119,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private final List<VirtioBlockDevice> virtioBlocks = new ArrayList<VirtioBlockDevice>();
 
     private int memoryBytes;
+    private long installedMemoryBytes;
     private boolean initialized;
     private boolean linuxMode;
 
@@ -146,22 +147,28 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     @Override
     public boolean recomputeMemory(Iterable<ItemStack> components) {
+        this.installedMemoryBytes = -1L;
         int computed = computeMemoryBytes(components);
-        this.memoryBytes = computed;
-        if (cpu != null && computed > 0) {
-            cpu.getRam()
-                .resize(computed);
+        if (this.installedMemoryBytes < 0L) {
+            this.installedMemoryBytes = Math.max(0L, computed);
         }
-        return computed >= OcRiscVConfig.minRamBytes;
+        int clamped = Math.max(0, Math.min(computed, OcRiscVConfig.maxRamBytes));
+        this.memoryBytes = clamped;
+        if (cpu != null && clamped > 0) {
+            cpu.getRam()
+                .resize(clamped);
+        }
+        return clamped >= OcRiscVConfig.minRamBytes;
     }
 
     /**
-     * Computes installed RAM in bytes from the machine's inventory components.
-     * Protected so unit tests can override memory calculation without initializing Forge item drivers.
+     * Computes raw unclamped installed RAM in bytes from the machine's inventory components.
+     * Protected so unit tests can simulate arbitrarily large installed RAM sticks independently of
+     * {@link OcRiscVConfig#maxRamBytes}.
      */
-    protected int computeMemoryBytes(Iterable<ItemStack> components) {
+    protected long computeInstalledMemoryBytes(Iterable<ItemStack> components) {
         if (components == null) {
-            return 0;
+            return 0L;
         }
         double total = 0.0;
         for (ItemStack stack : components) {
@@ -173,12 +180,34 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
         }
         if (total <= 0.0) {
+            return 0L;
+        }
+        return (long) Math.min(total, (double) Long.MAX_VALUE);
+    }
+
+    /**
+     * Computes active guest RAM in bytes from the machine's inventory components, clamped to
+     * {@link OcRiscVConfig#maxRamBytes}.
+     * Protected so unit tests can override memory calculation without initializing Forge item drivers.
+     */
+    protected int computeMemoryBytes(Iterable<ItemStack> components) {
+        long raw = computeInstalledMemoryBytes(components);
+        this.installedMemoryBytes = raw;
+        if (raw <= 0L) {
             return 0;
         }
-        if (total > OcRiscVConfig.maxRamBytes) {
+        if (raw > (long) OcRiscVConfig.maxRamBytes) {
             return OcRiscVConfig.maxRamBytes;
         }
-        return (int) total;
+        return (int) raw;
+    }
+
+    public int getMemoryBytes() {
+        return memoryBytes;
+    }
+
+    public long getInstalledMemoryBytes() {
+        return installedMemoryBytes;
     }
 
     public boolean isLinuxMode() {
@@ -1960,7 +1989,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         uart.reset();
         consoleBridge.reset();
 
-        this.uefiFirmware = UefiFirmware.boot(candidate, drives, cpu, clint, uart);
+        this.uefiFirmware = UefiFirmware.boot(candidate, drives, cpu, clint, uart, this.installedMemoryBytes);
+        if (this.installedMemoryBytes > (long) this.memoryBytes) {
+            OcRiscVMod.LOG.warn(
+                "Installed RAM ({} MiB) clamped to {} MiB by config/ocriscv.cfg (maxRamBytes).",
+                this.installedMemoryBytes / (1024L * 1024L),
+                this.memoryBytes / (1024 * 1024));
+        }
         clint.attachCsrs(cpu.getCsrs());
         plic.updateCsrs(cpu.getCsrs());
         syncCpuToNativeIfActive();
@@ -1989,6 +2024,18 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         consoleBridge.reset();
 
         LinuxBootLoader.loadLinux(cfg, cpu);
+        if (this.installedMemoryBytes > (long) this.memoryBytes) {
+            String warn = String.format(
+                Locale.ROOT,
+                "WARNING: Installed RAM (%d MiB) clamped to %d MiB by config/ocriscv.cfg (maxRamBytes)\r\n",
+                this.installedMemoryBytes / (1024L * 1024L),
+                this.memoryBytes / (1024 * 1024));
+            byte[] warnBytes = warn.getBytes(StandardCharsets.ISO_8859_1);
+            for (int i = 0; i < warnBytes.length; i++) {
+                uart.writeTxByte(warnBytes[i] & 0xFF);
+            }
+            OcRiscVMod.LOG.warn(warn.trim());
+        }
         clint.attachCsrs(cpu.getCsrs());
         plic.updateCsrs(cpu.getCsrs());
         syncCpuToNativeIfActive();

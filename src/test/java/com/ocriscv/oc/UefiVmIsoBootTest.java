@@ -80,6 +80,8 @@ public class UefiVmIsoBootTest {
     private static final int BLK_SECTOR = 512;
     private static final File REAL_ALPINE_ISO = new File(
         "/mnt/d/GT_New_Horizons_2.9.0_Server_Java_17-26/config/ocriscv/isos/alpine-standard-3.25.0-riscv64.iso");
+    private static final File REAL_DEBIAN_ISO = new File(
+        "/mnt/d/GT_New_Horizons_2.9.0_Server_Java_17-26/config/ocriscv/isos/debian-testing-riscv64-DVD-1.iso");
 
     private File tempDir;
 
@@ -348,6 +350,309 @@ public class UefiVmIsoBootTest {
             nativeSession.close();
             isoBackend.close();
         }
+    }
+
+    /**
+     * Guarded live integration test booting the real unmodified 4.48 GiB {@code debian-testing-riscv64-DVD-1.iso}
+     * (&gt; 4 GiB / &gt; {@code Integer.MAX_VALUE}) through unmodified GNU GRUB2 ({@code /EFI/BOOT/BOOTRISCV64.EFI}),
+     * loading {@code /boot/grub/grub.cfg} from the ISO 9660 volume, selecting the default {@code Install} entry,
+     * and booting Debian's RISC-V64 Linux kernel EFI stub through {@code ExitBootServices()} under TCG-JIT v2.
+     */
+    @Test
+    public void testLiveRealDebianIsoBootsThroughUnmodifiedGrub2AndLinuxEfiStub() throws Exception {
+        Assume.assumeTrue("Real Debian ISO not present on host", REAL_DEBIAN_ISO.isFile());
+        Assume.assumeTrue("Native TCG-JIT v2 not available on host", NativeLoader.isAvailable());
+
+        assertTrue(
+            "Expected Debian DVD ISO to exceed 4 GiB (got " + REAL_DEBIAN_ISO.length() + ")",
+            REAL_DEBIAN_ISO.length() > (4L * 1024L * 1024L * 1024L));
+
+        int ramSize = 256 * 1024 * 1024;
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, ramSize);
+        NativeExecutionSession nativeSession = new NativeExecutionSession(ram.getBaseAddress(), ram.getSize());
+        VirtioBlockDevice.FileBlockBackend isoBackend = new VirtioBlockDevice.FileBlockBackend(REAL_DEBIAN_ISO, true);
+
+        try {
+            nativeSession.setJitEnabled(true);
+            ram.attachNativeHandle(nativeSession.getHandle());
+
+            PhysicalBus bus = new PhysicalBus(ram);
+            SysconDevice syscon = new SysconDevice();
+            ClintDevice clint = new ClintDevice();
+            PlicDevice plic = new PlicDevice();
+            Uart16550Device uart = new Uart16550Device(plic);
+            SbiHandler sbi = new SbiHandler(clint, uart);
+            VirtioBlockDevice vblk = new VirtioBlockDevice(0, ram, plic, isoBackend);
+
+            bus.registerDevice(syscon);
+            bus.registerDevice(clint);
+            bus.registerDevice(plic);
+            bus.registerDevice(uart);
+            bus.registerDevice(vblk);
+
+            RiscVCpu cpu = new RiscVCpu(bus);
+            clint.attachCsrs(cpu.getCsrs());
+
+            List<UefiFirmware.DriveDescriptor> drives = Collections
+                .singletonList(new UefiFirmware.DriveDescriptor(0, isoBackend, true, REAL_DEBIAN_ISO.getName()));
+            UefiFirmware.BootCandidate cand = UefiFirmware.findBootableEfi(drives);
+            assertNotNull("Real Debian DVD ISO must be detected as UEFI-bootable", cand);
+            assertEquals(ElToritoGptScanner.PartitionScheme.EL_TORITO, cand.espPartition.scheme);
+
+            // Also verify the >4 GiB MBR 0xEF partition on Debian DVD is parsed cleanly without 32-bit overflow.
+            boolean foundOver4GiBPartition = false;
+            for (ElToritoGptScanner.PartitionInfo p : cand.scan.partitions) {
+                if (p.byteOffset > 0xFFFF_FFFFL && p.esp) {
+                    foundOver4GiBPartition = true;
+                    ElToritoGptScanner.SliceBlockBackend highSlice = new ElToritoGptScanner.SliceBlockBackend(
+                        isoBackend,
+                        p.byteOffset,
+                        p.byteLength,
+                        true);
+                    FatEspReader highFat = FatEspReader.open(highSlice);
+                    assertNotNull("Expected valid FAT ESP beyond 4 GiB", highFat);
+                    assertTrue(highFat.exists(UefiFirmware.DEFAULT_BOOT_EFI_PATH));
+                }
+            }
+            assertTrue("Expected >4 GiB MBR ESP partition on Debian DVD ISO", foundOver4GiBPartition);
+
+            UefiFirmware uefi = UefiFirmware.boot(cand, drives, cpu, clint, uart);
+            clint.attachCsrs(cpu.getCsrs());
+            plic.updateCsrs(cpu.getCsrs());
+            nativeSession.pushCpuStateToNative(cpu);
+
+            StringBuilder consoleOut = new StringBuilder();
+            long deadline = System.currentTimeMillis() + 60_000L;
+            long postEbsSteps = 0L;
+            boolean sentEnter = false;
+
+            while (System.currentTimeMillis() < deadline && postEbsSteps < 500_000_000L) {
+                if (uart.hasTxData()) {
+                    consoleOut.append(new String(uart.drainTxBytes(), StandardCharsets.ISO_8859_1));
+                }
+                if (!sentEnter && consoleOut.indexOf("GNU GRUB") >= 0 && consoleOut.indexOf("Install") >= 0) {
+                    uart.pushRxByte('\r');
+                    sentEnter = true;
+                }
+                NativeExecutionSession.SliceResult res = nativeSession
+                    .runBatch(cpu, bus, clint, plic, syscon, 5_000_000, 16L);
+                if (uefi.isBootServicesExited()) {
+                    postEbsSteps += res.stepsExecuted;
+                }
+                if (res.exitCode == NativeCpuBridge.EXIT_BUDGET) {
+                    clint.tick(5_000L, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    nativeSession.pushCpuStateToNative(cpu);
+                } else if (res.exitCode == NativeCpuBridge.EXIT_SBI_ECALL) {
+                    if (uefi.isStubPc(cpu.getPc())) {
+                        UefiFirmware.Action act = uefi.handleEcall(cpu);
+                        if (act == UefiFirmware.Action.YIELD_WFI) {
+                            clint.tick(500_000L, cpu.getCsrs());
+                            plic.updateCsrs(cpu.getCsrs());
+                        } else if (act != UefiFirmware.Action.CONTINUE) {
+                            break;
+                        }
+                    } else {
+                        SbiHandler.Action act = sbi.handle(cpu);
+                        if (act != SbiHandler.Action.CONTINUE) {
+                            break;
+                        }
+                    }
+                    nativeSession.pushCpuStateToNative(cpu);
+                } else if (res.exitCode == NativeCpuBridge.EXIT_WFI) {
+                    clint.tick(500_000L, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    nativeSession.pushCpuStateToNative(cpu);
+                } else {
+                    fail(
+                        "Unexpected trap during real Debian UEFI boot: exitCode=" + res.exitCode
+                            + " pc=0x"
+                            + Long.toHexString(cpu.getPc())
+                            + "\nConsole:\n"
+                            + consoleOut);
+                }
+            }
+
+            if (uart.hasTxData()) {
+                consoleOut.append(new String(uart.drainTxBytes(), StandardCharsets.ISO_8859_1));
+            }
+            String consoleText = consoleOut.toString();
+            String dmesg = extractDmesgFromRam(ram, ramSize);
+
+            assertTrue(
+                "Expected VM POST banner in Debian console output",
+                consoleText.contains("OC-RISC-V UEFI Firmware"));
+            assertTrue("Expected real GNU GRUB banner in Debian console output", consoleText.contains("GNU GRUB"));
+            assertTrue("Expected Debian GRUB menu 'Install' entry", consoleText.contains("Install"));
+            assertTrue("Expected Enter key sent to Debian GRUB menu", sentEnter);
+            assertTrue(
+                "Expected Debian Linux EFI stub to complete ExitBootServices(). Console:\n" + consoleText,
+                uefi.isBootServicesExited());
+            assertTrue(
+                "Expected Linux kernel boot banner in Debian dmesg:\n" + dmesg,
+                dmesg.contains("Linux version "));
+            assertTrue(
+                "Expected EFI v2.10 by OC-RISC-V UEFI in Debian dmesg:\n" + dmesg,
+                dmesg.contains("EFI v2.10 by OC-RISC-V UEFI"));
+            assertTrue(
+                "Expected Debian initrd passed via UEFI LINUX_INITRD_MEDIA in dmesg:\n" + dmesg,
+                dmesg.contains("efi: INITRD="));
+            assertTrue(
+                "Expected Debian grub.cfg command line in dmesg:\n" + dmesg,
+                dmesg.contains("BOOT_IMAGE=/install/vmlinuz"));
+        } finally {
+            ram.detachNativeHandle();
+            nativeSession.close();
+            isoBackend.close();
+        }
+    }
+
+    @Test
+    public void testRamClampingAndLowRamPostWarnings() throws Exception {
+        byte[] efiApp = buildSyntheticUefiTestAppPe();
+        byte[] fat12Esp = buildMinimalFat12Esp("bootriscv64.efi", efiApp);
+        byte[] isoBytes = buildHybridElToritoGptIso(fat12Esp);
+
+        File isoFile = new File(this.tempDir, "clamped_ram_uefi.iso");
+        try (FileOutputStream fos = new FileOutputStream(isoFile)) {
+            fos.write(isoBytes);
+        }
+
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        int prevMaxRam = OcRiscVConfig.maxRamBytes;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        OcRiscVConfig.maxRamBytes = 16 * 1024 * 1024;
+        Iso9660FileSystem isoFs = new Iso9660FileSystem(isoFile);
+        try {
+            ReadOnlyFileSystem roFs = new ReadOnlyFileSystem(isoFs);
+            UefiArchSimEnv env = new UefiArchSimEnv(roFs);
+            RiscVArchitecture arch = env.createArchWithInstalledRam(256L * 1024L * 1024L);
+            assertTrue(arch.initialize());
+            assertEquals(256L * 1024L * 1024L, arch.getInstalledMemoryBytes());
+            assertEquals(16 * 1024 * 1024, arch.getMemoryBytes());
+
+            ExecutionResult res = runUntilStop(arch, 60);
+            assertTrue("Expected clean shutdown, got: " + describe(res), res instanceof ExecutionResult.Shutdown);
+
+            String screen = arch.getConsoleBridge()
+                .getScreenText();
+            String unwrapped = screen.replace("\n", "");
+            assertTrue(
+                "Expected RAM clamping warning in VM POST banner:\n" + screen,
+                unwrapped.contains(
+                    "WARNING: Installed RAM (256 MiB) clamped to 16 MiB by config/ocriscv.cfg (maxRamBytes)"));
+            assertTrue(
+                "Expected low-RAM UEFI warning in VM POST banner:\n" + screen,
+                unwrapped.contains(
+                    "WARNING: Only 16 MiB RAM available; UEFI GRUB/Linux typically needs >= 64-256 MiB RAM."));
+            arch.close();
+
+            // With 64 MiB unclamped RAM, neither warning should appear.
+            OcRiscVConfig.maxRamBytes = 1024 * 1024 * 1024;
+            RiscVArchitecture arch64 = env.createArchWithInstalledRam(64L * 1024L * 1024L);
+            assertTrue(arch64.initialize());
+            assertEquals(64L * 1024L * 1024L, arch64.getInstalledMemoryBytes());
+            assertEquals(64 * 1024 * 1024, arch64.getMemoryBytes());
+            ExecutionResult res64 = runUntilStop(arch64, 60);
+            assertTrue(
+                "Expected clean shutdown for 64 MiB, got: " + describe(res64),
+                res64 instanceof ExecutionResult.Shutdown);
+            String screen64 = arch64.getConsoleBridge()
+                .getScreenText();
+            assertFalse("Did not expect clamping warning at 64 MiB:\n" + screen64, screen64.contains("clamped to"));
+            assertFalse(
+                "Did not expect low-RAM warning at 64 MiB:\n" + screen64,
+                screen64.contains("Only 64 MiB RAM available"));
+            arch64.close();
+        } finally {
+            OcRiscVConfig.maxRamBytes = prevMaxRam;
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+            isoFs.close();
+        }
+    }
+
+    @Test
+    public void testOver4GiB64BitSliceAndPartitionLbaMath() throws Exception {
+        final long diskSize = 5L * 1024L * 1024L * 1024L; // 5 GiB (> Integer.MAX_VALUE and > 0xFFFFFFFFL)
+        final long espLba512 = 9_162_720L; // Exact Debian DVD MBR ESP LBA -> 4,691,312,640 bytes (> 4 GiB)
+        final long espByteOff = espLba512 * BLK_SECTOR;
+
+        byte[] efiPayload = "OVER_4GIB_BOOTRISCV64_OK".getBytes(StandardCharsets.US_ASCII);
+        final byte[] fat12Esp = buildMinimalFat12Esp("bootriscv64.efi", efiPayload);
+        final byte[] mbr = new byte[BLK_SECTOR];
+        mbr[510] = 0x55;
+        mbr[511] = (byte) 0xAA;
+        int pOff = 446;
+        mbr[pOff + 4] = (byte) 0xEF;
+        putU32LE(mbr, pOff + 8, (int) espLba512);
+        putU32LE(mbr, pOff + 12, fat12Esp.length / BLK_SECTOR);
+
+        VirtioBlockDevice.BlockBackend sparse5GiB = new VirtioBlockDevice.BlockBackend() {
+
+            @Override
+            public long getSizeBytes() {
+                return diskSize;
+            }
+
+            @Override
+            public boolean isReadOnly() {
+                return true;
+            }
+
+            @Override
+            public void read(long offset, byte[] dst, int dstOff, int len) throws IOException {
+                if (offset < 0L || len < 0 || offset > diskSize || (long) len > diskSize - offset) {
+                    throw new IOException("out of bounds");
+                }
+                for (int i = 0; i < len; i++) {
+                    long pos = offset + i;
+                    if (pos < mbr.length) {
+                        dst[dstOff + i] = mbr[(int) pos];
+                    } else if (pos >= espByteOff && pos < espByteOff + fat12Esp.length) {
+                        dst[dstOff + i] = fat12Esp[(int) (pos - espByteOff)];
+                    } else {
+                        dst[dstOff + i] = 0;
+                    }
+                }
+            }
+
+            @Override
+            public void write(long offset, byte[] src, int srcOff, int len) throws IOException {
+                throw new IOException("read-only");
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+
+        ElToritoGptScanner.ScanResult scan = ElToritoGptScanner.scan(sparse5GiB);
+        assertTrue(scan.hasMbr);
+        assertNotNull("Expected MBR ESP above 4 GiB", scan.preferredEsp);
+        assertEquals(espLba512, scan.preferredEsp.startLba);
+        assertEquals(espByteOff, scan.preferredEsp.byteOffset);
+        assertEquals((long) fat12Esp.length, scan.preferredEsp.byteLength);
+
+        ElToritoGptScanner.SliceBlockBackend slice = new ElToritoGptScanner.SliceBlockBackend(
+            sparse5GiB,
+            scan.preferredEsp.byteOffset,
+            scan.preferredEsp.byteLength,
+            true);
+        FatEspReader fat = FatEspReader.open(slice);
+        assertNotNull("Expected valid FAT12 ESP above 4 GiB", fat);
+        assertArrayEquals(efiPayload, fat.readFile(UefiFirmware.DEFAULT_BOOT_EFI_PATH, 1024 * 1024));
+
+        // Verify overflow-resistant bounds check on SliceBlockBackend.
+        try {
+            new ElToritoGptScanner.SliceBlockBackend(sparse5GiB, Long.MAX_VALUE - 16L, 64L, true);
+            fail("Expected IllegalArgumentException for overflowing baseOffset + sliceLength");
+        } catch (IllegalArgumentException expected) {}
+        try {
+            slice.read(Long.MAX_VALUE - 4L, new byte[16], 0, 16);
+            fail("Expected IOException for overflowing offset + len");
+        } catch (IOException expected) {}
     }
 
     // -------------------------------------------------------------------------
@@ -913,6 +1218,10 @@ public class UefiVmIsoBootTest {
         }
 
         RiscVArchitecture createArch(final int ramBytes) {
+            return createArchWithInstalledRam((long) ramBytes);
+        }
+
+        RiscVArchitecture createArchWithInstalledRam(final long installedRamBytes) {
             final byte[] eeprom = RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII);
             final Component fsComp = (Component) Proxy.newProxyInstance(
                 Component.class.getClassLoader(),
@@ -991,8 +1300,8 @@ public class UefiVmIsoBootTest {
             return new RiscVArchitecture(machine) {
 
                 @Override
-                protected int computeMemoryBytes(Iterable<ItemStack> comps) {
-                    return ramBytes;
+                protected long computeInstalledMemoryBytes(Iterable<ItemStack> comps) {
+                    return installedRamBytes;
                 }
             };
         }

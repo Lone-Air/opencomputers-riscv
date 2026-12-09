@@ -170,13 +170,13 @@ public final class FatEspReader {
     public List<DirEntry> listDirectory(String path) throws IOException {
         List<String> segments = splitPath(path);
         if (segments.isEmpty()) {
-            return parseDirectoryEntries(readRootDirectoryBytes());
+            return parseDirectoryEntries(readRootDirectoryBytes(), fatType);
         }
         DirEntry entry = resolvePath(path);
         if (entry == null || !entry.directory) {
             return null;
         }
-        return parseDirectoryEntries(readClusterChain(entry.startCluster, MAX_DIR_BYTES));
+        return parseDirectoryEntries(readClusterChain(entry.startCluster, MAX_DIR_BYTES), fatType);
     }
 
     /**
@@ -202,7 +202,7 @@ public final class FatEspReader {
         if (segments.isEmpty()) {
             return new DirEntry("", true, rootCluster, 0L);
         }
-        List<DirEntry> current = parseDirectoryEntries(readRootDirectoryBytes());
+        List<DirEntry> current = parseDirectoryEntries(readRootDirectoryBytes(), fatType);
         DirEntry matched = null;
         for (int i = 0; i < segments.size(); i++) {
             String want = segments.get(i);
@@ -221,7 +221,7 @@ public final class FatEspReader {
                 if (!matched.directory) {
                     return null;
                 }
-                current = parseDirectoryEntries(readClusterChain(matched.startCluster, MAX_DIR_BYTES));
+                current = parseDirectoryEntries(readClusterChain(matched.startCluster, MAX_DIR_BYTES), fatType);
             }
         }
         return matched;
@@ -311,7 +311,7 @@ public final class FatEspReader {
         return next >= 0x0FFF_FFF8 || next < 2;
     }
 
-    private static List<DirEntry> parseDirectoryEntries(byte[] buf) {
+    private static List<DirEntry> parseDirectoryEntries(byte[] buf, FatType fatType) {
         List<DirEntry> result = new ArrayList<DirEntry>();
         List<String> lfnParts = new ArrayList<String>();
 
@@ -352,8 +352,8 @@ public final class FatEspReader {
 
             boolean isDir = (attr & ATTR_DIRECTORY) != 0;
             int clLo = readU16LE(buf, off + 26);
-            int clHi = readU16LE(buf, off + 20);
-            int startCluster = (clHi << 16) | clLo;
+            int clHi = (fatType == FatType.FAT32) ? readU16LE(buf, off + 20) : 0;
+            int startCluster = ((clHi << 16) | clLo) & 0x0FFF_FFFF;
             long size = readU32LE(buf, off + 28);
             result.add(new DirEntry(name, isDir, startCluster, size));
         }

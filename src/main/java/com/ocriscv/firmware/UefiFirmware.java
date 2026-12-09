@@ -41,6 +41,8 @@ public final class UefiFirmware {
 
     /** Minimum RAM required for firmware tables + GRUB2 + Linux kernel (16 MiB). */
     public static final long MIN_UEFI_RAM_BYTES = 16L * 1024L * 1024L;
+    /** Recommended minimum RAM for UEFI GRUB2 + Linux kernels before emitting a low-RAM warning (64 MiB). */
+    public static final long RECOMMENDED_UEFI_RAM_BYTES = 64L * 1024L * 1024L;
 
     private static final long LOW_RESERVED_BYTES = 2L * 1024L * 1024L; // 0x80000000..0x80200000 (OpenSBI convention)
     private static final long FIRMWARE_RESERVE_BYTES = 1024L * 1024L; // Top 1 MiB for stubs, tables, FDT, initial stack
@@ -339,6 +341,7 @@ public final class UefiFirmware {
     private final Uart16550Device uart;
     private final long ramBase;
     private final long ramSize;
+    private final long installedRamBytes;
     private final long ramEnd;
 
     private final long firmwareBase;
@@ -392,12 +395,13 @@ public final class UefiFirmware {
     private final Map<Long, EventEntry> events = new HashMap<Long, EventEntry>();
     private final List<StartImageFrame> callStack = new ArrayList<StartImageFrame>();
 
-    private UefiFirmware(RamMemory ram, ClintDevice clint, Uart16550Device uart) {
+    private UefiFirmware(RamMemory ram, ClintDevice clint, Uart16550Device uart, long installedRamBytes) {
         this.ram = ram;
         this.clint = clint;
         this.uart = uart;
         this.ramBase = ram.getBaseAddress();
         this.ramSize = ram.getSize();
+        this.installedRamBytes = Math.max(this.ramSize, installedRamBytes);
         this.ramEnd = ramBase + ramSize;
         this.firmwareBase = alignDown(ramEnd - FIRMWARE_RESERVE_BYTES, UefiConstants.PAGE_SIZE);
         this.stubBase = firmwareBase + STUB_PAGE_OFFSET;
@@ -454,6 +458,18 @@ public final class UefiFirmware {
      */
     public static UefiFirmware boot(BootCandidate bootCandidate, List<DriveDescriptor> allDrives, RiscVCpu cpu,
         ClintDevice clint, Uart16550Device uart) {
+        long activeRam = (cpu != null && cpu.getRam() != null) ? (long) cpu.getRam()
+            .getSize() : 0L;
+        return boot(bootCandidate, allDrives, cpu, clint, uart, activeRam);
+    }
+
+    /**
+     * Initializes the UEFI firmware environment in guest RAM, emits the VM POST banner (including
+     * RAM clamping and low-RAM warnings if applicable), loads the discovered {@code BOOTRISCV64.EFI}
+     * PE32+ image, and configures {@code cpu} to begin executing the UEFI bootloader natively in S-mode.
+     */
+    public static UefiFirmware boot(BootCandidate bootCandidate, List<DriveDescriptor> allDrives, RiscVCpu cpu,
+        ClintDevice clint, Uart16550Device uart, long installedRamBytes) {
         if (bootCandidate == null || cpu == null || cpu.getRam() == null) {
             throw new IllegalArgumentException("BootCandidate and initialized RiscVCpu are required");
         }
@@ -466,7 +482,7 @@ public final class UefiFirmware {
                     Math.max(1L, ram.getSize() / (1024L * 1024L))));
         }
 
-        UefiFirmware fw = new UefiFirmware(ram, clint, uart);
+        UefiFirmware fw = new UefiFirmware(ram, clint, uart, installedRamBytes);
         try {
             fw.initializeAndLoad(bootCandidate, allDrives, cpu);
         } catch (TrapException e) {
@@ -1072,11 +1088,24 @@ public final class UefiFirmware {
         }
         StringBuilder sb = new StringBuilder();
         sb.append("OC-RISC-V UEFI Firmware v1.0 (RV64GC / VirtIO-MMIO)\r\n");
+        long activeMiB = ramSize / (1024L * 1024L);
         sb.append("Memory : ")
-            .append(ramSize / (1024L * 1024L))
+            .append(activeMiB)
             .append(" MiB RAM @ 0x")
             .append(Long.toHexString(ramBase))
             .append("\r\n");
+        if (installedRamBytes > ramSize) {
+            sb.append("WARNING: Installed RAM (")
+                .append(installedRamBytes / (1024L * 1024L))
+                .append(" MiB) clamped to ")
+                .append(activeMiB)
+                .append(" MiB by config/ocriscv.cfg (maxRamBytes)\r\n");
+        }
+        if (ramSize < RECOMMENDED_UEFI_RAM_BYTES) {
+            sb.append("WARNING: Only ")
+                .append(activeMiB)
+                .append(" MiB RAM available; UEFI GRUB/Linux typically needs >= 64-256 MiB RAM.\r\n");
+        }
         if (allDrives != null) {
             for (int i = 0; i < allDrives.size(); i++) {
                 DriveDescriptor d = allDrives.get(i);
@@ -2104,10 +2133,12 @@ public final class UefiFirmware {
         if ((bufSize % entry.blockSize) != 0L) {
             return retVal(cpu, UefiConstants.EFI_BAD_BUFFER_SIZE);
         }
-        long byteOff = lba * entry.blockSize;
-        if (lba < 0L || byteOff < 0L || byteOff + bufSize > entry.backend.getSizeBytes()) {
+        long totalBlocks = entry.backend.getSizeBytes() / entry.blockSize;
+        long blockCount = bufSize / entry.blockSize;
+        if (lba < 0L || lba > totalBlocks || blockCount > totalBlocks - lba) {
             return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
         }
+        long byteOff = lba * (long) entry.blockSize;
         try {
             byte[] tmp = new byte[(int) Math.min(bufSize, 256L * 1024L)];
             long rem = bufSize;
@@ -2150,13 +2181,24 @@ public final class UefiFirmware {
         if ((bufSize % entry.blockSize) != 0L) {
             return retVal(cpu, UefiConstants.EFI_BAD_BUFFER_SIZE);
         }
-        long byteOff = lba * entry.blockSize;
-        if (lba < 0L || byteOff < 0L || byteOff + bufSize > entry.backend.getSizeBytes()) {
+        long totalBlocks = entry.backend.getSizeBytes() / entry.blockSize;
+        long blockCount = bufSize / entry.blockSize;
+        if (lba < 0L || lba > totalBlocks || blockCount > totalBlocks - lba || bufSize > ramSize) {
             return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
         }
+        long byteOff = lba * (long) entry.blockSize;
         try {
-            byte[] data = ram.readBytes(bufPtr, (int) bufSize);
-            entry.backend.write(byteOff, data, 0, data.length);
+            long rem = bufSize;
+            long srcPos = bufPtr;
+            long dstPos = byteOff;
+            while (rem > 0L) {
+                int chunk = (int) Math.min(rem, 256L * 1024L);
+                byte[] data = ram.readBytes(srcPos, chunk);
+                entry.backend.write(dstPos, data, 0, chunk);
+                srcPos += chunk;
+                dstPos += chunk;
+                rem -= chunk;
+            }
             return retVal(cpu, UefiConstants.EFI_SUCCESS);
         } catch (IOException e) {
             return retVal(cpu, UefiConstants.EFI_DEVICE_ERROR);

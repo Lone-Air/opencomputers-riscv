@@ -165,7 +165,7 @@ public final class VirtioBlockDevice implements MmioDevice {
 
         @Override
         public synchronized void read(long offset, byte[] dst, int dstOff, int len) throws IOException {
-            if (offset < 0L || len < 0 || offset + len > sizeBytes) {
+            if (offset < 0L || len < 0 || offset > sizeBytes || (long) len > sizeBytes - offset) {
                 throw new IOException(
                     "Block read out of range: offset=" + offset + " len=" + len + " size=" + sizeBytes);
             }
@@ -191,7 +191,7 @@ public final class VirtioBlockDevice implements MmioDevice {
             if (readOnly) {
                 throw new IOException("Block backend is read-only");
             }
-            if (offset < 0L || len < 0 || offset + len > sizeBytes) {
+            if (offset < 0L || len < 0 || offset > sizeBytes || (long) len > sizeBytes - offset) {
                 throw new IOException(
                     "Block write out of range: offset=" + offset + " len=" + len + " size=" + sizeBytes);
             }
@@ -256,7 +256,7 @@ public final class VirtioBlockDevice implements MmioDevice {
 
         @Override
         public synchronized void read(long offset, byte[] dst, int dstOff, int len) throws IOException {
-            if (offset < 0L || len < 0 || offset + len > data.length) {
+            if (offset < 0L || len < 0 || offset > (long) data.length || (long) len > (long) data.length - offset) {
                 throw new IOException(
                     "Block read out of range: offset=" + offset + " len=" + len + " size=" + data.length);
             }
@@ -270,7 +270,7 @@ public final class VirtioBlockDevice implements MmioDevice {
             if (readOnly) {
                 throw new IOException("Block backend is read-only");
             }
-            if (offset < 0L || len < 0 || offset + len > data.length) {
+            if (offset < 0L || len < 0 || offset > (long) data.length || (long) len > (long) data.length - offset) {
                 throw new IOException(
                     "Block write out of range: offset=" + offset + " len=" + len + " size=" + data.length);
             }
