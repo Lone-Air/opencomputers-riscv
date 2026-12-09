@@ -15,6 +15,7 @@ public final class OcRiscVConfig {
     public static int minRamBytes = 64 * 1024;
     public static int maxValueHandles = 256;
     public static boolean enableDebugLogging = false;
+    public static boolean enableNativeAccelerator = true;
 
     private OcRiscVConfig() {}
 
@@ -66,6 +67,12 @@ public final class OcRiscVConfig {
             Configuration.CATEGORY_GENERAL,
             enableDebugLogging,
             "If true, SYS_DEBUG_LOG syscalls write messages to the Minecraft server log.");
+
+        enableNativeAccelerator = cfg.getBoolean(
+            "enableNativeAccelerator",
+            Configuration.CATEGORY_GENERAL,
+            enableNativeAccelerator,
+            "If true, uses the bundled native C11 JNI RV64GC accelerator when available (falls back to pure Java otherwise).");
 
         if (cfg.hasChanged()) {
             cfg.save();

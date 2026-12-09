@@ -17,6 +17,9 @@ import net.minecraft.nbt.NBTTagCompound;
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
 import com.ocriscv.cpu.ElfLoader;
+import com.ocriscv.cpu.NativeCpuBridge;
+import com.ocriscv.cpu.NativeExecutionSession;
+import com.ocriscv.cpu.NativeLoader;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.RiscVCpu;
 import com.ocriscv.cpu.TrapException;
@@ -83,6 +86,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private final Machine machine;
 
     private RiscVCpu cpu;
+    private NativeExecutionSession nativeSession;
     private PhysicalBus physicalBus;
     private SysconDevice syscon;
     private ClintDevice clint;
@@ -175,8 +179,41 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return virtioBlocks.size();
     }
 
+    public boolean isNativeAccelerated() {
+        return nativeSession != null && nativeSession.isOpen();
+    }
+
+    private void closeNativeSession() {
+        if (cpu != null && cpu.getRam() != null) {
+            cpu.getRam()
+                .detachNativeHandle();
+        }
+        if (nativeSession != null) {
+            nativeSession.close();
+            nativeSession = null;
+        }
+    }
+
+    private void syncCpuToNativeIfActive() {
+        if (nativeSession != null && nativeSession.isOpen() && cpu != null) {
+            nativeSession.pushCpuStateToNative(cpu);
+        }
+    }
+
     private void initPlatform(RamMemory ram) {
+        closeNativeSession();
         closeVirtioBlocks();
+        if (OcRiscVConfig.enableNativeAccelerator && NativeLoader.isAvailable()) {
+            try {
+                NativeExecutionSession session = new NativeExecutionSession(ram.getBaseAddress(), ram.getSize());
+                ram.attachNativeHandle(session.getHandle());
+                this.nativeSession = session;
+            } catch (Throwable t) {
+                OcRiscVMod.LOG
+                    .warn("Failed to initialize native RV64GC session; falling back to pure Java: {}", t.toString());
+                this.nativeSession = null;
+            }
+        }
         this.physicalBus = new PhysicalBus(ram);
         this.syscon = new SysconDevice();
         this.clint = new ClintDevice();
@@ -188,6 +225,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.cpu = new RiscVCpu(physicalBus);
         this.clint.attachCsrs(cpu.getCsrs());
         this.linuxMode = false;
+        syncCpuToNativeIfActive();
     }
 
     private void registerCoreDevices() {
@@ -240,6 +278,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     @Override
     public void close() {
+        closeNativeSession();
         closeVirtioBlocks();
         disposeAllValues();
         this.cpu = null;
@@ -357,6 +396,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         cpu.getCsrs()
             .setTimeValue((long) (machine.upTime() * 1000.0));
 
+        if (nativeSession != null && nativeSession.isOpen()) {
+            return runNativeMModeSlice();
+        }
+
         // 4. Execute a slice of M-mode RV64GC instructions (preserving full RV64IMAC compatibility).
         int sliceBudget = Math.max(1000, OcRiscVConfig.instructionsPerTickSlice);
         for (int i = 0; i < sliceBudget; i++) {
@@ -398,7 +441,58 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return new ExecutionResult.Sleep(0);
     }
 
+    private ExecutionResult runNativeMModeSlice() {
+        int remaining = Math.max(1000, OcRiscVConfig.instructionsPerTickSlice);
+        nativeSession.pushCpuStateToNative(cpu);
+
+        while (remaining > 0) {
+            NativeExecutionSession.SliceResult res = nativeSession
+                .runBatch(cpu, physicalBus, null, null, null, remaining, 0L);
+            remaining -= res.stepsExecuted;
+
+            switch (res.exitCode) {
+                case NativeCpuBridge.EXIT_BUDGET:
+                    return new ExecutionResult.Sleep(0);
+                case NativeCpuBridge.EXIT_WFI:
+                    return new ExecutionResult.Sleep(1);
+                case NativeCpuBridge.EXIT_UNHANDLED_TRAP:
+                    return unhandledTrapError();
+                case NativeCpuBridge.EXIT_SBI_ECALL: {
+                    SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                    if (sbiAction == SbiHandler.Action.SHUTDOWN) {
+                        return new ExecutionResult.Shutdown(false);
+                    }
+                    if (sbiAction == SbiHandler.Action.REBOOT) {
+                        return new ExecutionResult.Shutdown(true);
+                    }
+                    nativeSession.pushCpuStateToNative(cpu);
+                    remaining--;
+                    break;
+                }
+                case NativeCpuBridge.EXIT_ECALL: {
+                    ExecutionResult yieldResult = handleEcall();
+                    if (yieldResult != null) {
+                        return yieldResult;
+                    }
+                    if (linuxMode) {
+                        return runLinuxSlice();
+                    }
+                    nativeSession.pushCpuStateToNative(cpu);
+                    remaining--;
+                    break;
+                }
+                default:
+                    return new ExecutionResult.Error("Unexpected native CPU exit code: " + res.exitCode);
+            }
+        }
+
+        return new ExecutionResult.Sleep(0);
+    }
+
     private ExecutionResult runLinuxSlice() {
+        if (nativeSession != null && nativeSession.isOpen()) {
+            return runNativeLinuxSlice();
+        }
         drainLinuxSignals();
 
         int sliceBudget = Math.max(10_000, OcRiscVConfig.linuxInstructionsPerTickSlice);
@@ -461,6 +555,87 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
 
         long rem = CLINT_TICKS_PER_MC_TICK - clintAccumulated;
+        if (rem > 0L) {
+            clint.tick(rem, cpu.getCsrs());
+        }
+        plic.updateCsrs(cpu.getCsrs());
+
+        ExecutionResult flushRes = finishLinuxSlice(false);
+        if (flushRes != null) {
+            return flushRes;
+        }
+        return new ExecutionResult.Sleep(0);
+    }
+
+    private ExecutionResult runNativeLinuxSlice() {
+        drainLinuxSignals();
+
+        int sliceBudget = Math.max(10_000, OcRiscVConfig.linuxInstructionsPerTickSlice);
+        long clintStep = Math.max(1L, (CLINT_TICKS_PER_MC_TICK * CLINT_SYNC_INTERVAL_INSNS) / sliceBudget);
+        long startMtime = clint.getMtime();
+
+        nativeSession.pushCpuStateToNative(cpu);
+
+        int remaining = sliceBudget;
+        while (remaining > 0) {
+            NativeExecutionSession.SliceResult res = nativeSession
+                .runBatch(cpu, physicalBus, clint, plic, syscon, remaining, clintStep);
+            remaining -= res.stepsExecuted;
+
+            int sysconAction = syscon.getRequestedAction();
+            if (sysconAction != SysconDevice.ACTION_NONE) {
+                syscon.clearRequestedAction();
+                boolean reboot = (sysconAction == SysconDevice.ACTION_REBOOT);
+                return finishLinuxShutdown(reboot);
+            }
+
+            switch (res.exitCode) {
+                case NativeCpuBridge.EXIT_BUDGET:
+                    remaining = 0;
+                    break;
+                case NativeCpuBridge.EXIT_SBI_ECALL: {
+                    SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                    if (sbiAction == SbiHandler.Action.SHUTDOWN) {
+                        return finishLinuxShutdown(false);
+                    }
+                    if (sbiAction == SbiHandler.Action.REBOOT) {
+                        return finishLinuxShutdown(true);
+                    }
+                    nativeSession.pushCpuStateToNative(cpu);
+                    remaining--;
+                    break;
+                }
+                case NativeCpuBridge.EXIT_ECALL: {
+                    ExecutionResult yieldResult = handleEcall();
+                    if (yieldResult != null) {
+                        return yieldResult;
+                    }
+                    nativeSession.pushCpuStateToNative(cpu);
+                    remaining--;
+                    break;
+                }
+                case NativeCpuBridge.EXIT_WFI: {
+                    long elapsed = clint.getMtime() - startMtime;
+                    long rem = Math.max(1L, CLINT_TICKS_PER_MC_TICK - Math.max(0L, elapsed));
+                    clint.tick(rem, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    ExecutionResult flushRes = finishLinuxSlice(true);
+                    if (flushRes != null) {
+                        return flushRes;
+                    }
+                    return new ExecutionResult.Sleep(1);
+                }
+                case NativeCpuBridge.EXIT_UNHANDLED_TRAP: {
+                    drainUartToConsole();
+                    return unhandledTrapError();
+                }
+                default:
+                    return new ExecutionResult.Error("Unexpected native CPU exit code: " + res.exitCode);
+            }
+        }
+
+        long elapsed = clint.getMtime() - startMtime;
+        long rem = CLINT_TICKS_PER_MC_TICK - Math.max(0L, elapsed);
         if (rem > 0L) {
             clint.tick(rem, cpu.getCsrs());
         }
@@ -677,6 +852,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 (long) cpu.getRam()
                     .getSize());
             cpu.setReg(RiscVCpu.REG_A2, SyscallNumbers.ABI_VERSION);
+            syncCpuToNativeIfActive();
             this.initialized = true;
             return null;
         } catch (IllegalArgumentException e) {
@@ -910,6 +1086,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         LinuxBootLoader.loadLinux(cfg, cpu);
         clint.attachCsrs(cpu.getCsrs());
         plic.updateCsrs(cpu.getCsrs());
+        syncCpuToNativeIfActive();
 
         this.waitingForSignal = false;
         this.bufferedSignal = null;
@@ -1765,6 +1942,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (consoleBridge != null && tag.hasKey("console")) {
             consoleBridge.load(tag.getCompoundTag("console"));
         }
+        syncCpuToNativeIfActive();
     }
 
     private static final class LinuxScanResult {

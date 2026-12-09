@@ -120,6 +120,31 @@ public final class RiscVCpu {
         }
     }
 
+    public void setHostSbiEnabledRaw(boolean hostSbiEnabled) {
+        this.hostSbiEnabled = hostSbiEnabled;
+    }
+
+    public boolean isReservationValid() {
+        return reservationValid;
+    }
+
+    public long getReservationAddr() {
+        return reservationAddr;
+    }
+
+    public void setReservation(boolean valid, long addr) {
+        this.reservationValid = valid;
+        this.reservationAddr = addr;
+    }
+
+    public int getPendingEcallLength() {
+        return pendingEcallLength;
+    }
+
+    public void setPendingEcallLength(int length) {
+        this.pendingEcallLength = (length == 2) ? 2 : 4;
+    }
+
     public long getPc() {
         return pc;
     }
@@ -141,6 +166,10 @@ public final class RiscVCpu {
 
     public TrapException getLastUnhandledTrap() {
         return lastUnhandledTrap;
+    }
+
+    public void setLastUnhandledTrap(TrapException trap) {
+        this.lastUnhandledTrap = trap;
     }
 
     /**

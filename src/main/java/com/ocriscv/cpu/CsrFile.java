@@ -291,8 +291,16 @@ public final class CsrFile {
         return mie;
     }
 
+    public void setMie(long value) {
+        this.mie = value & MIP_ALL_MASK;
+    }
+
     public long getMip() {
         return mip;
+    }
+
+    public void setMip(long value) {
+        this.mip = value & MIP_ALL_MASK;
     }
 
     public void setMipBits(long mask) {
@@ -305,6 +313,26 @@ public final class CsrFile {
 
     public long getMtvec() {
         return mtvec;
+    }
+
+    public void setMtvec(long value) {
+        this.mtvec = value & ~2L;
+    }
+
+    public long getMcounteren() {
+        return mcounteren;
+    }
+
+    public void setMcounteren(long value) {
+        this.mcounteren = value & 0x7L;
+    }
+
+    public long getMscratch() {
+        return mscratch;
+    }
+
+    public void setMscratch(long value) {
+        this.mscratch = value;
     }
 
     public long getMepc() {
@@ -337,6 +365,22 @@ public final class CsrFile {
 
     public void setStvec(long value) {
         this.stvec = value & ~2L;
+    }
+
+    public long getScounteren() {
+        return scounteren;
+    }
+
+    public void setScounteren(long value) {
+        this.scounteren = value & 0x7L;
+    }
+
+    public long getSscratch() {
+        return sscratch;
+    }
+
+    public void setSscratch(long value) {
+        this.sscratch = value;
     }
 
     public long getSepc() {
@@ -413,12 +457,24 @@ public final class CsrFile {
         markFpDirty();
     }
 
+    public void setFcsrRaw(int value) {
+        fcsr = value & 0xFF;
+    }
+
     public long getMcycle() {
         return mcycle;
     }
 
+    public void setMcycle(long value) {
+        this.mcycle = value;
+    }
+
     public long getMinstret() {
         return minstret;
+    }
+
+    public void setMinstret(long value) {
+        this.minstret = value;
     }
 
     public static boolean isReadOnly(int csr) {

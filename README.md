@@ -4,7 +4,7 @@
 
 ## 核心特性
 
-- **纯 Java RV64GC + Sv39 仿真器**：零原生库依赖，编译为 Java 8 字节码，兼容 GTNH 1.7.10（Java 8 及 lwjgl3ify Java 17/21/25）。
+- **双引擎 RV64GC + Sv39 仿真器（原生 C11 JNI 加速 + 纯 Java 自动回退）**：编译为 Java 8 字节码，兼容 GTNH 1.7.10（Java 8 及 lwjgl3ify Java 17/21/25），内置 **Linux x86_64（`.so`）** 与 **Windows x86_64（`.dll`）** 零外部依赖原生 C11 JNI 加速引擎；在不支持的架构或手动关闭配置项时无缝回退纯 Java 解释器，且跨后端 NBT 存档完全兼容。
   - `RV64I` / `RV64M` / `RV64A` / `RV64C`：完整 64 位整数、乘除法（含精确 128 位高位乘法）、`LR/SC` 与全部 `AMO*` 原子指令、16 位压缩指令（含 `C.FLD`/`C.FSD`/`C.FLDSP`/`C.FSDSP`）
   - `RV64F` / `RV64D`：完整单/双精度 IEEE 754 浮点单元（含 NaN-boxing、精确 FMA、舍入/饱和转换、`FCLASS`、`fcsr`/`frm`/`fflags` 及 `mstatus.FS` 脏位追踪）
   - **M/S/U 特权级 + Sv39 MMU**：完整 Machine / Supervisor / User 三态特权级、`medeleg`/`mideleg` 异常与中断委派、Sv39 三级页表（4 KiB / 2 MiB / 1 GiB 大页 + 256 项直映 TLB + `SFENCE.VMA`）、`SRET`/`MRET`/`WFI`
@@ -42,6 +42,19 @@
   - `RamMemory` 采用 **64 KiB 稀疏按需分页（Demand-Paged）** 架构：即使装配 512 MB ～ 1 GB 内存，未触及页面零 JVM 堆占用，且 NBT 持久化仅压缩已分配页面（同时向后兼容旧版 `ramZlib` 存档），默认最大内存上限提升至 **1 GiB**（最高可在配置中调整至 **1.5 GiB**）。
 - **双格式 EEPROM 启动 & Lua 脚本防误插提示**：开机自动读取安装的 OC `eeprom` 组件，支持 **ELF64 RISC-V** 与 **Raw Flat Binary**；若误插了默认 Lua BIOS 文本脚本，会直接给出清晰错误提示。
 - **ECALL 系统调用 ABI**：完整覆盖组件枚举/方法查询/直接与主线程同步调用（自动处理 `Callback.direct()` 与 `LimitReachedException`）、信号收发（含阻塞休眠唤醒）、`Value` userdata 句柄管理、蜂鸣器、内存/能量/时间查询与关机重启。
+
+## 原生 JNI 加速引擎（Linux & Windows x86_64）
+
+- **开箱即用**：Mod JAR 内已随包附带零第三方运行库依赖的原生 C11 RV64GC + Sv39 加速库：
+  - Linux x86_64：`/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so`
+  - Windows x86_64：`/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll`
+- **自动检测与无感回退**：`NativeLoader` 在首次启动 RISC-V 计算机时自动按 `os.name`/`os.arch` 解压并加载对应动态库；在其他操作系统/CPU 架构或加载失败时自动静默回退至纯 Java 解释器，永不崩溃。
+- **配置开关**：可在 `config/ocriscv.cfg` 的 `general` 分类下设置 `B:enableNativeAccelerator=true`（默认开启）或 `false`（强制使用纯 Java 引擎），两种引擎的 NBT 存档格式（含稀疏分页内存 `ramSparseZlib`）完全互通。
+- **重新编译原生库**：源码位于 `native/`，可通过以下命令重新编译：
+
+```bash
+make -C native
+```
 
 ## 构建与测试
 
