@@ -8,10 +8,12 @@ import java.util.concurrent.Callable;
 
 import net.minecraft.init.Blocks;
 import net.minecraft.item.ItemStack;
+import net.minecraftforge.common.MinecraftForge;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import com.ocriscv.oc.RiscVAnalyzerHandler;
 import com.ocriscv.oc.RiscVArchitecture;
 import com.ocriscv.optical.BlockOpticalBurner;
 import com.ocriscv.optical.BlockOpticalDrive;
@@ -106,6 +108,9 @@ public class OcRiscVMod {
         Driver.add(new DriverLargeHdd(itemLargeHdd));
         Driver.add(new DriverLargeMemory(itemLargeMemory));
         LOG.info("Registered OpenComputers Large HDD and Large Memory drivers");
+
+        MinecraftForge.EVENT_BUS.register(new RiscVAnalyzerHandler());
+        LOG.info("Registered OpenComputers Analyzer RISC-V diagnostics handler");
 
         NetworkRegistry.INSTANCE.registerGuiHandler(this, new OcRiscVGuiHandler());
 

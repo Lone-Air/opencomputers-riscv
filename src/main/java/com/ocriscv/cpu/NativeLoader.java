@@ -24,6 +24,7 @@ public final class NativeLoader {
     private static volatile boolean attempted;
     private static volatile boolean loaded;
     private static volatile String loadedLibraryInfo = FALLBACK_INFO;
+    private static volatile String lastError;
 
     private NativeLoader() {}
 
@@ -61,6 +62,7 @@ public final class NativeLoader {
         } else {
             loaded = false;
             loadedLibraryInfo = FALLBACK_INFO;
+            lastError = "unsupported platform (" + osName + " / " + osArch + ")";
             OcRiscVMod.LOG
                 .info("No native RV64GC JNI binary for platform ({} / {}); using pure-Java fallback", osName, osArch);
             return false;
@@ -74,6 +76,7 @@ public final class NativeLoader {
             if (in == null) {
                 loaded = false;
                 loadedLibraryInfo = FALLBACK_INFO;
+                lastError = "native resource missing (" + resourcePath + ")";
                 OcRiscVMod.LOG
                     .warn("Native RV64GC JNI library resource not found ({}); using pure-Java fallback", resourcePath);
                 return false;
@@ -99,11 +102,13 @@ public final class NativeLoader {
             System.load(tempLib.getAbsolutePath());
             loaded = true;
             loadedLibraryInfo = platformLabel + " (JNI)";
+            lastError = null;
             OcRiscVMod.LOG.info("Loaded native RV64GC JNI accelerator: {}", loadedLibraryInfo);
             return true;
         } catch (Throwable t) {
             loaded = false;
             loadedLibraryInfo = FALLBACK_INFO;
+            lastError = t.toString();
             OcRiscVMod.LOG.warn(
                 "Failed to load native RV64GC JNI library ({}); using pure-Java fallback: {}",
                 resourcePath,
@@ -135,6 +140,14 @@ public final class NativeLoader {
      */
     public static String getLoadedLibraryInfo() {
         return loadedLibraryInfo;
+    }
+
+    /**
+     * Returns the error reason recorded during the last failed {@link #tryLoad()} attempt,
+     * or {@code null} if loading succeeded or has not yet been attempted.
+     */
+    public static String getLastError() {
+        return lastError;
     }
 
     private static void closeQuietly(Closeable closeable) {

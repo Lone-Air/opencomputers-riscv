@@ -4,6 +4,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -114,17 +117,196 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private static final String ALPINE_DEFAULT_BOOTARGS = "console=ttyS0 earlycon=sbi modules=loop,squashfs,sd-mod,usb-storage,virtio_mmio,virtio_blk,virtio_net,isofs";
 
+    /** Execution engine mode currently driving a RISC-V machine instance. */
+    public enum ExecutionMode {
+
+        JAVA_INTERPRETER("chat.ocriscv.analyzer.mode.java"),
+        C_INTERPRETER("chat.ocriscv.analyzer.mode.c"),
+        TCG_JIT("chat.ocriscv.analyzer.mode.tcg");
+
+        private final String langKey;
+
+        ExecutionMode(String langKey) {
+            this.langKey = langKey;
+        }
+
+        public String getLangKey() {
+            return langKey;
+        }
+    }
+
+    /** Thread-safe snapshot of a running RISC-V machine's execution mode and live runtime telemetry. */
+    public static final class ExecutionDiagnostics {
+
+        private final ExecutionMode mode;
+        private final String fallbackReason;
+        private final boolean linuxMode;
+        private final boolean uefiActive;
+        private final double recentMips;
+        private final long totalSteps;
+        private final long jitExecSteps;
+        private final long jitFallbackSteps;
+        private final int jitTbCount;
+        private final long jitFlushCount;
+
+        public ExecutionDiagnostics(ExecutionMode mode, String fallbackReason, boolean linuxMode, boolean uefiActive,
+            double recentMips, long totalSteps, long jitExecSteps, long jitFallbackSteps, int jitTbCount,
+            long jitFlushCount) {
+            this.mode = mode;
+            this.fallbackReason = fallbackReason;
+            this.linuxMode = linuxMode;
+            this.uefiActive = uefiActive;
+            this.recentMips = recentMips;
+            this.totalSteps = totalSteps;
+            this.jitExecSteps = jitExecSteps;
+            this.jitFallbackSteps = jitFallbackSteps;
+            this.jitTbCount = jitTbCount;
+            this.jitFlushCount = jitFlushCount;
+        }
+
+        public ExecutionMode getMode() {
+            return mode;
+        }
+
+        /** Non-null explanation whenever {@link #getMode()} is not {@link ExecutionMode#TCG_JIT}. */
+        public String getFallbackReason() {
+            return fallbackReason;
+        }
+
+        public boolean isLinuxMode() {
+            return linuxMode;
+        }
+
+        public boolean isUefiActive() {
+            return uefiActive;
+        }
+
+        public double getRecentMips() {
+            return recentMips;
+        }
+
+        public long getTotalSteps() {
+            return totalSteps;
+        }
+
+        public long getJitExecSteps() {
+            return jitExecSteps;
+        }
+
+        public long getJitFallbackSteps() {
+            return jitFallbackSteps;
+        }
+
+        public int getJitTbCount() {
+            return jitTbCount;
+        }
+
+        public long getJitFlushCount() {
+            return jitFlushCount;
+        }
+
+        public double getJitRatioPercent() {
+            long denom = jitExecSteps + jitFallbackSteps;
+            if (denom <= 0L) {
+                return (mode == ExecutionMode.TCG_JIT) ? 100.0 : 0.0;
+            }
+            return (jitExecSteps * 100.0) / (double) denom;
+        }
+    }
+
+    /** Weak identity key so {@link Machine} lookup never invokes proxy {@code hashCode()}/{@code equals()}. */
+    private static final class MachineIdentityKey extends WeakReference<Machine> {
+
+        private final int identityHash;
+
+        MachineIdentityKey(Machine machine, ReferenceQueue<Machine> queue) {
+            super(machine, queue);
+            this.identityHash = System.identityHashCode(machine);
+        }
+
+        MachineIdentityKey(Machine machine) {
+            super(machine);
+            this.identityHash = System.identityHashCode(machine);
+        }
+
+        @Override
+        public int hashCode() {
+            return identityHash;
+        }
+
+        @Override
+        public boolean equals(Object obj) {
+            if (this == obj) {
+                return true;
+            }
+            if (!(obj instanceof MachineIdentityKey)) {
+                return false;
+            }
+            Machine m1 = this.get();
+            Machine m2 = ((MachineIdentityKey) obj).get();
+            return m1 != null && m1 == m2;
+        }
+    }
+
+    private static final ReferenceQueue<Machine> ACTIVE_ARCH_QUEUE = new ReferenceQueue<Machine>();
+    private static final Map<MachineIdentityKey, RiscVArchitecture> ACTIVE_ARCHITECTURES = new HashMap<MachineIdentityKey, RiscVArchitecture>();
+    private static final int TELEMETRY_WINDOW = 8;
+
+    private static void expungeStaleArchitecturesLocked() {
+        Reference<? extends Machine> ref;
+        while ((ref = ACTIVE_ARCH_QUEUE.poll()) != null) {
+            ACTIVE_ARCHITECTURES.remove(ref);
+        }
+    }
+
+    private static void registerActiveArchitecture(Machine machine, RiscVArchitecture arch) {
+        if (machine == null || arch == null) {
+            return;
+        }
+        synchronized (ACTIVE_ARCHITECTURES) {
+            expungeStaleArchitecturesLocked();
+            ACTIVE_ARCHITECTURES.put(new MachineIdentityKey(machine, ACTIVE_ARCH_QUEUE), arch);
+        }
+    }
+
+    private static void unregisterActiveArchitecture(Machine machine, RiscVArchitecture arch) {
+        if (machine == null) {
+            return;
+        }
+        synchronized (ACTIVE_ARCHITECTURES) {
+            expungeStaleArchitecturesLocked();
+            MachineIdentityKey key = new MachineIdentityKey(machine);
+            if (ACTIVE_ARCHITECTURES.get(key) == arch) {
+                ACTIVE_ARCHITECTURES.remove(key);
+            }
+        }
+    }
+
+    /**
+     * Looks up the live {@link RiscVArchitecture} currently associated with an OpenComputers
+     * {@link Machine}, or {@code null} if none is active.
+     */
+    public static RiscVArchitecture getActiveArchitecture(Machine machine) {
+        if (machine == null) {
+            return null;
+        }
+        synchronized (ACTIVE_ARCHITECTURES) {
+            expungeStaleArchitecturesLocked();
+            return ACTIVE_ARCHITECTURES.get(new MachineIdentityKey(machine));
+        }
+    }
+
     private final Machine machine;
 
     private RiscVCpu cpu;
-    private NativeExecutionSession nativeSession;
+    private volatile NativeExecutionSession nativeSession;
     private PhysicalBus physicalBus;
     private SysconDevice syscon;
     private ClintDevice clint;
     private PlicDevice plic;
     private Uart16550Device uart;
     private SbiHandler sbiHandler;
-    private UefiFirmware uefiFirmware;
+    private volatile UefiFirmware uefiFirmware;
     private OcConsoleBridge consoleBridge;
     private final List<VirtioBlockDevice> virtioBlocks = new ArrayList<VirtioBlockDevice>();
     private VirtioNetDevice virtioNet;
@@ -132,7 +314,20 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private int memoryBytes;
     private long installedMemoryBytes;
     private boolean initialized;
-    private boolean linuxMode;
+    private volatile boolean linuxMode;
+
+    private final Object telemetryLock = new Object();
+    private volatile ExecutionMode activeExecutionMode = ExecutionMode.JAVA_INTERPRETER;
+    private volatile String activeFallbackReason = "native session not initialized";
+    private final long[] recentSliceSteps = new long[TELEMETRY_WINDOW];
+    private final long[] recentSliceNanos = new long[TELEMETRY_WINDOW];
+    private int recentSliceIndex;
+    private int recentSliceCount;
+    private long totalStepsExecuted;
+    private long cachedJitExecSteps;
+    private long cachedJitFallbackSteps;
+    private int cachedJitTbCount;
+    private long cachedJitFlushCount;
 
     private PendingSync pendingSync;
 
@@ -149,6 +344,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     public RiscVArchitecture(Machine machine) {
         this.machine = machine;
+        registerActiveArchitecture(machine, this);
     }
 
     @Override
@@ -288,6 +484,100 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return nativeSession != null && nativeSession.isOpen() && nativeSession.isJitActive();
     }
 
+    public ExecutionMode getExecutionMode() {
+        return activeExecutionMode;
+    }
+
+    /**
+     * Returns a thread-safe snapshot of this machine's active execution engine, fallback reason (if any),
+     * guest state, rolling MIPS, and TCG-JIT vs C-interpreter fallback counters.
+     */
+    public ExecutionDiagnostics getExecutionDiagnostics() {
+        synchronized (telemetryLock) {
+            long sumSteps = 0L;
+            long sumNanos = 0L;
+            for (int i = 0; i < recentSliceCount; i++) {
+                sumSteps += recentSliceSteps[i];
+                sumNanos += recentSliceNanos[i];
+            }
+            double recentMips = (sumSteps > 0L && sumNanos > 0L) ? ((double) sumSteps * 1000.0) / (double) sumNanos
+                : 0.0;
+            return new ExecutionDiagnostics(
+                activeExecutionMode,
+                activeFallbackReason,
+                linuxMode,
+                isUefiActive(),
+                recentMips,
+                totalStepsExecuted,
+                cachedJitExecSteps,
+                cachedJitFallbackSteps,
+                cachedJitTbCount,
+                cachedJitFlushCount);
+        }
+    }
+
+    private void resetTelemetry() {
+        synchronized (telemetryLock) {
+            for (int i = 0; i < TELEMETRY_WINDOW; i++) {
+                recentSliceSteps[i] = 0L;
+                recentSliceNanos[i] = 0L;
+            }
+            recentSliceIndex = 0;
+            recentSliceCount = 0;
+            totalStepsExecuted = 0L;
+            cachedJitExecSteps = 0L;
+            cachedJitFallbackSteps = 0L;
+            cachedJitTbCount = 0;
+            cachedJitFlushCount = 0L;
+        }
+    }
+
+    private void updateExecutionModeState(ExecutionMode mode, String fallbackReason) {
+        synchronized (telemetryLock) {
+            this.activeExecutionMode = mode;
+            this.activeFallbackReason = fallbackReason;
+        }
+    }
+
+    private void refreshNativeTelemetryLocked(NativeExecutionSession session) {
+        if (session == null || !session.isOpen()) {
+            return;
+        }
+        boolean jitActive = session.isJitActive();
+        cachedJitExecSteps = session.getJitExecSteps();
+        cachedJitFallbackSteps = session.getJitFallbackSteps();
+        cachedJitTbCount = session.getJitCompiledBlocks();
+        cachedJitFlushCount = session.getJitFlushCount();
+        if (jitActive) {
+            activeExecutionMode = ExecutionMode.TCG_JIT;
+            activeFallbackReason = null;
+        } else {
+            activeExecutionMode = ExecutionMode.C_INTERPRETER;
+            activeFallbackReason = OcRiscVConfig.enableNativeJit ? "JIT mmap/init unavailable"
+                : "config enableNativeJit=false";
+        }
+    }
+
+    private void recordSliceTelemetry(long stepsInSlice, long elapsedNanos) {
+        NativeExecutionSession session = this.nativeSession;
+        synchronized (telemetryLock) {
+            if (stepsInSlice > 0L) {
+                totalStepsExecuted += stepsInSlice;
+                if (elapsedNanos > 0L) {
+                    recentSliceSteps[recentSliceIndex] = stepsInSlice;
+                    recentSliceNanos[recentSliceIndex] = elapsedNanos;
+                    recentSliceIndex = (recentSliceIndex + 1) % TELEMETRY_WINDOW;
+                    if (recentSliceCount < TELEMETRY_WINDOW) {
+                        recentSliceCount++;
+                    }
+                }
+            }
+            if (session != null && session.isOpen()) {
+                refreshNativeTelemetryLocked(session);
+            }
+        }
+    }
+
     private void closeNativeSession() {
         if (cpu != null && cpu.getRam() != null) {
             cpu.getRam()
@@ -308,13 +598,24 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private void initPlatform(RamMemory ram) {
         closeNativeSession();
         closeVirtioBlocks();
-        if (OcRiscVConfig.enableNativeAccelerator && NativeLoader.isAvailable()) {
+        resetTelemetry();
+        if (!OcRiscVConfig.enableNativeAccelerator) {
+            updateExecutionModeState(ExecutionMode.JAVA_INTERPRETER, "config enableNativeAccelerator=false");
+        } else if (!NativeLoader.isAvailable()) {
+            String loaderErr = NativeLoader.getLastError();
+            updateExecutionModeState(
+                ExecutionMode.JAVA_INTERPRETER,
+                "NativeLoader error: " + (loaderErr != null ? loaderErr : "unavailable"));
+        } else {
             NativeExecutionSession session = null;
             try {
                 session = new NativeExecutionSession(ram.getBaseAddress(), ram.getSize());
                 session.setJitEnabled(OcRiscVConfig.enableNativeJit);
                 ram.attachNativeHandle(session.getHandle());
                 this.nativeSession = session;
+                synchronized (telemetryLock) {
+                    refreshNativeTelemetryLocked(session);
+                }
             } catch (Throwable t) {
                 if (session != null) {
                     session.close();
@@ -322,6 +623,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 OcRiscVMod.LOG
                     .warn("Failed to initialize native RV64GC session; falling back to pure Java: {}", t.toString());
                 this.nativeSession = null;
+                updateExecutionModeState(ExecutionMode.JAVA_INTERPRETER, "native session init failed: " + t.toString());
             }
         }
         this.physicalBus = new PhysicalBus(ram);
@@ -408,6 +710,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         disposeAllValues();
         initPlatform(new RamMemory(RamMemory.RAM_BASE, memoryBytes));
+        registerActiveArchitecture(this.machine, this);
         this.initialized = false;
         this.pendingSync = null;
         this.waitingForSignal = false;
@@ -418,9 +721,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     @Override
     public void close() {
+        unregisterActiveArchitecture(this.machine, this);
         closeNativeSession();
         closeVirtioBlocks();
         disposeAllValues();
+        resetTelemetry();
+        updateExecutionModeState(ExecutionMode.JAVA_INTERPRETER, "machine closed");
         this.cpu = null;
         this.physicalBus = null;
         this.syscon = null;
@@ -549,49 +855,55 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         long remaining = unlimited ? Long.MAX_VALUE : Math.max(1000L, (long) OcRiscVConfig.instructionsPerTickSlice);
         long sliceStartNanos = System.nanoTime();
         long sliceLimitNanos = maxSliceNanos();
+        long sliceSteps = 0L;
 
-        while (remaining > 0L) {
-            int chunkLimit = (int) Math.min(remaining, JAVA_CHUNK_INSNS);
-            for (int i = 0; i < chunkLimit; i++) {
-                RiscVCpu.StepOutcome outcome = cpu.step();
-                switch (outcome) {
-                    case CONTINUE:
-                        break;
-                    case WFI:
-                        return new ExecutionResult.Sleep(1);
-                    case UNHANDLED_TRAP: {
-                        return unhandledTrapError();
+        try {
+            while (remaining > 0L) {
+                int chunkLimit = (int) Math.min(remaining, JAVA_CHUNK_INSNS);
+                for (int i = 0; i < chunkLimit; i++) {
+                    RiscVCpu.StepOutcome outcome = cpu.step();
+                    sliceSteps++;
+                    switch (outcome) {
+                        case CONTINUE:
+                            break;
+                        case WFI:
+                            return new ExecutionResult.Sleep(1);
+                        case UNHANDLED_TRAP: {
+                            return unhandledTrapError();
+                        }
+                        case SBI_ECALL: {
+                            SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                            if (sbiAction == SbiHandler.Action.SHUTDOWN) {
+                                return new ExecutionResult.Shutdown(false);
+                            }
+                            if (sbiAction == SbiHandler.Action.REBOOT) {
+                                return new ExecutionResult.Shutdown(true);
+                            }
+                            break;
+                        }
+                        case ECALL: {
+                            ExecutionResult yieldResult = handleEcall();
+                            if (yieldResult != null) {
+                                return yieldResult;
+                            }
+                            if (linuxMode) {
+                                return runLinuxSlice();
+                            }
+                            break;
+                        }
+                        default:
+                            return new ExecutionResult.Error("Unexpected CPU step outcome");
                     }
-                    case SBI_ECALL: {
-                        SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
-                        if (sbiAction == SbiHandler.Action.SHUTDOWN) {
-                            return new ExecutionResult.Shutdown(false);
-                        }
-                        if (sbiAction == SbiHandler.Action.REBOOT) {
-                            return new ExecutionResult.Shutdown(true);
-                        }
-                        break;
-                    }
-                    case ECALL: {
-                        ExecutionResult yieldResult = handleEcall();
-                        if (yieldResult != null) {
-                            return yieldResult;
-                        }
-                        if (linuxMode) {
-                            return runLinuxSlice();
-                        }
-                        break;
-                    }
-                    default:
-                        return new ExecutionResult.Error("Unexpected CPU step outcome");
+                }
+                if (!unlimited) {
+                    remaining -= chunkLimit;
+                }
+                if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                    break;
                 }
             }
-            if (!unlimited) {
-                remaining -= chunkLimit;
-            }
-            if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
-                break;
-            }
+        } finally {
+            recordSliceTelemetry(sliceSteps, System.nanoTime() - sliceStartNanos);
         }
 
         // Yield back to OpenComputers scheduler cleanly for the next tick.
@@ -624,63 +936,71 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         long remaining = unlimited ? Long.MAX_VALUE : Math.max(1000L, (long) OcRiscVConfig.instructionsPerTickSlice);
         long sliceStartNanos = System.nanoTime();
         long sliceLimitNanos = maxSliceNanos();
+        long sliceSteps = 0L;
         nativeSession.pushCpuRegsToNative(cpu);
 
-        while (remaining > 0L) {
-            int chunkLimit = (int) Math.min(remaining, NATIVE_CHUNK_INSNS);
-            NativeExecutionSession.SliceResult res = nativeSession
-                .runBatch(cpu, physicalBus, null, null, null, chunkLimit, 0L);
-            if (!unlimited) {
-                remaining -= res.stepsExecuted;
-            }
+        try {
+            while (remaining > 0L) {
+                int chunkLimit = (int) Math.min(remaining, NATIVE_CHUNK_INSNS);
+                NativeExecutionSession.SliceResult res = nativeSession
+                    .runBatch(cpu, physicalBus, null, null, null, chunkLimit, 0L);
+                sliceSteps += res.stepsExecuted;
+                if (!unlimited) {
+                    remaining -= res.stepsExecuted;
+                }
 
-            switch (res.exitCode) {
-                case NativeCpuBridge.EXIT_BUDGET:
-                    if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
-                        return new ExecutionResult.Sleep(0);
+                switch (res.exitCode) {
+                    case NativeCpuBridge.EXIT_BUDGET:
+                        if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                            return new ExecutionResult.Sleep(0);
+                        }
+                        break;
+                    case NativeCpuBridge.EXIT_WFI:
+                        return new ExecutionResult.Sleep(1);
+                    case NativeCpuBridge.EXIT_UNHANDLED_TRAP:
+                        return unhandledTrapError();
+                    case NativeCpuBridge.EXIT_SBI_ECALL: {
+                        SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                        sliceSteps++;
+                        if (sbiAction == SbiHandler.Action.SHUTDOWN) {
+                            return new ExecutionResult.Shutdown(false);
+                        }
+                        if (sbiAction == SbiHandler.Action.REBOOT) {
+                            return new ExecutionResult.Shutdown(true);
+                        }
+                        nativeSession.pushCpuRegsToNative(cpu);
+                        if (!unlimited) {
+                            remaining--;
+                        }
+                        if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                            return new ExecutionResult.Sleep(0);
+                        }
+                        break;
                     }
-                    break;
-                case NativeCpuBridge.EXIT_WFI:
-                    return new ExecutionResult.Sleep(1);
-                case NativeCpuBridge.EXIT_UNHANDLED_TRAP:
-                    return unhandledTrapError();
-                case NativeCpuBridge.EXIT_SBI_ECALL: {
-                    SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
-                    if (sbiAction == SbiHandler.Action.SHUTDOWN) {
-                        return new ExecutionResult.Shutdown(false);
+                    case NativeCpuBridge.EXIT_ECALL: {
+                        ExecutionResult yieldResult = handleEcall();
+                        sliceSteps++;
+                        if (yieldResult != null) {
+                            return yieldResult;
+                        }
+                        if (linuxMode) {
+                            return runLinuxSlice();
+                        }
+                        nativeSession.pushCpuRegsToNative(cpu);
+                        if (!unlimited) {
+                            remaining--;
+                        }
+                        if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                            return new ExecutionResult.Sleep(0);
+                        }
+                        break;
                     }
-                    if (sbiAction == SbiHandler.Action.REBOOT) {
-                        return new ExecutionResult.Shutdown(true);
-                    }
-                    nativeSession.pushCpuRegsToNative(cpu);
-                    if (!unlimited) {
-                        remaining--;
-                    }
-                    if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
-                        return new ExecutionResult.Sleep(0);
-                    }
-                    break;
+                    default:
+                        return new ExecutionResult.Error("Unexpected native CPU exit code: " + res.exitCode);
                 }
-                case NativeCpuBridge.EXIT_ECALL: {
-                    ExecutionResult yieldResult = handleEcall();
-                    if (yieldResult != null) {
-                        return yieldResult;
-                    }
-                    if (linuxMode) {
-                        return runLinuxSlice();
-                    }
-                    nativeSession.pushCpuRegsToNative(cpu);
-                    if (!unlimited) {
-                        remaining--;
-                    }
-                    if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
-                        return new ExecutionResult.Sleep(0);
-                    }
-                    break;
-                }
-                default:
-                    return new ExecutionResult.Error("Unexpected native CPU exit code: " + res.exitCode);
             }
+        } finally {
+            recordSliceTelemetry(sliceSteps, System.nanoTime() - sliceStartNanos);
         }
 
         return new ExecutionResult.Sleep(0);
@@ -700,105 +1020,111 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         boolean unlimited = OcRiscVConfig.unlimitedExecutionSpeed;
         long remaining = unlimited ? Long.MAX_VALUE
             : Math.max(10_000L, (long) OcRiscVConfig.linuxInstructionsPerTickSlice);
+        long sliceSteps = 0L;
 
-        sliceLoop: while (remaining > 0L) {
-            int chunkLimit = (int) Math.min(remaining, JAVA_CHUNK_INSNS);
-            int chunkSteps = 0;
+        try {
+            sliceLoop: while (remaining > 0L) {
+                int chunkLimit = (int) Math.min(remaining, JAVA_CHUNK_INSNS);
+                int chunkSteps = 0;
 
-            for (int i = 0; i < chunkLimit; i++) {
-                RiscVCpu.StepOutcome outcome = cpu.step();
-                chunkSteps++;
+                for (int i = 0; i < chunkLimit; i++) {
+                    RiscVCpu.StepOutcome outcome = cpu.step();
+                    chunkSteps++;
+                    sliceSteps++;
 
-                int sysconAction = syscon.getRequestedAction();
-                if (sysconAction != SysconDevice.ACTION_NONE) {
-                    syscon.clearRequestedAction();
-                    boolean reboot = (sysconAction == SysconDevice.ACTION_REBOOT);
-                    return finishLinuxShutdown(reboot);
-                }
+                    int sysconAction = syscon.getRequestedAction();
+                    if (sysconAction != SysconDevice.ACTION_NONE) {
+                        syscon.clearRequestedAction();
+                        boolean reboot = (sysconAction == SysconDevice.ACTION_REBOOT);
+                        return finishLinuxShutdown(reboot);
+                    }
 
-                switch (outcome) {
-                    case CONTINUE:
-                        break;
-                    case SBI_ECALL: {
-                        if (uefiFirmware != null && uefiFirmware.isStubPc(cpu.getPc())) {
-                            UefiFirmware.Action uefiAct = uefiFirmware.handleEcall(cpu);
-                            if (uefiAct == UefiFirmware.Action.SHUTDOWN
-                                || uefiAct == UefiFirmware.Action.IMAGE_EXITED) {
+                    switch (outcome) {
+                        case CONTINUE:
+                            break;
+                        case SBI_ECALL: {
+                            if (uefiFirmware != null && uefiFirmware.isStubPc(cpu.getPc())) {
+                                UefiFirmware.Action uefiAct = uefiFirmware.handleEcall(cpu);
+                                if (uefiAct == UefiFirmware.Action.SHUTDOWN
+                                    || uefiAct == UefiFirmware.Action.IMAGE_EXITED) {
+                                    return finishLinuxShutdown(false);
+                                }
+                                if (uefiAct == UefiFirmware.Action.REBOOT) {
+                                    return finishLinuxShutdown(true);
+                                }
+                                if (uefiAct == UefiFirmware.Action.YIELD_WFI) {
+                                    clint.advanceFromWallClock(System.nanoTime(), 1L, cpu.getCsrs());
+                                    drainLinuxSignals();
+                                    drainUartToConsole();
+                                    plic.updateCsrs(cpu.getCsrs());
+                                    ExecutionResult flushRes = finishLinuxSlice(true);
+                                    if (flushRes != null) {
+                                        return flushRes;
+                                    }
+                                    return new ExecutionResult.Sleep(1);
+                                }
+                                break;
+                            }
+                            SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                            if (sbiAction == SbiHandler.Action.SHUTDOWN) {
                                 return finishLinuxShutdown(false);
                             }
-                            if (uefiAct == UefiFirmware.Action.REBOOT) {
+                            if (sbiAction == SbiHandler.Action.REBOOT) {
                                 return finishLinuxShutdown(true);
                             }
-                            if (uefiAct == UefiFirmware.Action.YIELD_WFI) {
-                                clint.advanceFromWallClock(System.nanoTime(), 1L, cpu.getCsrs());
-                                drainLinuxSignals();
-                                drainUartToConsole();
-                                plic.updateCsrs(cpu.getCsrs());
-                                ExecutionResult flushRes = finishLinuxSlice(true);
-                                if (flushRes != null) {
-                                    return flushRes;
+                            break;
+                        }
+                        case ECALL: {
+                            ExecutionResult yieldResult = handleEcall();
+                            if (yieldResult != null) {
+                                return yieldResult;
+                            }
+                            break;
+                        }
+                        case WFI: {
+                            long nowNanos = System.nanoTime();
+                            clint.advanceFromWallClock(nowNanos, 1L, cpu.getCsrs());
+                            drainLinuxSignals();
+                            drainUartToConsole();
+                            pollVirtioNet();
+                            plic.updateCsrs(cpu.getCsrs());
+                            if (hasPendingWakeupIrq()) {
+                                if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                                    break sliceLoop;
                                 }
-                                return new ExecutionResult.Sleep(1);
+                                break;
                             }
-                            break;
-                        }
-                        SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
-                        if (sbiAction == SbiHandler.Action.SHUTDOWN) {
-                            return finishLinuxShutdown(false);
-                        }
-                        if (sbiAction == SbiHandler.Action.REBOOT) {
-                            return finishLinuxShutdown(true);
-                        }
-                        break;
-                    }
-                    case ECALL: {
-                        ExecutionResult yieldResult = handleEcall();
-                        if (yieldResult != null) {
-                            return yieldResult;
-                        }
-                        break;
-                    }
-                    case WFI: {
-                        long nowNanos = System.nanoTime();
-                        clint.advanceFromWallClock(nowNanos, 1L, cpu.getCsrs());
-                        drainLinuxSignals();
-                        drainUartToConsole();
-                        pollVirtioNet();
-                        plic.updateCsrs(cpu.getCsrs());
-                        if (hasPendingWakeupIrq()) {
-                            if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
-                                break sliceLoop;
+                            ExecutionResult flushRes = finishLinuxSlice(true);
+                            if (flushRes != null) {
+                                return flushRes;
                             }
-                            break;
+                            return new ExecutionResult.Sleep(1);
                         }
-                        ExecutionResult flushRes = finishLinuxSlice(true);
-                        if (flushRes != null) {
-                            return flushRes;
+                        case UNHANDLED_TRAP: {
+                            drainUartToConsole();
+                            return unhandledTrapError();
                         }
-                        return new ExecutionResult.Sleep(1);
+                        default:
+                            return new ExecutionResult.Error("Unexpected CPU step outcome");
                     }
-                    case UNHANDLED_TRAP: {
-                        drainUartToConsole();
-                        return unhandledTrapError();
-                    }
-                    default:
-                        return new ExecutionResult.Error("Unexpected CPU step outcome");
+                }
+
+                if (!unlimited) {
+                    remaining -= chunkSteps;
+                }
+                long nowNanos = System.nanoTime();
+                clint.advanceFromWallClock(nowNanos, chunkSteps > 0 ? 1L : 0L, cpu.getCsrs());
+                drainLinuxSignals();
+                drainUartToConsole();
+                pollVirtioNet();
+                plic.updateCsrs(cpu.getCsrs());
+
+                if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                    break;
                 }
             }
-
-            if (!unlimited) {
-                remaining -= chunkSteps;
-            }
-            long nowNanos = System.nanoTime();
-            clint.advanceFromWallClock(nowNanos, chunkSteps > 0 ? 1L : 0L, cpu.getCsrs());
-            drainLinuxSignals();
-            drainUartToConsole();
-            pollVirtioNet();
-            plic.updateCsrs(cpu.getCsrs());
-
-            if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
-                break;
-            }
+        } finally {
+            recordSliceTelemetry(sliceSteps, System.nanoTime() - sliceStartNanos);
         }
 
         ExecutionResult flushRes = finishLinuxSlice(false);
@@ -821,62 +1147,83 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         boolean unlimited = OcRiscVConfig.unlimitedExecutionSpeed;
         long remaining = unlimited ? Long.MAX_VALUE
             : Math.max(10_000L, (long) OcRiscVConfig.linuxInstructionsPerTickSlice);
+        long sliceSteps = 0L;
 
-        sliceLoop: while (remaining > 0L) {
-            int chunkLimit = (int) Math.min(remaining, NATIVE_CHUNK_INSNS);
-            NativeExecutionSession.SliceResult res = nativeSession
-                .runBatch(cpu, physicalBus, clint, plic, syscon, chunkLimit, 0L);
-            if (!unlimited) {
-                remaining -= res.stepsExecuted;
-            }
+        try {
+            sliceLoop: while (remaining > 0L) {
+                int chunkLimit = (int) Math.min(remaining, NATIVE_CHUNK_INSNS);
+                NativeExecutionSession.SliceResult res = nativeSession
+                    .runBatch(cpu, physicalBus, clint, plic, syscon, chunkLimit, 0L);
+                sliceSteps += res.stepsExecuted;
+                if (!unlimited) {
+                    remaining -= res.stepsExecuted;
+                }
 
-            int sysconAction = syscon.getRequestedAction();
-            if (sysconAction != SysconDevice.ACTION_NONE) {
-                syscon.clearRequestedAction();
-                boolean reboot = (sysconAction == SysconDevice.ACTION_REBOOT);
-                return finishLinuxShutdown(reboot);
-            }
+                int sysconAction = syscon.getRequestedAction();
+                if (sysconAction != SysconDevice.ACTION_NONE) {
+                    syscon.clearRequestedAction();
+                    boolean reboot = (sysconAction == SysconDevice.ACTION_REBOOT);
+                    return finishLinuxShutdown(reboot);
+                }
 
-            long nowNanos = System.nanoTime();
-            clint.advanceFromWallClock(nowNanos, res.stepsExecuted > 0 ? 1L : 0L, cpu.getCsrs());
-            drainLinuxSignals();
-            drainUartToConsole();
-            pollVirtioNet();
-            plic.updateCsrs(cpu.getCsrs());
-            nativeSession.setMip(
-                cpu.getCsrs()
-                    .getMip());
+                long nowNanos = System.nanoTime();
+                clint.advanceFromWallClock(nowNanos, res.stepsExecuted > 0 ? 1L : 0L, cpu.getCsrs());
+                drainLinuxSignals();
+                drainUartToConsole();
+                pollVirtioNet();
+                plic.updateCsrs(cpu.getCsrs());
+                nativeSession.setMip(
+                    cpu.getCsrs()
+                        .getMip());
 
-            switch (res.exitCode) {
-                case NativeCpuBridge.EXIT_BUDGET:
-                    if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
-                        break sliceLoop;
-                    }
-                    break;
-                case NativeCpuBridge.EXIT_SBI_ECALL: {
-                    if (uefiFirmware != null && uefiFirmware.isStubPc(cpu.getPc())) {
-                        boolean wasEbs = uefiFirmware.isBootServicesExited();
-                        UefiFirmware.Action uefiAct = uefiFirmware.handleEcall(cpu);
-                        if (uefiAct == UefiFirmware.Action.SHUTDOWN || uefiAct == UefiFirmware.Action.IMAGE_EXITED) {
+                switch (res.exitCode) {
+                    case NativeCpuBridge.EXIT_BUDGET:
+                        if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                            break sliceLoop;
+                        }
+                        break;
+                    case NativeCpuBridge.EXIT_SBI_ECALL: {
+                        sliceSteps++;
+                        if (uefiFirmware != null && uefiFirmware.isStubPc(cpu.getPc())) {
+                            boolean wasEbs = uefiFirmware.isBootServicesExited();
+                            UefiFirmware.Action uefiAct = uefiFirmware.handleEcall(cpu);
+                            if (uefiAct == UefiFirmware.Action.SHUTDOWN
+                                || uefiAct == UefiFirmware.Action.IMAGE_EXITED) {
+                                return finishLinuxShutdown(false);
+                            }
+                            if (uefiAct == UefiFirmware.Action.REBOOT) {
+                                return finishLinuxShutdown(true);
+                            }
+                            if (uefiAct == UefiFirmware.Action.YIELD_WFI) {
+                                drainUartToConsole();
+                                plic.updateCsrs(cpu.getCsrs());
+                                ExecutionResult flushRes = finishLinuxSlice(true);
+                                if (flushRes != null) {
+                                    return flushRes;
+                                }
+                                return new ExecutionResult.Sleep(1);
+                            }
+                            if (!wasEbs && uefiFirmware.isBootServicesExited()) {
+                                nativeSession.pushCpuStateToNative(cpu);
+                            } else {
+                                nativeSession.pushCpuRegsToNative(cpu);
+                            }
+                            if (!unlimited) {
+                                remaining--;
+                            }
+                            if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                                break sliceLoop;
+                            }
+                            break;
+                        }
+                        SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                        if (sbiAction == SbiHandler.Action.SHUTDOWN) {
                             return finishLinuxShutdown(false);
                         }
-                        if (uefiAct == UefiFirmware.Action.REBOOT) {
+                        if (sbiAction == SbiHandler.Action.REBOOT) {
                             return finishLinuxShutdown(true);
                         }
-                        if (uefiAct == UefiFirmware.Action.YIELD_WFI) {
-                            drainUartToConsole();
-                            plic.updateCsrs(cpu.getCsrs());
-                            ExecutionResult flushRes = finishLinuxSlice(true);
-                            if (flushRes != null) {
-                                return flushRes;
-                            }
-                            return new ExecutionResult.Sleep(1);
-                        }
-                        if (!wasEbs && uefiFirmware.isBootServicesExited()) {
-                            nativeSession.pushCpuStateToNative(cpu);
-                        } else {
-                            nativeSession.pushCpuRegsToNative(cpu);
-                        }
+                        nativeSession.pushCpuRegsToNative(cpu);
                         if (!unlimited) {
                             remaining--;
                         }
@@ -885,56 +1232,44 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         }
                         break;
                     }
-                    SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
-                    if (sbiAction == SbiHandler.Action.SHUTDOWN) {
-                        return finishLinuxShutdown(false);
-                    }
-                    if (sbiAction == SbiHandler.Action.REBOOT) {
-                        return finishLinuxShutdown(true);
-                    }
-                    nativeSession.pushCpuRegsToNative(cpu);
-                    if (!unlimited) {
-                        remaining--;
-                    }
-                    if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
-                        break sliceLoop;
-                    }
-                    break;
-                }
-                case NativeCpuBridge.EXIT_ECALL: {
-                    ExecutionResult yieldResult = handleEcall();
-                    if (yieldResult != null) {
-                        return yieldResult;
-                    }
-                    nativeSession.pushCpuRegsToNative(cpu);
-                    if (!unlimited) {
-                        remaining--;
-                    }
-                    if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
-                        break sliceLoop;
-                    }
-                    break;
-                }
-                case NativeCpuBridge.EXIT_WFI: {
-                    if (hasPendingWakeupIrq()) {
-                        if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                    case NativeCpuBridge.EXIT_ECALL: {
+                        sliceSteps++;
+                        ExecutionResult yieldResult = handleEcall();
+                        if (yieldResult != null) {
+                            return yieldResult;
+                        }
+                        nativeSession.pushCpuRegsToNative(cpu);
+                        if (!unlimited) {
+                            remaining--;
+                        }
+                        if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
                             break sliceLoop;
                         }
                         break;
                     }
-                    ExecutionResult flushRes = finishLinuxSlice(true);
-                    if (flushRes != null) {
-                        return flushRes;
+                    case NativeCpuBridge.EXIT_WFI: {
+                        if (hasPendingWakeupIrq()) {
+                            if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                                break sliceLoop;
+                            }
+                            break;
+                        }
+                        ExecutionResult flushRes = finishLinuxSlice(true);
+                        if (flushRes != null) {
+                            return flushRes;
+                        }
+                        return new ExecutionResult.Sleep(1);
                     }
-                    return new ExecutionResult.Sleep(1);
+                    case NativeCpuBridge.EXIT_UNHANDLED_TRAP: {
+                        drainUartToConsole();
+                        return unhandledTrapError();
+                    }
+                    default:
+                        return new ExecutionResult.Error("Unexpected native CPU exit code: " + res.exitCode);
                 }
-                case NativeCpuBridge.EXIT_UNHANDLED_TRAP: {
-                    drainUartToConsole();
-                    return unhandledTrapError();
-                }
-                default:
-                    return new ExecutionResult.Error("Unexpected native CPU exit code: " + res.exitCode);
             }
+        } finally {
+            recordSliceTelemetry(sliceSteps, System.nanoTime() - sliceStartNanos);
         }
 
         ExecutionResult flushRes = finishLinuxSlice(false);
@@ -3433,7 +3768,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         if (nativeSession != null && nativeSession.isOpen()) {
             nativeSession.setJitEnabled(OcRiscVConfig.enableNativeJit);
+            synchronized (telemetryLock) {
+                refreshNativeTelemetryLocked(nativeSession);
+            }
         }
+        registerActiveArchitecture(this.machine, this);
         syncCpuToNativeIfActive();
     }
 

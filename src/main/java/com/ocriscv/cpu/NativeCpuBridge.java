@@ -139,4 +139,8 @@ public final class NativeCpuBridge {
     public static native int getJitCompiledBlocks(long handle);
 
     public static native long getJitFlushCount(long handle);
+
+    public static native long getJitExecSteps(long handle);
+
+    public static native long getJitFallbackSteps(long handle);
 }

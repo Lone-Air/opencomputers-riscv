@@ -139,6 +139,14 @@ public final class NativeExecutionSession implements AutoCloseable {
         return NativeCpuBridge.getJitFlushCount(requireOpenHandle());
     }
 
+    public long getJitExecSteps() {
+        return NativeCpuBridge.getJitExecSteps(requireOpenHandle());
+    }
+
+    public long getJitFallbackSteps() {
+        return NativeCpuBridge.getJitFallbackSteps(requireOpenHandle());
+    }
+
     private void packCpuState(RiscVCpu cpu) {
         regsBuf[0] = 0L;
         for (int i = 1; i < 32; i++) {
