@@ -2298,4 +2298,128 @@ public class NativeCpuParityTest {
             0x1050_0073 // wfi
         );
     }
+
+    /**
+     * Regression test for TCG-JIT v4 Aliased-VA Cross-Page Direct Chaining soundness:
+     * Maps the same physical code page {@code PA_1} (containing a cross-page {@code jal x0, +0x1000})
+     * at three distinct virtual addresses within the SAME Sv39 {@code satp}:
+     * <ul>
+     * <li>{@code VA 0x10000 -> PA_1}, {@code VA 0x11000 -> PA_2} (returns {@code 111})</li>
+     * <li>{@code VA 0x20000 -> PA_1}, {@code VA 0x21000 -> PA_3} (returns {@code 222})</li>
+     * <li>{@code VA 0x30000 -> PA_1}, {@code VA 0x31000} UNMAPPED (must raise instruction page fault {@code scause=12,
+     * stval=0x31000})</li>
+     * </ul>
+     * Calling {@code 0x10000} twice (warming the physical TB) then {@code 0x20000} and {@code 0x30000}
+     * MUST match Pure-Java and JNI C-Interpreter bit-for-bit!
+     */
+    @Test
+    public void testTcgV4AliasedVaCrossPageChainingParity() throws Exception {
+        final int ramSize = 4 * 1024 * 1024;
+        final long rootPt = BASE + 0x0010_0000L;
+        final long l1Pt = BASE + 0x0010_1000L;
+        final long l0Pt = BASE + 0x0010_2000L;
+        final long driverPa = BASE + 0x0010_4000L;
+        final long trapPa = BASE + 0x0010_5000L;
+        final long pa1 = BASE + 0x0010_6000L;
+        final long pa2 = BASE + 0x0010_7000L;
+        final long pa3 = BASE + 0x0010_8000L;
+
+        final long vaDriver = 0x0000_0000_0000_4000L;
+        final long vaTrap = 0x0000_0000_0000_5000L;
+        final long va1 = 0x0000_0000_0001_0000L;
+        final long va2 = 0x0000_0000_0002_0000L;
+        final long va3 = 0x0000_0000_0003_0000L;
+
+        final ProgramSetup setup = new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                long pteS = Mmu.PTE_V | Mmu.PTE_R | Mmu.PTE_W | Mmu.PTE_X | Mmu.PTE_A | Mmu.PTE_D;
+
+                // Identity-map 1 GiB at 0x8000_0000 (for M->S bootstrap) + 4 KiB L0 mappings at 0x0000_0000..
+                ram.write64(rootPt + 2L * 8L, ((0x8000_0000L >>> 12) << 10) | pteS);
+                ram.write64(rootPt + 0L * 8L, ((l1Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l1Pt + 0L * 8L, ((l0Pt >>> 12) << 10) | Mmu.PTE_V);
+
+                // Driver & trap handler pages
+                ram.write64(l0Pt + 0x04L * 8L, ((driverPa >>> 12) << 10) | pteS);
+                ram.write64(l0Pt + 0x05L * 8L, ((trapPa >>> 12) << 10) | pteS);
+
+                // Alias 1: VA 0x10000 -> PA_1, VA 0x11000 -> PA_2
+                ram.write64(l0Pt + 0x10L * 8L, ((pa1 >>> 12) << 10) | pteS);
+                ram.write64(l0Pt + 0x11L * 8L, ((pa2 >>> 12) << 10) | pteS);
+
+                // Alias 2: VA 0x20000 -> PA_1, VA 0x21000 -> PA_3
+                ram.write64(l0Pt + 0x20L * 8L, ((pa1 >>> 12) << 10) | pteS);
+                ram.write64(l0Pt + 0x21L * 8L, ((pa3 >>> 12) << 10) | pteS);
+
+                // Alias 3: VA 0x30000 -> PA_1, VA 0x31000 -> UNMAPPED (PTE = 0)
+                ram.write64(l0Pt + 0x30L * 8L, ((pa1 >>> 12) << 10) | pteS);
+
+                // PA_1: cross-page unconditional jump to +0x1000
+                writeWords(ram, pa1, encJ(0, 0x1000)); // jal x0, +0x1000
+
+                // PA_2: addi a0, x0, 111; ret
+                writeWords(ram, pa2, encI(0x13, 10, 0, 0, 111), encI(0x67, 0, 0, 1, 0));
+
+                // PA_3: addi a0, x0, 222; ret
+                writeWords(ram, pa3, encI(0x13, 10, 0, 0, 222), encI(0x67, 0, 0, 1, 0));
+
+                // S-mode trap handler at vaTrap: capture scause (s3) & stval (s4), halt on WFI
+                writeWords(
+                    ram,
+                    trapPa,
+                    encCsr(2, 19, 0, CsrFile.CSR_SCAUSE), // csrr s3, scause
+                    encCsr(2, 20, 0, CsrFile.CSR_STVAL), // csrr s4, stval
+                    0x1050_0073 // wfi
+                );
+
+                // Driver at vaDriver: call va1 twice, call va2, then call va3 (must fault at 0x31000)
+                writeWords(
+                    ram,
+                    driverPa,
+                    encCsr(1, 0, 7, CsrFile.CSR_STVEC), // csrw stvec, t2 (vaTrap)
+                    encI(0x67, 1, 0, 4, 0), // jalr ra, tp(va1), 0
+                    encI(0x13, 8, 0, 10, 0), // mv s0, a0 (expect 111)
+                    encI(0x67, 1, 0, 4, 0), // jalr ra, tp(va1), 0 (second call!)
+                    encI(0x13, 9, 0, 10, 0), // mv s1, a0 (expect 111)
+                    encI(0x67, 1, 0, 5, 0), // jalr ra, t0(va2), 0 (aliased VA -> PA_1 -> PA_3!)
+                    encI(0x13, 18, 0, 10, 0), // mv s2, a0 (expect 222)
+                    encI(0x67, 1, 0, 6, 0), // jalr ra, t1(va3), 0 (aliased VA -> PA_1 -> unmapped 0x31000!)
+                    0x1050_0073 // wfi (should not be reached without trap)
+                );
+
+                long satpVal = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPt >>> 12);
+                cpu.getCsrs()
+                    .setMisa(CsrFile.MISA_RV64GC);
+                cpu.getCsrs()
+                    .setMedeleg(1L << TrapException.CAUSE_INSN_PAGE_FAULT);
+
+                cpu.setReg(1, vaDriver);
+                cpu.setReg(2, satpVal);
+                cpu.setReg(3, 1L << CsrFile.MSTATUS_MPP_SHIFT);
+                cpu.setReg(4, va1);
+                cpu.setReg(5, va2);
+                cpu.setReg(6, va3);
+                cpu.setReg(7, vaTrap);
+
+                // M-mode bootstrap -> S-mode at vaDriver
+                writeWords(
+                    ram,
+                    BASE,
+                    encCsr(1, 0, 2, CsrFile.CSR_SATP),
+                    encR(0x73, 0, 0, 0, 0, 0x09),
+                    encCsr(1, 0, 1, CsrFile.CSR_MEPC),
+                    encCsr(1, 0, 3, CsrFile.CSR_MSTATUS),
+                    0x3020_0073);
+            }
+        };
+
+        RiscVCpu ref = runDifferentialTest("TCGv4-AliasedVA-CrossPage", ramSize, 5000, BASE, 0, setup);
+        assertEquals("First call to VA 0x10000 -> PA_2", 111L, ref.getReg(8));
+        assertEquals("Second call to VA 0x10000 -> PA_2", 111L, ref.getReg(9));
+        assertEquals("Aliased VA 0x20000 -> PA_1 -> PA_3", 222L, ref.getReg(18));
+        assertEquals("Aliased VA 0x30000 -> unmapped 0x31000 fault cause", 12L, ref.getReg(19));
+        assertEquals("Aliased VA 0x30000 -> unmapped 0x31000 stval", 0x31000L, ref.getReg(20));
+    }
 }

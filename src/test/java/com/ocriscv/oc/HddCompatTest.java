@@ -214,6 +214,92 @@ public class HddCompatTest {
     }
 
     @Test
+    public void testSparseDiskLruCacheEvictionZeroReclaimAndCoalescedVsStrictDurability() throws Exception {
+        final long capacity64MiB = 64L * 1024L * 1024L;
+        final int chunkSize = SparseDiskBlockBackend.DEFAULT_CHUNK_SIZE;
+        File svhdFile = new File(this.tempDir, "lru_cache_test.svhd");
+
+        // 1. Small LRU cache (4 chunks) to thoroughly test dirty eviction + cache hits + partial zero-reclaim!
+        SparseDiskBlockBackend disk = new SparseDiskBlockBackend(svhdFile, capacity64MiB, false, 4);
+        disk.setFlushModeOverride(OcRiscVConfig.DISK_FLUSH_MODE_STRICT);
+        try {
+            // Write 8 distinct chunks (forcing 4 dirty/clean LRU evictions) and mutate chunks repeatedly.
+            for (int c = 0; c < 8; c++) {
+                byte[] sector = new byte[BLK_SECTOR];
+                Arrays.fill(sector, (byte) (0x20 + c));
+                disk.write((long) c * chunkSize + 1024L, sector, 0, BLK_SECTOR);
+            }
+            assertEquals(8L, disk.getAllocatedChunkCount());
+            assertTrue("Cache must stay bounded at maxCacheChunks=4", disk.getCachedChunkCount() <= 4);
+
+            // Repeated reads & partial writes on hot chunk 7 should hit LRU cache!
+            long hitsBefore = disk.getCacheHitCount();
+            byte[] checkBuf = new byte[BLK_SECTOR];
+            for (int i = 0; i < 10; i++) {
+                disk.read(7L * chunkSize + 1024L, checkBuf, 0, BLK_SECTOR);
+                assertEquals((byte) (0x20 + 7), checkBuf[0]);
+            }
+            assertTrue("Expected LRU cache hits on hot chunk reads", disk.getCacheHitCount() >= hitsBefore + 10L);
+
+            // Partial zero-overwrite of chunk 7 (only non-zero range was [1024..1536)) must immediately
+            // reclaim chunk 7 using cached non-zero byte counter without corrupting chunk 6!
+            disk.write(7L * chunkSize + 1024L, new byte[BLK_SECTOR], 0, BLK_SECTOR);
+            assertEquals(
+                "Partial zero-overwrite clearing last non-zero bytes must reclaim chunk",
+                7L,
+                disk.getAllocatedChunkCount());
+
+            // In STRICT mode: dirty flush increments syncCount, subsequent clean flush is O(1) no-op!
+            long syncsBefore = disk.getSyncCount();
+            assertTrue(disk.isDirty());
+            disk.flush();
+            assertEquals("STRICT dirty flush must invoke FD.sync() once", syncsBefore + 1L, disk.getSyncCount());
+            assertFalse("Backend must be clean after STRICT flush", disk.isDirty());
+            disk.flush();
+            assertEquals("Clean flush must be an O(1) no-op without FD.sync()", syncsBefore + 1L, disk.getSyncCount());
+
+            // Switch to COALESCED mode: guest flush() writes dirty cached chunks to OS page cache
+            // without blocking on immediate synchronous FD.sync(), while flushSync()/close() syncs!
+            disk.setFlushModeOverride(OcRiscVConfig.DISK_FLUSH_MODE_COALESCED);
+            byte[] coalescedMarker = new byte[BLK_SECTOR];
+            Arrays.fill(coalescedMarker, (byte) 0x5E);
+            disk.write(2L * chunkSize + 4096L, coalescedMarker, 0, BLK_SECTOR);
+            assertTrue(disk.isDirty());
+            long syncsBeforeCoalesced = disk.getSyncCount();
+            disk.flush(); // Writes dirty chunk to OS page cache + schedules background sync
+            // Verify immediate flushSync() guarantees synchronous durability on demand (used by save/shutdown).
+            disk.flushSync();
+            assertTrue("flushSync() must ensure FD.sync() ran", disk.getSyncCount() >= syncsBeforeCoalesced + 1L);
+            assertFalse(disk.isDirty());
+        } finally {
+            disk.close();
+        }
+        assertEquals("close() must release LRU cache memory", 0, disk.getCachedChunkCount());
+
+        // 2. Reopen persisted .svhd (proving 100% on-disk binary format compatibility) and verify all chunks!
+        SparseDiskBlockBackend reopened = new SparseDiskBlockBackend(svhdFile, capacity64MiB, false);
+        try {
+            assertEquals(7L, reopened.getAllocatedChunkCount());
+            assertFalse("Freshly reopened existing .svhd starts clean", reopened.isDirty());
+            // Clean flush right after reopen must be an O(1) no-op.
+            reopened.flush();
+            assertEquals(0L, reopened.getSyncCount());
+
+            byte[] buf = new byte[BLK_SECTOR];
+            for (int c = 0; c < 7; c++) {
+                reopened.read((long) c * chunkSize + 1024L, buf, 0, BLK_SECTOR);
+                assertEquals("Chunk " + c + " evicted data must match", (byte) (0x20 + c), buf[0]);
+            }
+            reopened.read(2L * chunkSize + 4096L, buf, 0, BLK_SECTOR);
+            assertEquals("Coalesced write flushed on close/flushSync must persist", (byte) 0x5E, buf[0]);
+            reopened.read(7L * chunkSize + 1024L, buf, 0, BLK_SECTOR);
+            assertAllZero(buf);
+        } finally {
+            reopened.close();
+        }
+    }
+
+    @Test
     public void testVirtioBlockDeviceRwFlushAndRoRejectionWithSparseBackend() throws Exception {
         final long capacity512MiB = 512L * 1024L * 1024L;
         final long lastSector = (capacity512MiB / BLK_SECTOR) - 1L;

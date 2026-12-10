@@ -24,6 +24,7 @@ import com.ocriscv.optical.TileEntityOpticalBurner;
 import com.ocriscv.optical.TileEntityOpticalDrive;
 import com.ocriscv.optical.gui.OcRiscVGuiHandler;
 import com.ocriscv.optical.net.OcRiscVNetwork;
+import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.storage.DriverLargeHdd;
 import com.ocriscv.storage.DriverLargeMemory;
 import com.ocriscv.storage.HddTier;
@@ -31,9 +32,13 @@ import com.ocriscv.storage.ItemLargeHdd;
 import com.ocriscv.storage.ItemLargeMemory;
 import com.ocriscv.storage.RamTier;
 
+import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Mod;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLPreInitializationEvent;
+import cpw.mods.fml.common.event.FMLServerStoppingEvent;
+import cpw.mods.fml.common.eventhandler.SubscribeEvent;
+import cpw.mods.fml.common.gameevent.TickEvent;
 import cpw.mods.fml.common.network.NetworkRegistry;
 import cpw.mods.fml.common.registry.GameRegistry;
 import li.cil.oc.api.Driver;
@@ -112,12 +117,37 @@ public class OcRiscVMod {
         MinecraftForge.EVENT_BUS.register(new RiscVAnalyzerHandler());
         LOG.info("Registered OpenComputers Analyzer RISC-V diagnostics handler");
 
+        FMLCommonHandler.instance()
+            .bus()
+            .register(new ConsoleTickHandler());
+        RiscVArchitecture.setServerTickConsoleFlushActive(true);
+        LOG.info("Registered decoupled ServerTickEvent OC GPU console flusher");
+
         NetworkRegistry.INSTANCE.registerGuiHandler(this, new OcRiscVGuiHandler());
 
         registerBuiltInBios();
         registerLinuxBootEeprom();
         registerRiscOsFloppy();
         registerOpticalAndStorageRecipes();
+    }
+
+    @Mod.EventHandler
+    public void onServerStopping(FMLServerStoppingEvent event) {
+        SparseDiskBlockBackend.flushAllCoalescedSyncs();
+    }
+
+    /**
+     * Lightweight FML server-tick handler flushing dirty RISC-V Linux/UEFI console snapshots to
+     * OpenComputers GPUs on the server thread (up to 20 FPS) without ever pausing CPU worker slices.
+     */
+    public static final class ConsoleTickHandler {
+
+        @SubscribeEvent
+        public void onServerTick(TickEvent.ServerTickEvent event) {
+            if (event != null && event.phase == TickEvent.Phase.END) {
+                RiscVArchitecture.flushAllPendingConsolesOnServerThread();
+            }
+        }
     }
 
     private void registerBuiltInBios() {

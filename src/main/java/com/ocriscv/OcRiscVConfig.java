@@ -10,14 +10,19 @@ import net.minecraftforge.common.config.Property;
  */
 public final class OcRiscVConfig {
 
-    public static final int CURRENT_CONFIG_VERSION = 3;
+    public static final int CURRENT_CONFIG_VERSION = 4;
     public static final int LEGACY_DEFAULT_MAX_RAM_BYTES = 16 * 1024 * 1024;
     public static final int DEFAULT_MAX_RAM_BYTES = 1024 * 1024 * 1024;
     public static final int LEGACY_DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE = 1_000_000;
     public static final int DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE = 20_000_000;
-    public static final int DEFAULT_MAX_SLICE_MILLIS = 40;
+    public static final int LEGACY_DEFAULT_MAX_SLICE_MILLIS = 40;
+    public static final int DEFAULT_MAX_SLICE_MILLIS = 150;
     public static final int MIN_SLICE_MILLIS = 5;
     public static final int MAX_SLICE_MILLIS = 500;
+    public static final boolean DEFAULT_UNLIMITED_EXECUTION_SPEED = true;
+    public static final String DISK_FLUSH_MODE_COALESCED = "COALESCED";
+    public static final String DISK_FLUSH_MODE_STRICT = "STRICT";
+    public static final String DEFAULT_DISK_FLUSH_MODE = DISK_FLUSH_MODE_COALESCED;
 
     private static final int DEFAULT_INSTRUCTIONS_PER_TICK_SLICE = 50000;
     private static final int DEFAULT_MIN_RAM_BYTES = 64 * 1024;
@@ -26,8 +31,9 @@ public final class OcRiscVConfig {
     public static int configVersion = CURRENT_CONFIG_VERSION;
     public static int instructionsPerTickSlice = DEFAULT_INSTRUCTIONS_PER_TICK_SLICE;
     public static int linuxInstructionsPerTickSlice = DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE;
-    public static boolean unlimitedExecutionSpeed = false;
+    public static boolean unlimitedExecutionSpeed = DEFAULT_UNLIMITED_EXECUTION_SPEED;
     public static int maxSliceMillis = DEFAULT_MAX_SLICE_MILLIS;
+    public static String diskFlushMode = DEFAULT_DISK_FLUSH_MODE;
     public static int maxRamBytes = DEFAULT_MAX_RAM_BYTES;
     public static int minRamBytes = DEFAULT_MIN_RAM_BYTES;
     public static int maxValueHandles = DEFAULT_MAX_VALUE_HANDLES;
@@ -36,6 +42,17 @@ public final class OcRiscVConfig {
     public static boolean enableNativeJit = true;
 
     private OcRiscVConfig() {}
+
+    public static boolean isStrictDiskFlushMode() {
+        return DISK_FLUSH_MODE_STRICT.equalsIgnoreCase(diskFlushMode);
+    }
+
+    public static String normalizeDiskFlushMode(String raw) {
+        if (DISK_FLUSH_MODE_STRICT.equalsIgnoreCase(raw)) {
+            return DISK_FLUSH_MODE_STRICT;
+        }
+        return DISK_FLUSH_MODE_COALESCED;
+    }
 
     public static void synchronizeConfiguration(File configFile) {
         Configuration cfg = new Configuration(configFile);
@@ -67,7 +84,7 @@ public final class OcRiscVConfig {
         unlimitedExecutionSpeed = cfg.getBoolean(
             "unlimitedExecutionSpeed",
             Configuration.CATEGORY_GENERAL,
-            false,
+            DEFAULT_UNLIMITED_EXECUTION_SPEED,
             "If true, disables the per-tick instruction cap so the RISC-V CPU runs at full host/JIT speed bounded only by cooperative maxSliceMillis yield slices.");
 
         maxSliceMillis = cfg.getInt(
@@ -76,7 +93,15 @@ public final class OcRiscVConfig {
             DEFAULT_MAX_SLICE_MILLIS,
             MIN_SLICE_MILLIS,
             MAX_SLICE_MILLIS,
-            "Maximum wall-clock milliseconds per cooperative CPU execution slice before yielding for screen refresh, keyboard signals, and server shutdown.");
+            "Maximum wall-clock milliseconds per cooperative CPU execution slice before yielding for OC scheduling and server shutdown.");
+
+        String rawFlushMode = cfg.getString(
+            "diskFlushMode",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_DISK_FLUSH_MODE,
+            "Sparse virtual disk (.svhd) durability mode for guest VIRTIO_BLK_T_FLUSH barriers: COALESCED (coalesced background FD.sync every ~250ms, synchronous FD.sync on close/save/shutdown) or STRICT (synchronous FD.sync on every guest flush).",
+            new String[] { DISK_FLUSH_MODE_COALESCED, DISK_FLUSH_MODE_STRICT });
+        diskFlushMode = normalizeDiskFlushMode(rawFlushMode);
 
         maxRamBytes = cfg.getInt(
             "maxRamBytes",
@@ -146,6 +171,30 @@ public final class OcRiscVConfig {
                     "Migrated legacy ocriscv.cfg linuxInstructionsPerTickSlice from {} to {} for smooth native/JIT Linux performance.",
                     LEGACY_DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE,
                     DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE);
+            }
+            if (readConfigVersion < 4) {
+                if (!unlimitedExecutionSpeed) {
+                    unlimitedExecutionSpeed = DEFAULT_UNLIMITED_EXECUTION_SPEED;
+                    Property unlimitedProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
+                        .get("unlimitedExecutionSpeed");
+                    if (unlimitedProp != null) {
+                        unlimitedProp.set(DEFAULT_UNLIMITED_EXECUTION_SPEED);
+                    }
+                    OcRiscVMod.LOG.info(
+                        "Migrated legacy ocriscv.cfg unlimitedExecutionSpeed from false to true for full OC CPU duty cycle.");
+                }
+                if (maxSliceMillis == LEGACY_DEFAULT_MAX_SLICE_MILLIS) {
+                    maxSliceMillis = DEFAULT_MAX_SLICE_MILLIS;
+                    Property sliceMsProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
+                        .get("maxSliceMillis");
+                    if (sliceMsProp != null) {
+                        sliceMsProp.set(DEFAULT_MAX_SLICE_MILLIS);
+                    }
+                    OcRiscVMod.LOG.info(
+                        "Migrated legacy ocriscv.cfg maxSliceMillis from {} ms to {} ms for ~90-94% OC CPU duty cycle.",
+                        LEGACY_DEFAULT_MAX_SLICE_MILLIS,
+                        DEFAULT_MAX_SLICE_MILLIS);
+                }
             }
             Property versionProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
                 .get("configVersion");

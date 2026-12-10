@@ -16,8 +16,10 @@ import li.cil.oc.api.machine.Machine;
  *
  * <p>
  * Output bytes are parsed directly into an internal character/color grid during {@code runThreaded}
- * with zero OpenComputers calls. Dirty rows are flushed incrementally during {@code runSynchronized}
- * using contiguous same-color runs so full-screen kernel output renders in minimal GPU calls.
+ * with zero OpenComputers calls. Dirty rows and full-screen scroll deltas are snapshotted under a
+ * short in-memory lock and flushed on the Minecraft server thread (via Forge
+ * {@code ServerTickEvent}, or synchronously on shutdown) using {@code gpu.copy()} scroll fast-paths
+ * and contiguous same-color {@code gpu.set()} runs.
  */
 public final class OcConsoleBridge {
 
@@ -73,12 +75,28 @@ public final class OcConsoleBridge {
         CHARSET
     }
 
+    /** Short-lived in-memory lock guarding terminal grid, cursor, parser, and dirty tracking. */
+    private final Object gridLock = new Object();
+    /** Server-thread flush lock (strictly acquired BEFORE {@link #gridLock} to prevent deadlock). */
+    private final Object flushLock = new Object();
+
     private int width;
     private int height;
     private char[][] cells;
     private int[][] fgColors;
     private int[][] bgColors;
     private boolean[] dirtyRows;
+    private int pendingFullScrollUp;
+    private long gridGeneration;
+
+    // Reusable server-thread snapshot buffers (owned exclusively under flushLock).
+    private int snapWidth;
+    private int snapHeight;
+    private char[][] snapCells;
+    private int[][] snapFgColors;
+    private int[][] snapBgColors;
+    private boolean[] snapDirtyRows;
+    private final StringBuilder snapRunBuf = new StringBuilder(DEFAULT_WIDTH);
 
     private int cursorX;
     private int cursorY;
@@ -121,16 +139,16 @@ public final class OcConsoleBridge {
     private int utf8CodePoint;
     private int utf8Remaining;
 
-    // GPU binding & flush state.
-    private boolean gpuBound;
+    // GPU binding & flush state (guarded by flushLock; gpuBound/boundScreenAddr volatile for lock-free reads).
+    private volatile boolean gpuBound;
     private String boundGpuAddr;
-    private String boundScreenAddr;
+    private volatile String boundScreenAddr;
     private int lastGpuFg = -1;
     private int lastGpuBg = -1;
     private int prevRenderedCursorX = -1;
     private int prevRenderedCursorY = -1;
     private boolean prevRenderedCursorVisible;
-    private long lastFlushWorldTime = Long.MIN_VALUE;
+    private volatile long lastFlushWorldTime = Long.MIN_VALUE;
 
     public OcConsoleBridge() {
         this(DEFAULT_WIDTH, DEFAULT_HEIGHT);
@@ -139,25 +157,35 @@ public final class OcConsoleBridge {
     public OcConsoleBridge(int width, int height) {
         int clampedW = clamp(width, 1, MAX_WIDTH);
         int clampedH = clamp(height, 1, MAX_HEIGHT);
-        allocateGrid(clampedW, clampedH);
-        reset();
+        synchronized (gridLock) {
+            allocateGridLocked(clampedW, clampedH);
+            resetLocked();
+        }
     }
 
-    private void allocateGrid(int w, int h) {
+    private void allocateGridLocked(int w, int h) {
         this.width = w;
         this.height = h;
         this.cells = new char[h][w];
         this.fgColors = new int[h][w];
         this.bgColors = new int[h][w];
         this.dirtyRows = new boolean[h];
+        this.pendingFullScrollUp = 0;
         this.scrollTop = 0;
         this.scrollBottom = h - 1;
+        this.gridGeneration++;
     }
 
     /**
      * Resets the terminal screen, attributes, cursor, scroll region, and parser state.
      */
     public void reset() {
+        synchronized (gridLock) {
+            resetLocked();
+        }
+    }
+
+    private void resetLocked() {
         this.cursorX = 0;
         this.cursorY = 0;
         this.pendingWrap = false;
@@ -178,6 +206,8 @@ public final class OcConsoleBridge {
         this.reverse = false;
         this.cursorVisible = true;
         this.bellPending = false;
+        this.pendingFullScrollUp = 0;
+        this.gridGeneration++;
         resetParserState();
         for (int y = 0; y < height; y++) {
             clearRow(y, DEFAULT_FG, DEFAULT_BG);
@@ -201,109 +231,149 @@ public final class OcConsoleBridge {
      * Resizes the terminal grid while preserving existing visible content from the top-left corner.
      */
     public void resize(int newWidth, int newHeight) {
-        int clampedW = clamp(newWidth, 1, MAX_WIDTH);
-        int clampedH = clamp(newHeight, 1, MAX_HEIGHT);
-        if (clampedW == this.width && clampedH == this.height) {
-            return;
-        }
-        char[][] oldCells = this.cells;
-        int[][] oldFg = this.fgColors;
-        int[][] oldBg = this.bgColors;
-        int oldW = this.width;
-        int oldH = this.height;
-
-        allocateGrid(clampedW, clampedH);
-        int copyW = Math.min(oldW, clampedW);
-        int copyH = Math.min(oldH, clampedH);
-        for (int y = 0; y < clampedH; y++) {
-            Arrays.fill(cells[y], ' ');
-            Arrays.fill(fgColors[y], DEFAULT_FG);
-            Arrays.fill(bgColors[y], DEFAULT_BG);
-            if (y < copyH) {
-                System.arraycopy(oldCells[y], 0, cells[y], 0, copyW);
-                System.arraycopy(oldFg[y], 0, fgColors[y], 0, copyW);
-                System.arraycopy(oldBg[y], 0, bgColors[y], 0, copyW);
+        synchronized (gridLock) {
+            int clampedW = clamp(newWidth, 1, MAX_WIDTH);
+            int clampedH = clamp(newHeight, 1, MAX_HEIGHT);
+            if (clampedW == this.width && clampedH == this.height) {
+                return;
             }
-            dirtyRows[y] = true;
+            char[][] oldCells = this.cells;
+            int[][] oldFg = this.fgColors;
+            int[][] oldBg = this.bgColors;
+            int oldW = this.width;
+            int oldH = this.height;
+
+            allocateGridLocked(clampedW, clampedH);
+            int copyW = Math.min(oldW, clampedW);
+            int copyH = Math.min(oldH, clampedH);
+            for (int y = 0; y < clampedH; y++) {
+                Arrays.fill(cells[y], ' ');
+                Arrays.fill(fgColors[y], DEFAULT_FG);
+                Arrays.fill(bgColors[y], DEFAULT_BG);
+                if (y < copyH) {
+                    System.arraycopy(oldCells[y], 0, cells[y], 0, copyW);
+                    System.arraycopy(oldFg[y], 0, fgColors[y], 0, copyW);
+                    System.arraycopy(oldBg[y], 0, bgColors[y], 0, copyW);
+                }
+                dirtyRows[y] = true;
+            }
+            this.cursorX = clamp(this.cursorX, 0, clampedW - 1);
+            this.cursorY = clamp(this.cursorY, 0, clampedH - 1);
+            this.savedCursorX = clamp(this.savedCursorX, 0, clampedW - 1);
+            this.savedCursorY = clamp(this.savedCursorY, 0, clampedH - 1);
+            this.pendingWrap = false;
+            this.prevRenderedCursorX = -1;
+            this.prevRenderedCursorY = -1;
+            this.prevRenderedCursorVisible = false;
         }
-        this.cursorX = clamp(this.cursorX, 0, clampedW - 1);
-        this.cursorY = clamp(this.cursorY, 0, clampedH - 1);
-        this.savedCursorX = clamp(this.savedCursorX, 0, clampedW - 1);
-        this.savedCursorY = clamp(this.savedCursorY, 0, clampedH - 1);
-        this.pendingWrap = false;
-        this.prevRenderedCursorX = -1;
-        this.prevRenderedCursorY = -1;
     }
 
     public int getWidth() {
-        return width;
+        synchronized (gridLock) {
+            return width;
+        }
     }
 
     public int getHeight() {
-        return height;
+        synchronized (gridLock) {
+            return height;
+        }
     }
 
     public int getCursorX() {
-        return cursorX;
+        synchronized (gridLock) {
+            return cursorX;
+        }
     }
 
     public int getCursorY() {
-        return cursorY;
+        synchronized (gridLock) {
+            return cursorY;
+        }
     }
 
     public boolean isCursorVisible() {
-        return cursorVisible;
+        synchronized (gridLock) {
+            return cursorVisible;
+        }
     }
 
     public void setRenderCursor(boolean renderCursor) {
-        if (this.renderCursor != renderCursor) {
-            this.renderCursor = renderCursor;
-            markCursorRowsDirty();
+        synchronized (gridLock) {
+            if (this.renderCursor != renderCursor) {
+                this.renderCursor = renderCursor;
+                markCursorRowsDirtyLocked();
+            }
         }
     }
 
     public boolean isBellPending() {
-        return bellPending;
+        synchronized (gridLock) {
+            return bellPending;
+        }
     }
 
     public boolean consumeBell() {
-        boolean was = bellPending;
-        bellPending = false;
-        return was;
+        synchronized (gridLock) {
+            boolean was = bellPending;
+            bellPending = false;
+            return was;
+        }
     }
 
     public char getChar(int x, int y) {
-        return cells[y][x];
+        synchronized (gridLock) {
+            return cells[y][x];
+        }
     }
 
     public int getFgColor(int x, int y) {
-        return fgColors[y][x];
+        synchronized (gridLock) {
+            return fgColors[y][x];
+        }
     }
 
     public int getBgColor(int x, int y) {
-        return bgColors[y][x];
+        synchronized (gridLock) {
+            return bgColors[y][x];
+        }
     }
 
     public String getRowText(int y) {
-        return new String(cells[y]);
+        synchronized (gridLock) {
+            return new String(cells[y]);
+        }
     }
 
     public String getScreenText() {
-        StringBuilder sb = new StringBuilder(height * (width + 1));
-        for (int y = 0; y < height; y++) {
-            if (y > 0) {
-                sb.append('\n');
+        synchronized (gridLock) {
+            StringBuilder sb = new StringBuilder(height * (width + 1));
+            for (int y = 0; y < height; y++) {
+                if (y > 0) {
+                    sb.append('\n');
+                }
+                sb.append(cells[y]);
             }
-            sb.append(cells[y]);
+            return sb.toString();
         }
-        return sb.toString();
     }
 
     public boolean isRowDirty(int y) {
-        return y >= 0 && y < height && dirtyRows[y];
+        synchronized (gridLock) {
+            return y >= 0 && y < height && (dirtyRows[y] || pendingFullScrollUp > 0);
+        }
     }
 
     public boolean hasDirtyRows() {
+        synchronized (gridLock) {
+            return hasDirtyRowsLocked();
+        }
+    }
+
+    private boolean hasDirtyRowsLocked() {
+        if (pendingFullScrollUp > 0) {
+            return true;
+        }
         for (int y = 0; y < height; y++) {
             if (dirtyRows[y]) {
                 return true;
@@ -313,6 +383,13 @@ public final class OcConsoleBridge {
     }
 
     public void markAllDirty() {
+        synchronized (gridLock) {
+            markAllDirtyLocked();
+        }
+    }
+
+    private void markAllDirtyLocked() {
+        pendingFullScrollUp = 0;
         Arrays.fill(dirtyRows, true);
     }
 
@@ -330,20 +407,29 @@ public final class OcConsoleBridge {
      * guest UART RX.
      */
     public void setReplyUart(Uart16550Device uart) {
-        this.replyUart = uart;
+        synchronized (gridLock) {
+            this.replyUart = uart;
+        }
     }
 
     public Uart16550Device getReplyUart() {
-        return replyUart;
+        synchronized (gridLock) {
+            return replyUart;
+        }
     }
 
     public void invalidateGpuBinding() {
-        this.gpuBound = false;
-        this.lastGpuFg = -1;
-        this.lastGpuBg = -1;
-        this.prevRenderedCursorX = -1;
-        this.prevRenderedCursorY = -1;
-        markAllDirty();
+        synchronized (flushLock) {
+            this.gpuBound = false;
+            this.lastGpuFg = -1;
+            this.lastGpuBg = -1;
+            synchronized (gridLock) {
+                this.prevRenderedCursorX = -1;
+                this.prevRenderedCursorY = -1;
+                this.prevRenderedCursorVisible = false;
+                markAllDirtyLocked();
+            }
+        }
     }
 
     /**
@@ -353,10 +439,15 @@ public final class OcConsoleBridge {
         if (worldTime == lastFlushWorldTime && gpuBound) {
             return false;
         }
-        return !gpuBound || hasDirtyRows() || hasCursorRenderChanged();
+        if (!gpuBound) {
+            return true;
+        }
+        synchronized (gridLock) {
+            return hasDirtyRowsLocked() || hasCursorRenderChangedLocked();
+        }
     }
 
-    private boolean hasCursorRenderChanged() {
+    private boolean hasCursorRenderChangedLocked() {
         if (!renderCursor) {
             return prevRenderedCursorVisible;
         }
@@ -364,7 +455,7 @@ public final class OcConsoleBridge {
             || (cursorVisible && (prevRenderedCursorX != cursorX || prevRenderedCursorY != cursorY));
     }
 
-    private void markCursorRowsDirty() {
+    private void markCursorRowsDirtyLocked() {
         if (prevRenderedCursorY >= 0 && prevRenderedCursorY < height) {
             dirtyRows[prevRenderedCursorY] = true;
         }
@@ -411,15 +502,17 @@ public final class OcConsoleBridge {
         if (bytes == null || length <= 0) {
             return;
         }
-        Uart16550Device prevSink = this.activeReplyUart;
-        this.activeReplyUart = (replySink != null) ? replySink : this.replyUart;
-        try {
-            int end = Math.min(bytes.length, offset + length);
-            for (int i = Math.max(0, offset); i < end; i++) {
-                processByte(bytes[i] & 0xFF);
+        synchronized (gridLock) {
+            Uart16550Device prevSink = this.activeReplyUart;
+            this.activeReplyUart = (replySink != null) ? replySink : this.replyUart;
+            try {
+                int end = Math.min(bytes.length, offset + length);
+                for (int i = Math.max(0, offset); i < end; i++) {
+                    processByte(bytes[i] & 0xFF);
+                }
+            } finally {
+                this.activeReplyUart = prevSink;
             }
-        } finally {
-            this.activeReplyUart = prevSink;
         }
     }
 
@@ -571,7 +664,7 @@ public final class OcConsoleBridge {
                 parserState = ParserState.NORMAL;
                 break;
             case 'c': // RIS: full terminal reset
-                reset();
+                resetLocked();
                 break;
             default:
                 parserState = ParserState.NORMAL;
@@ -862,7 +955,7 @@ public final class OcConsoleBridge {
             if (mode == 25) {
                 if (cursorVisible != enable) {
                     cursorVisible = enable;
-                    markCursorRowsDirty();
+                    markCursorRowsDirtyLocked();
                 }
             }
         }
@@ -1070,6 +1163,39 @@ public final class OcConsoleBridge {
         int fg = effectiveFg();
         int bg = effectiveBg();
 
+        if (top == 0 && bottom == height - 1) {
+            for (int step = 0; step < shift; step++) {
+                char[] recycledCells = cells[0];
+                int[] recycledFg = fgColors[0];
+                int[] recycledBg = bgColors[0];
+                for (int y = 0; y < bottom; y++) {
+                    cells[y] = cells[y + 1];
+                    fgColors[y] = fgColors[y + 1];
+                    bgColors[y] = bgColors[y + 1];
+                    dirtyRows[y] = dirtyRows[y + 1];
+                }
+                cells[bottom] = recycledCells;
+                fgColors[bottom] = recycledFg;
+                bgColors[bottom] = recycledBg;
+                Arrays.fill(recycledCells, ' ');
+                Arrays.fill(recycledFg, fg);
+                Arrays.fill(recycledBg, bg);
+                dirtyRows[bottom] = true;
+            }
+            if (pendingFullScrollUp + shift < height) {
+                pendingFullScrollUp += shift;
+            } else {
+                pendingFullScrollUp = 0;
+                Arrays.fill(dirtyRows, true);
+            }
+            return;
+        }
+
+        // Partial scroll region: cancel pending full-screen copy fast-path to keep GPU state exact.
+        if (pendingFullScrollUp > 0) {
+            pendingFullScrollUp = 0;
+            Arrays.fill(dirtyRows, true);
+        }
         for (int step = 0; step < shift; step++) {
             char[] recycledCells = cells[top];
             int[] recycledFg = fgColors[top];
@@ -1094,6 +1220,10 @@ public final class OcConsoleBridge {
     private void scrollDown(int top, int bottom, int lines) {
         if (top < 0 || bottom >= height || top > bottom || lines <= 0) {
             return;
+        }
+        if (pendingFullScrollUp > 0) {
+            pendingFullScrollUp = 0;
+            Arrays.fill(dirtyRows, true);
         }
         int regionHeight = bottom - top + 1;
         int shift = Math.min(lines, regionHeight);
@@ -1135,6 +1265,7 @@ public final class OcConsoleBridge {
             }
             clearRowRange(cursorY, 0, Math.min(width, cursorX + 1), fg, bg);
         } else if (mode == 2 || mode == 3) {
+            pendingFullScrollUp = 0;
             for (int y = 0; y < height; y++) {
                 clearRow(y, fg, bg);
             }
@@ -1210,63 +1341,204 @@ public final class OcConsoleBridge {
         dirtyRows[y] = true;
     }
 
+    private void ensureSnapshotCapacity(int w, int h) {
+        if (snapWidth == w && snapHeight == h && snapCells != null) {
+            return;
+        }
+        snapWidth = w;
+        snapHeight = h;
+        snapCells = new char[h][w];
+        snapFgColors = new int[h][w];
+        snapBgColors = new int[h][w];
+        snapDirtyRows = new boolean[h];
+    }
+
     /**
-     * Flushes dirty terminal rows to the OpenComputers GPU.
-     * Intended to be invoked inside {@code runSynchronized()}.
+     * Flushes dirty terminal rows to the OpenComputers GPU using a thread-safe dirty-row snapshot
+     * and {@code gpu.copy()} scroll fast-path.
      *
      * <p>
-     * Binds the GPU to {@code screenAddr} and queries its resolution once, then emits minimal
-     * {@code setForeground}/{@code setBackground}/{@code set} calls by grouping contiguous
-     * same-color runs on each dirty row.
+     * Safe to invoke from the Minecraft server thread (via Forge {@code ServerTickEvent} or
+     * {@code runSynchronized()}) concurrently with the RISC-V CPU worker thread calling
+     * {@link #feedOutput}. Binds the GPU to {@code screenAddr} and queries its resolution once
+     * (relying on {@code screen_resized} signals thereafter instead of polling
+     * {@code getResolution}/{@code getViewport} on every flush).
      */
     public void flushToGpu(Machine machine, String gpuAddr, String screenAddr) {
         if (machine == null || gpuAddr == null || gpuAddr.isEmpty()) {
             return;
         }
 
-        boolean needsBind = !gpuBound || !gpuAddr.equals(boundGpuAddr)
-            || (boundScreenAddr == null && screenAddr != null && !screenAddr.isEmpty());
-        if (needsBind) {
-            if (!bindAndQueryResolution(machine, gpuAddr, screenAddr)) {
-                return;
-            }
-        } else if (!queryLiveGpuDimensions(machine, gpuAddr)) {
-            // Screen may have been disconnected or replaced; re-bind cleanly.
-            gpuBound = false;
-            if (!bindAndQueryResolution(machine, gpuAddr, screenAddr)) {
-                return;
-            }
-        }
-
-        if (hasCursorRenderChanged()) {
-            markCursorRowsDirty();
-        }
-
-        if (!hasDirtyRows()) {
-            lastFlushWorldTime = machine.worldTime();
-            return;
-        }
-
-        StringBuilder runBuf = new StringBuilder(width);
-        try {
-            for (int y = 0; y < height; y++) {
-                if (!dirtyRows[y]) {
-                    continue;
+        synchronized (flushLock) {
+            boolean needsBind = !gpuBound || !gpuAddr.equals(boundGpuAddr)
+                || (boundScreenAddr == null && screenAddr != null && !screenAddr.isEmpty());
+            if (needsBind) {
+                if (!bindAndQueryResolutionLocked(machine, gpuAddr, screenAddr)) {
+                    return;
                 }
-                flushRow(machine, gpuAddr, y, runBuf);
-                dirtyRows[y] = false;
             }
-            prevRenderedCursorX = cursorX;
-            prevRenderedCursorY = cursorY;
-            prevRenderedCursorVisible = renderCursor && cursorVisible;
-            lastFlushWorldTime = machine.worldTime();
-        } catch (LimitReachedException ignored) {
-            // Remaining dirty rows stay marked and will be flushed on the next tick.
-        } catch (Exception ignored) {
-            // GPU or screen may have been disconnected; re-bind on next flush.
-            gpuBound = false;
-            lastGpuFg = -1;
-            lastGpuBg = -1;
+
+            final int w;
+            final int h;
+            final long snapGen;
+            final int snapScroll;
+            final boolean useCopyScroll;
+            final int curX;
+            final int curY;
+            final boolean drawCur;
+
+            synchronized (gridLock) {
+                w = this.width;
+                h = this.height;
+                snapGen = this.gridGeneration;
+
+                int pendingScroll = this.pendingFullScrollUp;
+                if (pendingScroll > 0 && pendingScroll < h) {
+                    if (prevRenderedCursorVisible) {
+                        int shiftedOldY = prevRenderedCursorY - pendingScroll;
+                        if (shiftedOldY >= 0 && shiftedOldY < h) {
+                            dirtyRows[shiftedOldY] = true;
+                        }
+                    }
+                    if (renderCursor && cursorVisible && cursorY >= 0 && cursorY < h) {
+                        dirtyRows[cursorY] = true;
+                    }
+                } else if (hasCursorRenderChangedLocked()) {
+                    markCursorRowsDirtyLocked();
+                }
+
+                int dirtyCount = 0;
+                for (int y = 0; y < h; y++) {
+                    if (dirtyRows[y]) {
+                        dirtyCount++;
+                    }
+                }
+
+                if (pendingScroll == 0 && dirtyCount == 0) {
+                    lastFlushWorldTime = machine.worldTime();
+                    return;
+                }
+
+                useCopyScroll = (pendingScroll > 0 && pendingScroll < h && dirtyCount < h);
+                if (!useCopyScroll && pendingScroll > 0) {
+                    // Full screen already dirty or scroll >= height: repaint all rows without gpu.copy().
+                    Arrays.fill(dirtyRows, true);
+                    dirtyCount = h;
+                    snapScroll = 0;
+                } else {
+                    snapScroll = pendingScroll;
+                }
+                this.pendingFullScrollUp = 0;
+
+                ensureSnapshotCapacity(w, h);
+                for (int y = 0; y < h; y++) {
+                    if (dirtyRows[y]) {
+                        System.arraycopy(cells[y], 0, snapCells[y], 0, w);
+                        System.arraycopy(fgColors[y], 0, snapFgColors[y], 0, w);
+                        System.arraycopy(bgColors[y], 0, snapBgColors[y], 0, w);
+                        snapDirtyRows[y] = true;
+                        dirtyRows[y] = false;
+                    } else {
+                        snapDirtyRows[y] = false;
+                    }
+                }
+                curX = this.cursorX;
+                curY = this.cursorY;
+                drawCur = this.renderCursor && this.cursorVisible;
+            }
+
+            boolean copyPerformed = false;
+            int nextRowToFlush = 0;
+            try {
+                if (useCopyScroll) {
+                    Object[] copyRes = machine.invoke(
+                        gpuAddr,
+                        "copy",
+                        new Object[] { Integer.valueOf(1), Integer.valueOf(snapScroll + 1), Integer.valueOf(w),
+                            Integer.valueOf(h - snapScroll), Integer.valueOf(0), Integer.valueOf(-snapScroll) });
+                    boolean copyOk = copyRes != null && copyRes.length >= 1 && Boolean.TRUE.equals(copyRes[0]);
+                    if (copyOk) {
+                        copyPerformed = true;
+                    } else {
+                        // Fallback when a GPU or mock does not confirm copy(): repaint all rows cleanly.
+                        synchronized (gridLock) {
+                            if (this.gridGeneration == snapGen && this.width == w && this.height == h) {
+                                for (int y = 0; y < h; y++) {
+                                    if (!snapDirtyRows[y]) {
+                                        System.arraycopy(cells[y], 0, snapCells[y], 0, w);
+                                        System.arraycopy(fgColors[y], 0, snapFgColors[y], 0, w);
+                                        System.arraycopy(bgColors[y], 0, snapBgColors[y], 0, w);
+                                        snapDirtyRows[y] = true;
+                                        dirtyRows[y] = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (int y = 0; y < h; y++) {
+                    nextRowToFlush = y;
+                    if (!snapDirtyRows[y]) {
+                        continue;
+                    }
+                    flushSnapshotRow(
+                        machine,
+                        gpuAddr,
+                        y,
+                        w,
+                        snapCells[y],
+                        snapFgColors[y],
+                        snapBgColors[y],
+                        drawCur,
+                        curX,
+                        curY,
+                        snapRunBuf);
+                    snapDirtyRows[y] = false;
+                }
+
+                synchronized (gridLock) {
+                    if (this.gridGeneration == snapGen) {
+                        prevRenderedCursorX = curX;
+                        prevRenderedCursorY = curY;
+                        prevRenderedCursorVisible = drawCur;
+                    }
+                }
+                lastFlushWorldTime = machine.worldTime();
+            } catch (LimitReachedException ignored) {
+                // Restore unflushed dirty rows / scroll state so the next server tick completes repainting.
+                synchronized (gridLock) {
+                    if (this.gridGeneration == snapGen && this.width == w && this.height == h) {
+                        if (this.pendingFullScrollUp > 0) {
+                            markAllDirtyLocked();
+                        } else if (useCopyScroll && !copyPerformed) {
+                            this.pendingFullScrollUp = snapScroll;
+                            for (int r = 0; r < h; r++) {
+                                if (snapDirtyRows[r]) {
+                                    dirtyRows[r] = true;
+                                }
+                            }
+                        } else {
+                            for (int r = nextRowToFlush; r < h; r++) {
+                                if (snapDirtyRows[r]) {
+                                    dirtyRows[r] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // GPU or screen may have been disconnected; re-bind and repaint on next flush.
+                gpuBound = false;
+                lastGpuFg = -1;
+                lastGpuBg = -1;
+                synchronized (gridLock) {
+                    prevRenderedCursorX = -1;
+                    prevRenderedCursorY = -1;
+                    prevRenderedCursorVisible = false;
+                    markAllDirtyLocked();
+                }
+            }
         }
     }
 
@@ -1279,7 +1551,9 @@ public final class OcConsoleBridge {
         if (machine == null || gpuAddr == null || gpuAddr.isEmpty()) {
             return false;
         }
-        return bindAndQueryResolution(machine, gpuAddr, screenAddr);
+        synchronized (flushLock) {
+            return bindAndQueryResolutionLocked(machine, gpuAddr, screenAddr);
+        }
     }
 
     /**
@@ -1292,17 +1566,18 @@ public final class OcConsoleBridge {
         if (newWidth <= 0 || newHeight <= 0) {
             return false;
         }
-        if (boundScreenAddr != null && !boundScreenAddr.isEmpty()
+        String bound = this.boundScreenAddr;
+        if (bound != null && !bound.isEmpty()
             && screenAddr != null
             && !screenAddr.isEmpty()
-            && !boundScreenAddr.equals(screenAddr)) {
+            && !bound.equals(screenAddr)) {
             return false;
         }
         resize(newWidth, newHeight);
         return true;
     }
 
-    private boolean bindAndQueryResolution(Machine machine, String gpuAddr, String screenAddr) {
+    private boolean bindAndQueryResolutionLocked(Machine machine, String gpuAddr, String screenAddr) {
         try {
             // Ensure active buffer is the screen (index 0) rather than an off-screen VRAM buffer.
             try {
@@ -1397,21 +1672,19 @@ public final class OcConsoleBridge {
         return null;
     }
 
-    private void flushRow(Machine machine, String gpuAddr, int y, StringBuilder runBuf) throws Exception {
-        char[] rowChars = cells[y];
-        int[] rowFg = fgColors[y];
-        int[] rowBg = bgColors[y];
-        boolean drawCursorHere = renderCursor && cursorVisible && y == cursorY && cursorX >= 0 && cursorX < width;
+    private void flushSnapshotRow(Machine machine, String gpuAddr, int y, int rowWidth, char[] rowChars, int[] rowFg,
+        int[] rowBg, boolean drawCursor, int curX, int curY, StringBuilder runBuf) throws Exception {
+        boolean drawCursorHere = drawCursor && y == curY && curX >= 0 && curX < rowWidth;
 
         int x = 0;
-        while (x < width) {
-            int runFg = cellRenderFg(rowFg[x], rowBg[x], drawCursorHere && x == cursorX);
-            int runBg = cellRenderBg(rowFg[x], rowBg[x], drawCursorHere && x == cursorX);
+        while (x < rowWidth) {
+            int runFg = cellRenderFg(rowFg[x], rowBg[x], drawCursorHere && x == curX);
+            int runBg = cellRenderBg(rowFg[x], rowBg[x], drawCursorHere && x == curX);
             int runStart = x;
             runBuf.setLength(0);
 
-            while (x < width) {
-                boolean isCur = drawCursorHere && x == cursorX;
+            while (x < rowWidth) {
+                boolean isCur = drawCursorHere && x == curX;
                 int cFg = cellRenderFg(rowFg[x], rowBg[x], isCur);
                 int cBg = cellRenderBg(rowFg[x], rowBg[x], isCur);
                 if (cFg != runFg || cBg != runBg) {
@@ -1537,53 +1810,56 @@ public final class OcConsoleBridge {
      * Saves terminal framebuffer, cursor, color attributes, and GPU binding addresses to NBT.
      */
     public void save(NBTTagCompound nbt) {
-        nbt.setInteger("width", width);
-        nbt.setInteger("height", height);
-        nbt.setInteger("cursorX", cursorX);
-        nbt.setInteger("cursorY", cursorY);
-        nbt.setBoolean("pendingWrap", pendingWrap);
-        nbt.setInteger("savedCursorX", savedCursorX);
-        nbt.setInteger("savedCursorY", savedCursorY);
-        nbt.setBoolean("savedPendingWrap", savedPendingWrap);
-        nbt.setInteger("savedFg", savedFg);
-        nbt.setInteger("savedBg", savedBg);
-        nbt.setInteger("savedFgIdx", savedFgPaletteIdx);
-        nbt.setBoolean("savedBold", savedBold);
-        nbt.setBoolean("savedReverse", savedReverse);
-        nbt.setInteger("scrollTop", scrollTop);
-        nbt.setInteger("scrollBottom", scrollBottom);
-        nbt.setInteger("currentFg", currentFg);
-        nbt.setInteger("currentBg", currentBg);
-        nbt.setInteger("currentFgIdx", currentFgPaletteIdx);
-        nbt.setBoolean("bold", bold);
-        nbt.setBoolean("reverse", reverse);
-        nbt.setBoolean("cursorVisible", cursorVisible);
-        nbt.setBoolean("bellPending", bellPending);
+        synchronized (flushLock) {
+            if (boundGpuAddr != null) {
+                nbt.setString("boundGpuAddr", boundGpuAddr);
+            }
+            if (boundScreenAddr != null) {
+                nbt.setString("boundScreenAddr", boundScreenAddr);
+            }
+            synchronized (gridLock) {
+                nbt.setInteger("width", width);
+                nbt.setInteger("height", height);
+                nbt.setInteger("cursorX", cursorX);
+                nbt.setInteger("cursorY", cursorY);
+                nbt.setBoolean("pendingWrap", pendingWrap);
+                nbt.setInteger("savedCursorX", savedCursorX);
+                nbt.setInteger("savedCursorY", savedCursorY);
+                nbt.setBoolean("savedPendingWrap", savedPendingWrap);
+                nbt.setInteger("savedFg", savedFg);
+                nbt.setInteger("savedBg", savedBg);
+                nbt.setInteger("savedFgIdx", savedFgPaletteIdx);
+                nbt.setBoolean("savedBold", savedBold);
+                nbt.setBoolean("savedReverse", savedReverse);
+                nbt.setInteger("scrollTop", scrollTop);
+                nbt.setInteger("scrollBottom", scrollBottom);
+                nbt.setInteger("currentFg", currentFg);
+                nbt.setInteger("currentBg", currentBg);
+                nbt.setInteger("currentFgIdx", currentFgPaletteIdx);
+                nbt.setBoolean("bold", bold);
+                nbt.setBoolean("reverse", reverse);
+                nbt.setBoolean("cursorVisible", cursorVisible);
+                nbt.setBoolean("bellPending", bellPending);
 
-        if (boundGpuAddr != null) {
-            nbt.setString("boundGpuAddr", boundGpuAddr);
+                int total = width * height;
+                StringBuilder flatChars = new StringBuilder(total);
+                int[] flatFg = new int[total];
+                int[] flatBg = new int[total];
+                int idx = 0;
+                for (int y = 0; y < height; y++) {
+                    flatChars.append(cells[y], 0, width);
+                    System.arraycopy(fgColors[y], 0, flatFg, idx, width);
+                    System.arraycopy(bgColors[y], 0, flatBg, idx, width);
+                    idx += width;
+                }
+                nbt.setByteArray(
+                    "cellsUtf8",
+                    flatChars.toString()
+                        .getBytes(StandardCharsets.UTF_8));
+                nbt.setIntArray("fgColors", flatFg);
+                nbt.setIntArray("bgColors", flatBg);
+            }
         }
-        if (boundScreenAddr != null) {
-            nbt.setString("boundScreenAddr", boundScreenAddr);
-        }
-
-        int total = width * height;
-        StringBuilder flatChars = new StringBuilder(total);
-        int[] flatFg = new int[total];
-        int[] flatBg = new int[total];
-        int idx = 0;
-        for (int y = 0; y < height; y++) {
-            flatChars.append(cells[y], 0, width);
-            System.arraycopy(fgColors[y], 0, flatFg, idx, width);
-            System.arraycopy(bgColors[y], 0, flatBg, idx, width);
-            idx += width;
-        }
-        nbt.setByteArray(
-            "cellsUtf8",
-            flatChars.toString()
-                .getBytes(StandardCharsets.UTF_8));
-        nbt.setIntArray("fgColors", flatFg);
-        nbt.setIntArray("bgColors", flatBg);
     }
 
     /**
@@ -1593,75 +1869,81 @@ public final class OcConsoleBridge {
         if (nbt == null || !nbt.hasKey("width") || !nbt.hasKey("height")) {
             return;
         }
-        int savedW = clamp(nbt.getInteger("width"), 1, MAX_WIDTH);
-        int savedH = clamp(nbt.getInteger("height"), 1, MAX_HEIGHT);
-        allocateGrid(savedW, savedH);
-        reset();
+        synchronized (flushLock) {
+            boundGpuAddr = nbt.hasKey("boundGpuAddr") ? nbt.getString("boundGpuAddr") : null;
+            boundScreenAddr = nbt.hasKey("boundScreenAddr") ? nbt.getString("boundScreenAddr") : null;
+            // Force GPU re-bind and full repaint after world reload.
+            gpuBound = false;
+            lastGpuFg = -1;
+            lastGpuBg = -1;
+            lastFlushWorldTime = Long.MIN_VALUE;
 
-        cursorX = clamp(nbt.getInteger("cursorX"), 0, width - 1);
-        cursorY = clamp(nbt.getInteger("cursorY"), 0, height - 1);
-        pendingWrap = nbt.getBoolean("pendingWrap");
-        savedCursorX = clamp(nbt.getInteger("savedCursorX"), 0, width - 1);
-        savedCursorY = clamp(nbt.getInteger("savedCursorY"), 0, height - 1);
-        savedPendingWrap = nbt.getBoolean("savedPendingWrap");
-        savedFg = nbt.hasKey("savedFg") ? nbt.getInteger("savedFg") : DEFAULT_FG;
-        savedBg = nbt.hasKey("savedBg") ? nbt.getInteger("savedBg") : DEFAULT_BG;
-        savedFgPaletteIdx = nbt.hasKey("savedFgIdx") ? nbt.getInteger("savedFgIdx") : -1;
-        savedBold = nbt.getBoolean("savedBold");
-        savedReverse = nbt.getBoolean("savedReverse");
+            synchronized (gridLock) {
+                int savedW = clamp(nbt.getInteger("width"), 1, MAX_WIDTH);
+                int savedH = clamp(nbt.getInteger("height"), 1, MAX_HEIGHT);
+                allocateGridLocked(savedW, savedH);
+                resetLocked();
 
-        int sTop = clamp(nbt.getInteger("scrollTop"), 0, height - 1);
-        int sBot = nbt.hasKey("scrollBottom") ? clamp(nbt.getInteger("scrollBottom"), 0, height - 1) : height - 1;
-        if (sTop < sBot) {
-            scrollTop = sTop;
-            scrollBottom = sBot;
-        } else {
-            scrollTop = 0;
-            scrollBottom = height - 1;
-        }
+                cursorX = clamp(nbt.getInteger("cursorX"), 0, width - 1);
+                cursorY = clamp(nbt.getInteger("cursorY"), 0, height - 1);
+                pendingWrap = nbt.getBoolean("pendingWrap");
+                savedCursorX = clamp(nbt.getInteger("savedCursorX"), 0, width - 1);
+                savedCursorY = clamp(nbt.getInteger("savedCursorY"), 0, height - 1);
+                savedPendingWrap = nbt.getBoolean("savedPendingWrap");
+                savedFg = nbt.hasKey("savedFg") ? nbt.getInteger("savedFg") : DEFAULT_FG;
+                savedBg = nbt.hasKey("savedBg") ? nbt.getInteger("savedBg") : DEFAULT_BG;
+                savedFgPaletteIdx = nbt.hasKey("savedFgIdx") ? nbt.getInteger("savedFgIdx") : -1;
+                savedBold = nbt.getBoolean("savedBold");
+                savedReverse = nbt.getBoolean("savedReverse");
 
-        currentFg = nbt.hasKey("currentFg") ? nbt.getInteger("currentFg") : DEFAULT_FG;
-        currentBg = nbt.hasKey("currentBg") ? nbt.getInteger("currentBg") : DEFAULT_BG;
-        currentFgPaletteIdx = nbt.hasKey("currentFgIdx") ? nbt.getInteger("currentFgIdx") : -1;
-        bold = nbt.getBoolean("bold");
-        reverse = nbt.getBoolean("reverse");
-        cursorVisible = !nbt.hasKey("cursorVisible") || nbt.getBoolean("cursorVisible");
-        bellPending = nbt.getBoolean("bellPending");
+                int sTop = clamp(nbt.getInteger("scrollTop"), 0, height - 1);
+                int sBot = nbt.hasKey("scrollBottom") ? clamp(nbt.getInteger("scrollBottom"), 0, height - 1)
+                    : height - 1;
+                if (sTop < sBot) {
+                    scrollTop = sTop;
+                    scrollBottom = sBot;
+                } else {
+                    scrollTop = 0;
+                    scrollBottom = height - 1;
+                }
 
-        boundGpuAddr = nbt.hasKey("boundGpuAddr") ? nbt.getString("boundGpuAddr") : null;
-        boundScreenAddr = nbt.hasKey("boundScreenAddr") ? nbt.getString("boundScreenAddr") : null;
-        // Force GPU re-bind and full repaint after world reload.
-        gpuBound = false;
-        lastGpuFg = -1;
-        lastGpuBg = -1;
-        prevRenderedCursorX = -1;
-        prevRenderedCursorY = -1;
-        prevRenderedCursorVisible = false;
-        lastFlushWorldTime = Long.MIN_VALUE;
+                currentFg = nbt.hasKey("currentFg") ? nbt.getInteger("currentFg") : DEFAULT_FG;
+                currentBg = nbt.hasKey("currentBg") ? nbt.getInteger("currentBg") : DEFAULT_BG;
+                currentFgPaletteIdx = nbt.hasKey("currentFgIdx") ? nbt.getInteger("currentFgIdx") : -1;
+                bold = nbt.getBoolean("bold");
+                reverse = nbt.getBoolean("reverse");
+                cursorVisible = !nbt.hasKey("cursorVisible") || nbt.getBoolean("cursorVisible");
+                bellPending = nbt.getBoolean("bellPending");
 
-        int total = width * height;
-        if (nbt.hasKey("cellsUtf8")) {
-            String decoded = new String(nbt.getByteArray("cellsUtf8"), StandardCharsets.UTF_8);
-            int len = Math.min(decoded.length(), total);
-            for (int i = 0; i < len; i++) {
-                cells[i / width][i % width] = decoded.charAt(i);
+                prevRenderedCursorX = -1;
+                prevRenderedCursorY = -1;
+                prevRenderedCursorVisible = false;
+
+                int total = width * height;
+                if (nbt.hasKey("cellsUtf8")) {
+                    String decoded = new String(nbt.getByteArray("cellsUtf8"), StandardCharsets.UTF_8);
+                    int len = Math.min(decoded.length(), total);
+                    for (int i = 0; i < len; i++) {
+                        cells[i / width][i % width] = decoded.charAt(i);
+                    }
+                }
+                if (nbt.hasKey("fgColors")) {
+                    int[] flatFg = nbt.getIntArray("fgColors");
+                    int len = Math.min(flatFg.length, total);
+                    for (int i = 0; i < len; i++) {
+                        fgColors[i / width][i % width] = flatFg[i];
+                    }
+                }
+                if (nbt.hasKey("bgColors")) {
+                    int[] flatBg = nbt.getIntArray("bgColors");
+                    int len = Math.min(flatBg.length, total);
+                    for (int i = 0; i < len; i++) {
+                        bgColors[i / width][i % width] = flatBg[i];
+                    }
+                }
+                markAllDirtyLocked();
             }
         }
-        if (nbt.hasKey("fgColors")) {
-            int[] flatFg = nbt.getIntArray("fgColors");
-            int len = Math.min(flatFg.length, total);
-            for (int i = 0; i < len; i++) {
-                fgColors[i / width][i % width] = flatFg[i];
-            }
-        }
-        if (nbt.hasKey("bgColors")) {
-            int[] flatBg = nbt.getIntArray("bgColors");
-            int len = Math.min(flatBg.length, total);
-            for (int i = 0; i < len; i++) {
-                bgColors[i / width][i % width] = flatBg[i];
-            }
-        }
-        markAllDirty();
     }
 
     private static int clamp(int value, int min, int max) {

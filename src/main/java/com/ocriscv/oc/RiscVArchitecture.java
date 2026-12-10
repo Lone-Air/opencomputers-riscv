@@ -144,6 +144,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         private final boolean linuxMode;
         private final boolean uefiActive;
         private final double recentMips;
+        private final double dutyCyclePercent;
         private final long totalSteps;
         private final long jitExecSteps;
         private final long jitFallbackSteps;
@@ -153,11 +154,29 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         public ExecutionDiagnostics(ExecutionMode mode, String fallbackReason, boolean linuxMode, boolean uefiActive,
             double recentMips, long totalSteps, long jitExecSteps, long jitFallbackSteps, int jitTbCount,
             long jitFlushCount) {
+            this(
+                mode,
+                fallbackReason,
+                linuxMode,
+                uefiActive,
+                recentMips,
+                0.0,
+                totalSteps,
+                jitExecSteps,
+                jitFallbackSteps,
+                jitTbCount,
+                jitFlushCount);
+        }
+
+        public ExecutionDiagnostics(ExecutionMode mode, String fallbackReason, boolean linuxMode, boolean uefiActive,
+            double recentMips, double dutyCyclePercent, long totalSteps, long jitExecSteps, long jitFallbackSteps,
+            int jitTbCount, long jitFlushCount) {
             this.mode = mode;
             this.fallbackReason = fallbackReason;
             this.linuxMode = linuxMode;
             this.uefiActive = uefiActive;
             this.recentMips = recentMips;
+            this.dutyCyclePercent = dutyCyclePercent;
             this.totalSteps = totalSteps;
             this.jitExecSteps = jitExecSteps;
             this.jitFallbackSteps = jitFallbackSteps;
@@ -184,6 +203,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         public double getRecentMips() {
             return recentMips;
+        }
+
+        public double getDutyCyclePercent() {
+            return dutyCyclePercent;
+        }
+
+        public double getEffectiveWallMips() {
+            return recentMips * (Math.max(0.0, Math.min(100.0, dutyCyclePercent)) / 100.0);
         }
 
         public long getTotalSteps() {
@@ -252,6 +279,50 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private static final ReferenceQueue<Machine> ACTIVE_ARCH_QUEUE = new ReferenceQueue<Machine>();
     private static final Map<MachineIdentityKey, RiscVArchitecture> ACTIVE_ARCHITECTURES = new HashMap<MachineIdentityKey, RiscVArchitecture>();
     private static final int TELEMETRY_WINDOW = 8;
+    private static final int DUTY_WINDOW = 16;
+    /** Minimum instructions in a slice to qualify as an active busy slice for active MIPS reporting. */
+    static final long ACTIVE_SLICE_MIN_STEPS = 100_000L;
+    private static volatile boolean serverTickConsoleFlushActive;
+
+    public static void setServerTickConsoleFlushActive(boolean active) {
+        serverTickConsoleFlushActive = active;
+    }
+
+    public static boolean isServerTickConsoleFlushActive() {
+        return serverTickConsoleFlushActive;
+    }
+
+    /**
+     * Flushes dirty console snapshots for all active running RISC-V machines on the Minecraft
+     * server thread. Invoked once per server tick (up to 20 FPS) from FML
+     * {@code TickEvent.ServerTickEvent (Phase.END)}.
+     */
+    public static void flushAllPendingConsolesOnServerThread() {
+        List<RiscVArchitecture> snapshot;
+        synchronized (ACTIVE_ARCHITECTURES) {
+            expungeStaleArchitecturesLocked();
+            if (ACTIVE_ARCHITECTURES.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<RiscVArchitecture>(ACTIVE_ARCHITECTURES.values());
+        }
+        for (int i = 0; i < snapshot.size(); i++) {
+            RiscVArchitecture arch = snapshot.get(i);
+            if (arch == null || !arch.linuxMode) {
+                continue;
+            }
+            Machine m = arch.machine;
+            if (m == null) {
+                continue;
+            }
+            try {
+                if (!safeMachineIsRunning(m) || safeMachineIsPaused(m)) {
+                    continue;
+                }
+                arch.flushPendingConsoleOnServerThread();
+            } catch (Throwable ignored) {}
+        }
+    }
 
     private static void expungeStaleArchitecturesLocked() {
         Reference<? extends Machine> ref;
@@ -308,7 +379,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private Uart16550Device uart;
     private SbiHandler sbiHandler;
     private volatile UefiFirmware uefiFirmware;
-    private OcConsoleBridge consoleBridge;
+    private volatile OcConsoleBridge consoleBridge;
     private final List<VirtioBlockDevice> virtioBlocks = new ArrayList<VirtioBlockDevice>();
     private VirtioNetDevice virtioNet;
     private NBTTagCompound pendingVirtioNetState;
@@ -321,10 +392,19 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private final Object telemetryLock = new Object();
     private volatile ExecutionMode activeExecutionMode = ExecutionMode.JAVA_INTERPRETER;
     private volatile String activeFallbackReason = "native session not initialized";
+    private final long[] activeSliceSteps = new long[TELEMETRY_WINDOW];
+    private final long[] activeSliceNanos = new long[TELEMETRY_WINDOW];
+    private int activeSliceIndex;
+    private int activeSliceCount;
     private final long[] recentSliceSteps = new long[TELEMETRY_WINDOW];
     private final long[] recentSliceNanos = new long[TELEMETRY_WINDOW];
     private int recentSliceIndex;
     private int recentSliceCount;
+    private final long[] dutySliceStarts = new long[DUTY_WINDOW];
+    private final long[] dutySliceEnds = new long[DUTY_WINDOW];
+    private final long[] dutySliceActiveNanos = new long[DUTY_WINDOW];
+    private int dutySliceIndex;
+    private int dutySliceCount;
     private long totalStepsExecuted;
     private long cachedJitExecSteps;
     private long cachedJitFallbackSteps;
@@ -495,21 +575,54 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
      * guest state, rolling MIPS, and TCG-JIT vs C-interpreter fallback counters.
      */
     public ExecutionDiagnostics getExecutionDiagnostics() {
+        return getExecutionDiagnosticsAt(System.nanoTime());
+    }
+
+    ExecutionDiagnostics getExecutionDiagnosticsAt(long nowNanos) {
         synchronized (telemetryLock) {
             long sumSteps = 0L;
             long sumNanos = 0L;
-            for (int i = 0; i < recentSliceCount; i++) {
-                sumSteps += recentSliceSteps[i];
-                sumNanos += recentSliceNanos[i];
+            if (activeSliceCount > 0) {
+                for (int i = 0; i < activeSliceCount; i++) {
+                    sumSteps += activeSliceSteps[i];
+                    sumNanos += activeSliceNanos[i];
+                }
+            } else {
+                for (int i = 0; i < recentSliceCount; i++) {
+                    sumSteps += recentSliceSteps[i];
+                    sumNanos += recentSliceNanos[i];
+                }
             }
             double recentMips = (sumSteps > 0L && sumNanos > 0L) ? ((double) sumSteps * 1000.0) / (double) sumNanos
                 : 0.0;
+
+            double dutyPct = 0.0;
+            if (dutySliceCount > 0) {
+                int oldestPos = (dutySliceCount < DUTY_WINDOW) ? 0 : dutySliceIndex;
+                int newestPos = (dutySliceIndex + DUTY_WINDOW - 1) % DUTY_WINDOW;
+                long oldestStart = dutySliceStarts[oldestPos];
+                long newestEnd = dutySliceEnds[newestPos];
+                long sumActive = 0L;
+                for (int i = 0; i < dutySliceCount; i++) {
+                    sumActive += dutySliceActiveNanos[i];
+                }
+                long wallEnd = (nowNanos > newestEnd) ? nowNanos : newestEnd;
+                long wallSpan = wallEnd - oldestStart;
+                if (wallSpan < sumActive) {
+                    wallSpan = sumActive;
+                }
+                if (wallSpan > 0L && sumActive > 0L) {
+                    dutyPct = Math.max(0.0, Math.min(100.0, ((double) sumActive * 100.0) / (double) wallSpan));
+                }
+            }
+
             return new ExecutionDiagnostics(
                 activeExecutionMode,
                 activeFallbackReason,
                 linuxMode,
                 isUefiActive(),
                 recentMips,
+                dutyPct,
                 totalStepsExecuted,
                 cachedJitExecSteps,
                 cachedJitFallbackSteps,
@@ -521,11 +634,22 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private void resetTelemetry() {
         synchronized (telemetryLock) {
             for (int i = 0; i < TELEMETRY_WINDOW; i++) {
+                activeSliceSteps[i] = 0L;
+                activeSliceNanos[i] = 0L;
                 recentSliceSteps[i] = 0L;
                 recentSliceNanos[i] = 0L;
             }
+            activeSliceIndex = 0;
+            activeSliceCount = 0;
             recentSliceIndex = 0;
             recentSliceCount = 0;
+            for (int i = 0; i < DUTY_WINDOW; i++) {
+                dutySliceStarts[i] = 0L;
+                dutySliceEnds[i] = 0L;
+                dutySliceActiveNanos[i] = 0L;
+            }
+            dutySliceIndex = 0;
+            dutySliceCount = 0;
             totalStepsExecuted = 0L;
             cachedJitExecSteps = 0L;
             cachedJitFallbackSteps = 0L;
@@ -560,17 +684,36 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
-    private void recordSliceTelemetry(long stepsInSlice, long elapsedNanos) {
+    void recordSliceTelemetry(long stepsInSlice, long sliceStartNanos, long sliceEndNanos, long diskSyncNanos) {
+        long elapsedNanos = Math.max(0L, sliceEndNanos - sliceStartNanos);
+        long pureCpuNanos = Math.max(1L, elapsedNanos - Math.max(0L, diskSyncNanos));
         NativeExecutionSession session = this.nativeSession;
         synchronized (telemetryLock) {
             if (stepsInSlice > 0L) {
                 totalStepsExecuted += stepsInSlice;
                 if (elapsedNanos > 0L) {
                     recentSliceSteps[recentSliceIndex] = stepsInSlice;
-                    recentSliceNanos[recentSliceIndex] = elapsedNanos;
+                    recentSliceNanos[recentSliceIndex] = pureCpuNanos;
                     recentSliceIndex = (recentSliceIndex + 1) % TELEMETRY_WINDOW;
                     if (recentSliceCount < TELEMETRY_WINDOW) {
                         recentSliceCount++;
+                    }
+                    // Only busy slices (>= 100k steps) feed the active MIPS window so tiny idle
+                    // WFI timer wakeups never drag reported JIT speed down to ~20 MIPS.
+                    if (stepsInSlice >= ACTIVE_SLICE_MIN_STEPS) {
+                        activeSliceSteps[activeSliceIndex] = stepsInSlice;
+                        activeSliceNanos[activeSliceIndex] = pureCpuNanos;
+                        activeSliceIndex = (activeSliceIndex + 1) % TELEMETRY_WINDOW;
+                        if (activeSliceCount < TELEMETRY_WINDOW) {
+                            activeSliceCount++;
+                        }
+                    }
+                    dutySliceStarts[dutySliceIndex] = sliceStartNanos;
+                    dutySliceEnds[dutySliceIndex] = sliceEndNanos;
+                    dutySliceActiveNanos[dutySliceIndex] = elapsedNanos;
+                    dutySliceIndex = (dutySliceIndex + 1) % DUTY_WINDOW;
+                    if (dutySliceCount < DUTY_WINDOW) {
+                        dutySliceCount++;
                     }
                 }
             }
@@ -705,15 +848,19 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
-    private void flushVirtioBlocks() {
+    private void flushVirtioBlocks(boolean forceSync) {
         for (int i = 0; i < virtioBlocks.size(); i++) {
             VirtioBlockDevice dev = virtioBlocks.get(i);
             if (dev != null && dev.getBackend() != null
                 && !dev.getBackend()
                     .isReadOnly()) {
                 try {
-                    dev.getBackend()
-                        .flush();
+                    VirtioBlockDevice.BlockBackend backend = dev.getBackend();
+                    if (forceSync && backend instanceof SparseDiskBlockBackend) {
+                        ((SparseDiskBlockBackend) backend).flushSync();
+                    } else {
+                        backend.flush();
+                    }
                 } catch (IOException ignored) {}
             }
         }
@@ -894,7 +1041,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         boolean unlimited = OcRiscVConfig.unlimitedExecutionSpeed;
         long remaining = unlimited ? Long.MAX_VALUE : Math.max(1000L, (long) OcRiscVConfig.instructionsPerTickSlice);
         long sliceStartNanos = System.nanoTime();
+        long syncNanosStart = SparseDiskBlockBackend.getThreadDiskSyncNanos();
         long sliceLimitNanos = maxSliceNanos();
+        boolean wasRunningAtEntry = safeMachineIsRunning(machine);
         long sliceSteps = 0L;
 
         try {
@@ -938,16 +1087,53 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 if (!unlimited) {
                     remaining -= chunkLimit;
                 }
-                if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                if (shouldYieldSliceEarly(wasRunningAtEntry)
+                    || System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
                     break;
                 }
             }
         } finally {
-            recordSliceTelemetry(sliceSteps, System.nanoTime() - sliceStartNanos);
+            recordSliceTelemetry(
+                sliceSteps,
+                sliceStartNanos,
+                System.nanoTime(),
+                SparseDiskBlockBackend.getThreadDiskSyncNanos() - syncNanosStart);
         }
 
         // Yield back to OpenComputers scheduler cleanly for the next tick.
         return new ExecutionResult.Sleep(0);
+    }
+
+    private static boolean safeMachineIsRunning(Machine m) {
+        if (m == null) {
+            return false;
+        }
+        try {
+            return m.isRunning();
+        } catch (NullPointerException ignored) {
+            return false;
+        }
+    }
+
+    private static boolean safeMachineIsPaused(Machine m) {
+        if (m == null) {
+            return false;
+        }
+        try {
+            return m.isPaused();
+        } catch (NullPointerException ignored) {
+            return false;
+        }
+    }
+
+    private boolean shouldYieldSliceEarly(boolean wasRunningAtEntry) {
+        if (machine == null) {
+            return true;
+        }
+        if (safeMachineIsPaused(machine)) {
+            return true;
+        }
+        return wasRunningAtEntry && !safeMachineIsRunning(machine);
     }
 
     private static long maxSliceNanos() {
@@ -975,7 +1161,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         boolean unlimited = OcRiscVConfig.unlimitedExecutionSpeed;
         long remaining = unlimited ? Long.MAX_VALUE : Math.max(1000L, (long) OcRiscVConfig.instructionsPerTickSlice);
         long sliceStartNanos = System.nanoTime();
+        long syncNanosStart = SparseDiskBlockBackend.getThreadDiskSyncNanos();
         long sliceLimitNanos = maxSliceNanos();
+        boolean wasRunningAtEntry = safeMachineIsRunning(machine);
         long sliceSteps = 0L;
         nativeSession.pushCpuRegsToNative(cpu);
 
@@ -992,7 +1180,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
                 switch (res.exitCode) {
                     case NativeCpuBridge.EXIT_BUDGET:
-                        if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                        if (shouldYieldSliceEarly(wasRunningAtEntry)
+                            || System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
                             return new ExecutionResult.Sleep(0);
                         }
                         break;
@@ -1013,7 +1202,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         if (!unlimited) {
                             remaining--;
                         }
-                        if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                        if (shouldYieldSliceEarly(wasRunningAtEntry)
+                            || System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
                             return new ExecutionResult.Sleep(0);
                         }
                         break;
@@ -1031,7 +1221,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         if (!unlimited) {
                             remaining--;
                         }
-                        if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                        if (shouldYieldSliceEarly(wasRunningAtEntry)
+                            || System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
                             return new ExecutionResult.Sleep(0);
                         }
                         break;
@@ -1041,7 +1232,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 }
             }
         } finally {
-            recordSliceTelemetry(sliceSteps, System.nanoTime() - sliceStartNanos);
+            recordSliceTelemetry(
+                sliceSteps,
+                sliceStartNanos,
+                System.nanoTime(),
+                SparseDiskBlockBackend.getThreadDiskSyncNanos() - syncNanosStart);
         }
 
         return new ExecutionResult.Sleep(0);
@@ -1055,7 +1250,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return runNativeLinuxSlice();
         }
         long sliceStartNanos = System.nanoTime();
+        long syncNanosStart = SparseDiskBlockBackend.getThreadDiskSyncNanos();
         long sliceLimitNanos = maxSliceNanos();
+        boolean wasRunningAtEntry = safeMachineIsRunning(machine);
         clint.advanceFromWallClock(sliceStartNanos, 0L, cpu.getCsrs());
         drainLinuxSignals();
         pollVirtioNet();
@@ -1133,7 +1330,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                             pollVirtioNet();
                             plic.updateCsrs(cpu.getCsrs());
                             if (hasPendingWakeupIrq()) {
-                                if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                                if (shouldYieldSliceEarly(wasRunningAtEntry)
+                                    || nowNanos - sliceStartNanos >= sliceLimitNanos) {
                                     break sliceLoop;
                                 }
                                 break;
@@ -1163,12 +1361,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 pollVirtioNet();
                 plic.updateCsrs(cpu.getCsrs());
 
-                if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                if (shouldYieldSliceEarly(wasRunningAtEntry) || nowNanos - sliceStartNanos >= sliceLimitNanos) {
                     break;
                 }
             }
         } finally {
-            recordSliceTelemetry(sliceSteps, System.nanoTime() - sliceStartNanos);
+            recordSliceTelemetry(
+                sliceSteps,
+                sliceStartNanos,
+                System.nanoTime(),
+                SparseDiskBlockBackend.getThreadDiskSyncNanos() - syncNanosStart);
         }
 
         ExecutionResult flushRes = finishLinuxSlice(false);
@@ -1180,7 +1382,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private ExecutionResult runNativeLinuxSlice() {
         long sliceStartNanos = System.nanoTime();
+        long syncNanosStart = SparseDiskBlockBackend.getThreadDiskSyncNanos();
         long sliceLimitNanos = maxSliceNanos();
+        boolean wasRunningAtEntry = safeMachineIsRunning(machine);
         clint.advanceFromWallClock(sliceStartNanos, 0L, cpu.getCsrs());
         drainLinuxSignals();
         pollVirtioNet();
@@ -1223,7 +1427,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
                 switch (res.exitCode) {
                     case NativeCpuBridge.EXIT_BUDGET:
-                        if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                        if (shouldYieldSliceEarly(wasRunningAtEntry) || nowNanos - sliceStartNanos >= sliceLimitNanos) {
                             break sliceLoop;
                         }
                         break;
@@ -1256,7 +1460,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                             if (!unlimited) {
                                 remaining--;
                             }
-                            if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                            if (shouldYieldSliceEarly(wasRunningAtEntry)
+                                || System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
                                 break sliceLoop;
                             }
                             break;
@@ -1272,7 +1477,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         if (!unlimited) {
                             remaining--;
                         }
-                        if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                        if (shouldYieldSliceEarly(wasRunningAtEntry)
+                            || System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
                             break sliceLoop;
                         }
                         break;
@@ -1287,14 +1493,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         if (!unlimited) {
                             remaining--;
                         }
-                        if (System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
+                        if (shouldYieldSliceEarly(wasRunningAtEntry)
+                            || System.nanoTime() - sliceStartNanos >= sliceLimitNanos) {
                             break sliceLoop;
                         }
                         break;
                     }
                     case NativeCpuBridge.EXIT_WFI: {
                         if (hasPendingWakeupIrq()) {
-                            if (nowNanos - sliceStartNanos >= sliceLimitNanos) {
+                            if (shouldYieldSliceEarly(wasRunningAtEntry)
+                                || nowNanos - sliceStartNanos >= sliceLimitNanos) {
                                 break sliceLoop;
                             }
                             break;
@@ -1314,7 +1522,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 }
             }
         } finally {
-            recordSliceTelemetry(sliceSteps, System.nanoTime() - sliceStartNanos);
+            recordSliceTelemetry(
+                sliceSteps,
+                sliceStartNanos,
+                System.nanoTime(),
+                SparseDiskBlockBackend.getThreadDiskSyncNanos() - syncNanosStart);
         }
 
         ExecutionResult flushRes = finishLinuxSlice(false);
@@ -1324,10 +1536,43 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return new ExecutionResult.Sleep(0);
     }
 
+    /**
+     * Flushes any dirty terminal console rows to the attached OpenComputers GPU on the server
+     * thread. Invoked once per tick from Forge {@code ServerTickEvent (Phase.END)} in live
+     * Minecraft, and directly callable in standalone unit tests.
+     *
+     * @return {@code true} if a GPU flush was executed
+     */
+    public boolean flushPendingConsoleOnServerThread() {
+        Machine m = this.machine;
+        OcConsoleBridge bridge = this.consoleBridge;
+        if (m == null || bridge == null || !this.linuxMode) {
+            return false;
+        }
+        if (safeMachineIsPaused(m)) {
+            return false;
+        }
+        if (!bridge.shouldFlush(m.worldTime())) {
+            return false;
+        }
+        String gpuAddr = findFirstComponentOfType("gpu");
+        if (gpuAddr == null) {
+            return false;
+        }
+        String screenAddr = findFirstComponentOfType("screen");
+        bridge.flushToGpu(m, gpuAddr, screenAddr);
+        UefiFirmware fw = this.uefiFirmware;
+        if (fw != null && !fw.isBootServicesExited()) {
+            fw.setConsoleSize(bridge.getWidth(), bridge.getHeight());
+        }
+        return true;
+    }
+
     private ExecutionResult finishLinuxShutdown(boolean reboot) {
-        flushVirtioBlocks();
+        flushVirtioBlocks(true);
         drainUartToConsole();
-        if (consoleBridge != null && consoleBridge.hasDirtyRows()) {
+        OcConsoleBridge bridge = this.consoleBridge;
+        if (bridge != null && bridge.hasDirtyRows()) {
             String gpuAddr = findFirstComponentOfType("gpu");
             if (gpuAddr != null) {
                 String screenAddr = findFirstComponentOfType("screen");
@@ -1338,15 +1583,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return new ExecutionResult.Shutdown(reboot);
     }
 
-    private ExecutionResult finishLinuxSlice(boolean sleepAfterFlush) {
+    private ExecutionResult finishLinuxSlice(boolean isWfiSleep) {
         drainUartToConsole();
-        if (consoleBridge != null && consoleBridge.shouldFlush(machine.worldTime())) {
-            String gpuAddr = findFirstComponentOfType("gpu");
-            if (gpuAddr != null) {
-                String screenAddr = findFirstComponentOfType("screen");
-                this.pendingSync = PendingSync.flushConsole(gpuAddr, screenAddr, sleepAfterFlush);
-                return new ExecutionResult.SynchronizedCall();
-            }
+        // GPU console flushes are decoupled to Forge ServerTickEvent (Phase.END), eliminating all
+        // SynchronizedCall stalls and the 100ms EXIT_WFI + dirty-console double-tick bug.
+        // In standalone unit tests without ServerTickEvent, flush dirty console rows directly on
+        // idle WFI ticks (still zero SynchronizedCall) so tests checking GPU output at WFI work.
+        if (!serverTickConsoleFlushActive && isWfiSleep) {
+            flushPendingConsoleOnServerThread();
         }
         return null;
     }
@@ -3714,7 +3958,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (cpu == null) {
             return;
         }
-        flushVirtioBlocks();
+        flushVirtioBlocks(true);
         NBTTagCompound tag = new NBTTagCompound();
         tag.setBoolean("initialized", initialized);
         tag.setBoolean("linuxMode", linuxMode);

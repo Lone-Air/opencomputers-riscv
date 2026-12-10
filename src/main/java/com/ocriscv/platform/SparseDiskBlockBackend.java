@@ -5,8 +5,18 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import com.ocriscv.OcRiscVConfig;
 
 /**
  * Crash-safe, portable, two-level chunked sparse virtual disk backend ({@code .svhd}) implementing
@@ -19,6 +29,22 @@ import java.util.Deque;
  * write, and chunks overwritten with all zeros are reclaimed. This allows GPT-partitioned 4 GiB+
  * virtual hard drives (which write a Backup GPT header at the very end of the disk) to occupy less
  * than 256 KiB on host filesystems across Linux, Windows NTFS, and macOS.
+ *
+ * <p>
+ * Performance &amp; durability design:
+ * <ul>
+ * <li>Bounded 16 MiB (256 x 64 KiB) LRU chunk cache with incremental per-chunk non-zero byte
+ * tracking eliminates both hot ext4 metadata syscalls and 64 KiB read-backs on partial zero
+ * writes.</li>
+ * <li>Clean {@link #flush()} calls are an O(1) no-op.</li>
+ * <li>In {@code COALESCED} mode (default), guest {@code VIRTIO_BLK_T_FLUSH} writes dirty chunks to
+ * the OS page cache and schedules a coalesced background {@code FD.sync()} (at most once per ~250
+ * ms on a shared daemon thread without blocking guest reads/writes), while {@link #flushSync()},
+ * {@link #close()}, world {@code save()}, and guest shutdown/reboot always perform a synchronous
+ * {@code FD.sync()}.</li>
+ * <li>In {@code STRICT} mode, {@link #flush()} performs an immediate synchronous
+ * {@code FD.sync()}.</li>
+ * </ul>
  */
 public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBackend {
 
@@ -29,8 +55,146 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
     public static final int HEADER_SIZE = 64;
     private static final int PAGE_ALIGN = 4096;
 
+    /** Default bounded LRU chunk cache size: 256 x 64 KiB = 16 MiB per disk. */
+    public static final int DEFAULT_CACHE_MAX_CHUNKS = 256;
+
+    /** Coalescing window for background {@code FD.sync()} calls in {@code COALESCED} mode. */
+    public static final long COALESCED_SYNC_INTERVAL_MS = 250L;
+
     /** Maximum logical disk capacity supported (64 GiB) to bound L1 metadata safely. */
     public static final long MAX_CAPACITY_BYTES = 64L * 1024L * 1024L * 1024L;
+
+    /** Per-thread cumulative nanoseconds spent inside synchronous {@code FD.sync()} calls (for MIPS telemetry). */
+    private static final ThreadLocal<long[]> THREAD_SYNC_NANOS = new ThreadLocal<long[]>() {
+
+        @Override
+        protected long[] initialValue() {
+            return new long[1];
+        }
+    };
+
+    /** Returns cumulative nanoseconds spent by the current thread in synchronous {@code FD.sync()} calls. */
+    public static long getThreadDiskSyncNanos() {
+        return THREAD_SYNC_NANOS.get()[0];
+    }
+
+    /** Flushes all pending coalesced background syncs synchronously (e.g., on server stop). */
+    public static void flushAllCoalescedSyncs() {
+        CoalescedSyncScheduler.flushAllNow();
+    }
+
+    private static final class CachedChunk {
+
+        final long chunkIdx;
+        final int l1Idx;
+        final int l2Idx;
+        final long physOff;
+        final byte[] data;
+        int nonZeroCount;
+        boolean dirty;
+
+        CachedChunk(long chunkIdx, int l1Idx, int l2Idx, long physOff, byte[] data, int nonZeroCount, boolean dirty) {
+            this.chunkIdx = chunkIdx;
+            this.l1Idx = l1Idx;
+            this.l2Idx = l2Idx;
+            this.physOff = physOff;
+            this.data = data;
+            this.nonZeroCount = nonZeroCount;
+            this.dirty = dirty;
+        }
+    }
+
+    /**
+     * Single shared daemon flusher thread coalescing background {@code FD.sync()} calls across all
+     * open {@link SparseDiskBlockBackend} instances in {@code COALESCED} mode.
+     */
+    private static final class CoalescedSyncScheduler {
+
+        private static final Object LOCK = new Object();
+        private static final Set<SparseDiskBlockBackend> PENDING = Collections
+            .newSetFromMap(new IdentityHashMap<SparseDiskBlockBackend, Boolean>());
+        private static Thread workerThread;
+
+        private CoalescedSyncScheduler() {}
+
+        static void schedule(SparseDiskBlockBackend backend) {
+            synchronized (LOCK) {
+                PENDING.add(backend);
+                ensureWorkerStartedLocked();
+                LOCK.notifyAll();
+            }
+        }
+
+        static void cancel(SparseDiskBlockBackend backend) {
+            synchronized (LOCK) {
+                PENDING.remove(backend);
+            }
+        }
+
+        static void flushAllNow() {
+            List<SparseDiskBlockBackend> snapshot;
+            synchronized (LOCK) {
+                if (PENDING.isEmpty()) {
+                    return;
+                }
+                snapshot = new ArrayList<SparseDiskBlockBackend>(PENDING);
+                PENDING.clear();
+            }
+            for (int i = 0; i < snapshot.size(); i++) {
+                snapshot.get(i)
+                    .performScheduledCoalescedSync();
+            }
+        }
+
+        private static void ensureWorkerStartedLocked() {
+            if (workerThread != null && workerThread.isAlive()) {
+                return;
+            }
+            Thread t = new Thread(new Runnable() {
+
+                @Override
+                public void run() {
+                    runLoop();
+                }
+            }, "ocriscv-disk-flusher");
+            t.setDaemon(true);
+            t.start();
+            workerThread = t;
+        }
+
+        private static void runLoop() {
+            while (true) {
+                List<SparseDiskBlockBackend> batch;
+                synchronized (LOCK) {
+                    while (PENDING.isEmpty()) {
+                        try {
+                            LOCK.wait();
+                        } catch (InterruptedException ignored) {}
+                    }
+                    // Coalesce burst flushes within COALESCED_SYNC_INTERVAL_MS into a single FD.sync().
+                    long deadline = System.currentTimeMillis() + COALESCED_SYNC_INTERVAL_MS;
+                    while (!PENDING.isEmpty()) {
+                        long remaining = deadline - System.currentTimeMillis();
+                        if (remaining <= 0L) {
+                            break;
+                        }
+                        try {
+                            LOCK.wait(remaining);
+                        } catch (InterruptedException ignored) {}
+                    }
+                    if (PENDING.isEmpty()) {
+                        continue;
+                    }
+                    batch = new ArrayList<SparseDiskBlockBackend>(PENDING);
+                    PENDING.clear();
+                }
+                for (int i = 0; i < batch.size(); i++) {
+                    batch.get(i)
+                        .performScheduledCoalescedSync();
+                }
+            }
+        }
+    }
 
     private final File file;
     private final RandomAccessFile raf;
@@ -41,30 +205,58 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
     private final int l1Entries;
     private final long l1TableOffset;
     private final long dataRegionOffset;
+    private final int maxCacheChunks;
+
+    /**
+     * Lock ordering invariant: ALWAYS acquire {@link #fdSyncLock} BEFORE {@code this}, NEVER
+     * {@code this} before {@link #fdSyncLock}. This allows background {@code FD.sync()} calls to
+     * run without blocking guest {@link #read}/{@link #write} while preventing {@link #close()}
+     * from racing an in-flight {@code FD.sync()}.
+     */
+    private final Object fdSyncLock = new Object();
 
     private final long[] l1Table;
     private final long[][] l2Tables;
     private final Deque<Long> freeChunkOffsets = new ArrayDeque<Long>();
-    private final byte[] scratchChunk;
+    private final LinkedHashMap<Long, CachedChunk> chunkCache;
 
     private long fileEndOffset;
     private long allocatedChunkCount;
+    private boolean dirty;
+    private long writeGeneration;
+    private long syncedGeneration;
+    private long syncCount;
+    private long cacheHitCount;
+    private long cacheMissCount;
+    private volatile String flushModeOverride;
     private boolean closed;
 
     /**
      * Opens an existing {@code .svhd} sparse disk image or creates and initializes a new one with
-     * the specified 64-bit logical capacity.
+     * the specified 64-bit logical capacity and default 16 MiB LRU chunk cache.
      *
      * @param file          backing host file (parent directories are created automatically when writable)
      * @param capacityBytes logical capacity in bytes when creating a new image (must be positive and &lt;= 64 GiB)
      * @param readOnly      whether writes are rejected
      */
     public SparseDiskBlockBackend(File file, long capacityBytes, boolean readOnly) throws IOException {
+        this(file, capacityBytes, readOnly, DEFAULT_CACHE_MAX_CHUNKS);
+    }
+
+    /**
+     * Opens or creates a {@code .svhd} sparse disk image with an explicit LRU chunk cache capacity.
+     *
+     * @param maxCacheChunks maximum number of 64 KiB chunks retained in the in-memory LRU cache (minimum 1)
+     */
+    public SparseDiskBlockBackend(File file, long capacityBytes, boolean readOnly, int maxCacheChunks)
+        throws IOException {
         if (file == null) {
             throw new IllegalArgumentException("file must not be null");
         }
         this.file = file;
         this.readOnly = readOnly;
+        this.maxCacheChunks = Math.max(1, maxCacheChunks);
+        this.chunkCache = new LinkedHashMap<Long, CachedChunk>(Math.min(64, this.maxCacheChunks + 1), 0.75f, true);
 
         if (!readOnly) {
             File parent = file.getParentFile();
@@ -91,7 +283,6 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
                 this.dataRegionOffset = alignUp(l1TableOffset + (long) l1Entries * 8L, PAGE_ALIGN);
                 this.l1Table = new long[l1Entries];
                 this.l2Tables = new long[l1Entries][];
-                this.scratchChunk = new byte[chunkSize];
                 this.fileEndOffset = dataRegionOffset;
                 this.allocatedChunkCount = 0L;
 
@@ -114,6 +305,9 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
                     opened.seek(l1TableOffset);
                     opened.write(new byte[l1Bytes]);
                 }
+                this.dirty = true;
+                this.writeGeneration = 1L;
+                this.syncedGeneration = 0L;
             } else {
                 if (opened.length() < HEADER_SIZE) {
                     throw new IOException("Truncated sparse disk header: " + file);
@@ -163,7 +357,6 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
                 this.dataRegionOffset = storedDataOffset;
                 this.l1Table = new long[l1Entries];
                 this.l2Tables = new long[l1Entries][];
-                this.scratchChunk = new byte[chunkSize];
 
                 byte[] l1Buf = new byte[l1Entries * 8];
                 opened.seek(l1TableOffset);
@@ -202,6 +395,9 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
                 }
                 this.fileEndOffset = alignUp(maxEnd, PAGE_ALIGN);
                 this.allocatedChunkCount = allocCount;
+                this.dirty = false;
+                this.writeGeneration = 0L;
+                this.syncedGeneration = 0L;
             }
             this.raf = opened;
             success = true;
@@ -229,8 +425,48 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
         return chunkSize;
     }
 
+    public int getMaxCacheChunks() {
+        return maxCacheChunks;
+    }
+
+    /**
+     * Optional per-instance override for flush mode ({@code "COALESCED"}, {@code "STRICT"}, or
+     * {@code null} to follow {@link OcRiscVConfig#diskFlushMode}).
+     */
+    public void setFlushModeOverride(String mode) {
+        this.flushModeOverride = (mode == null) ? null : OcRiscVConfig.normalizeDiskFlushMode(mode);
+    }
+
+    private boolean isStrictFlushEffective() {
+        String override = this.flushModeOverride;
+        if (override != null) {
+            return OcRiscVConfig.DISK_FLUSH_MODE_STRICT.equalsIgnoreCase(override);
+        }
+        return OcRiscVConfig.isStrictDiskFlushMode();
+    }
+
     public synchronized long getAllocatedChunkCount() {
         return allocatedChunkCount;
+    }
+
+    public synchronized int getCachedChunkCount() {
+        return chunkCache.size();
+    }
+
+    public synchronized boolean isDirty() {
+        return dirty;
+    }
+
+    public synchronized long getSyncCount() {
+        return syncCount;
+    }
+
+    public synchronized long getCacheHitCount() {
+        return cacheHitCount;
+    }
+
+    public synchronized long getCacheMissCount() {
+        return cacheMissCount;
     }
 
     @Override
@@ -266,12 +502,15 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
             int inChunkOff = (int) (curOff % (long) chunkSize);
             int step = Math.min(remaining, chunkSize - inChunkOff);
 
-            long physOff = lookupChunkOffset(chunkIdx);
+            int l1Idx = (int) (chunkIdx / (long) L2_ENTRIES);
+            int l2Idx = (int) (chunkIdx % (long) L2_ENTRIES);
+            long[] l2 = l2Tables[l1Idx];
+            long physOff = (l2 != null) ? l2[l2Idx] : 0L;
             if (physOff == 0L) {
                 Arrays.fill(dst, curDst, curDst + step, (byte) 0);
             } else {
-                raf.seek(physOff + (long) inChunkOff);
-                raf.readFully(dst, curDst, step);
+                CachedChunk cached = getOrLoadChunkLocked(chunkIdx, l1Idx, l2Idx, physOff);
+                System.arraycopy(cached.data, inChunkOff, dst, curDst, step);
             }
 
             curOff += (long) step;
@@ -310,25 +549,53 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
             int l2Idx = (int) (chunkIdx % (long) L2_ENTRIES);
             long[] l2 = l2Tables[l1Idx];
             long physOff = (l2 != null) ? l2[l2Idx] : 0L;
-            boolean writeAllZero = isAllZero(src, curSrc, step);
 
             if (physOff == 0L) {
                 // Unallocated chunk: writing zeros is a pure no-op!
-                if (!writeAllZero) {
-                    allocateAndWriteChunk(l1Idx, l2Idx, inChunkOff, src, curSrc, step);
+                if (!isAllZero(src, curSrc, step)) {
+                    allocateAndWriteChunkLocked(chunkIdx, l1Idx, l2Idx, inChunkOff, src, curSrc, step);
                 }
-            } else if (writeAllZero && inChunkOff == 0 && step == chunkSize) {
-                // Full-chunk overwrite with zeros: immediately reclaim chunk.
-                deallocateChunk(l1Idx, l2Idx, physOff);
             } else {
-                raf.seek(physOff + (long) inChunkOff);
-                raf.write(src, curSrc, step);
-                if (writeAllZero) {
-                    // Check if the entire chunk is now all zeros; if so, reclaim it.
-                    raf.seek(physOff);
-                    raf.readFully(scratchChunk, 0, chunkSize);
-                    if (isAllZero(scratchChunk, 0, chunkSize)) {
-                        deallocateChunk(l1Idx, l2Idx, physOff);
+                Long key = Long.valueOf(chunkIdx);
+                CachedChunk cached = chunkCache.get(key);
+                if (cached != null) {
+                    cacheHitCount++;
+                    boolean modified = applySliceToCachedChunk(cached, inChunkOff, src, curSrc, step);
+                    if (cached.nonZeroCount == 0) {
+                        chunkCache.remove(key);
+                        deallocateChunkLocked(l1Idx, l2Idx, physOff);
+                    } else if (modified) {
+                        cached.dirty = true;
+                        markDirtyLocked();
+                    }
+                } else {
+                    cacheMissCount++;
+                    if (inChunkOff == 0 && step == chunkSize) {
+                        int nz = countNonZero(src, curSrc, step);
+                        if (nz == 0) {
+                            // Full-chunk overwrite with zeros: immediately reclaim without reading disk.
+                            deallocateChunkLocked(l1Idx, l2Idx, physOff);
+                        } else {
+                            byte[] data = new byte[chunkSize];
+                            System.arraycopy(src, curSrc, data, 0, chunkSize);
+                            evictOneIfFullLocked();
+                            chunkCache.put(key, new CachedChunk(chunkIdx, l1Idx, l2Idx, physOff, data, nz, true));
+                            markDirtyLocked();
+                        }
+                    } else {
+                        // Partial write to an uncached allocated chunk: load into LRU cache, update in-place.
+                        CachedChunk loaded = loadChunkFromDiskLocked(chunkIdx, l1Idx, l2Idx, physOff);
+                        boolean modified = applySliceToCachedChunk(loaded, inChunkOff, src, curSrc, step);
+                        if (loaded.nonZeroCount == 0) {
+                            deallocateChunkLocked(l1Idx, l2Idx, physOff);
+                        } else {
+                            if (modified) {
+                                loaded.dirty = true;
+                                markDirtyLocked();
+                            }
+                            evictOneIfFullLocked();
+                            chunkCache.put(key, loaded);
+                        }
                     }
                 }
             }
@@ -339,28 +606,140 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
         }
     }
 
+    /**
+     * Handles guest {@code VIRTIO_BLK_T_FLUSH} barriers.
+     *
+     * <p>
+     * Clean flushes return immediately in O(1). Dirty flushes always write back cached dirty chunks
+     * to the OS page cache; in {@code COALESCED} mode they schedule a coalesced background
+     * {@code FD.sync()}, whereas in {@code STRICT} mode they invoke synchronous {@code FD.sync()}.
+     */
     @Override
-    public synchronized void flush() throws IOException {
-        ensureOpen();
-        if (!readOnly) {
+    public void flush() throws IOException {
+        if (isStrictFlushEffective()) {
+            flushSync();
+            return;
+        }
+        synchronized (this) {
+            ensureOpen();
+            if (readOnly || !dirty) {
+                return;
+            }
+            writeBackAllDirtyChunksLocked();
+            if (syncedGeneration == writeGeneration) {
+                dirty = false;
+                return;
+            }
+            CoalescedSyncScheduler.schedule(this);
+        }
+    }
+
+    /**
+     * Forces all dirty cached chunks to the OS page cache and performs an immediate synchronous
+     * {@code FD.sync()} whenever uncommitted writes exist. Used on {@link #close()}, world
+     * {@code save()}, guest shutdown/reboot, and {@code STRICT} flush mode.
+     */
+    public void flushSync() throws IOException {
+        synchronized (fdSyncLock) {
+            long genToSync;
+            synchronized (this) {
+                ensureOpen();
+                if (readOnly || !dirty) {
+                    return;
+                }
+                writeBackAllDirtyChunksLocked();
+                if (syncedGeneration == writeGeneration) {
+                    dirty = false;
+                    return;
+                }
+                genToSync = writeGeneration;
+            }
+            CoalescedSyncScheduler.cancel(this);
+            long t0 = System.nanoTime();
             raf.getFD()
                 .sync();
+            long elapsed = System.nanoTime() - t0;
+            if (elapsed > 0L) {
+                THREAD_SYNC_NANOS.get()[0] += elapsed;
+            }
+            synchronized (this) {
+                syncCount++;
+                if (syncedGeneration < genToSync) {
+                    syncedGeneration = genToSync;
+                }
+                if (syncedGeneration == writeGeneration && !hasDirtyCachedChunksLocked()) {
+                    dirty = false;
+                }
+            }
+        }
+    }
+
+    private void performScheduledCoalescedSync() {
+        synchronized (fdSyncLock) {
+            long genToSync;
+            synchronized (this) {
+                if (closed || readOnly || !dirty) {
+                    return;
+                }
+                try {
+                    writeBackAllDirtyChunksLocked();
+                } catch (IOException ignored) {
+                    return;
+                }
+                if (syncedGeneration == writeGeneration) {
+                    dirty = false;
+                    return;
+                }
+                genToSync = writeGeneration;
+            }
+            try {
+                raf.getFD()
+                    .sync();
+            } catch (IOException ignored) {
+                return;
+            }
+            synchronized (this) {
+                syncCount++;
+                if (syncedGeneration < genToSync) {
+                    syncedGeneration = genToSync;
+                }
+                if (syncedGeneration == writeGeneration && !hasDirtyCachedChunksLocked()) {
+                    dirty = false;
+                }
+            }
         }
     }
 
     @Override
-    public synchronized void close() throws IOException {
-        if (closed) {
-            return;
-        }
-        closed = true;
-        try {
-            if (!readOnly) {
-                raf.getFD()
-                    .sync();
+    public void close() throws IOException {
+        CoalescedSyncScheduler.cancel(this);
+        synchronized (fdSyncLock) {
+            synchronized (this) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                try {
+                    if (!readOnly) {
+                        writeBackAllDirtyChunksLocked();
+                        if (dirty || syncedGeneration != writeGeneration) {
+                            long t0 = System.nanoTime();
+                            raf.getFD()
+                                .sync();
+                            long elapsed = System.nanoTime() - t0;
+                            if (elapsed > 0L) {
+                                THREAD_SYNC_NANOS.get()[0] += elapsed;
+                            }
+                            syncCount++;
+                            syncedGeneration = writeGeneration;
+                            dirty = false;
+                        }
+                    }
+                } finally {
+                    chunkCache.clear();
+                    raf.close();
+                }
             }
-        } finally {
-            raf.close();
         }
     }
 
@@ -370,15 +749,102 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
         }
     }
 
-    private long lookupChunkOffset(long chunkIdx) {
-        int l1Idx = (int) (chunkIdx / (long) L2_ENTRIES);
-        int l2Idx = (int) (chunkIdx % (long) L2_ENTRIES);
-        long[] l2 = l2Tables[l1Idx];
-        return (l2 != null) ? l2[l2Idx] : 0L;
+    private void markDirtyLocked() {
+        this.dirty = true;
+        this.writeGeneration++;
     }
 
-    private void allocateAndWriteChunk(int l1Idx, int l2Idx, int inChunkOff, byte[] src, int srcOff, int step)
-        throws IOException {
+    private boolean hasDirtyCachedChunksLocked() {
+        for (CachedChunk chunk : chunkCache.values()) {
+            if (chunk.dirty) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private CachedChunk getOrLoadChunkLocked(long chunkIdx, int l1Idx, int l2Idx, long physOff) throws IOException {
+        Long key = Long.valueOf(chunkIdx);
+        CachedChunk cached = chunkCache.get(key);
+        if (cached != null) {
+            cacheHitCount++;
+            return cached;
+        }
+        cacheMissCount++;
+        CachedChunk loaded = loadChunkFromDiskLocked(chunkIdx, l1Idx, l2Idx, physOff);
+        evictOneIfFullLocked();
+        chunkCache.put(key, loaded);
+        return loaded;
+    }
+
+    private CachedChunk loadChunkFromDiskLocked(long chunkIdx, int l1Idx, int l2Idx, long physOff) throws IOException {
+        byte[] data = new byte[chunkSize];
+        raf.seek(physOff);
+        raf.readFully(data, 0, chunkSize);
+        int nz = countNonZero(data, 0, chunkSize);
+        return new CachedChunk(chunkIdx, l1Idx, l2Idx, physOff, data, nz, false);
+    }
+
+    private void evictOneIfFullLocked() throws IOException {
+        if (chunkCache.size() < maxCacheChunks) {
+            return;
+        }
+        Iterator<Map.Entry<Long, CachedChunk>> it = chunkCache.entrySet()
+            .iterator();
+        if (it.hasNext()) {
+            Map.Entry<Long, CachedChunk> eldest = it.next();
+            CachedChunk chunk = eldest.getValue();
+            it.remove();
+            writeBackChunkLocked(chunk);
+        }
+    }
+
+    private void writeBackChunkLocked(CachedChunk chunk) throws IOException {
+        if (chunk == null || !chunk.dirty || readOnly) {
+            return;
+        }
+        raf.seek(chunk.physOff);
+        raf.write(chunk.data, 0, chunkSize);
+        chunk.dirty = false;
+    }
+
+    private void writeBackAllDirtyChunksLocked() throws IOException {
+        if (readOnly || chunkCache.isEmpty()) {
+            return;
+        }
+        for (CachedChunk chunk : chunkCache.values()) {
+            if (chunk.dirty) {
+                raf.seek(chunk.physOff);
+                raf.write(chunk.data, 0, chunkSize);
+                chunk.dirty = false;
+            }
+        }
+    }
+
+    private static boolean applySliceToCachedChunk(CachedChunk chunk, int inChunkOff, byte[] src, int srcOff,
+        int step) {
+        byte[] data = chunk.data;
+        int nz = chunk.nonZeroCount;
+        boolean modified = false;
+        for (int i = 0; i < step; i++) {
+            byte oldB = data[inChunkOff + i];
+            byte newB = src[srcOff + i];
+            if (oldB != newB) {
+                if (oldB == 0) {
+                    nz++;
+                } else if (newB == 0) {
+                    nz--;
+                }
+                data[inChunkOff + i] = newB;
+                modified = true;
+            }
+        }
+        chunk.nonZeroCount = nz;
+        return modified;
+    }
+
+    private void allocateAndWriteChunkLocked(long chunkIdx, int l1Idx, int l2Idx, int inChunkOff, byte[] src,
+        int srcOff, int step) throws IOException {
         // Reserve offsets without advancing fileEndOffset until writes succeed.
         // When allocating a new L2 page alongside a new data chunk, place L2 before the data chunk
         // so that freeing the tail data chunk can immediately truncate trailing file space, while
@@ -404,16 +870,14 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
             cursor = chunkPhysOff + (long) chunkSize;
         }
 
+        // Prepare full chunk payload in memory and compute non-zero count.
+        byte[] data = new byte[chunkSize];
+        System.arraycopy(src, srcOff, data, inChunkOff, step);
+        int nz = countNonZero(data, inChunkOff, step);
+
         // 1. Write full data chunk BEFORE publishing any L2/L1 metadata pointer.
-        if (inChunkOff == 0 && step == chunkSize) {
-            raf.seek(chunkPhysOff);
-            raf.write(src, srcOff, chunkSize);
-        } else {
-            Arrays.fill(scratchChunk, (byte) 0);
-            System.arraycopy(src, srcOff, scratchChunk, inChunkOff, step);
-            raf.seek(chunkPhysOff);
-            raf.write(scratchChunk, 0, chunkSize);
-        }
+        raf.seek(chunkPhysOff);
+        raf.write(data, 0, chunkSize);
 
         // 2. Write L2 (and L1 if new) pointing to the already-written data chunk.
         if (needNewL2) {
@@ -439,9 +903,14 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
             fileEndOffset = cursor;
         }
         allocatedChunkCount++;
+        markDirtyLocked();
+
+        // Cache the freshly written clean chunk in LRU so subsequent reads/writes hit RAM.
+        evictOneIfFullLocked();
+        chunkCache.put(Long.valueOf(chunkIdx), new CachedChunk(chunkIdx, l1Idx, l2Idx, chunkPhysOff, data, nz, false));
     }
 
-    private void deallocateChunk(int l1Idx, int l2Idx, long physOff) throws IOException {
+    private void deallocateChunkLocked(int l1Idx, int l2Idx, long physOff) throws IOException {
         long l2PhysOff = l1Table[l1Idx];
         long[] l2 = l2Tables[l1Idx];
         if (l2 == null || l2PhysOff == 0L || l2[l2Idx] == 0L) {
@@ -456,10 +925,11 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
         }
 
         freeChunkOffsets.addLast(Long.valueOf(physOff));
-        trimTrailingFreeChunks();
+        trimTrailingFreeChunksLocked();
+        markDirtyLocked();
     }
 
-    private void trimTrailingFreeChunks() throws IOException {
+    private void trimTrailingFreeChunksLocked() throws IOException {
         boolean shrank = true;
         while (shrank && !freeChunkOffsets.isEmpty()) {
             shrank = false;
@@ -496,6 +966,17 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
             }
         }
         return true;
+    }
+
+    private static int countNonZero(byte[] buf, int off, int len) {
+        int count = 0;
+        int end = off + len;
+        for (int i = off; i < end; i++) {
+            if (buf[i] != 0) {
+                count++;
+            }
+        }
+        return count;
     }
 
     private static long alignUp(long value, long alignment) {

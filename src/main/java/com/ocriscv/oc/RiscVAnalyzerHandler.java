@@ -211,6 +211,7 @@ public final class RiscVAnalyzerHandler {
         RiscVArchitecture.ExecutionDiagnostics diag) {
         ChatComponentTranslation guestLabel = new ChatComponentTranslation(guestLangKey(diag));
         String mipsStr = formatMips(diag.getRecentMips());
+        String dutyPct = formatPercent(diag.getDutyCyclePercent());
 
         ChatComponentTranslation line;
         if (diag.getMode() == RiscVArchitecture.ExecutionMode.TCG_JIT) {
@@ -225,6 +226,7 @@ public final class RiscVAnalyzerHandler {
                     Integer.valueOf(rackSlot),
                     guestLabel,
                     mipsStr,
+                    dutyPct,
                     jitPct,
                     jitSteps,
                     fbSteps,
@@ -235,6 +237,7 @@ public final class RiscVAnalyzerHandler {
                     "chat.ocriscv.analyzer.runtime_jit",
                     guestLabel,
                     mipsStr,
+                    dutyPct,
                     jitPct,
                     jitSteps,
                     fbSteps,
@@ -255,9 +258,14 @@ public final class RiscVAnalyzerHandler {
                     "chat.ocriscv.analyzer.rack.runtime_interp",
                     Integer.valueOf(rackSlot),
                     guestLabel,
-                    mipsStr);
+                    mipsStr,
+                    dutyPct);
             } else {
-                line = new ChatComponentTranslation("chat.ocriscv.analyzer.runtime_interp", guestLabel, mipsStr);
+                line = new ChatComponentTranslation(
+                    "chat.ocriscv.analyzer.runtime_interp",
+                    guestLabel,
+                    mipsStr,
+                    dutyPct);
             }
             line.getChatStyle()
                 .setColor(EnumChatFormatting.GRAY);

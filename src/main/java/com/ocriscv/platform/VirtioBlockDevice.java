@@ -10,6 +10,7 @@ import java.util.List;
 
 import net.minecraft.nbt.NBTTagCompound;
 
+import com.ocriscv.cpu.NativeCpuBridge;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.TrapException;
 
@@ -85,6 +86,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     private static final int VIRTIO_BLK_ID_BYTES = 20;
     private static final int MAX_SEG_SIZE = 1 << 20;
     private static final int MAX_SEG_COUNT = 128;
+    private static final int MAX_REUSABLE_DMA_BYTES = 64 * 1024;
 
     private static final String NBT_STATUS = "vblkStatus";
     private static final String NBT_DEV_FEAT_SEL = "vblkDevFeatSel";
@@ -307,6 +309,12 @@ public final class VirtioBlockDevice implements MmioDevice {
     private final RamMemory ram;
     private final PlicDevice plic;
     private BlockBackend backend;
+
+    // Reusable per-device scratch buffers to eliminate per-descriptor heap allocations and JNI calls.
+    private final byte[] descBuf = new byte[16];
+    private final byte[] reqHeaderBuf = new byte[16];
+    private final List<Descriptor> scratchChain = new ArrayList<Descriptor>(8);
+    private byte[] dmaBuf = new byte[4096];
 
     private int status;
     private int deviceFeaturesSel;
@@ -607,8 +615,54 @@ public final class VirtioBlockDevice implements MmioDevice {
         }
     }
 
+    private byte[] acquireDmaBuffer(int len) {
+        if (len > MAX_REUSABLE_DMA_BYTES) {
+            return new byte[len];
+        }
+        if (dmaBuf.length < len) {
+            int newSize = Math.min(MAX_REUSABLE_DMA_BYTES, Math.max(len, dmaBuf.length * 2));
+            dmaBuf = new byte[newSize];
+        }
+        return dmaBuf;
+    }
+
+    private void readRamBytesInto(long addr, byte[] dst, int dstOff, int len) throws TrapException {
+        if (len <= 0) {
+            return;
+        }
+        long nativeHandle = ram.getNativeHandle();
+        if (nativeHandle != 0L) {
+            if (!NativeCpuBridge.readRamBytes(nativeHandle, addr, dst, dstOff, len)) {
+                throw new TrapException(
+                    TrapException.CAUSE_LOAD_ACCESS_FAULT,
+                    addr,
+                    String.format("Native RAM read failed: addr=0x%016x length=%d", addr, len));
+            }
+            return;
+        }
+        byte[] tmp = ram.readBytes(addr, len);
+        System.arraycopy(tmp, 0, dst, dstOff, len);
+    }
+
+    private static int readU16LE(byte[] buf, int off) {
+        return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8);
+    }
+
+    private static int readU32LE(byte[] buf, int off) {
+        return (buf[off] & 0xFF) | ((buf[off + 1] & 0xFF) << 8)
+            | ((buf[off + 2] & 0xFF) << 16)
+            | ((buf[off + 3] & 0xFF) << 24);
+    }
+
+    private static long readU64LE(byte[] buf, int off) {
+        long lo = readU32LE(buf, off) & 0xFFFF_FFFFL;
+        long hi = readU32LE(buf, off + 4) & 0xFFFF_FFFFL;
+        return lo | (hi << 32);
+    }
+
     private int processDescriptorChain(int headIdx) throws TrapException {
-        List<Descriptor> chain = new ArrayList<Descriptor>(4);
+        List<Descriptor> chain = this.scratchChain;
+        chain.clear();
         int cur = headIdx;
         int limit = Math.min(queueNum, 1024);
         for (int step = 0; step < limit; step++) {
@@ -616,10 +670,11 @@ public final class VirtioBlockDevice implements MmioDevice {
                 break;
             }
             long descAddr = queueDesc + (long) cur * 16L;
-            long addr = ram.read64(descAddr);
-            int len = ram.read32(descAddr + 8L);
-            int flags = ram.read16(descAddr + 12L) & 0xFFFF;
-            int next = ram.read16(descAddr + 14L) & 0xFFFF;
+            readRamBytesInto(descAddr, descBuf, 0, 16);
+            long addr = readU64LE(descBuf, 0);
+            int len = readU32LE(descBuf, 8);
+            int flags = readU16LE(descBuf, 12);
+            int next = readU16LE(descBuf, 14);
             chain.add(new Descriptor(addr, len, flags));
             if ((flags & VRING_DESC_F_NEXT) == 0) {
                 break;
@@ -641,8 +696,9 @@ public final class VirtioBlockDevice implements MmioDevice {
             return 0;
         }
 
-        int reqType = ram.read32(headerDesc.addr);
-        long sector = ram.read64(headerDesc.addr + 8L);
+        readRamBytesInto(headerDesc.addr, reqHeaderBuf, 0, 16);
+        int reqType = readU32LE(reqHeaderBuf, 0);
+        long sector = readU64LE(reqHeaderBuf, 8);
 
         int reqStatus = VIRTIO_BLK_S_OK;
         int writtenBytes = 0;
@@ -663,7 +719,7 @@ public final class VirtioBlockDevice implements MmioDevice {
                         if (d.len == 0) {
                             continue;
                         }
-                        byte[] buf = new byte[d.len];
+                        byte[] buf = acquireDmaBuffer(d.len);
                         backend.read(byteOff, buf, 0, d.len);
                         ram.writeBytes(d.addr, buf, 0, d.len);
                         byteOff += d.len;
@@ -688,7 +744,8 @@ public final class VirtioBlockDevice implements MmioDevice {
                             if (d.len == 0) {
                                 continue;
                             }
-                            byte[] buf = ram.readBytes(d.addr, d.len);
+                            byte[] buf = acquireDmaBuffer(d.len);
+                            readRamBytesInto(d.addr, buf, 0, d.len);
                             backend.write(byteOff, buf, 0, d.len);
                             byteOff += d.len;
                         }

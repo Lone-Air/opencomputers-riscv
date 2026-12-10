@@ -27,6 +27,7 @@ public class OcRiscVConfigTest {
     private int savedLinuxInstructionsPerTickSlice;
     private boolean savedUnlimitedExecutionSpeed;
     private int savedMaxSliceMillis;
+    private String savedDiskFlushMode;
     private int savedMaxValueHandles;
     private boolean savedDebugLogging;
     private boolean savedNativeAccelerator;
@@ -47,6 +48,7 @@ public class OcRiscVConfigTest {
         savedLinuxInstructionsPerTickSlice = OcRiscVConfig.linuxInstructionsPerTickSlice;
         savedUnlimitedExecutionSpeed = OcRiscVConfig.unlimitedExecutionSpeed;
         savedMaxSliceMillis = OcRiscVConfig.maxSliceMillis;
+        savedDiskFlushMode = OcRiscVConfig.diskFlushMode;
         savedMaxValueHandles = OcRiscVConfig.maxValueHandles;
         savedDebugLogging = OcRiscVConfig.enableDebugLogging;
         savedNativeAccelerator = OcRiscVConfig.enableNativeAccelerator;
@@ -62,6 +64,7 @@ public class OcRiscVConfigTest {
         OcRiscVConfig.linuxInstructionsPerTickSlice = savedLinuxInstructionsPerTickSlice;
         OcRiscVConfig.unlimitedExecutionSpeed = savedUnlimitedExecutionSpeed;
         OcRiscVConfig.maxSliceMillis = savedMaxSliceMillis;
+        OcRiscVConfig.diskFlushMode = savedDiskFlushMode;
         OcRiscVConfig.maxValueHandles = savedMaxValueHandles;
         OcRiscVConfig.enableDebugLogging = savedDebugLogging;
         OcRiscVConfig.enableNativeAccelerator = savedNativeAccelerator;
@@ -73,12 +76,14 @@ public class OcRiscVConfigTest {
     }
 
     @Test
-    public void testLegacyUnversionedConfigMigrates16MiBMaxRamAndLinuxSliceToV3() throws Exception {
+    public void testLegacyUnversionedConfigMigrates16MiBMaxRamAndLinuxSliceToV4() throws Exception {
         File cfgFile = new File(tempDir, "ocriscv.cfg");
         writeText(
             cfgFile,
             "# Configuration file\n\ngeneral {\n" + "    I:maxRamBytes=16777216\n"
                 + "    I:linuxInstructionsPerTickSlice=1000000\n"
+                + "    B:unlimitedExecutionSpeed=false\n"
+                + "    I:maxSliceMillis=40\n"
                 + "    I:minRamBytes=65536\n"
                 + "}\n");
 
@@ -89,21 +94,30 @@ public class OcRiscVConfigTest {
         assertEquals(
             OcRiscVConfig.DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE,
             OcRiscVConfig.linuxInstructionsPerTickSlice);
+        assertTrue(OcRiscVConfig.unlimitedExecutionSpeed);
+        assertEquals(OcRiscVConfig.DEFAULT_MAX_SLICE_MILLIS, OcRiscVConfig.maxSliceMillis);
+        assertEquals(OcRiscVConfig.DISK_FLUSH_MODE_COALESCED, OcRiscVConfig.diskFlushMode);
 
         String saved = readText(cfgFile);
         assertTrue("Expected migrated maxRamBytes=1073741824:\n" + saved, saved.contains("I:maxRamBytes=1073741824"));
         assertTrue(
             "Expected migrated linuxInstructionsPerTickSlice=20000000:\n" + saved,
             saved.contains("I:linuxInstructionsPerTickSlice=20000000"));
-        assertTrue("Expected persisted configVersion=3:\n" + saved, saved.contains("I:configVersion=3"));
+        assertTrue(
+            "Expected migrated unlimitedExecutionSpeed=true:\n" + saved,
+            saved.contains("B:unlimitedExecutionSpeed=true"));
+        assertTrue("Expected migrated maxSliceMillis=150:\n" + saved, saved.contains("I:maxSliceMillis=150"));
+        assertTrue("Expected persisted configVersion=4:\n" + saved, saved.contains("I:configVersion=4"));
 
-        // Re-synchronizing after migration keeps 1 GiB, 20M slice, and version 3.
+        // Re-synchronizing after migration keeps 1 GiB, 20M slice, unlimited=true, 150ms, and version 4.
         OcRiscVConfig.synchronizeConfiguration(cfgFile);
         assertEquals(OcRiscVConfig.CURRENT_CONFIG_VERSION, OcRiscVConfig.configVersion);
         assertEquals(OcRiscVConfig.DEFAULT_MAX_RAM_BYTES, OcRiscVConfig.maxRamBytes);
         assertEquals(
             OcRiscVConfig.DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE,
             OcRiscVConfig.linuxInstructionsPerTickSlice);
+        assertTrue(OcRiscVConfig.unlimitedExecutionSpeed);
+        assertEquals(OcRiscVConfig.DEFAULT_MAX_SLICE_MILLIS, OcRiscVConfig.maxSliceMillis);
     }
 
     @Test
@@ -119,7 +133,7 @@ public class OcRiscVConfigTest {
 
         String saved = readText(cfgFile);
         assertTrue("Expected custom maxRamBytes preserved:\n" + saved, saved.contains("I:maxRamBytes=" + custom512MiB));
-        assertTrue("Expected persisted configVersion=3:\n" + saved, saved.contains("I:configVersion=3"));
+        assertTrue("Expected persisted configVersion=4:\n" + saved, saved.contains("I:configVersion=4"));
     }
 
     @Test
@@ -134,45 +148,62 @@ public class OcRiscVConfigTest {
 
         OcRiscVConfig.synchronizeConfiguration(cfgFile);
 
-        assertEquals(3, OcRiscVConfig.configVersion);
+        assertEquals(4, OcRiscVConfig.configVersion);
         assertEquals(OcRiscVConfig.LEGACY_DEFAULT_MAX_RAM_BYTES, OcRiscVConfig.maxRamBytes);
         assertEquals(
             OcRiscVConfig.DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE,
             OcRiscVConfig.linuxInstructionsPerTickSlice);
+        assertTrue(OcRiscVConfig.unlimitedExecutionSpeed);
+        assertEquals(OcRiscVConfig.DEFAULT_MAX_SLICE_MILLIS, OcRiscVConfig.maxSliceMillis);
     }
 
     @Test
-    public void testVersion2ConfigPreservesCustomLinuxSliceAndVersion3PreservesExplicit1M() throws Exception {
-        File v2Custom = new File(tempDir, "v2_custom.cfg");
+    public void testVersion3MigrationPreservesCustomSliceAndVersion4PreservesExplicitOverrides() throws Exception {
+        File v3Custom = new File(tempDir, "v3_custom.cfg");
         writeText(
-            v2Custom,
-            "# Configuration file\n\ngeneral {\n" + "    I:configVersion=2\n"
-                + "    I:linuxInstructionsPerTickSlice=5000000\n"
-                + "}\n");
-
-        OcRiscVConfig.synchronizeConfiguration(v2Custom);
-        assertEquals(3, OcRiscVConfig.configVersion);
-        assertEquals(5_000_000, OcRiscVConfig.linuxInstructionsPerTickSlice);
-
-        File v3Explicit = new File(tempDir, "v3_explicit.cfg");
-        writeText(
-            v3Explicit,
+            v3Custom,
             "# Configuration file\n\ngeneral {\n" + "    I:configVersion=3\n"
                 + "    I:linuxInstructionsPerTickSlice=1000000\n"
+                + "    B:unlimitedExecutionSpeed=false\n"
+                + "    I:maxSliceMillis=80\n"
                 + "}\n");
 
-        OcRiscVConfig.synchronizeConfiguration(v3Explicit);
-        assertEquals(3, OcRiscVConfig.configVersion);
+        OcRiscVConfig.synchronizeConfiguration(v3Custom);
+        assertEquals(4, OcRiscVConfig.configVersion);
+        // v3 explicit 1M slice is preserved (not migrated since readConfigVersion >= 3).
         assertEquals(
             OcRiscVConfig.LEGACY_DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE,
             OcRiscVConfig.linuxInstructionsPerTickSlice);
+        // Untouched v3 default unlimitedExecutionSpeed=false migrates to true, while custom maxSliceMillis=80 stays!
+        assertTrue(OcRiscVConfig.unlimitedExecutionSpeed);
+        assertEquals(80, OcRiscVConfig.maxSliceMillis);
+
+        // Explicit v4 overrides (unlimited=false, maxSliceMillis=40, diskFlushMode=STRICT) MUST be preserved!
+        File v4Explicit = new File(tempDir, "v4_explicit.cfg");
+        writeText(
+            v4Explicit,
+            "# Configuration file\n\ngeneral {\n" + "    I:configVersion=4\n"
+                + "    B:unlimitedExecutionSpeed=false\n"
+                + "    I:maxSliceMillis=40\n"
+                + "    S:diskFlushMode=STRICT\n"
+                + "}\n");
+
+        OcRiscVConfig.synchronizeConfiguration(v4Explicit);
+        assertEquals(4, OcRiscVConfig.configVersion);
+        assertEquals(false, OcRiscVConfig.unlimitedExecutionSpeed);
+        assertEquals(40, OcRiscVConfig.maxSliceMillis);
+        assertEquals(OcRiscVConfig.DISK_FLUSH_MODE_STRICT, OcRiscVConfig.diskFlushMode);
+        assertTrue(OcRiscVConfig.isStrictDiskFlushMode());
     }
 
     @Test
-    public void testFreshConfigFileInitializesVersion3DefaultsAndRaisedCaps() throws Exception {
+    public void testFreshConfigFileInitializesVersion4DefaultsAndRaisedCaps() throws Exception {
         File cfgFile = new File(tempDir, "fresh_ocriscv.cfg");
         OcRiscVConfig.maxRamBytes = OcRiscVConfig.LEGACY_DEFAULT_MAX_RAM_BYTES;
         OcRiscVConfig.linuxInstructionsPerTickSlice = OcRiscVConfig.LEGACY_DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE;
+        OcRiscVConfig.unlimitedExecutionSpeed = false;
+        OcRiscVConfig.maxSliceMillis = OcRiscVConfig.LEGACY_DEFAULT_MAX_SLICE_MILLIS;
+        OcRiscVConfig.diskFlushMode = OcRiscVConfig.DISK_FLUSH_MODE_STRICT;
 
         OcRiscVConfig.synchronizeConfiguration(cfgFile);
 
@@ -181,30 +212,34 @@ public class OcRiscVConfigTest {
         assertEquals(
             OcRiscVConfig.DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE,
             OcRiscVConfig.linuxInstructionsPerTickSlice);
-        assertEquals(false, OcRiscVConfig.unlimitedExecutionSpeed);
+        assertTrue(OcRiscVConfig.unlimitedExecutionSpeed);
         assertEquals(OcRiscVConfig.DEFAULT_MAX_SLICE_MILLIS, OcRiscVConfig.maxSliceMillis);
+        assertEquals(OcRiscVConfig.DISK_FLUSH_MODE_COALESCED, OcRiscVConfig.diskFlushMode);
         String saved = readText(cfgFile);
-        assertTrue(saved.contains("I:configVersion=3"));
+        assertTrue(saved.contains("I:configVersion=4"));
         assertTrue(saved.contains("I:maxRamBytes=1073741824"));
         assertTrue(saved.contains("I:linuxInstructionsPerTickSlice=20000000"));
-        assertTrue(saved.contains("B:unlimitedExecutionSpeed=false"));
-        assertTrue(saved.contains("I:maxSliceMillis=40"));
+        assertTrue(saved.contains("B:unlimitedExecutionSpeed=true"));
+        assertTrue(saved.contains("I:maxSliceMillis=150"));
+        assertTrue(saved.contains("S:diskFlushMode=COALESCED"));
 
-        // Verify raised caps & unlimitedExecutionSpeed / maxSliceMillis bounds.
+        // Verify raised caps, maxSliceMillis bounds, and invalid diskFlushMode normalization.
         File highCaps = new File(tempDir, "high_caps.cfg");
         writeText(
             highCaps,
-            "# Configuration file\n\ngeneral {\n" + "    I:configVersion=3\n"
+            "# Configuration file\n\ngeneral {\n" + "    I:configVersion=4\n"
                 + "    I:instructionsPerTickSlice=100000000\n"
                 + "    I:linuxInstructionsPerTickSlice=1000000000\n"
                 + "    B:unlimitedExecutionSpeed=true\n"
-                + "    I:maxSliceMillis=120\n"
+                + "    I:maxSliceMillis=250\n"
+                + "    S:diskFlushMode=INVALID_MODE\n"
                 + "}\n");
         OcRiscVConfig.synchronizeConfiguration(highCaps);
         assertEquals(100_000_000, OcRiscVConfig.instructionsPerTickSlice);
         assertEquals(1_000_000_000, OcRiscVConfig.linuxInstructionsPerTickSlice);
         assertTrue(OcRiscVConfig.unlimitedExecutionSpeed);
-        assertEquals(120, OcRiscVConfig.maxSliceMillis);
+        assertEquals(250, OcRiscVConfig.maxSliceMillis);
+        assertEquals(OcRiscVConfig.DISK_FLUSH_MODE_COALESCED, OcRiscVConfig.diskFlushMode);
     }
 
     private static void writeText(File file, String content) throws IOException {

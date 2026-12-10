@@ -16,6 +16,7 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -42,6 +43,7 @@ import com.ocriscv.platform.Uart16550Device;
 import li.cil.oc.api.fs.FileSystem;
 import li.cil.oc.api.machine.Callback;
 import li.cil.oc.api.machine.ExecutionResult;
+import li.cil.oc.api.machine.LimitReachedException;
 import li.cil.oc.api.machine.Machine;
 import li.cil.oc.api.machine.MachineHost;
 import li.cil.oc.api.machine.Signal;
@@ -559,6 +561,422 @@ public class SpeedAndScreenTest {
             arch.close();
         } finally {
             isoFs.close();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Decoupled ServerTickEvent GPU flush, gpu.copy() scroll fast-path, & OC duty cycle
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testGpuCopyScrollFastPathNoPerFlushResolutionPollingAndLimitRecovery() {
+        final int w = 40;
+        final int h = 10;
+        RecordingGpuEnv gpuEnv = new RecordingGpuEnv(w, h);
+        OcConsoleBridge bridge = new OcConsoleBridge();
+
+        // Initial bind + fill 10 lines -> initial flush paints all 10 rows.
+        assertTrue(bridge.syncResolutionFromGpu(gpuEnv.machine, "gpu-1", "screen-1"));
+        assertEquals(w, bridge.getWidth());
+        assertEquals(h, bridge.getHeight());
+        for (int i = 0; i < h; i++) {
+            if (i > 0) {
+                bridge.feedOutput("\r\n");
+            }
+            bridge.feedOutput("LINE-" + i);
+        }
+        gpuEnv.worldTime = 1L;
+        bridge.flushToGpu(gpuEnv.machine, "gpu-1", "screen-1");
+        assertEquals("Initial flush must match screen text", bridge.getScreenText(), gpuEnv.renderScreen());
+
+        // Reset counters and scroll up by 1 line (cursor visible -> 2 rows: old cursor row + new bottom row with 3
+        // runs):
+        // MUST emit 1 gpu.copy(1, 2, w, h-1, 0, -1), ZERO getResolution/getViewport calls, and <= 4 gpu.set calls!
+        gpuEnv.resetCounts();
+        bridge.feedOutput("\r\nLINE-10");
+        gpuEnv.worldTime = 2L;
+        bridge.flushToGpu(gpuEnv.machine, "gpu-1", "screen-1");
+        assertEquals("No redundant getResolution() on steady-state flush", 0, gpuEnv.getResolutionCalls);
+        assertEquals("No redundant getViewport() on steady-state flush", 0, gpuEnv.getViewportCalls);
+        assertEquals("Single-line scroll must emit exactly 1 gpu.copy()", 1, gpuEnv.copyCalls);
+        assertTrue(
+            "Single-line scroll must emit <= 4 gpu.set() calls (old cursor row + 3 cursor-split runs), got "
+                + gpuEnv.setCalls,
+            gpuEnv.setCalls <= 4);
+        assertEquals(
+            "GPU framebuffer after 1-line gpu.copy scroll must match exact grid",
+            bridge.getScreenText(),
+            gpuEnv.renderScreen());
+
+        // With cursor rendering off, a 1-line scroll emits literally 1 gpu.copy() + 1 gpu.set()!
+        bridge.setRenderCursor(false);
+        gpuEnv.worldTime = 3L;
+        bridge.flushToGpu(gpuEnv.machine, "gpu-1", "screen-1");
+        gpuEnv.resetCounts();
+        bridge.feedOutput("\r\nLINE-10B");
+        gpuEnv.worldTime = 4L;
+        bridge.flushToGpu(gpuEnv.machine, "gpu-1", "screen-1");
+        assertEquals("Cursor-off 1-line scroll must emit 1 gpu.copy()", 1, gpuEnv.copyCalls);
+        assertEquals("Cursor-off 1-line scroll must emit exactly 1 gpu.set()", 1, gpuEnv.setCalls);
+        assertEquals(
+            "GPU framebuffer after cursor-off 1-line scroll must match exact grid",
+            bridge.getScreenText(),
+            gpuEnv.renderScreen());
+        bridge.setRenderCursor(true);
+        gpuEnv.worldTime = 5L;
+        bridge.flushToGpu(gpuEnv.machine, "gpu-1", "screen-1");
+
+        // Multi-line scroll (3 lines): emits 1 gpu.copy(1, 4, w, h-3, 0, -3) and <= 6 gpu.set calls!
+        gpuEnv.resetCounts();
+        bridge.feedOutput("\r\nLINE-11\r\nLINE-12\r\nLINE-13");
+        gpuEnv.worldTime = 6L;
+        bridge.flushToGpu(gpuEnv.machine, "gpu-1", "screen-1");
+        assertEquals("3-line scroll must coalesce into 1 gpu.copy()", 1, gpuEnv.copyCalls);
+        assertEquals("No redundant getResolution() on steady-state flush", 0, gpuEnv.getResolutionCalls);
+        assertTrue(
+            "3-line scroll must emit far fewer gpu.set calls than full repaint, got " + gpuEnv.setCalls,
+            gpuEnv.setCalls <= 6);
+        assertEquals(
+            "GPU framebuffer after 3-line gpu.copy scroll must match exact grid",
+            bridge.getScreenText(),
+            gpuEnv.renderScreen());
+
+        // LimitReachedException recovery: fail on the 1st gpu.set call, then succeed on next tick!
+        gpuEnv.resetCounts();
+        gpuEnv.failAfterSetCalls = 0; // throw LimitReachedException on 1st set
+        bridge.feedOutput("\r\nLINE-14");
+        gpuEnv.worldTime = 7L;
+        bridge.flushToGpu(gpuEnv.machine, "gpu-1", "screen-1");
+        assertTrue("Unflushed rows must remain dirty after LimitReachedException", bridge.hasDirtyRows());
+
+        gpuEnv.failAfterSetCalls = -1;
+        gpuEnv.worldTime = 8L;
+        bridge.flushToGpu(gpuEnv.machine, "gpu-1", "screen-1");
+        assertFalse("Dirty rows must clear after recovery tick", bridge.hasDirtyRows());
+        assertEquals(
+            "GPU framebuffer after LimitReachedException recovery must match exact grid",
+            bridge.getScreenText(),
+            gpuEnv.renderScreen());
+    }
+
+    @Test
+    public void testDecoupledServerTickConsoleFlushZeroSyncCallsHighDutyCycleAndResponsivePause() {
+        byte[] uartSpamKernel = buildUartSpamLinuxImage();
+        OcRiscVConfig.enableNativeAccelerator = NativeLoader.isAvailable();
+        OcRiscVConfig.unlimitedExecutionSpeed = true;
+        OcRiscVConfig.maxSliceMillis = 60;
+
+        boolean prevServerTickActive = RiscVArchitecture.isServerTickConsoleFlushActive();
+        RiscVArchitecture.setServerTickConsoleFlushActive(true);
+        DecoupledSchedulerEnv env = new DecoupledSchedulerEnv(uartSpamKernel, 80, 25);
+        RiscVArchitecture arch = env.createArch(16 * 1024 * 1024);
+        assertTrue(arch.initialize());
+        try {
+            bootToLinuxMode(arch);
+            assertTrue(arch.isLinuxMode());
+
+            // Simulate 4 slices with GTNH OC 12ms executionDelay + ServerTickEvent flushing GPU independently!
+            int syncCallsDuringLinux = 0;
+            long activeNanosTotal = 0L;
+            long simStartNanos = System.nanoTime();
+            for (int i = 0; i < 4; i++) {
+                long s0 = System.nanoTime();
+                ExecutionResult res = arch.runThreaded(false);
+                long s1 = System.nanoTime();
+                activeNanosTotal += (s1 - s0);
+                if (res instanceof ExecutionResult.SynchronizedCall) {
+                    syncCallsDuringLinux++;
+                    arch.runSynchronized();
+                } else {
+                    assertTrue(
+                        "Active Linux slice must return Sleep(0), got " + res,
+                        res instanceof ExecutionResult.Sleep);
+                    assertEquals(0, ((ExecutionResult.Sleep) res).ticks);
+                }
+                // Simulate ServerTickEvent (Phase.END) flushing dirty consoles on the server thread.
+                env.worldTime++;
+                RiscVArchitecture.flushAllPendingConsolesOnServerThread();
+                // Simulate OC's 12ms executionDelay between slices.
+                try {
+                    Thread.sleep(12L);
+                } catch (InterruptedException ignored) {}
+            }
+            long totalWallNanos = System.nanoTime() - simStartNanos;
+            double dutyPct = (activeNanosTotal * 100.0) / (double) Math.max(1L, totalWallNanos);
+
+            assertEquals("Zero SynchronizedCall GPU stalls during Linux runtime", 0, syncCallsDuringLinux);
+            assertTrue("Decoupled ServerTickEvent must flush UART spam to GPU", env.gpuSetCalls > 0);
+            assertTrue(
+                "Expected high OC CPU duty cycle (>= 75% at 60ms slice / 12ms delay), got " + dutyPct + "%",
+                dutyPct >= 75.0);
+
+            // Verify cooperative pause responsiveness even with maxSliceMillis = 250ms:
+            // setting machine.isPaused() = true from another thread after 15ms must break the slice quickly!
+            OcRiscVConfig.maxSliceMillis = 250;
+            final DecoupledSchedulerEnv envRef = env;
+            Thread pauser = new Thread(new Runnable() {
+
+                @Override
+                public void run() {
+                    try {
+                        Thread.sleep(15L);
+                    } catch (InterruptedException ignored) {}
+                    envRef.paused = true;
+                }
+            });
+            pauser.start();
+            long p0 = System.nanoTime();
+            ExecutionResult pauseRes = arch.runThreaded(false);
+            long pauseElapsedMs = (System.nanoTime() - p0) / 1_000_000L;
+            try {
+                pauser.join(1000L);
+            } catch (InterruptedException ignored) {}
+            assertTrue("Paused slice must yield cleanly", pauseRes instanceof ExecutionResult.Sleep);
+            assertTrue(
+                "Paused slice must exit well before 250ms maxSliceMillis (took " + pauseElapsedMs + " ms)",
+                pauseElapsedMs < 150L);
+        } finally {
+            RiscVArchitecture.setServerTickConsoleFlushActive(prevServerTickActive);
+            arch.close();
+        }
+    }
+
+    private static byte[] buildUartSpamLinuxImage() {
+        // Minimal RISC-V Linux Image writing 'A' repeatedly to NS16550A THR (0x10000000) in a loop.
+        byte[] img = new byte[128];
+        ByteBuffer bb = ByteBuffer.wrap(img)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        bb.putInt(0, 0x0400_006F); // jal x0, +64
+        bb.putLong(8, 0x0020_0000L);
+        bb.putLong(16, img.length);
+        System.arraycopy("RISCV\0\0\0".getBytes(StandardCharsets.US_ASCII), 0, img, 48, 8);
+        img[56] = 'R';
+        img[57] = 'S';
+        img[58] = 'C';
+        img[59] = 0x05;
+        // 64: lui t0, 0x10000 (0x100002B7)
+        // 68: addi t1, x0, 'A' (0x04100313)
+        // 72: addi t2, x0, 1024 (spin inner loop so UART writes happen periodically, not every insn)
+        // 76: addi t2, t2, -1
+        // 80: bne t2, x0, -4
+        // 84: sb t1, 0(t0) (0x00628023)
+        // 88: jal x0, -16 (back to 72)
+        bb.putInt(64, 0x1000_02B7);
+        bb.putInt(68, encI(0x13, 6, 0, 0, 'A'));
+        bb.putInt(72, encI(0x13, 7, 0, 0, 1024));
+        bb.putInt(76, encI(0x13, 7, 0, 7, -1));
+        bb.putInt(80, encB(1, 7, 0, -4));
+        bb.putInt(84, (6 << 20) | (5 << 15) | (0 << 12) | 0x23); // sb t1, 0(t0)
+        bb.putInt(88, encJ(0, -16));
+        return img;
+    }
+
+    private static final class RecordingGpuEnv {
+
+        final int width;
+        final int height;
+        final char[][] grid;
+        final Machine machine;
+        long worldTime = 1L;
+        int getResolutionCalls;
+        int getViewportCalls;
+        int copyCalls;
+        int setCalls;
+        int failAfterSetCalls = -1;
+
+        RecordingGpuEnv(final int width, final int height) {
+            this.width = width;
+            this.height = height;
+            this.grid = new char[height][width];
+            for (int y = 0; y < height; y++) {
+                Arrays.fill(grid[y], ' ');
+            }
+            this.machine = (Machine) Proxy.newProxyInstance(
+                Machine.class.getClassLoader(),
+                new Class<?>[] { Machine.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                        String n = method.getName();
+                        if ("worldTime".equals(n)) return Long.valueOf(worldTime);
+                        if ("invoke".equals(n) && args != null && args.length == 3 && "gpu-1".equals(args[0])) {
+                            String m = (String) args[1];
+                            Object[] a = (Object[]) args[2];
+                            if ("setActiveBuffer".equals(m) || "bind".equals(m)) {
+                                return new Object[] { Boolean.TRUE };
+                            }
+                            if ("getScreen".equals(m)) {
+                                return new Object[] { "screen-1" };
+                            }
+                            if ("getResolution".equals(m)) {
+                                getResolutionCalls++;
+                                return new Object[] { Integer.valueOf(width), Integer.valueOf(height) };
+                            }
+                            if ("getViewport".equals(m)) {
+                                getViewportCalls++;
+                                return new Object[] { Integer.valueOf(width), Integer.valueOf(height) };
+                            }
+                            if ("setForeground".equals(m) || "setBackground".equals(m)) {
+                                return new Object[] { Integer.valueOf(0) };
+                            }
+                            if ("copy".equals(m)) {
+                                copyCalls++;
+                                int sx = ((Number) a[0]).intValue() - 1;
+                                int sy = ((Number) a[1]).intValue() - 1;
+                                int cw = ((Number) a[2]).intValue();
+                                int ch = ((Number) a[3]).intValue();
+                                int tx = ((Number) a[4]).intValue();
+                                int ty = ((Number) a[5]).intValue();
+                                char[][] tmp = new char[ch][cw];
+                                for (int r = 0; r < ch; r++) {
+                                    for (int c = 0; c < cw; c++) {
+                                        if (sy + r >= 0 && sy + r < height && sx + c >= 0 && sx + c < width) {
+                                            tmp[r][c] = grid[sy + r][sx + c];
+                                        }
+                                    }
+                                }
+                                for (int r = 0; r < ch; r++) {
+                                    int dy = sy + r + ty;
+                                    for (int c = 0; c < cw; c++) {
+                                        int dx = sx + c + tx;
+                                        if (dy >= 0 && dy < height && dx >= 0 && dx < width) {
+                                            grid[dy][dx] = tmp[r][c];
+                                        }
+                                    }
+                                }
+                                return new Object[] { Boolean.TRUE };
+                            }
+                            if ("set".equals(m)) {
+                                if (failAfterSetCalls >= 0 && setCalls >= failAfterSetCalls) {
+                                    throw new LimitReachedException();
+                                }
+                                setCalls++;
+                                int x = ((Number) a[0]).intValue() - 1;
+                                int y = ((Number) a[1]).intValue() - 1;
+                                String text = String.valueOf(a[2]);
+                                if (y >= 0 && y < height) {
+                                    for (int i = 0; i < text.length() && (x + i) < width; i++) {
+                                        if (x + i >= 0) {
+                                            grid[y][x + i] = text.charAt(i);
+                                        }
+                                    }
+                                }
+                                return new Object[] { Boolean.TRUE };
+                            }
+                        }
+                        return null;
+                    }
+                });
+        }
+
+        void resetCounts() {
+            getResolutionCalls = 0;
+            getViewportCalls = 0;
+            copyCalls = 0;
+            setCalls = 0;
+        }
+
+        String renderScreen() {
+            StringBuilder sb = new StringBuilder();
+            for (int y = 0; y < height; y++) {
+                if (y > 0) {
+                    sb.append('\n');
+                }
+                sb.append(grid[y]);
+            }
+            return sb.toString();
+        }
+    }
+
+    private static final class DecoupledSchedulerEnv {
+
+        final byte[] eepromBytes;
+        final int gpuW;
+        final int gpuH;
+        final Map<String, String> components = new LinkedHashMap<String, String>();
+        final MachineHost host;
+        final Machine machine;
+        volatile boolean running = true;
+        volatile boolean paused = false;
+        volatile long worldTime = 1L;
+        volatile int gpuSetCalls = 0;
+
+        DecoupledSchedulerEnv(final byte[] eepromBytes, final int gpuW, final int gpuH) {
+            this.eepromBytes = eepromBytes;
+            this.gpuW = gpuW;
+            this.gpuH = gpuH;
+            this.components.put("eeprom-1", "eeprom");
+            this.components.put("gpu-1", "gpu");
+            this.components.put("screen-1", "screen");
+
+            this.host = (MachineHost) Proxy.newProxyInstance(
+                MachineHost.class.getClassLoader(),
+                new Class<?>[] { MachineHost.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("internalComponents".equals(method.getName())) {
+                            return Collections.<ItemStack>emptyList();
+                        }
+                        return null;
+                    }
+                });
+
+            this.machine = (Machine) Proxy.newProxyInstance(
+                Machine.class.getClassLoader(),
+                new Class<?>[] { Machine.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String n = method.getName();
+                        if ("host".equals(n)) return host;
+                        if ("components".equals(n)) return components;
+                        if ("isRunning".equals(n)) return Boolean.valueOf(running);
+                        if ("isPaused".equals(n)) return Boolean.valueOf(paused);
+                        if ("upTime".equals(n)) return Double.valueOf(worldTime / 20.0);
+                        if ("worldTime".equals(n)) return Long.valueOf(worldTime);
+                        if ("popSignal".equals(n)) return null;
+                        if ("invoke".equals(n) && args != null && args.length == 3) {
+                            String addr = (String) args[0];
+                            String m = (String) args[1];
+                            if ("eeprom-1".equals(addr) && "get".equals(m)) {
+                                return new Object[] { eepromBytes };
+                            }
+                            if ("gpu-1".equals(addr)) {
+                                if ("bind".equals(m) || "setActiveBuffer".equals(m) || "copy".equals(m)) {
+                                    return new Object[] { Boolean.TRUE };
+                                }
+                                if ("getScreen".equals(m)) {
+                                    return new Object[] { "screen-1" };
+                                }
+                                if ("getResolution".equals(m) || "getViewport".equals(m)) {
+                                    return new Object[] { Integer.valueOf(gpuW), Integer.valueOf(gpuH) };
+                                }
+                                if ("setForeground".equals(m) || "setBackground".equals(m)) {
+                                    return new Object[] { Integer.valueOf(0) };
+                                }
+                                if ("set".equals(m)) {
+                                    gpuSetCalls++;
+                                    return new Object[] { Boolean.TRUE };
+                                }
+                            }
+                        }
+                        return null;
+                    }
+                });
+        }
+
+        RiscVArchitecture createArch(final int ramBytes) {
+            return new RiscVArchitecture(machine) {
+
+                @Override
+                protected int computeMemoryBytes(Iterable<ItemStack> comps) {
+                    return ramBytes;
+                }
+            };
         }
     }
 

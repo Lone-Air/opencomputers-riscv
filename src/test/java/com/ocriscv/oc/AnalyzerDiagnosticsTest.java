@@ -384,6 +384,10 @@ public class AnalyzerDiagnosticsTest {
             assertEquals(
                 "chat.ocriscv.analyzer.guest.bios",
                 ((ChatComponentTranslation) line2.getFormatArgs()[0]).getKey());
+            assertEquals(
+                "Expected 8 format args for runtime_jit (including duty cycle)",
+                8,
+                line2.getFormatArgs().length);
         } finally {
             arch.close();
         }
@@ -503,6 +507,103 @@ public class AnalyzerDiagnosticsTest {
         assertEquals("1.25G", RiscVAnalyzerHandler.formatStepCount(1_250_000_000L));
         assertEquals("0.0", RiscVAnalyzerHandler.formatMips(Double.NaN));
         assertEquals("100.0", RiscVAnalyzerHandler.formatPercent(105.0));
+    }
+
+    @Test
+    public void testActiveMipsIgnoresTinyWfiWakeupsAndDiskSyncStallsAndReportsDutyCycle() {
+        byte[] spinEeprom = wordsToBytes(encI(0x13, 5, 0, 5, 1), encB(1, 5, 0, -4));
+        OcRiscVConfig.enableNativeAccelerator = false;
+        MockMachineHarness harness = new MockMachineHarness(spinEeprom, true);
+        RiscVArchitecture arch = harness.createArch();
+        try {
+            assertTrue(arch.initialize());
+
+            // 1. Record 4 active busy slices: 10M instructions in 10ms = 1000.0 MIPS, with 12ms OC delay
+            // between 150ms-scale busy slices -> verify duty cycle & active MIPS.
+            long t = 1_000_000_000L;
+            for (int i = 0; i < 4; i++) {
+                long start = t;
+                long end = start + 150_000_000L; // 150 ms active
+                arch.recordSliceTelemetry(150_000_000L, start, end, 0L); // 1000.0 MIPS
+                t = end + 12_000_000L; // 12 ms OC executionDelay
+            }
+
+            RiscVArchitecture.ExecutionDiagnostics busyDiag = arch.getExecutionDiagnosticsAt(t);
+            assertEquals("Active MIPS should be 1000.0", 1000.0, busyDiag.getRecentMips(), 0.5);
+            assertTrue(
+                "Duty cycle during 150ms active / 12ms delay should be >= 90%, got " + busyDiag.getDutyCyclePercent(),
+                busyDiag.getDutyCyclePercent() >= 90.0 && busyDiag.getDutyCyclePercent() <= 96.0);
+            assertTrue("Effective wall MIPS should be >= 900", busyDiag.getEffectiveWallMips() >= 900.0);
+
+            // 2. Now simulate sitting at an idle Linux shell prompt: 10 tiny WFI wakeup slices (< 100k steps),
+            // each taking 0.5ms for 2,000 steps (4 MIPS) separated by 50ms MC ticks!
+            for (int i = 0; i < 10; i++) {
+                long start = t;
+                long end = start + 500_000L; // 0.5 ms
+                arch.recordSliceTelemetry(2_000L, start, end, 0L);
+                t = end + 50_000_000L; // 50 ms idle tick
+            }
+
+            RiscVArchitecture.ExecutionDiagnostics idleDiag = arch.getExecutionDiagnosticsAt(t);
+            assertEquals(
+                "Tiny WFI wakeup slices (<100k steps) must NOT pollute active MIPS into fake ~20 MIPS",
+                1000.0,
+                idleDiag.getRecentMips(),
+                0.5);
+            assertTrue(
+                "Duty cycle should drop noticeably when mostly idle in WFI, got " + idleDiag.getDutyCyclePercent(),
+                idleDiag.getDutyCyclePercent() < 60.0);
+
+            // 3. Simulate a busy slice containing a 5ms synchronous FD.sync() disk stall inside a 15ms slice
+            // (10ms pure CPU time executing 10M steps -> still 1000.0 MIPS!).
+            long syncStart = t;
+            long syncEnd = syncStart + 15_000_000L;
+            arch.recordSliceTelemetry(10_000_000L, syncStart, syncEnd, 5_000_000L);
+            RiscVArchitecture.ExecutionDiagnostics afterDiskDiag = arch.getExecutionDiagnosticsAt(syncEnd);
+            assertEquals(
+                "Disk sync stall must be excluded from pure active CPU MIPS",
+                1000.0,
+                afterDiskDiag.getRecentMips(),
+                0.5);
+
+            // 4. Verify RiscVAnalyzerHandler formats duty cycle cleanly for both JIT and Interpreter lines.
+            RiscVArchitecture.ExecutionDiagnostics jitDiag = new RiscVArchitecture.ExecutionDiagnostics(
+                RiscVArchitecture.ExecutionMode.TCG_JIT,
+                null,
+                true,
+                false,
+                1234.5,
+                92.6,
+                1_000_000_000L,
+                999_000_000L,
+                1_000_000L,
+                4096,
+                2L);
+            ChatComponentTranslation jitLine = RiscVAnalyzerHandler.formatRuntimeLine(-1, jitDiag);
+            assertEquals("1234.5", jitLine.getFormatArgs()[1]);
+            assertEquals("92.6", jitLine.getFormatArgs()[2]);
+
+            ChatComponentTranslation rackInterpLine = RiscVAnalyzerHandler.formatRuntimeLine(
+                3,
+                new RiscVArchitecture.ExecutionDiagnostics(
+                    RiscVArchitecture.ExecutionMode.C_INTERPRETER,
+                    "config enableNativeJit=false",
+                    true,
+                    false,
+                    210.4,
+                    88.3,
+                    500_000L,
+                    0L,
+                    0L,
+                    0,
+                    0L));
+            assertEquals("chat.ocriscv.analyzer.rack.runtime_interp", rackInterpLine.getKey());
+            assertEquals(Integer.valueOf(3), rackInterpLine.getFormatArgs()[0]);
+            assertEquals("210.4", rackInterpLine.getFormatArgs()[2]);
+            assertEquals("88.3", rackInterpLine.getFormatArgs()[3]);
+        } finally {
+            arch.close();
+        }
     }
 
     // -------------------------------------------------------------------------
