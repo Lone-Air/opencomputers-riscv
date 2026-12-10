@@ -620,6 +620,16 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
             flushSync();
             return;
         }
+        flushAsync();
+    }
+
+    /**
+     * Non-blocking flush for Minecraft server-thread autosaves: writes dirty cached chunks to the
+     * OS page cache and schedules a coalesced background {@code FD.sync()} on the shared daemon
+     * flusher thread without ever blocking the calling thread on {@code FD.sync()} (even when
+     * {@code diskFlushMode=STRICT}).
+     */
+    public void flushAsync() throws IOException {
         synchronized (this) {
             ensureOpen();
             if (readOnly || !dirty) {

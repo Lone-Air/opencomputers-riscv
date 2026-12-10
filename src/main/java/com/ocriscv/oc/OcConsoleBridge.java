@@ -5,6 +5,7 @@ import java.util.Arrays;
 
 import net.minecraft.nbt.NBTTagCompound;
 
+import com.ocriscv.display.ScreenT4Buffer;
 import com.ocriscv.platform.Uart16550Device;
 
 import li.cil.oc.api.machine.LimitReachedException;
@@ -53,18 +54,71 @@ public final class OcConsoleBridge {
         0xFFFFFF // 15: Bright White
     };
 
-    private static final int MAX_CSI_PARAMS = 16;
+    private static final int MAX_CSI_PARAMS = 32;
+    private static final int MAX_CSI_SUBPARAMS = 8;
+    private static final int MAX_STRING_SEQ_LEN = 256;
+
+    /**
+     * Generic RX byte sink for VT100/xterm terminal query replies and keyboard input,
+     * supporting both {@link Uart16550Device} ({@code ttyS0}) and
+     * {@link com.ocriscv.platform.VirtioConsoleDevice} ({@code hvc0}).
+     */
+    public interface ReplySink {
+
+        void pushRxBytes(byte[] bytes);
+    }
 
     private static final byte[] SEQ_UP = new byte[] { 0x1B, '[', 'A' };
     private static final byte[] SEQ_DOWN = new byte[] { 0x1B, '[', 'B' };
     private static final byte[] SEQ_RIGHT = new byte[] { 0x1B, '[', 'C' };
     private static final byte[] SEQ_LEFT = new byte[] { 0x1B, '[', 'D' };
+    private static final byte[] SEQ_APP_UP = new byte[] { 0x1B, 'O', 'A' };
+    private static final byte[] SEQ_APP_DOWN = new byte[] { 0x1B, 'O', 'B' };
+    private static final byte[] SEQ_APP_RIGHT = new byte[] { 0x1B, 'O', 'C' };
+    private static final byte[] SEQ_APP_LEFT = new byte[] { 0x1B, 'O', 'D' };
     private static final byte[] SEQ_HOME = new byte[] { 0x1B, '[', 'H' };
     private static final byte[] SEQ_END = new byte[] { 0x1B, '[', 'F' };
+    private static final byte[] SEQ_APP_HOME = new byte[] { 0x1B, 'O', 'H' };
+    private static final byte[] SEQ_APP_END = new byte[] { 0x1B, 'O', 'F' };
     private static final byte[] SEQ_DELETE = new byte[] { 0x1B, '[', '3', '~' };
     private static final byte[] SEQ_INSERT = new byte[] { 0x1B, '[', '2', '~' };
     private static final byte[] SEQ_PGUP = new byte[] { 0x1B, '[', '5', '~' };
     private static final byte[] SEQ_PGDN = new byte[] { 0x1B, '[', '6', '~' };
+
+    /** DEC Special Graphics character set (0x5F..0x7E) for box drawing and ncurses/tmux borders. */
+    private static final char[] DEC_SPECIAL_GRAPHICS = new char[] { ' ', // 0x5F '_'
+        '\u25C6', // 0x60 '`' diamond
+        '\u2592', // 0x61 'a' checkerboard
+        '\u2409', // 0x62 'b' HT
+        '\u240C', // 0x63 'c' FF
+        '\u240D', // 0x64 'd' CR
+        '\u240A', // 0x65 'e' LF
+        '\u00B0', // 0x66 'f' degree
+        '\u00B1', // 0x67 'g' plus/minus
+        '\u2424', // 0x68 'h' NL
+        '\u240B', // 0x69 'i' VT
+        '\u2518', // 0x6A 'j' lower-right corner
+        '\u2510', // 0x6B 'k' upper-right corner
+        '\u250C', // 0x6C 'l' upper-left corner
+        '\u2514', // 0x6D 'm' lower-left corner
+        '\u253C', // 0x6E 'n' crossing lines
+        '\u23BA', // 0x6F 'o' scan line 1
+        '\u23BB', // 0x70 'p' scan line 3
+        '\u2500', // 0x71 'q' horizontal line
+        '\u23BC', // 0x72 'r' scan line 7
+        '\u23BD', // 0x73 's' scan line 9
+        '\u251C', // 0x74 't' left tee
+        '\u2524', // 0x75 'u' right tee
+        '\u2534', // 0x76 'v' bottom tee
+        '\u252C', // 0x77 'w' top tee
+        '\u2502', // 0x78 'x' vertical line
+        '\u2264', // 0x79 'y' less-than-or-equal
+        '\u2265', // 0x7A 'z' greater-than-or-equal
+        '\u03C0', // 0x7B '{' pi
+        '\u2260', // 0x7C '|' not-equal
+        '\u00A3', // 0x7D '}' UK pound
+        '\u00B7' // 0x7E '~' centered dot
+    };
 
     private enum ParserState {
         NORMAL,
@@ -72,7 +126,12 @@ public final class OcConsoleBridge {
         CSI,
         OSC,
         OSC_ESC,
-        CHARSET
+        DCS,
+        DCS_ESC,
+        ST_STRING,
+        ST_STRING_ESC,
+        CHARSET,
+        ESC_SKIP_ONE
     }
 
     /** Short-lived in-memory lock guarding terminal grid, cursor, parser, and dirty tracking. */
@@ -110,6 +169,19 @@ public final class OcConsoleBridge {
     private int savedFgPaletteIdx = -1;
     private boolean savedBold;
     private boolean savedReverse;
+    private boolean savedOriginMode;
+    private boolean savedAutoWrap = true;
+    private boolean savedG0LineDrawing;
+    private boolean savedG1LineDrawing;
+    private boolean savedShiftOut;
+
+    // Alternate screen buffer state (ESC[?1049h/l, ESC[?1047h/l, ESC[?47h/l).
+    private boolean usingAltScreen;
+    private char[][] savedMainCells;
+    private int[][] savedMainFgColors;
+    private int[][] savedMainBgColors;
+    private int savedMainWidth;
+    private int savedMainHeight;
 
     private int scrollTop;
     private int scrollBottom;
@@ -119,6 +191,14 @@ public final class OcConsoleBridge {
     private int currentFgPaletteIdx = -1;
     private boolean bold;
     private boolean reverse;
+    private boolean originMode;
+    private boolean autoWrap = true;
+    private boolean applicationCursorKeys;
+    private boolean bracketedPaste;
+    private boolean g0LineDrawing;
+    private boolean g1LineDrawing;
+    private boolean shiftOut;
+    private char lastPrintedChar;
     private boolean cursorVisible = true;
     private boolean renderCursor = true;
     private boolean bellPending;
@@ -126,14 +206,21 @@ public final class OcConsoleBridge {
     // Escape sequence parser state (transient across ticks/saves).
     private ParserState parserState = ParserState.NORMAL;
     private final int[] csiParams = new int[MAX_CSI_PARAMS];
+    private final int[][] csiSubParams = new int[MAX_CSI_PARAMS][MAX_CSI_SUBPARAMS];
+    private final int[] csiSubParamCounts = new int[MAX_CSI_PARAMS];
     private int csiParamCount;
     private int csiCurrentParam;
     private boolean csiHasCurrentParam;
+    private boolean csiInSubParam;
     private char csiPrefix;
+    private char csiIntermediate;
+    private int charsetTarget;
+    private final StringBuilder oscBuf = new StringBuilder(64);
+    private final StringBuilder dcsBuf = new StringBuilder(64);
 
-    // Optional UART RX sink for VT100/ANSI terminal query replies (ESC[6n, ESC[18t, ESC[5n, ESC[c).
+    // Optional RX sink for VT100/ANSI terminal query replies (ESC[6n, ESC[18t, ESC[5n, ESC[c, ESC[>q, OSC 10/11).
     private Uart16550Device replyUart;
-    private Uart16550Device activeReplyUart;
+    private ReplySink activeReplySink;
 
     // Incremental UTF-8 decoder state.
     private int utf8CodePoint;
@@ -149,6 +236,15 @@ public final class OcConsoleBridge {
     private int prevRenderedCursorY = -1;
     private boolean prevRenderedCursorVisible;
     private volatile long lastFlushWorldTime = Long.MIN_VALUE;
+
+    // Tier 4 TrueColor Screen flush tracking (guarded by flushLock).
+    private ScreenT4Buffer t4LastTarget;
+    private int t4LastWidth = -1;
+    private int t4LastHeight = -1;
+    private long t4LastGridGen = -1L;
+    private int t4PrevCursorX = -1;
+    private int t4PrevCursorY = -1;
+    private boolean t4PrevCursorVisible;
 
     public OcConsoleBridge() {
         this(DEFAULT_WIDTH, DEFAULT_HEIGHT);
@@ -186,6 +282,12 @@ public final class OcConsoleBridge {
     }
 
     private void resetLocked() {
+        this.usingAltScreen = false;
+        this.savedMainCells = null;
+        this.savedMainFgColors = null;
+        this.savedMainBgColors = null;
+        this.savedMainWidth = 0;
+        this.savedMainHeight = 0;
         this.cursorX = 0;
         this.cursorY = 0;
         this.pendingWrap = false;
@@ -197,6 +299,11 @@ public final class OcConsoleBridge {
         this.savedFgPaletteIdx = -1;
         this.savedBold = false;
         this.savedReverse = false;
+        this.savedOriginMode = false;
+        this.savedAutoWrap = true;
+        this.savedG0LineDrawing = false;
+        this.savedG1LineDrawing = false;
+        this.savedShiftOut = false;
         this.scrollTop = 0;
         this.scrollBottom = height - 1;
         this.currentFg = DEFAULT_FG;
@@ -204,6 +311,14 @@ public final class OcConsoleBridge {
         this.currentFgPaletteIdx = -1;
         this.bold = false;
         this.reverse = false;
+        this.originMode = false;
+        this.autoWrap = true;
+        this.applicationCursorKeys = false;
+        this.bracketedPaste = false;
+        this.g0LineDrawing = false;
+        this.g1LineDrawing = false;
+        this.shiftOut = false;
+        this.lastPrintedChar = 0;
         this.cursorVisible = true;
         this.bellPending = false;
         this.pendingFullScrollUp = 0;
@@ -217,12 +332,45 @@ public final class OcConsoleBridge {
         this.prevRenderedCursorVisible = false;
     }
 
+    private void softResetLocked() {
+        this.cursorVisible = true;
+        this.originMode = false;
+        this.autoWrap = true;
+        this.applicationCursorKeys = false;
+        this.scrollTop = 0;
+        this.scrollBottom = height - 1;
+        this.pendingWrap = false;
+        this.g0LineDrawing = false;
+        this.g1LineDrawing = false;
+        this.shiftOut = false;
+        resetAttributes();
+        this.savedCursorX = 0;
+        this.savedCursorY = 0;
+        this.savedPendingWrap = false;
+        this.savedFg = DEFAULT_FG;
+        this.savedBg = DEFAULT_BG;
+        this.savedFgPaletteIdx = -1;
+        this.savedBold = false;
+        this.savedReverse = false;
+        this.savedOriginMode = false;
+        this.savedAutoWrap = true;
+        this.savedG0LineDrawing = false;
+        this.savedG1LineDrawing = false;
+        this.savedShiftOut = false;
+        markCursorRowsDirtyLocked();
+    }
+
     private void resetParserState() {
         this.parserState = ParserState.NORMAL;
         this.csiParamCount = 0;
         this.csiCurrentParam = 0;
         this.csiHasCurrentParam = false;
+        this.csiInSubParam = false;
         this.csiPrefix = 0;
+        this.csiIntermediate = 0;
+        this.charsetTarget = 0;
+        this.oscBuf.setLength(0);
+        this.dcsBuf.setLength(0);
         this.utf8CodePoint = 0;
         this.utf8Remaining = 0;
     }
@@ -244,19 +392,31 @@ public final class OcConsoleBridge {
             int oldH = this.height;
 
             allocateGridLocked(clampedW, clampedH);
-            int copyW = Math.min(oldW, clampedW);
-            int copyH = Math.min(oldH, clampedH);
-            for (int y = 0; y < clampedH; y++) {
-                Arrays.fill(cells[y], ' ');
-                Arrays.fill(fgColors[y], DEFAULT_FG);
-                Arrays.fill(bgColors[y], DEFAULT_BG);
-                if (y < copyH) {
-                    System.arraycopy(oldCells[y], 0, cells[y], 0, copyW);
-                    System.arraycopy(oldFg[y], 0, fgColors[y], 0, copyW);
-                    System.arraycopy(oldBg[y], 0, bgColors[y], 0, copyW);
-                }
-                dirtyRows[y] = true;
+            copyGridInto(oldCells, oldFg, oldBg, oldW, oldH, cells, fgColors, bgColors, clampedW, clampedH);
+            Arrays.fill(dirtyRows, true);
+
+            if (usingAltScreen && savedMainCells != null) {
+                char[][] newMainCells = new char[clampedH][clampedW];
+                int[][] newMainFg = new int[clampedH][clampedW];
+                int[][] newMainBg = new int[clampedH][clampedW];
+                copyGridInto(
+                    savedMainCells,
+                    savedMainFgColors,
+                    savedMainBgColors,
+                    savedMainWidth,
+                    savedMainHeight,
+                    newMainCells,
+                    newMainFg,
+                    newMainBg,
+                    clampedW,
+                    clampedH);
+                savedMainCells = newMainCells;
+                savedMainFgColors = newMainFg;
+                savedMainBgColors = newMainBg;
+                savedMainWidth = clampedW;
+                savedMainHeight = clampedH;
             }
+
             this.cursorX = clamp(this.cursorX, 0, clampedW - 1);
             this.cursorY = clamp(this.cursorY, 0, clampedH - 1);
             this.savedCursorX = clamp(this.savedCursorX, 0, clampedW - 1);
@@ -265,6 +425,34 @@ public final class OcConsoleBridge {
             this.prevRenderedCursorX = -1;
             this.prevRenderedCursorY = -1;
             this.prevRenderedCursorVisible = false;
+        }
+    }
+
+    private static void copyGridInto(char[][] srcCells, int[][] srcFg, int[][] srcBg, int srcW, int srcH,
+        char[][] dstCells, int[][] dstFg, int[][] dstBg, int dstW, int dstH) {
+        int copyW = Math.min(srcW, dstW);
+        int copyH = Math.min(srcH, dstH);
+        for (int y = 0; y < dstH; y++) {
+            Arrays.fill(dstCells[y], ' ');
+            Arrays.fill(dstFg[y], DEFAULT_FG);
+            Arrays.fill(dstBg[y], DEFAULT_BG);
+            if (y < copyH) {
+                System.arraycopy(srcCells[y], 0, dstCells[y], 0, copyW);
+                System.arraycopy(srcFg[y], 0, dstFg[y], 0, copyW);
+                System.arraycopy(srcBg[y], 0, dstBg[y], 0, copyW);
+            }
+        }
+    }
+
+    public boolean isUsingAltScreen() {
+        synchronized (gridLock) {
+            return usingAltScreen;
+        }
+    }
+
+    public boolean isApplicationCursorKeys() {
+        synchronized (gridLock) {
+            return applicationCursorKeys;
         }
     }
 
@@ -495,31 +683,58 @@ public final class OcConsoleBridge {
     }
 
     public void feedOutput(byte[] bytes, int offset, int length) {
-        feedOutput(bytes, offset, length, null);
+        feedOutput(bytes, offset, length, (ReplySink) null);
     }
 
-    public void feedOutput(byte[] bytes, int offset, int length, Uart16550Device replySink) {
+    public void feedOutput(byte[] bytes, int offset, int length, final Uart16550Device replySink) {
+        ReplySink wrapped = (replySink == null) ? null : new ReplySink() {
+
+            @Override
+            public void pushRxBytes(byte[] replyBytes) {
+                replySink.pushRxBytes(replyBytes);
+            }
+        };
+        feedOutput(bytes, offset, length, wrapped);
+    }
+
+    public void feedOutput(byte[] bytes, int offset, int length, ReplySink replySink) {
         if (bytes == null || length <= 0) {
             return;
         }
         synchronized (gridLock) {
-            Uart16550Device prevSink = this.activeReplyUart;
-            this.activeReplyUart = (replySink != null) ? replySink : this.replyUart;
+            ReplySink prevSink = this.activeReplySink;
+            if (replySink != null) {
+                this.activeReplySink = replySink;
+            } else if (this.activeReplySink == null && this.replyUart != null) {
+                final Uart16550Device defaultUart = this.replyUart;
+                this.activeReplySink = new ReplySink() {
+
+                    @Override
+                    public void pushRxBytes(byte[] replyBytes) {
+                        defaultUart.pushRxBytes(replyBytes);
+                    }
+                };
+            }
             try {
                 int end = Math.min(bytes.length, offset + length);
                 for (int i = Math.max(0, offset); i < end; i++) {
                     processByte(bytes[i] & 0xFF);
                 }
             } finally {
-                this.activeReplyUart = prevSink;
+                this.activeReplySink = prevSink;
             }
         }
     }
 
     private void emitTerminalReply(String reply) {
-        Uart16550Device sink = (activeReplyUart != null) ? activeReplyUart : replyUart;
-        if (sink != null && reply != null && !reply.isEmpty()) {
-            sink.pushRxBytes(reply.getBytes(StandardCharsets.US_ASCII));
+        if (reply == null || reply.isEmpty()) {
+            return;
+        }
+        byte[] ascii = reply.getBytes(StandardCharsets.US_ASCII);
+        if (activeReplySink != null) {
+            activeReplySink.pushRxBytes(ascii);
+        } else if (replyUart != null) {
+            replyUart.pushRxBytes(ascii);
         }
     }
 
@@ -568,19 +783,69 @@ public final class OcConsoleBridge {
                 break;
             case OSC_ESC:
                 if (b == '\\') {
+                    executeOsc();
                     parserState = ParserState.NORMAL;
+                } else if (b == 0x1B) {
+                    // Stay in OSC_ESC
                 } else {
                     parserState = ParserState.OSC;
                 }
                 break;
+            case DCS:
+                processDcsByte(b);
+                break;
+            case DCS_ESC:
+                if (b == '\\') {
+                    executeDcs();
+                    parserState = ParserState.NORMAL;
+                } else if (b == 0x1B) {
+                    // Stay in DCS_ESC
+                } else {
+                    parserState = ParserState.DCS;
+                }
+                break;
+            case ST_STRING:
+                if (b == 0x1B) {
+                    parserState = ParserState.ST_STRING_ESC;
+                } else if (b == 0x18 || b == 0x1A) {
+                    parserState = ParserState.NORMAL;
+                }
+                break;
+            case ST_STRING_ESC:
+                if (b == '\\') {
+                    parserState = ParserState.NORMAL;
+                } else if (b != 0x1B) {
+                    parserState = ParserState.ST_STRING;
+                }
+                break;
             case CHARSET:
-                // Consume the single charset designator byte (e.g. 'B', '0') and return to normal.
+                applyCharsetDesignator(b);
+                parserState = ParserState.NORMAL;
+                break;
+            case ESC_SKIP_ONE:
                 parserState = ParserState.NORMAL;
                 break;
             default:
                 parserState = ParserState.NORMAL;
                 break;
         }
+    }
+
+    private void applyCharsetDesignator(int b) {
+        boolean isDecSpecial = (b == '0');
+        if (charsetTarget == 0) {
+            g0LineDrawing = isDecSpecial;
+        } else if (charsetTarget == 1) {
+            g1LineDrawing = isDecSpecial;
+        }
+    }
+
+    private char mapActiveCharset(int b) {
+        boolean useDec = shiftOut ? g1LineDrawing : g0LineDrawing;
+        if (useDec && b >= 0x5F && b <= 0x7E) {
+            return DEC_SPECIAL_GRAPHICS[b - 0x5F];
+        }
+        return (char) b;
     }
 
     private void processAsciiNormal(int b) {
@@ -610,6 +875,12 @@ public final class OcConsoleBridge {
                 pendingWrap = false;
                 cursorX = 0;
                 break;
+            case 0x0E: // SO: shift out (select G1 character set)
+                shiftOut = true;
+                break;
+            case 0x0F: // SI: shift in (select G0 character set)
+                shiftOut = false;
+                break;
             case 0x1B: // ESC
                 parserState = ParserState.ESC;
                 break;
@@ -617,7 +888,7 @@ public final class OcConsoleBridge {
                 break;
             default:
                 if (b >= 0x20) {
-                    putChar((char) b);
+                    putChar(mapActiveCharset(b));
                 }
                 break;
         }
@@ -630,16 +901,42 @@ public final class OcConsoleBridge {
                 csiParamCount = 0;
                 csiCurrentParam = 0;
                 csiHasCurrentParam = false;
+                csiInSubParam = false;
                 csiPrefix = 0;
+                csiIntermediate = 0;
                 break;
             case ']':
+                oscBuf.setLength(0);
                 parserState = ParserState.OSC;
                 break;
+            case 'P': // DCS: Device Control String
+                dcsBuf.setLength(0);
+                parserState = ParserState.DCS;
+                break;
+            case '_': // APC: Application Program Command
+            case '^': // PM: Privacy Message
+            case 'X': // SOS: Start of String
+                parserState = ParserState.ST_STRING;
+                break;
             case '(':
-            case ')':
-            case '*':
-            case '+':
+                charsetTarget = 0;
                 parserState = ParserState.CHARSET;
+                break;
+            case ')':
+                charsetTarget = 1;
+                parserState = ParserState.CHARSET;
+                break;
+            case '*':
+                charsetTarget = 2;
+                parserState = ParserState.CHARSET;
+                break;
+            case '+':
+                charsetTarget = 3;
+                parserState = ParserState.CHARSET;
+                break;
+            case '#':
+            case ' ':
+                parserState = ParserState.ESC_SKIP_ONE;
                 break;
             case '7': // DECSC: save cursor & attributes
                 saveCursor();
@@ -674,9 +971,51 @@ public final class OcConsoleBridge {
 
     private void processOscByte(int b) {
         if (b == 0x07) {
+            executeOsc();
             parserState = ParserState.NORMAL;
         } else if (b == 0x1B) {
             parserState = ParserState.OSC_ESC;
+        } else if (b == 0x18 || b == 0x1A) {
+            oscBuf.setLength(0);
+            parserState = ParserState.NORMAL;
+        } else if (oscBuf.length() < MAX_STRING_SEQ_LEN) {
+            oscBuf.append((char) b);
+        }
+    }
+
+    private void executeOsc() {
+        if (oscBuf.length() == 0) {
+            return;
+        }
+        String payload = oscBuf.toString();
+        oscBuf.setLength(0);
+        if ("10;?".equals(payload)) {
+            emitTerminalReply("\033]10;rgb:ffff/ffff/ffff\033\\");
+        } else if ("11;?".equals(payload)) {
+            emitTerminalReply("\033]11;rgb:0000/0000/0000\033\\");
+        }
+    }
+
+    private void processDcsByte(int b) {
+        if (b == 0x1B) {
+            parserState = ParserState.DCS_ESC;
+        } else if (b == 0x18 || b == 0x1A) {
+            dcsBuf.setLength(0);
+            parserState = ParserState.NORMAL;
+        } else if (dcsBuf.length() < MAX_STRING_SEQ_LEN) {
+            dcsBuf.append((char) b);
+        }
+    }
+
+    private void executeDcs() {
+        if (dcsBuf.length() == 0) {
+            return;
+        }
+        String payload = dcsBuf.toString();
+        dcsBuf.setLength(0);
+        // Respond cleanly to XTGETTCAP (ESC P + q <hex> ESC \) so tmux/vim never block waiting on timeout.
+        if (payload.startsWith("+q")) {
+            emitTerminalReply("\033P0+r\033\\");
         }
     }
 
@@ -701,6 +1040,11 @@ public final class OcConsoleBridge {
             return;
         }
 
+        if (b == ':') {
+            pushCsiSubParamDelimiter();
+            return;
+        }
+
         if (b == ';') {
             pushCsiParam();
             return;
@@ -708,19 +1052,22 @@ public final class OcConsoleBridge {
 
         if (b >= 0x3C && b <= 0x3F) {
             // Private/secondary parameter prefix bytes ('<', '=', '>', '?').
-            if (csiParamCount == 0 && !csiHasCurrentParam && csiPrefix == 0) {
+            if (csiParamCount == 0 && !csiHasCurrentParam && !csiInSubParam && csiPrefix == 0) {
                 csiPrefix = (char) b;
             }
             return;
         }
 
         if (b >= 0x20 && b <= 0x2F) {
-            // Intermediate bytes: ignore safely while staying in CSI.
+            // Intermediate bytes (e.g. '!' for DECSTR, '$' for DECRQM, ' ' for DECSCUSR).
+            if (csiIntermediate == 0) {
+                csiIntermediate = (char) b;
+            }
             return;
         }
 
         if (b >= 0x40 && b <= 0x7E) {
-            if (csiHasCurrentParam || csiParamCount > 0) {
+            if (csiHasCurrentParam || csiParamCount > 0 || csiInSubParam) {
                 pushCsiParam();
             }
             executeCsi((char) b);
@@ -731,10 +1078,39 @@ public final class OcConsoleBridge {
         parserState = ParserState.NORMAL;
     }
 
+    private void pushCsiSubParamDelimiter() {
+        if (csiParamCount < MAX_CSI_PARAMS) {
+            if (!csiInSubParam) {
+                csiParams[csiParamCount] = csiHasCurrentParam ? csiCurrentParam : 0;
+                csiSubParamCounts[csiParamCount] = 0;
+                csiInSubParam = true;
+            } else {
+                int subCount = csiSubParamCounts[csiParamCount];
+                if (subCount < MAX_CSI_SUBPARAMS) {
+                    csiSubParams[csiParamCount][subCount] = csiHasCurrentParam ? csiCurrentParam : 0;
+                    csiSubParamCounts[csiParamCount] = subCount + 1;
+                }
+            }
+        }
+        csiCurrentParam = 0;
+        csiHasCurrentParam = false;
+    }
+
     private void pushCsiParam() {
         if (csiParamCount < MAX_CSI_PARAMS) {
-            csiParams[csiParamCount++] = csiHasCurrentParam ? csiCurrentParam : 0;
+            if (csiInSubParam) {
+                int subCount = csiSubParamCounts[csiParamCount];
+                if (subCount < MAX_CSI_SUBPARAMS) {
+                    csiSubParams[csiParamCount][subCount] = csiHasCurrentParam ? csiCurrentParam : 0;
+                    csiSubParamCounts[csiParamCount] = subCount + 1;
+                }
+                csiParamCount++;
+            } else {
+                csiSubParamCounts[csiParamCount] = 0;
+                csiParams[csiParamCount++] = csiHasCurrentParam ? csiCurrentParam : 0;
+            }
         }
+        csiInSubParam = false;
         csiCurrentParam = 0;
         csiHasCurrentParam = false;
     }
@@ -766,6 +1142,18 @@ public final class OcConsoleBridge {
         if (csiPrefix != 0) {
             return;
         }
+        if (csiIntermediate != 0) {
+            if (csiIntermediate == '!' && finalChar == 'p') {
+                // DECSTR: soft terminal reset
+                softResetLocked();
+            } else if (csiIntermediate == '$' && finalChar == 'p') {
+                // DECRQM (ANSI mode): report not recognized cleanly so tmux/ncurses never blocks
+                int mode = csiParamRaw(0, 0);
+                emitTerminalReply("\033[" + mode + ";0$y");
+            }
+            // CSI Ps SP q (DECSCUSR cursor style) and other intermediate sequences safely ignored.
+            return;
+        }
 
         switch (finalChar) {
             case 'A': { // CUU: cursor up
@@ -782,7 +1170,8 @@ public final class OcConsoleBridge {
                 cursorY = Math.min(maxRow, cursorY + n);
                 break;
             }
-            case 'C': { // CUF: cursor forward (right)
+            case 'C': // CUF: cursor forward (right)
+            case 'a': { // HPR: horizontal position relative
                 int n = csiParam(0, 1);
                 pendingWrap = false;
                 cursorX = Math.min(width - 1, cursorX + n);
@@ -794,18 +1183,27 @@ public final class OcConsoleBridge {
                 cursorX = Math.max(0, cursorX - n);
                 break;
             }
+            case 'e': { // VPR: vertical position relative
+                int n = csiParam(0, 1);
+                pendingWrap = false;
+                int maxRow = originMode ? scrollBottom : (height - 1);
+                cursorY = Math.min(maxRow, cursorY + n);
+                break;
+            }
             case 'E': { // CNL: cursor next line
                 int n = csiParam(0, 1);
                 pendingWrap = false;
                 cursorX = 0;
-                cursorY = Math.min(height - 1, cursorY + n);
+                int maxRow = (cursorY >= scrollTop && cursorY <= scrollBottom) ? scrollBottom : height - 1;
+                cursorY = Math.min(maxRow, cursorY + n);
                 break;
             }
             case 'F': { // CPL: cursor previous line
                 int n = csiParam(0, 1);
                 pendingWrap = false;
                 cursorX = 0;
-                cursorY = Math.max(0, cursorY - n);
+                int minRow = (cursorY >= scrollTop && cursorY <= scrollBottom) ? scrollTop : 0;
+                cursorY = Math.max(minRow, cursorY - n);
                 break;
             }
             case 'G': // CHA: cursor horizontal absolute
@@ -815,10 +1213,41 @@ public final class OcConsoleBridge {
                 cursorX = clamp(col, 0, width - 1);
                 break;
             }
+            case 'I': { // CHT: cursor forward tabulation
+                int n = csiParam(0, 1);
+                pendingWrap = false;
+                for (int t = 0; t < n && cursorX < width - 1; t++) {
+                    cursorX = Math.min(width - 1, ((cursorX / 8) + 1) * 8);
+                }
+                break;
+            }
+            case 'Z': { // CBT: cursor backward tabulation
+                int n = csiParam(0, 1);
+                pendingWrap = false;
+                for (int t = 0; t < n && cursorX > 0; t++) {
+                    int prev = ((cursorX - 1) / 8) * 8;
+                    cursorX = Math.max(0, prev);
+                }
+                break;
+            }
+            case 'b': { // REP: repeat preceding graphic character
+                if (lastPrintedChar != 0) {
+                    int count = Math.min(csiParam(0, 1), width * height);
+                    char ch = lastPrintedChar;
+                    for (int k = 0; k < count; k++) {
+                        putChar(ch);
+                    }
+                }
+                break;
+            }
             case 'd': { // VPA: vertical position absolute
                 int row = csiParam(0, 1) - 1;
                 pendingWrap = false;
-                cursorY = clamp(row, 0, height - 1);
+                if (originMode) {
+                    cursorY = clamp(scrollTop + row, scrollTop, scrollBottom);
+                } else {
+                    cursorY = clamp(row, 0, height - 1);
+                }
                 break;
             }
             case 'H': // CUP: cursor position
@@ -826,7 +1255,11 @@ public final class OcConsoleBridge {
                 int row = csiParam(0, 1) - 1;
                 int col = csiParam(1, 1) - 1;
                 pendingWrap = false;
-                cursorY = clamp(row, 0, height - 1);
+                if (originMode) {
+                    cursorY = clamp(scrollTop + row, scrollTop, scrollBottom);
+                } else {
+                    cursorY = clamp(row, 0, height - 1);
+                }
                 cursorX = clamp(col, 0, width - 1);
                 break;
             }
@@ -839,13 +1272,17 @@ public final class OcConsoleBridge {
                 break;
             }
             case 'L': { // IL: insert lines
+                pendingWrap = false;
                 if (cursorY >= scrollTop && cursorY <= scrollBottom) {
+                    cursorX = 0;
                     scrollDown(cursorY, scrollBottom, csiParam(0, 1));
                 }
                 break;
             }
             case 'M': { // DL: delete lines
+                pendingWrap = false;
                 if (cursorY >= scrollTop && cursorY <= scrollBottom) {
+                    cursorX = 0;
                     scrollUp(cursorY, scrollBottom, csiParam(0, 1));
                 }
                 break;
@@ -885,8 +1322,9 @@ public final class OcConsoleBridge {
             case 'n': { // DSR: Device Status Report
                 int mode = csiParamRaw(0, 0);
                 if (mode == 6) {
-                    // CPR: Cursor Position Report (1-based row;col)
-                    emitTerminalReply("\033[" + (cursorY + 1) + ";" + (cursorX + 1) + "R");
+                    // CPR: Cursor Position Report (1-based row;col, relative to scrollTop when DECOM active)
+                    int reportRow = originMode ? (cursorY - scrollTop + 1) : (cursorY + 1);
+                    emitTerminalReply("\033[" + reportRow + ";" + (cursorX + 1) + "R");
                 } else if (mode == 5) {
                     // Device Status OK
                     emitTerminalReply("\033[0n");
@@ -907,9 +1345,9 @@ public final class OcConsoleBridge {
                 }
                 break;
             }
-            case 'c': { // DA1: Primary Device Attributes (VT100 with AVO)
+            case 'c': { // DA1: Primary Device Attributes (VT220 with ANSI color)
                 if (csiParamRaw(0, 0) == 0) {
-                    emitTerminalReply("\033[?1;2c");
+                    emitTerminalReply("\033[?62;22c");
                 }
                 break;
             }
@@ -926,7 +1364,7 @@ public final class OcConsoleBridge {
                     scrollBottom = height - 1;
                 }
                 cursorX = 0;
-                cursorY = 0;
+                cursorY = originMode ? scrollTop : 0;
                 pendingWrap = false;
                 break;
             }
@@ -936,11 +1374,51 @@ public final class OcConsoleBridge {
     }
 
     private void executePrivateCsi(char finalChar) {
+        if (csiIntermediate == '$' && finalChar == 'p') {
+            // DECRQM (DEC Private Mode Request): ESC[?Ps$p -> ESC[?Ps;Pm$y
+            int mode = csiParamRaw(0, 0);
+            int status;
+            switch (mode) {
+                case 1:
+                    status = applicationCursorKeys ? 1 : 2;
+                    break;
+                case 6:
+                    status = originMode ? 1 : 2;
+                    break;
+                case 7:
+                    status = autoWrap ? 1 : 2;
+                    break;
+                case 25:
+                    status = cursorVisible ? 1 : 2;
+                    break;
+                case 47:
+                case 1047:
+                case 1049:
+                    status = usingAltScreen ? 1 : 2;
+                    break;
+                case 2004:
+                    status = bracketedPaste ? 1 : 2;
+                    break;
+                case 2026:
+                    // Synchronized output recognized (currently reset) so tmux never stalls waiting
+                    status = 2;
+                    break;
+                default:
+                    status = 0;
+                    break;
+            }
+            emitTerminalReply("\033[?" + mode + ";" + status + "$y");
+            return;
+        }
+        if (csiIntermediate != 0) {
+            return;
+        }
         if (finalChar == 'n') {
             int mode = csiParamRaw(0, 0);
             if (mode == 6) {
                 // DECXCPR: Extended Cursor Position Report (1-based row;col)
-                emitTerminalReply("\033[?" + (cursorY + 1) + ";" + (cursorX + 1) + "R");
+                int reportRow = originMode ? (cursorY - scrollTop + 1) : (cursorY + 1);
+                emitTerminalReply("\033[?" + reportRow + ";" + (cursorX + 1) + "R");
             } else if (mode == 5) {
                 emitTerminalReply("\033[?0n");
             }
@@ -952,19 +1430,156 @@ public final class OcConsoleBridge {
         boolean enable = (finalChar == 'h');
         for (int i = 0; i < csiParamCount; i++) {
             int mode = csiParams[i];
-            if (mode == 25) {
-                if (cursorVisible != enable) {
-                    cursorVisible = enable;
-                    markCursorRowsDirtyLocked();
-                }
+            switch (mode) {
+                case 1: // DECCKM: application cursor keys
+                    applicationCursorKeys = enable;
+                    break;
+                case 6: // DECOM: origin mode
+                    originMode = enable;
+                    cursorX = 0;
+                    cursorY = enable ? scrollTop : 0;
+                    pendingWrap = false;
+                    break;
+                case 7: // DECAWM: auto-wrap mode
+                    autoWrap = enable;
+                    if (!enable) {
+                        pendingWrap = false;
+                    }
+                    break;
+                case 25: // DECTCEM: show/hide cursor
+                    if (cursorVisible != enable) {
+                        cursorVisible = enable;
+                        markCursorRowsDirtyLocked();
+                    }
+                    break;
+                case 47: // Switch to/from alternate screen buffer (no cursor save/restore)
+                    if (enable) {
+                        enterAltScreenLocked(false, false);
+                    } else {
+                        exitAltScreenLocked(false);
+                    }
+                    break;
+                case 1047: // Switch to/from alternate screen buffer (clearing alt buffer)
+                    if (enable) {
+                        enterAltScreenLocked(false, true);
+                    } else {
+                        exitAltScreenLocked(false);
+                    }
+                    break;
+                case 1048: // Save/restore cursor (DECSC/DECRC)
+                    if (enable) {
+                        saveCursor();
+                    } else {
+                        restoreCursor();
+                    }
+                    break;
+                case 1049: // Save cursor + switch to cleared alt screen / restore main screen + cursor
+                    if (enable) {
+                        enterAltScreenLocked(true, true);
+                    } else {
+                        exitAltScreenLocked(true);
+                    }
+                    break;
+                case 2004: // Bracketed paste mode
+                    bracketedPaste = enable;
+                    break;
+                default:
+                    break;
             }
         }
     }
 
     private void executeSecondaryCsi(char finalChar) {
+        if (csiIntermediate != 0) {
+            return;
+        }
         if (finalChar == 'c' && csiParamRaw(0, 0) == 0) {
-            // DA2: Secondary Device Attributes (VT100/xterm-compatible terminal)
-            emitTerminalReply("\033[>0;10;1c");
+            // DA2: Secondary Device Attributes (xterm version 95+ so tmux enables modern capabilities)
+            emitTerminalReply("\033[>0;95;0c");
+        } else if (finalChar == 'q' && csiParamRaw(0, 0) == 0) {
+            // XTVERSION: terminal version query (ESC[>q / ESC[>0q)
+            emitTerminalReply("\033P>|xterm(370)\033\\");
+        }
+    }
+
+    private void enterAltScreenLocked(boolean saveCur, boolean clearAlt) {
+        if (saveCur) {
+            saveCursor();
+        }
+        if (!usingAltScreen) {
+            savedMainCells = this.cells;
+            savedMainFgColors = this.fgColors;
+            savedMainBgColors = this.bgColors;
+            savedMainWidth = this.width;
+            savedMainHeight = this.height;
+            this.cells = new char[height][width];
+            this.fgColors = new int[height][width];
+            this.bgColors = new int[height][width];
+            usingAltScreen = true;
+            for (int y = 0; y < height; y++) {
+                clearRow(y, DEFAULT_FG, DEFAULT_BG);
+            }
+        } else if (clearAlt) {
+            for (int y = 0; y < height; y++) {
+                clearRow(y, DEFAULT_FG, DEFAULT_BG);
+            }
+        }
+        this.scrollTop = 0;
+        this.scrollBottom = height - 1;
+        this.originMode = false;
+        this.pendingWrap = false;
+        this.pendingFullScrollUp = 0;
+        this.gridGeneration++;
+        this.prevRenderedCursorX = -1;
+        this.prevRenderedCursorY = -1;
+        this.prevRenderedCursorVisible = false;
+        Arrays.fill(dirtyRows, true);
+    }
+
+    private void exitAltScreenLocked(boolean restoreCur) {
+        if (usingAltScreen) {
+            if (savedMainCells != null) {
+                if (savedMainWidth == this.width && savedMainHeight == this.height) {
+                    this.cells = savedMainCells;
+                    this.fgColors = savedMainFgColors;
+                    this.bgColors = savedMainBgColors;
+                } else {
+                    char[][] adaptedCells = new char[height][width];
+                    int[][] adaptedFg = new int[height][width];
+                    int[][] adaptedBg = new int[height][width];
+                    copyGridInto(
+                        savedMainCells,
+                        savedMainFgColors,
+                        savedMainBgColors,
+                        savedMainWidth,
+                        savedMainHeight,
+                        adaptedCells,
+                        adaptedFg,
+                        adaptedBg,
+                        width,
+                        height);
+                    this.cells = adaptedCells;
+                    this.fgColors = adaptedFg;
+                    this.bgColors = adaptedBg;
+                }
+            }
+            savedMainCells = null;
+            savedMainFgColors = null;
+            savedMainBgColors = null;
+            savedMainWidth = 0;
+            savedMainHeight = 0;
+            usingAltScreen = false;
+            this.scrollTop = 0;
+            this.scrollBottom = height - 1;
+            this.pendingFullScrollUp = 0;
+            this.gridGeneration++;
+            this.prevRenderedCursorX = -1;
+            this.prevRenderedCursorY = -1;
+            this.prevRenderedCursorVisible = false;
+            Arrays.fill(dirtyRows, true);
+        }
+        if (restoreCur) {
+            restoreCursor();
         }
     }
 
@@ -1017,34 +1632,52 @@ public final class OcConsoleBridge {
     }
 
     private int parseExtendedColor(int index, boolean foreground) {
+        // ITU T.416 colon-separated sub-parameters: 38:5:idx, 38:2::r:g:b, or 38:2:r:g:b
+        int subCount = csiSubParamCounts[index];
+        if (subCount > 0) {
+            int mode = csiSubParams[index][0];
+            if (mode == 5 && subCount >= 2) {
+                applyExtendedRgb(ansi256ToRgb(csiSubParams[index][1]), foreground);
+            } else if (mode == 2 && subCount >= 5) {
+                int r = clamp(csiSubParams[index][2], 0, 255);
+                int g = clamp(csiSubParams[index][3], 0, 255);
+                int b = clamp(csiSubParams[index][4], 0, 255);
+                applyExtendedRgb((r << 16) | (g << 8) | b, foreground);
+            } else if (mode == 2 && subCount == 4) {
+                int r = clamp(csiSubParams[index][1], 0, 255);
+                int g = clamp(csiSubParams[index][2], 0, 255);
+                int b = clamp(csiSubParams[index][3], 0, 255);
+                applyExtendedRgb((r << 16) | (g << 8) | b, foreground);
+            }
+            return index;
+        }
+
+        // Standard semicolon-separated parameters: 38;5;idx or 38;2;r;g;b
         if (index + 1 >= csiParamCount) {
             return index;
         }
         int mode = csiParams[index + 1];
         if (mode == 5 && index + 2 < csiParamCount) {
-            int rgb = ansi256ToRgb(csiParams[index + 2]);
-            if (foreground) {
-                currentFgPaletteIdx = -1;
-                currentFg = rgb;
-            } else {
-                currentBg = rgb;
-            }
+            applyExtendedRgb(ansi256ToRgb(csiParams[index + 2]), foreground);
             return index + 2;
         }
         if (mode == 2 && index + 4 < csiParamCount) {
             int r = clamp(csiParams[index + 2], 0, 255);
             int g = clamp(csiParams[index + 3], 0, 255);
             int b = clamp(csiParams[index + 4], 0, 255);
-            int rgb = (r << 16) | (g << 8) | b;
-            if (foreground) {
-                currentFgPaletteIdx = -1;
-                currentFg = rgb;
-            } else {
-                currentBg = rgb;
-            }
+            applyExtendedRgb((r << 16) | (g << 8) | b, foreground);
             return index + 4;
         }
         return index;
+    }
+
+    private void applyExtendedRgb(int rgb, boolean foreground) {
+        if (foreground) {
+            currentFgPaletteIdx = -1;
+            currentFg = rgb;
+        } else {
+            currentBg = rgb;
+        }
     }
 
     private static int ansi256ToRgb(int n) {
@@ -1091,6 +1724,11 @@ public final class OcConsoleBridge {
         savedFgPaletteIdx = currentFgPaletteIdx;
         savedBold = bold;
         savedReverse = reverse;
+        savedOriginMode = originMode;
+        savedAutoWrap = autoWrap;
+        savedG0LineDrawing = g0LineDrawing;
+        savedG1LineDrawing = g1LineDrawing;
+        savedShiftOut = shiftOut;
     }
 
     private void restoreCursor() {
@@ -1102,6 +1740,11 @@ public final class OcConsoleBridge {
         currentFgPaletteIdx = savedFgPaletteIdx;
         bold = savedBold;
         reverse = savedReverse;
+        originMode = savedOriginMode;
+        autoWrap = savedAutoWrap;
+        g0LineDrawing = savedG0LineDrawing;
+        g1LineDrawing = savedG1LineDrawing;
+        shiftOut = savedShiftOut;
     }
 
     private void putCodePoint(int cp) {
@@ -1118,9 +1761,12 @@ public final class OcConsoleBridge {
     private void putChar(char ch) {
         if (pendingWrap) {
             pendingWrap = false;
-            cursorX = 0;
-            lineFeed();
+            if (autoWrap) {
+                cursorX = 0;
+                lineFeed();
+            }
         }
+        lastPrintedChar = ch;
         int fg = effectiveFg();
         int bg = effectiveBg();
         if (cells[cursorY][cursorX] != ch || fgColors[cursorY][cursorX] != fg || bgColors[cursorY][cursorX] != bg) {
@@ -1130,7 +1776,9 @@ public final class OcConsoleBridge {
             dirtyRows[cursorY] = true;
         }
         if (cursorX >= width - 1) {
-            pendingWrap = true;
+            if (autoWrap) {
+                pendingWrap = true;
+            }
         } else {
             cursorX++;
         }
@@ -1543,6 +2191,105 @@ public final class OcConsoleBridge {
     }
 
     /**
+     * Renders dirty terminal rows directly into a {@link ScreenT4Buffer} using {@code BitmapFont8x16}
+     * with full 24-bit TrueColor {@code fgColors}/{@code bgColors} fidelity (zero OC GPU calls).
+     *
+     * @param target       destination Tier 4 pixel framebuffer
+     * @param forceFull    forces a complete repaint (e.g. when returning from pixel mode)
+     * @param consumeDirty when {@code true}, clears {@code dirtyRows}/{@code pendingFullScrollUp}
+     *                     after snapshotting (set {@code false} when an OC GPU flush will follow)
+     * @return {@code true} if at least one row was rendered
+     */
+    public boolean flushToScreenT4(ScreenT4Buffer target, boolean forceFull, boolean consumeDirty) {
+        if (target == null) {
+            return false;
+        }
+        synchronized (flushLock) {
+            final int w;
+            final int h;
+            final long snapGen;
+            final int curX;
+            final int curY;
+            final boolean drawCur;
+            boolean anyRowToPaint = false;
+
+            synchronized (gridLock) {
+                w = this.width;
+                h = this.height;
+                snapGen = this.gridGeneration;
+                curX = this.cursorX;
+                curY = this.cursorY;
+                drawCur = this.renderCursor && this.cursorVisible;
+
+                boolean needFull = forceFull || (t4LastTarget != target)
+                    || (t4LastWidth != w)
+                    || (t4LastHeight != h)
+                    || (t4LastGridGen != snapGen)
+                    || (this.pendingFullScrollUp > 0);
+
+                boolean cursorMoved = (drawCur != t4PrevCursorVisible)
+                    || (drawCur && (curX != t4PrevCursorX || curY != t4PrevCursorY));
+
+                ensureSnapshotCapacity(w, h);
+                for (int y = 0; y < h; y++) {
+                    boolean paintRow = needFull || dirtyRows[y] || (cursorMoved && (y == curY || y == t4PrevCursorY));
+                    snapDirtyRows[y] = paintRow;
+                    if (paintRow) {
+                        System.arraycopy(cells[y], 0, snapCells[y], 0, w);
+                        System.arraycopy(fgColors[y], 0, snapFgColors[y], 0, w);
+                        System.arraycopy(bgColors[y], 0, snapBgColors[y], 0, w);
+                        anyRowToPaint = true;
+                    }
+                    if (consumeDirty) {
+                        dirtyRows[y] = false;
+                    }
+                }
+                if (consumeDirty) {
+                    this.pendingFullScrollUp = 0;
+                    prevRenderedCursorX = curX;
+                    prevRenderedCursorY = curY;
+                    prevRenderedCursorVisible = drawCur;
+                }
+            }
+
+            if (!anyRowToPaint) {
+                return false;
+            }
+
+            int maxCols = Math.min(w, target.getTextColumns());
+            int maxRows = Math.min(h, target.getTextRows());
+            for (int y = 0; y < maxRows; y++) {
+                if (!snapDirtyRows[y]) {
+                    continue;
+                }
+                char[] rowChars = snapCells[y];
+                int[] rowFg = snapFgColors[y];
+                int[] rowBg = snapBgColors[y];
+                for (int x = 0; x < maxCols; x++) {
+                    int fg = rowFg[x];
+                    int bg = rowBg[x];
+                    if (drawCur && y == curY && x == curX) {
+                        int tmp = fg;
+                        fg = bg;
+                        bg = tmp;
+                    }
+                    target.renderTextCell(x, y, rowChars[x], fg, bg);
+                }
+                snapDirtyRows[y] = false;
+            }
+
+            t4LastTarget = target;
+            t4LastWidth = w;
+            t4LastHeight = h;
+            t4LastGridGen = snapGen;
+            t4PrevCursorX = curX;
+            t4PrevCursorY = curY;
+            t4PrevCursorVisible = drawCur;
+            return true;
+        }
+    }
+
+    /**
      * Binds the GPU (if not already bound to an active screen) and synchronizes this console's
      * dimensions from the live OC GPU/Screen resolution. Safe to invoke on the server thread
      * before booting UEFI/Linux so firmware and kernel output match the real OC screen immediately.
@@ -1724,63 +2471,133 @@ public final class OcConsoleBridge {
         return (fg == bg) ? DEFAULT_FG : fg;
     }
 
+    private static final byte[] SEQ_F1 = new byte[] { 0x1B, 'O', 'P' };
+    private static final byte[] SEQ_F2 = new byte[] { 0x1B, 'O', 'Q' };
+    private static final byte[] SEQ_F3 = new byte[] { 0x1B, 'O', 'R' };
+    private static final byte[] SEQ_F4 = new byte[] { 0x1B, 'O', 'S' };
+    private static final byte[] SEQ_F5 = new byte[] { 0x1B, '[', '1', '5', '~' };
+    private static final byte[] SEQ_F6 = new byte[] { 0x1B, '[', '1', '7', '~' };
+    private static final byte[] SEQ_F7 = new byte[] { 0x1B, '[', '1', '8', '~' };
+    private static final byte[] SEQ_F8 = new byte[] { 0x1B, '[', '1', '9', '~' };
+    private static final byte[] SEQ_F9 = new byte[] { 0x1B, '[', '2', '0', '~' };
+    private static final byte[] SEQ_F10 = new byte[] { 0x1B, '[', '2', '1', '~' };
+    private static final byte[] SEQ_F11 = new byte[] { 0x1B, '[', '2', '3', '~' };
+    private static final byte[] SEQ_F12 = new byte[] { 0x1B, '[', '2', '4', '~' };
+    private static final byte[] SEQ_PASTE_START = new byte[] { 0x1B, '[', '2', '0', '0', '~' };
+    private static final byte[] SEQ_PASTE_END = new byte[] { 0x1B, '[', '2', '0', '1', '~' };
+
     /**
      * Translates an OpenComputers {@code key_down} event into Linux terminal UART RX bytes.
      */
-    public void feedKeyDown(Uart16550Device uart, int charCode, int keyCode) {
+    public void feedKeyDown(final Uart16550Device uart, int charCode, int keyCode) {
         if (uart == null) {
+            return;
+        }
+        feedKeyDown(new ReplySink() {
+
+            @Override
+            public void pushRxBytes(byte[] bytes) {
+                uart.pushRxBytes(bytes);
+            }
+        }, charCode, keyCode);
+    }
+
+    /**
+     * Translates an OpenComputers {@code key_down} event into terminal RX bytes (respecting DECCKM
+     * application cursor keys mode and standard xterm function keys F1..F12).
+     */
+    public void feedKeyDown(ReplySink sink, int charCode, int keyCode) {
+        if (sink == null) {
             return;
         }
 
         // Standard control keys (by charCode or LWJGL keyCode).
         if (charCode == 13 || keyCode == 28 || keyCode == 156) {
-            uart.pushRxByte('\r');
+            sink.pushRxBytes(new byte[] { '\r' });
             return;
         }
         if (charCode == 8 || keyCode == 14) {
-            uart.pushRxByte(0x7F);
+            sink.pushRxBytes(new byte[] { 0x7F });
             return;
         }
         if (charCode == 9 || keyCode == 15) {
-            uart.pushRxByte('\t');
+            sink.pushRxBytes(new byte[] { '\t' });
             return;
         }
         if (charCode == 27 || keyCode == 1) {
-            uart.pushRxByte(0x1B);
+            sink.pushRxBytes(new byte[] { 0x1B });
             return;
         }
 
-        // Navigation and editing keys (LWJGL scan codes).
+        boolean appCursor = isApplicationCursorKeys();
+
+        // Navigation, editing, and function keys (LWJGL scan codes).
         switch (keyCode) {
             case 200: // Up
-                uart.pushRxBytes(SEQ_UP);
+                sink.pushRxBytes(appCursor ? SEQ_APP_UP : SEQ_UP);
                 return;
             case 208: // Down
-                uart.pushRxBytes(SEQ_DOWN);
+                sink.pushRxBytes(appCursor ? SEQ_APP_DOWN : SEQ_DOWN);
                 return;
             case 205: // Right
-                uart.pushRxBytes(SEQ_RIGHT);
+                sink.pushRxBytes(appCursor ? SEQ_APP_RIGHT : SEQ_RIGHT);
                 return;
             case 203: // Left
-                uart.pushRxBytes(SEQ_LEFT);
+                sink.pushRxBytes(appCursor ? SEQ_APP_LEFT : SEQ_LEFT);
                 return;
             case 199: // Home
-                uart.pushRxBytes(SEQ_HOME);
+                sink.pushRxBytes(appCursor ? SEQ_APP_HOME : SEQ_HOME);
                 return;
             case 207: // End
-                uart.pushRxBytes(SEQ_END);
+                sink.pushRxBytes(appCursor ? SEQ_APP_END : SEQ_END);
                 return;
             case 211: // Delete
-                uart.pushRxBytes(SEQ_DELETE);
+                sink.pushRxBytes(SEQ_DELETE);
                 return;
             case 210: // Insert
-                uart.pushRxBytes(SEQ_INSERT);
+                sink.pushRxBytes(SEQ_INSERT);
                 return;
             case 201: // Page Up
-                uart.pushRxBytes(SEQ_PGUP);
+                sink.pushRxBytes(SEQ_PGUP);
                 return;
             case 209: // Page Down
-                uart.pushRxBytes(SEQ_PGDN);
+                sink.pushRxBytes(SEQ_PGDN);
+                return;
+            case 59: // F1
+                sink.pushRxBytes(SEQ_F1);
+                return;
+            case 60: // F2
+                sink.pushRxBytes(SEQ_F2);
+                return;
+            case 61: // F3
+                sink.pushRxBytes(SEQ_F3);
+                return;
+            case 62: // F4
+                sink.pushRxBytes(SEQ_F4);
+                return;
+            case 63: // F5
+                sink.pushRxBytes(SEQ_F5);
+                return;
+            case 64: // F6
+                sink.pushRxBytes(SEQ_F6);
+                return;
+            case 65: // F7
+                sink.pushRxBytes(SEQ_F7);
+                return;
+            case 66: // F8
+                sink.pushRxBytes(SEQ_F8);
+                return;
+            case 67: // F9
+                sink.pushRxBytes(SEQ_F9);
+                return;
+            case 68: // F10
+                sink.pushRxBytes(SEQ_F10);
+                return;
+            case 87: // F11
+                sink.pushRxBytes(SEQ_F11);
+                return;
+            case 88: // F12
+                sink.pushRxBytes(SEQ_F12);
                 return;
             default:
                 break;
@@ -1788,22 +2605,49 @@ public final class OcConsoleBridge {
 
         // Ctrl+A..Z (1..26), Ctrl+[\]^_ (28..31), and printable ASCII (32..126).
         if ((charCode >= 1 && charCode <= 31) || (charCode >= 32 && charCode <= 126)) {
-            uart.pushRxByte(charCode);
+            sink.pushRxBytes(new byte[] { (byte) charCode });
         } else if (charCode >= 128 && charCode <= 0xFFFF) {
             byte[] utf8 = String.valueOf((char) charCode)
                 .getBytes(StandardCharsets.UTF_8);
-            uart.pushRxBytes(utf8);
+            sink.pushRxBytes(utf8);
         }
     }
 
     /**
      * Feeds pasted clipboard text into the Linux UART RX buffer as UTF-8 bytes.
      */
-    public void feedClipboard(Uart16550Device uart, String text) {
-        if (uart == null || text == null || text.isEmpty()) {
+    public void feedClipboard(final Uart16550Device uart, String text) {
+        if (uart == null) {
             return;
         }
-        uart.pushRxBytes(text.getBytes(StandardCharsets.UTF_8));
+        feedClipboard(new ReplySink() {
+
+            @Override
+            public void pushRxBytes(byte[] bytes) {
+                uart.pushRxBytes(bytes);
+            }
+        }, text);
+    }
+
+    /**
+     * Feeds pasted clipboard text into a terminal RX sink as UTF-8 bytes (wrapping in bracketed
+     * paste markers when {@code ESC[?2004h} is active).
+     */
+    public void feedClipboard(ReplySink sink, String text) {
+        if (sink == null || text == null || text.isEmpty()) {
+            return;
+        }
+        boolean wrapPaste;
+        synchronized (gridLock) {
+            wrapPaste = this.bracketedPaste;
+        }
+        if (wrapPaste) {
+            sink.pushRxBytes(SEQ_PASTE_START);
+        }
+        sink.pushRxBytes(text.getBytes(StandardCharsets.UTF_8));
+        if (wrapPaste) {
+            sink.pushRxBytes(SEQ_PASTE_END);
+        }
     }
 
     /**

@@ -10,13 +10,14 @@ import net.minecraftforge.common.config.Property;
  */
 public final class OcRiscVConfig {
 
-    public static final int CURRENT_CONFIG_VERSION = 4;
+    public static final int CURRENT_CONFIG_VERSION = 5;
     public static final int LEGACY_DEFAULT_MAX_RAM_BYTES = 16 * 1024 * 1024;
     public static final int DEFAULT_MAX_RAM_BYTES = 1024 * 1024 * 1024;
     public static final int LEGACY_DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE = 1_000_000;
     public static final int DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE = 20_000_000;
     public static final int LEGACY_DEFAULT_MAX_SLICE_MILLIS = 40;
-    public static final int DEFAULT_MAX_SLICE_MILLIS = 150;
+    public static final int LEGACY_V4_DEFAULT_MAX_SLICE_MILLIS = 150;
+    public static final int DEFAULT_MAX_SLICE_MILLIS = 40;
     public static final int MIN_SLICE_MILLIS = 5;
     public static final int MAX_SLICE_MILLIS = 500;
     public static final boolean DEFAULT_UNLIMITED_EXECUTION_SPEED = true;
@@ -183,18 +184,18 @@ public final class OcRiscVConfig {
                     OcRiscVMod.LOG.info(
                         "Migrated legacy ocriscv.cfg unlimitedExecutionSpeed from false to true for full OC CPU duty cycle.");
                 }
-                if (maxSliceMillis == LEGACY_DEFAULT_MAX_SLICE_MILLIS) {
-                    maxSliceMillis = DEFAULT_MAX_SLICE_MILLIS;
-                    Property sliceMsProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
-                        .get("maxSliceMillis");
-                    if (sliceMsProp != null) {
-                        sliceMsProp.set(DEFAULT_MAX_SLICE_MILLIS);
-                    }
-                    OcRiscVMod.LOG.info(
-                        "Migrated legacy ocriscv.cfg maxSliceMillis from {} ms to {} ms for ~90-94% OC CPU duty cycle.",
-                        LEGACY_DEFAULT_MAX_SLICE_MILLIS,
-                        DEFAULT_MAX_SLICE_MILLIS);
+            }
+            if (readConfigVersion < 5 && maxSliceMillis == LEGACY_V4_DEFAULT_MAX_SLICE_MILLIS) {
+                maxSliceMillis = DEFAULT_MAX_SLICE_MILLIS;
+                Property sliceMsProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
+                    .get("maxSliceMillis");
+                if (sliceMsProp != null) {
+                    sliceMsProp.set(DEFAULT_MAX_SLICE_MILLIS);
                 }
+                OcRiscVMod.LOG.info(
+                    "Migrated v4 ocriscv.cfg maxSliceMillis from {} ms to {} ms to keep Minecraft server-thread Machine monitor latency under 1 tick.",
+                    LEGACY_V4_DEFAULT_MAX_SLICE_MILLIS,
+                    DEFAULT_MAX_SLICE_MILLIS);
             }
             Property versionProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
                 .get("configVersion");

@@ -322,17 +322,17 @@ public class SpeedAndScreenTest {
         preboundBridge.feedOutput("\033[5n");
         assertEquals("\033[0n", drainUartRx(uart));
 
-        // ESC[c and ESC[0c (Primary DA) -> ESC[?1;2c
+        // ESC[c and ESC[0c (Primary DA) -> ESC[?62;22c (VT220 with ANSI color)
         preboundBridge.feedOutput("\033[c");
-        assertEquals("\033[?1;2c", drainUartRx(uart));
+        assertEquals("\033[?62;22c", drainUartRx(uart));
         preboundBridge.feedOutput("\033[0c");
-        assertEquals("\033[?1;2c", drainUartRx(uart));
+        assertEquals("\033[?62;22c", drainUartRx(uart));
 
-        // Secondary DA (ESC[>c) replies with Secondary DA (NOT Primary DA!)
+        // Secondary DA (ESC[>c) replies with Secondary DA (xterm >= 95, NOT Primary DA!)
         preboundBridge.feedOutput("\033[>c");
         String da2 = drainUartRx(uart);
-        assertEquals("\033[>0;10;1c", da2);
-        assertFalse("Secondary DA must not return Primary DA", "\033[?1;2c".equals(da2));
+        assertEquals("\033[>0;95;0c", da2);
+        assertFalse("Secondary DA must not return Primary DA", "\033[?62;22c".equals(da2));
     }
 
     @Test

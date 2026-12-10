@@ -1,0 +1,896 @@
+package com.ocriscv.platform;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Deque;
+import java.util.List;
+
+import net.minecraft.nbt.NBTTagCompound;
+
+import com.ocriscv.cpu.RamMemory;
+import com.ocriscv.cpu.TrapException;
+
+/**
+ * Modern VirtIO-MMIO v2 Input Device ({@code virtio-input}, {@code device_id = 18}) providing a
+ * combined absolute-tablet pointer ({@code ABS_X/ABS_Y} {@code 0..32767}, mouse buttons, scroll
+ * wheel) and full Linux {@code evdev} keyboard for graphical Linux guest OSes.
+ *
+ * <p>
+ * Mapped at {@code 0x1000A000} (size {@code 0x1000}) with dedicated PLIC IRQ {@code 11}
+ * (zero overlap with VirtIO-Blk slots {@code 0..7} IRQs {@code 1..8}, VirtIO-Net IRQ {@code 9},
+ * and UART16550 IRQ {@code 10}).
+ */
+public final class VirtioInputDevice implements MmioDevice {
+
+    public static final long BASE_ADDR = 0x1000_A000L;
+    public static final long MMIO_BASE = BASE_ADDR;
+    public static final long SIZE = 0x1000L;
+    public static final int IRQ_NUM = 11;
+    public static final int PLIC_IRQ = IRQ_NUM;
+
+    public static final int MAGIC_VALUE = 0x7472_6976; // "virt"
+    public static final int VERSION_MODERN = 2;
+    public static final int DEVICE_ID_INPUT = 18;
+    public static final int DEVICE_ID = DEVICE_ID_INPUT;
+    public static final int VENDOR_ID_QEMU = 0x554D_4551; // "QEMU"
+
+    public static final int QUEUE_EVENT = 0;
+    public static final int QUEUE_STATUS = 1;
+    public static final int NUM_QUEUES = 2;
+    public static final int QUEUE_NUM_MAX = 64;
+
+    // VirtIO-MMIO v2 register offsets
+    public static final long REG_MAGIC_VALUE = 0x000L;
+    public static final long REG_VERSION = 0x004L;
+    public static final long REG_DEVICE_ID = 0x008L;
+    public static final long REG_VENDOR_ID = 0x00CL;
+    public static final long REG_DEVICE_FEATURES = 0x010L;
+    public static final long REG_DEVICE_FEATURES_SEL = 0x014L;
+    public static final long REG_DRIVER_FEATURES = 0x020L;
+    public static final long REG_DRIVER_FEATURES_SEL = 0x024L;
+    public static final long REG_QUEUE_SEL = 0x030L;
+    public static final long REG_QUEUE_NUM_MAX = 0x034L;
+    public static final long REG_QUEUE_NUM = 0x038L;
+    public static final long REG_QUEUE_READY = 0x044L;
+    public static final long REG_QUEUE_NOTIFY = 0x050L;
+    public static final long REG_INTERRUPT_STATUS = 0x060L;
+    public static final long REG_INTERRUPT_ACK = 0x064L;
+    public static final long REG_STATUS = 0x070L;
+    public static final long REG_QUEUE_DESC_LOW = 0x080L;
+    public static final long REG_QUEUE_DESC_HIGH = 0x084L;
+    public static final long REG_QUEUE_DRIVER_LOW = 0x090L;
+    public static final long REG_QUEUE_DRIVER_HIGH = 0x094L;
+    public static final long REG_QUEUE_DEVICE_LOW = 0x0A0L;
+    public static final long REG_QUEUE_DEVICE_HIGH = 0x0A4L;
+    public static final long REG_CONFIG_GENERATION = 0x0FCL;
+    public static final long REG_CONFIG_BASE = 0x100L;
+
+    public static final long VIRTIO_F_VERSION_1 = 1L << 32;
+
+    // Virtqueue descriptor flags
+    public static final int VRING_DESC_F_NEXT = 1;
+    public static final int VRING_DESC_F_WRITE = 2;
+
+    // VirtIO-Input config select constants (spec 5.8.2)
+    public static final int VIRTIO_INPUT_CFG_UNSET = 0x00;
+    public static final int VIRTIO_INPUT_CFG_ID_NAME = 0x01;
+    public static final int VIRTIO_INPUT_CFG_ID_SERIAL = 0x02;
+    public static final int VIRTIO_INPUT_CFG_ID_DEVIDS = 0x03;
+    public static final int VIRTIO_INPUT_CFG_PROP_BITS = 0x10;
+    public static final int VIRTIO_INPUT_CFG_EV_BITS = 0x11;
+    public static final int VIRTIO_INPUT_CFG_ABS_INFO = 0x12;
+
+    // Linux input event types (uapi/linux/input-event-codes.h)
+    public static final int EV_SYN = 0x00;
+    public static final int EV_KEY = 0x01;
+    public static final int EV_REL = 0x02;
+    public static final int EV_ABS = 0x03;
+
+    public static final int SYN_REPORT = 0x00;
+    public static final int ABS_X = 0x00;
+    public static final int ABS_Y = 0x01;
+    public static final int REL_WHEEL = 0x08;
+
+    public static final int BTN_LEFT = 0x110;
+    public static final int BTN_RIGHT = 0x111;
+    public static final int BTN_MIDDLE = 0x112;
+
+    public static final int INPUT_PROP_DIRECT = 0x01;
+
+    public static final int ABS_MIN = 0;
+    public static final int ABS_MAX = 32767;
+
+    /** Size in bytes of {@code struct virtio_input_event} ({@code le16 type, le16 code, le32 value}). */
+    public static final int EVENT_STRUCT_SIZE = 8;
+
+    public static final String DEVICE_NAME = "OC-RISCV T4 Tablet & Keyboard";
+    public static final String DEVICE_SERIAL = "ocriscv-input-0";
+
+    private static final int MAX_PENDING_EVENTS = 1024;
+    private static final int CONFIG_UNION_SIZE = 128;
+
+    private static final String NBT_STATUS = "vinpStatus";
+    private static final String NBT_DEV_FEAT_SEL = "vinpDevFeatSel";
+    private static final String NBT_DRV_FEAT = "vinpDrvFeat";
+    private static final String NBT_DRV_FEAT_SEL = "vinpDrvFeatSel";
+    private static final String NBT_QUEUE_SEL = "vinpQueueSel";
+    private static final String NBT_IRQ_STATUS = "vinpIrqStatus";
+    private static final String NBT_CFG_SELECT = "vinpCfgSelect";
+    private static final String NBT_CFG_SUBSEL = "vinpCfgSubsel";
+
+    /**
+     * Complete LWJGL 2 ({@code org.lwjgl.input.Keyboard}) keycode to Linux {@code KEY_*} lookup
+     * table (0 = unmapped). Kept free of LWJGL class imports for dedicated-server safety.
+     */
+    private static final int[] LWJGL_TO_LINUX_KEY = buildLwjglToLinuxKeyTable();
+
+    private static int[] buildLwjglToLinuxKeyTable() {
+        int[] map = new int[256];
+        // LWJGL 2 codes 1..83 match PC AT Set 1 / Linux input-event-codes 1:1.
+        for (int i = 1; i <= 83; i++) {
+            map[i] = i;
+        }
+        // F11, F12
+        map[87] = 87; // KEY_F11
+        map[88] = 88; // KEY_F12
+        // F13..F15
+        map[100] = 183; // KEY_F13
+        map[101] = 184; // KEY_F14
+        map[102] = 185; // KEY_F15
+        // Extended keys (LWJGL 2 constants)
+        map[141] = 117; // KEY_NUMPADEQUALS -> KEY_KPEQUAL
+        map[156] = 96; // KEY_NUMPADENTER -> KEY_KPENTER
+        map[157] = 97; // KEY_RCONTROL -> KEY_RIGHTCTRL
+        map[179] = 121; // KEY_NUMPADCOMMA -> KEY_KPCOMMA
+        map[181] = 98; // KEY_DIVIDE -> KEY_KPSLASH
+        map[183] = 99; // KEY_SYSRQ -> KEY_SYSRQ
+        map[184] = 100; // KEY_RMENU -> KEY_RIGHTALT
+        map[197] = 119; // KEY_PAUSE -> KEY_PAUSE
+        map[199] = 102; // KEY_HOME -> KEY_HOME
+        map[200] = 103; // KEY_UP -> KEY_UP
+        map[201] = 104; // KEY_PRIOR -> KEY_PAGEUP
+        map[203] = 105; // KEY_LEFT -> KEY_LEFT
+        map[205] = 106; // KEY_RIGHT -> KEY_RIGHT
+        map[207] = 107; // KEY_END -> KEY_END
+        map[208] = 108; // KEY_DOWN -> KEY_DOWN
+        map[209] = 109; // KEY_NEXT -> KEY_PAGEDOWN
+        map[210] = 110; // KEY_INSERT -> KEY_INSERT
+        map[211] = 111; // KEY_DELETE -> KEY_DELETE
+        map[219] = 125; // KEY_LMETA -> KEY_LEFTMETA
+        map[220] = 126; // KEY_RMETA -> KEY_RIGHTMETA
+        map[221] = 127; // KEY_APPS -> KEY_COMPOSE
+        return map;
+    }
+
+    /**
+     * Converts an LWJGL 2 keyboard scan code to a Linux {@code KEY_*} event code, or {@code 0}
+     * if unmapped.
+     */
+    public static int lwjglToLinuxKey(int lwjglKeyCode) {
+        if (lwjglKeyCode <= 0 || lwjglKeyCode >= LWJGL_TO_LINUX_KEY.length) {
+            return 0;
+        }
+        return LWJGL_TO_LINUX_KEY[lwjglKeyCode];
+    }
+
+    private static final class Descriptor {
+
+        final long addr;
+        final int len;
+        final int flags;
+
+        Descriptor(long addr, int len, int flags) {
+            this.addr = addr;
+            this.len = len;
+            this.flags = flags;
+        }
+    }
+
+    private static final class VirtQueue {
+
+        int num;
+        boolean ready;
+        long descAddr;
+        long availAddr;
+        long usedAddr;
+        int lastAvailIdx;
+        int lastUsedIdx;
+
+        void reset() {
+            num = 0;
+            ready = false;
+            descAddr = 0L;
+            availAddr = 0L;
+            usedAddr = 0L;
+            lastAvailIdx = 0;
+            lastUsedIdx = 0;
+        }
+
+        void save(NBTTagCompound nbt, int index) {
+            String p = "vinpQ" + index + "_";
+            nbt.setInteger(p + "num", num);
+            nbt.setBoolean(p + "ready", ready);
+            nbt.setLong(p + "desc", descAddr);
+            nbt.setLong(p + "avail", availAddr);
+            nbt.setLong(p + "used", usedAddr);
+            nbt.setInteger(p + "lastAvail", lastAvailIdx);
+            nbt.setInteger(p + "lastUsed", lastUsedIdx);
+        }
+
+        void load(NBTTagCompound nbt, int index) {
+            String p = "vinpQ" + index + "_";
+            num = nbt.getInteger(p + "num") & 0xFFFF;
+            ready = nbt.getBoolean(p + "ready");
+            descAddr = nbt.getLong(p + "desc");
+            availAddr = nbt.getLong(p + "avail");
+            usedAddr = nbt.getLong(p + "used");
+            lastAvailIdx = nbt.getInteger(p + "lastAvail") & 0xFFFF;
+            lastUsedIdx = nbt.getInteger(p + "lastUsed") & 0xFFFF;
+        }
+    }
+
+    private static final class InputEvent {
+
+        final int type;
+        final int code;
+        final int value;
+
+        InputEvent(int type, int code, int value) {
+            this.type = type & 0xFFFF;
+            this.code = code & 0xFFFF;
+            this.value = value;
+        }
+    }
+
+    private final RamMemory ram;
+    private final PlicDevice plic;
+    private final VirtQueue[] queues = new VirtQueue[NUM_QUEUES];
+    private final Deque<InputEvent> pendingEvents = new ArrayDeque<InputEvent>(64);
+
+    private int status;
+    private int deviceFeaturesSel;
+    private long driverFeatures;
+    private int driverFeaturesSel;
+    private int queueSel;
+    private int interruptStatus;
+
+    private int cfgSelect;
+    private int cfgSubsel;
+    private int cfgSize;
+    private final byte[] cfgUnion = new byte[CONFIG_UNION_SIZE];
+
+    public VirtioInputDevice(RamMemory ram, PlicDevice plic) {
+        if (ram == null) {
+            throw new IllegalArgumentException("ram must not be null");
+        }
+        this.ram = ram;
+        this.plic = plic;
+        for (int i = 0; i < NUM_QUEUES; i++) {
+            this.queues[i] = new VirtQueue();
+        }
+    }
+
+    @Override
+    public long getBaseAddress() {
+        return BASE_ADDR;
+    }
+
+    @Override
+    public long getSize() {
+        return SIZE;
+    }
+
+    public int getIrqNumber() {
+        return IRQ_NUM;
+    }
+
+    public synchronized boolean isDriverReady() {
+        return queues[QUEUE_EVENT].ready && queues[QUEUE_EVENT].num > 0;
+    }
+
+    public synchronized int getPendingEventCount() {
+        return pendingEvents.size();
+    }
+
+    // -------------------------------------------------------------------------
+    // Host-side input event injection API
+    // -------------------------------------------------------------------------
+
+    /**
+     * Enqueues a raw VirtIO input event ({@code type, code, value}). Call {@link #poll()} from
+     * the execution loop to deliver queued events into guest {@code eventq} buffers.
+     */
+    public synchronized void pushEvent(int type, int code, int value) {
+        if (pendingEvents.size() >= MAX_PENDING_EVENTS) {
+            pendingEvents.pollFirst();
+        }
+        pendingEvents.addLast(new InputEvent(type, code, value));
+    }
+
+    /**
+     * Pushes an absolute tablet pointer move in normalized {@code 0..32767} coordinates followed
+     * by {@code EV_SYN / SYN_REPORT}.
+     */
+    public synchronized void pushMouseMove(int normX, int normY) {
+        int clampedX = Math.max(ABS_MIN, Math.min(ABS_MAX, normX));
+        int clampedY = Math.max(ABS_MIN, Math.min(ABS_MAX, normY));
+        pushEvent(EV_ABS, ABS_X, clampedX);
+        pushEvent(EV_ABS, ABS_Y, clampedY);
+        pushEvent(EV_SYN, SYN_REPORT, 0);
+    }
+
+    /**
+     * Converts pixel coordinates {@code (px, py)} within a {@code screenWidth x screenHeight}
+     * framebuffer to normalized {@code 0..32767} tablet coordinates and pushes the move event.
+     */
+    public void pushMouseMovePixel(int px, int py, int screenWidth, int screenHeight) {
+        int maxX = Math.max(1, screenWidth - 1);
+        int maxY = Math.max(1, screenHeight - 1);
+        int clampedPx = Math.max(0, Math.min(maxX, px));
+        int clampedPy = Math.max(0, Math.min(maxY, py));
+        int normX = (int) (((long) clampedPx * ABS_MAX) / maxX);
+        int normY = (int) (((long) clampedPy * ABS_MAX) / maxY);
+        pushMouseMove(normX, normY);
+    }
+
+    /**
+     * Pushes a mouse button press/release ({@code button}: {@code 0=left, 1=right, 2=middle}).
+     */
+    public synchronized void pushMouseButton(int button, boolean pressed) {
+        int code;
+        if (button == 0) {
+            code = BTN_LEFT;
+        } else if (button == 1) {
+            code = BTN_RIGHT;
+        } else if (button == 2) {
+            code = BTN_MIDDLE;
+        } else {
+            return;
+        }
+        pushEvent(EV_KEY, code, pressed ? 1 : 0);
+        pushEvent(EV_SYN, SYN_REPORT, 0);
+    }
+
+    /**
+     * Pushes a vertical mouse wheel scroll delta ({@code +1} up, {@code -1} down).
+     */
+    public synchronized void pushMouseWheel(int delta) {
+        if (delta == 0) {
+            return;
+        }
+        pushEvent(EV_REL, REL_WHEEL, delta);
+        pushEvent(EV_SYN, SYN_REPORT, 0);
+    }
+
+    /**
+     * Pushes a Linux {@code KEY_*} press or release followed by {@code EV_SYN / SYN_REPORT}.
+     */
+    public synchronized void pushKey(int linuxKeyCode, boolean pressed) {
+        if (linuxKeyCode <= 0 || linuxKeyCode > 248) {
+            return;
+        }
+        pushEvent(EV_KEY, linuxKeyCode, pressed ? 1 : 0);
+        pushEvent(EV_SYN, SYN_REPORT, 0);
+    }
+
+    /**
+     * Non-blocking poll invoked from the VM execution loop (or unit tests) to deliver queued
+     * input events into guest {@code eventq} buffers and assert PLIC IRQ {@value #IRQ_NUM}.
+     */
+    public synchronized void poll() {
+        flushPendingEvents();
+    }
+
+    // -------------------------------------------------------------------------
+    // VirtIO-Input configuration space (0x100..0x187)
+    // -------------------------------------------------------------------------
+
+    private void rebuildConfigUnion() {
+        Arrays.fill(cfgUnion, (byte) 0);
+        cfgSize = 0;
+
+        switch (cfgSelect) {
+            case VIRTIO_INPUT_CFG_ID_NAME: {
+                byte[] bytes = DEVICE_NAME.getBytes(StandardCharsets.UTF_8);
+                int len = Math.min(bytes.length, CONFIG_UNION_SIZE);
+                System.arraycopy(bytes, 0, cfgUnion, 0, len);
+                cfgSize = len;
+                break;
+            }
+            case VIRTIO_INPUT_CFG_ID_SERIAL: {
+                byte[] bytes = DEVICE_SERIAL.getBytes(StandardCharsets.UTF_8);
+                int len = Math.min(bytes.length, CONFIG_UNION_SIZE);
+                System.arraycopy(bytes, 0, cfgUnion, 0, len);
+                cfgSize = len;
+                break;
+            }
+            case VIRTIO_INPUT_CFG_ID_DEVIDS: {
+                // struct virtio_input_devids { le16 bustype, vendor, product, version }
+                putLe16(cfgUnion, 0, 0x0006); // BUS_VIRTUAL
+                putLe16(cfgUnion, 2, 0x0627); // QEMU/OC-RISCV vendor
+                putLe16(cfgUnion, 4, 0x0001); // product
+                putLe16(cfgUnion, 6, 0x0001); // version
+                cfgSize = 8;
+                break;
+            }
+            case VIRTIO_INPUT_CFG_PROP_BITS: {
+                // INPUT_PROP_DIRECT (bit 1)
+                setBit(cfgUnion, INPUT_PROP_DIRECT);
+                cfgSize = 1;
+                break;
+            }
+            case VIRTIO_INPUT_CFG_EV_BITS: {
+                if (cfgSubsel == EV_KEY) {
+                    // Keyboard keys 1..248 + mouse buttons BTN_LEFT/RIGHT/MIDDLE (0x110..0x112)
+                    for (int k = 1; k <= 248; k++) {
+                        setBit(cfgUnion, k);
+                    }
+                    setBit(cfgUnion, BTN_LEFT);
+                    setBit(cfgUnion, BTN_RIGHT);
+                    setBit(cfgUnion, BTN_MIDDLE);
+                    cfgSize = (BTN_MIDDLE >>> 3) + 1; // 35 bytes
+                } else if (cfgSubsel == EV_REL) {
+                    setBit(cfgUnion, REL_WHEEL);
+                    cfgSize = (REL_WHEEL >>> 3) + 1; // 2 bytes
+                } else if (cfgSubsel == EV_ABS) {
+                    setBit(cfgUnion, ABS_X);
+                    setBit(cfgUnion, ABS_Y);
+                    cfgSize = 1;
+                }
+                break;
+            }
+            case VIRTIO_INPUT_CFG_ABS_INFO: {
+                if (cfgSubsel == ABS_X || cfgSubsel == ABS_Y) {
+                    // struct virtio_input_absinfo { le32 min, max, fuzz, flat, res }
+                    putLe32(cfgUnion, 0, ABS_MIN);
+                    putLe32(cfgUnion, 4, ABS_MAX);
+                    putLe32(cfgUnion, 8, 0);
+                    putLe32(cfgUnion, 12, 0);
+                    putLe32(cfgUnion, 16, 0);
+                    cfgSize = 20;
+                }
+                break;
+            }
+            default:
+                cfgSize = 0;
+                break;
+        }
+    }
+
+    private static void setBit(byte[] bitmap, int bit) {
+        int byteIdx = bit >>> 3;
+        if (byteIdx >= 0 && byteIdx < bitmap.length) {
+            bitmap[byteIdx] |= (byte) (1 << (bit & 7));
+        }
+    }
+
+    private static void putLe16(byte[] dst, int off, int val) {
+        dst[off] = (byte) (val & 0xFF);
+        dst[off + 1] = (byte) ((val >>> 8) & 0xFF);
+    }
+
+    private static void putLe32(byte[] dst, int off, int val) {
+        dst[off] = (byte) (val & 0xFF);
+        dst[off + 1] = (byte) ((val >>> 8) & 0xFF);
+        dst[off + 2] = (byte) ((val >>> 16) & 0xFF);
+        dst[off + 3] = (byte) ((val >>> 24) & 0xFF);
+    }
+
+    private int readConfigByte(int cfgOff) {
+        if (cfgOff == 0) {
+            return cfgSelect & 0xFF;
+        }
+        if (cfgOff == 1) {
+            return cfgSubsel & 0xFF;
+        }
+        if (cfgOff == 2) {
+            return cfgSize & 0xFF;
+        }
+        if (cfgOff >= 8 && cfgOff < 8 + CONFIG_UNION_SIZE) {
+            return cfgUnion[cfgOff - 8] & 0xFF;
+        }
+        return 0;
+    }
+
+    private void writeConfigByte(int cfgOff, int val) {
+        if (cfgOff == 0) {
+            cfgSelect = val & 0xFF;
+            rebuildConfigUnion();
+        } else if (cfgOff == 1) {
+            cfgSubsel = val & 0xFF;
+            rebuildConfigUnion();
+        }
+    }
+
+    private void updateIrq() {
+        if (plic != null) {
+            plic.setIrqLevel(IRQ_NUM, interruptStatus != 0);
+        }
+    }
+
+    private VirtQueue selectedQueue() {
+        if (queueSel >= 0 && queueSel < NUM_QUEUES) {
+            return queues[queueSel];
+        }
+        return null;
+    }
+
+    // -------------------------------------------------------------------------
+    // MmioDevice register I/O
+    // -------------------------------------------------------------------------
+
+    @Override
+    public synchronized int read8(long offset) {
+        if (offset >= REG_CONFIG_BASE) {
+            return readConfigByte((int) (offset - REG_CONFIG_BASE));
+        }
+        int word = read32(offset & ~3L);
+        int shift = (int) ((offset & 3L) * 8L);
+        return (word >>> shift) & 0xFF;
+    }
+
+    @Override
+    public synchronized int read16(long offset) {
+        if (offset >= REG_CONFIG_BASE) {
+            int base = (int) (offset - REG_CONFIG_BASE);
+            return readConfigByte(base) | (readConfigByte(base + 1) << 8);
+        }
+        int word = read32(offset & ~3L);
+        int shift = (int) ((offset & 2L) * 8L);
+        return (word >>> shift) & 0xFFFF;
+    }
+
+    @Override
+    public synchronized int read32(long offset) {
+        if (offset >= REG_CONFIG_BASE) {
+            int base = (int) (offset - REG_CONFIG_BASE);
+            return readConfigByte(base) | (readConfigByte(base + 1) << 8)
+                | (readConfigByte(base + 2) << 16)
+                | (readConfigByte(base + 3) << 24);
+        }
+        if (offset == REG_MAGIC_VALUE) {
+            return MAGIC_VALUE;
+        }
+        if (offset == REG_VERSION) {
+            return VERSION_MODERN;
+        }
+        if (offset == REG_DEVICE_ID) {
+            return DEVICE_ID_INPUT;
+        }
+        if (offset == REG_VENDOR_ID) {
+            return VENDOR_ID_QEMU;
+        }
+        if (offset == REG_DEVICE_FEATURES) {
+            if (deviceFeaturesSel == 0) {
+                return (int) VIRTIO_F_VERSION_1;
+            }
+            if (deviceFeaturesSel == 1) {
+                return (int) (VIRTIO_F_VERSION_1 >>> 32);
+            }
+            return 0;
+        }
+        if (offset == REG_QUEUE_NUM_MAX) {
+            return selectedQueue() != null ? QUEUE_NUM_MAX : 0;
+        }
+        if (offset == REG_QUEUE_READY) {
+            VirtQueue q = selectedQueue();
+            return (q != null && q.ready) ? 1 : 0;
+        }
+        if (offset == REG_INTERRUPT_STATUS) {
+            return interruptStatus;
+        }
+        if (offset == REG_STATUS) {
+            return status;
+        }
+        if (offset == REG_QUEUE_DESC_LOW) {
+            VirtQueue q = selectedQueue();
+            return q != null ? (int) q.descAddr : 0;
+        }
+        if (offset == REG_QUEUE_DESC_HIGH) {
+            VirtQueue q = selectedQueue();
+            return q != null ? (int) (q.descAddr >>> 32) : 0;
+        }
+        if (offset == REG_QUEUE_DRIVER_LOW) {
+            VirtQueue q = selectedQueue();
+            return q != null ? (int) q.availAddr : 0;
+        }
+        if (offset == REG_QUEUE_DRIVER_HIGH) {
+            VirtQueue q = selectedQueue();
+            return q != null ? (int) (q.availAddr >>> 32) : 0;
+        }
+        if (offset == REG_QUEUE_DEVICE_LOW) {
+            VirtQueue q = selectedQueue();
+            return q != null ? (int) q.usedAddr : 0;
+        }
+        if (offset == REG_QUEUE_DEVICE_HIGH) {
+            VirtQueue q = selectedQueue();
+            return q != null ? (int) (q.usedAddr >>> 32) : 0;
+        }
+        if (offset == REG_CONFIG_GENERATION) {
+            return 0;
+        }
+        return 0;
+    }
+
+    @Override
+    public synchronized long read64(long offset) {
+        long lo = read32(offset) & 0xFFFF_FFFFL;
+        long hi = read32(offset + 4L) & 0xFFFF_FFFFL;
+        return lo | (hi << 32);
+    }
+
+    @Override
+    public synchronized void write8(long offset, int value) {
+        if (offset >= REG_CONFIG_BASE) {
+            writeConfigByte((int) (offset - REG_CONFIG_BASE), value);
+        }
+    }
+
+    @Override
+    public synchronized void write16(long offset, int value) {
+        if (offset >= REG_CONFIG_BASE) {
+            int base = (int) (offset - REG_CONFIG_BASE);
+            writeConfigByte(base, value & 0xFF);
+            writeConfigByte(base + 1, (value >>> 8) & 0xFF);
+        }
+    }
+
+    @Override
+    public synchronized void write32(long offset, int value) {
+        if (offset >= REG_CONFIG_BASE) {
+            int base = (int) (offset - REG_CONFIG_BASE);
+            writeConfigByte(base, value & 0xFF);
+            writeConfigByte(base + 1, (value >>> 8) & 0xFF);
+            writeConfigByte(base + 2, (value >>> 16) & 0xFF);
+            writeConfigByte(base + 3, (value >>> 24) & 0xFF);
+            return;
+        }
+        if (offset == REG_DEVICE_FEATURES_SEL) {
+            deviceFeaturesSel = value;
+        } else if (offset == REG_DRIVER_FEATURES) {
+            if (driverFeaturesSel == 0) {
+                driverFeatures = (driverFeatures & 0xFFFF_FFFF_0000_0000L) | (value & 0xFFFF_FFFFL);
+            } else if (driverFeaturesSel == 1) {
+                driverFeatures = (driverFeatures & 0x0000_0000_FFFF_FFFFL) | ((value & 0xFFFF_FFFFL) << 32);
+            }
+        } else if (offset == REG_DRIVER_FEATURES_SEL) {
+            driverFeaturesSel = value;
+        } else if (offset == REG_QUEUE_SEL) {
+            queueSel = value;
+        } else if (offset == REG_QUEUE_NUM) {
+            VirtQueue q = selectedQueue();
+            if (q != null) {
+                q.num = Math.min(value & 0xFFFF, QUEUE_NUM_MAX);
+            }
+        } else if (offset == REG_QUEUE_READY) {
+            VirtQueue q = selectedQueue();
+            if (q != null) {
+                q.ready = (value & 1) != 0;
+                if (!q.ready) {
+                    q.lastAvailIdx = 0;
+                    q.lastUsedIdx = 0;
+                }
+            }
+        } else if (offset == REG_QUEUE_NOTIFY) {
+            if (value == QUEUE_EVENT) {
+                flushPendingEvents();
+            } else if (value == QUEUE_STATUS) {
+                drainStatusQueue();
+            }
+        } else if (offset == REG_INTERRUPT_ACK) {
+            interruptStatus &= ~value;
+            updateIrq();
+        } else if (offset == REG_STATUS) {
+            if (value == 0) {
+                reset();
+            } else {
+                status = value & 0xFF;
+            }
+        } else if (offset == REG_QUEUE_DESC_LOW) {
+            VirtQueue q = selectedQueue();
+            if (q != null) {
+                q.descAddr = (q.descAddr & 0xFFFF_FFFF_0000_0000L) | (value & 0xFFFF_FFFFL);
+            }
+        } else if (offset == REG_QUEUE_DESC_HIGH) {
+            VirtQueue q = selectedQueue();
+            if (q != null) {
+                q.descAddr = (q.descAddr & 0x0000_0000_FFFF_FFFFL) | ((value & 0xFFFF_FFFFL) << 32);
+            }
+        } else if (offset == REG_QUEUE_DRIVER_LOW) {
+            VirtQueue q = selectedQueue();
+            if (q != null) {
+                q.availAddr = (q.availAddr & 0xFFFF_FFFF_0000_0000L) | (value & 0xFFFF_FFFFL);
+            }
+        } else if (offset == REG_QUEUE_DRIVER_HIGH) {
+            VirtQueue q = selectedQueue();
+            if (q != null) {
+                q.availAddr = (q.availAddr & 0x0000_0000_FFFF_FFFFL) | ((value & 0xFFFF_FFFFL) << 32);
+            }
+        } else if (offset == REG_QUEUE_DEVICE_LOW) {
+            VirtQueue q = selectedQueue();
+            if (q != null) {
+                q.usedAddr = (q.usedAddr & 0xFFFF_FFFF_0000_0000L) | (value & 0xFFFF_FFFFL);
+            }
+        } else if (offset == REG_QUEUE_DEVICE_HIGH) {
+            VirtQueue q = selectedQueue();
+            if (q != null) {
+                q.usedAddr = (q.usedAddr & 0x0000_0000_FFFF_FFFFL) | ((value & 0xFFFF_FFFFL) << 32);
+            }
+        }
+    }
+
+    @Override
+    public synchronized void write64(long offset, long value) {
+        write32(offset, (int) value);
+        write32(offset + 4L, (int) (value >>> 32));
+    }
+
+    // -------------------------------------------------------------------------
+    // Virtqueue processing (eventq = 0, statusq = 1)
+    // -------------------------------------------------------------------------
+
+    private List<Descriptor> readDescriptorChain(VirtQueue q, int headIdx) throws TrapException {
+        List<Descriptor> chain = new ArrayList<Descriptor>(2);
+        int cur = headIdx;
+        int limit = Math.min(q.num, QUEUE_NUM_MAX);
+        for (int step = 0; step < limit; step++) {
+            if (cur < 0 || cur >= q.num) {
+                break;
+            }
+            long descPtr = q.descAddr + (long) cur * 16L;
+            long addr = ram.read64(descPtr);
+            int len = ram.read32(descPtr + 8L);
+            int flags = ram.read16(descPtr + 12L) & 0xFFFF;
+            int next = ram.read16(descPtr + 14L) & 0xFFFF;
+            chain.add(new Descriptor(addr, len, flags));
+            if ((flags & VRING_DESC_F_NEXT) == 0) {
+                break;
+            }
+            cur = next;
+        }
+        return chain;
+    }
+
+    private void pushUsed(VirtQueue q, int headIdx, int writtenBytes) throws TrapException {
+        int usedSlot = q.lastUsedIdx % q.num;
+        long usedElemAddr = q.usedAddr + 4L + (long) usedSlot * 8L;
+        ram.write32(usedElemAddr, headIdx);
+        ram.write32(usedElemAddr + 4L, writtenBytes);
+        q.lastUsedIdx = (q.lastUsedIdx + 1) & 0xFFFF;
+        ram.write16(q.usedAddr + 2L, q.lastUsedIdx);
+    }
+
+    private void flushPendingEvents() {
+        VirtQueue evq = queues[QUEUE_EVENT];
+        if (!evq.ready || evq.num <= 0 || pendingEvents.isEmpty()) {
+            return;
+        }
+        boolean deliveredAny = false;
+        byte[] raw = new byte[EVENT_STRUCT_SIZE];
+        try {
+            int availIdx = ram.read16(evq.availAddr + 2L) & 0xFFFF;
+            int maxIterations = Math.max(evq.num, 1);
+            int delivered = 0;
+            while (evq.lastAvailIdx != availIdx && delivered < maxIterations && !pendingEvents.isEmpty()) {
+                InputEvent ev = pendingEvents.pollFirst();
+                if (ev == null) {
+                    break;
+                }
+                int ringSlot = evq.lastAvailIdx % evq.num;
+                int headIdx = ram.read16(evq.availAddr + 4L + (long) ringSlot * 2L) & 0xFFFF;
+                evq.lastAvailIdx = (evq.lastAvailIdx + 1) & 0xFFFF;
+
+                putLe16(raw, 0, ev.type);
+                putLe16(raw, 2, ev.code);
+                putLe32(raw, 4, ev.value);
+
+                List<Descriptor> chain = readDescriptorChain(evq, headIdx);
+                int written = 0;
+                for (int i = 0; i < chain.size() && written < EVENT_STRUCT_SIZE; i++) {
+                    Descriptor d = chain.get(i);
+                    if ((d.flags & VRING_DESC_F_WRITE) == 0 || d.len <= 0) {
+                        continue;
+                    }
+                    int chunkLen = Math.min(d.len, EVENT_STRUCT_SIZE - written);
+                    ram.writeBytes(d.addr, raw, written, chunkLen);
+                    written += chunkLen;
+                }
+                pushUsed(evq, headIdx, written);
+                deliveredAny = true;
+                delivered++;
+            }
+        } catch (TrapException ignored) {
+            // Malformed guest ring pointers; abort cleanly.
+        }
+        if (deliveredAny) {
+            interruptStatus |= 1;
+            updateIrq();
+        }
+    }
+
+    private void drainStatusQueue() {
+        VirtQueue stq = queues[QUEUE_STATUS];
+        if (!stq.ready || stq.num <= 0) {
+            return;
+        }
+        boolean processedAny = false;
+        try {
+            int availIdx = ram.read16(stq.availAddr + 2L) & 0xFFFF;
+            int maxIterations = Math.max(stq.num, 1);
+            int processed = 0;
+            while (stq.lastAvailIdx != availIdx && processed < maxIterations) {
+                int ringSlot = stq.lastAvailIdx % stq.num;
+                int headIdx = ram.read16(stq.availAddr + 4L + (long) ringSlot * 2L) & 0xFFFF;
+                stq.lastAvailIdx = (stq.lastAvailIdx + 1) & 0xFFFF;
+                // Acknowledge keyboard LED / status feedback descriptors cleanly.
+                pushUsed(stq, headIdx, 0);
+                processedAny = true;
+                processed++;
+            }
+        } catch (TrapException ignored) {
+            // Malformed guest ring pointers; abort cleanly.
+        }
+        if (processedAny) {
+            interruptStatus |= 1;
+            updateIrq();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Reset & NBT persistence
+    // -------------------------------------------------------------------------
+
+    @Override
+    public synchronized void reset() {
+        status = 0;
+        deviceFeaturesSel = 0;
+        driverFeatures = 0L;
+        driverFeaturesSel = 0;
+        queueSel = 0;
+        for (int i = 0; i < NUM_QUEUES; i++) {
+            queues[i].reset();
+        }
+        pendingEvents.clear();
+        interruptStatus = 0;
+        cfgSelect = VIRTIO_INPUT_CFG_UNSET;
+        cfgSubsel = 0;
+        cfgSize = 0;
+        Arrays.fill(cfgUnion, (byte) 0);
+        updateIrq();
+    }
+
+    @Override
+    public synchronized void save(NBTTagCompound nbt) {
+        nbt.setInteger(NBT_STATUS, status);
+        nbt.setInteger(NBT_DEV_FEAT_SEL, deviceFeaturesSel);
+        nbt.setLong(NBT_DRV_FEAT, driverFeatures);
+        nbt.setInteger(NBT_DRV_FEAT_SEL, driverFeaturesSel);
+        nbt.setInteger(NBT_QUEUE_SEL, queueSel);
+        nbt.setInteger(NBT_IRQ_STATUS, interruptStatus);
+        nbt.setInteger(NBT_CFG_SELECT, cfgSelect);
+        nbt.setInteger(NBT_CFG_SUBSEL, cfgSubsel);
+        for (int i = 0; i < NUM_QUEUES; i++) {
+            queues[i].save(nbt, i);
+        }
+    }
+
+    @Override
+    public synchronized void load(NBTTagCompound nbt) {
+        status = nbt.getInteger(NBT_STATUS) & 0xFF;
+        deviceFeaturesSel = nbt.getInteger(NBT_DEV_FEAT_SEL);
+        driverFeatures = nbt.getLong(NBT_DRV_FEAT);
+        driverFeaturesSel = nbt.getInteger(NBT_DRV_FEAT_SEL);
+        queueSel = nbt.getInteger(NBT_QUEUE_SEL);
+        interruptStatus = nbt.getInteger(NBT_IRQ_STATUS);
+        cfgSelect = nbt.getInteger(NBT_CFG_SELECT) & 0xFF;
+        cfgSubsel = nbt.getInteger(NBT_CFG_SUBSEL) & 0xFF;
+        rebuildConfigUnion();
+        for (int i = 0; i < NUM_QUEUES; i++) {
+            queues[i].load(nbt, i);
+        }
+        pendingEvents.clear();
+        updateIrq();
+    }
+}

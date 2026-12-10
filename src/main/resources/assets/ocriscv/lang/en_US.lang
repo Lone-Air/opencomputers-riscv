@@ -4,6 +4,7 @@ tile.ocriscv.optical_drive.name=Optical Disc Drive
 container.ocriscv.optical_drive=Optical Disc Drive
 tile.ocriscv.optical_burner.name=Optical Disc Burner
 container.ocriscv.optical_burner=Optical Disc Burner
+tile.ocriscv.screen_t4.name=Tier 4 TrueColor Screen
 
 item.ocriscv.disc.cdrom.name=CD-ROM (700 MB)
 item.ocriscv.disc.cdr.name=CD-R (700 MB)
@@ -34,6 +35,7 @@ item.ocriscv.ram.512m.name=Memory (512 MB)
 tooltip.ocriscv.optical_drive=Reads and boots CD, DVD, EVD, and RISC-V Live CDs (read-only).
 tooltip.ocriscv.optical_burner=Powered laser burner for CD, DVD, and EVD discs. Burns server ISO images or custom RISC-V data.
 tooltip.ocriscv.burner.hint=Requires OC power. Right-click to burn server ISOs or connect to a RISC-V CPU for custom burning.
+tooltip.ocriscv.screen_t4=24-bit TrueColor pixel framebuffer display (640x480 - 1280x720) with Linux /dev/fb0 (simpledrm), UEFI GOP, and VirtIO-Input mouse & keyboard.
 tooltip.ocriscv.disc.cdrom=Read-only pressed CD optical media (700 MB).
 tooltip.ocriscv.disc.cdr=Recordable CD media (700 MB; can be finalized read-only).
 tooltip.ocriscv.disc.cdrw=Rewritable CD media (700 MB; supports burning and erasing).
@@ -58,6 +60,13 @@ gui.ocriscv.burner.refresh=Refresh
 gui.ocriscv.burner.energy=OC Energy
 gui.ocriscv.burner.burning=Burning
 gui.ocriscv.burner.ready=Ready
+
+gui.ocriscv.screen_t4.title=T4 TrueColor Display
+gui.ocriscv.screen_t4.esc_close=ESC: Close
+gui.ocriscv.screen_t4.esc_guest=ESC -> Guest
+gui.ocriscv.screen_t4.filter_crisp=Filter: Crisp
+gui.ocriscv.screen_t4.filter_smooth=Filter: Smooth
+gui.ocriscv.screen_t4.close=Close
 
 chat.ocriscv.analyzer.mode.tcg=TCG (JIT)
 chat.ocriscv.analyzer.mode.c=C Interpreter (JNI)

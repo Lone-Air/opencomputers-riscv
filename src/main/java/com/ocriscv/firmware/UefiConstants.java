@@ -94,7 +94,18 @@ public final class UefiConstants {
     public static final int SIZEOF_BLOCK_IO_MEDIA = 32;
     public static final int SIZEOF_RISCV_BOOT_PROTOCOL = 16;
     public static final int SIZEOF_RNG_PROTOCOL = 16;
+    public static final int SIZEOF_GRAPHICS_OUTPUT = 32;
+    public static final int SIZEOF_GRAPHICS_OUTPUT_MODE = 40;
+    public static final int SIZEOF_GRAPHICS_OUTPUT_MODE_INFO = 36;
     public static final int SIZEOF_CONFIG_TABLE_ENTRY = 24;
+
+    // EFI_GRAPHICS_PIXEL_FORMAT & EFI_GRAPHICS_OUTPUT_BLT_OPERATION
+    public static final int PIXEL_RGB_RESERVED_8BIT_PER_COLOR = 0;
+    public static final int PIXEL_BGR_RESERVED_8BIT_PER_COLOR = 1;
+    public static final int BLT_VIDEO_FILL = 0;
+    public static final int BLT_VIDEO_TO_BLT_BUFFER = 1;
+    public static final int BLT_BUFFER_TO_VIDEO = 2;
+    public static final int BLT_VIDEO_TO_VIDEO = 3;
 
     // EFI_LOADED_IMAGE_PROTOCOL offsets
     public static final int LI_OFF_REVISION = 0x00;
@@ -118,6 +129,7 @@ public final class UefiConstants {
     public static final Guid GUID_SIMPLE_TEXT_INPUT = Guid.parse("387477c1-69c7-11d2-8e39-00a0c969723b");
     public static final Guid GUID_SIMPLE_TEXT_INPUT_EX = Guid.parse("dd9e7534-7762-4698-8c14-f58517a625aa");
     public static final Guid GUID_SIMPLE_TEXT_OUTPUT = Guid.parse("387477c2-69c7-11d2-8e39-00a0c969723b");
+    public static final Guid GUID_GRAPHICS_OUTPUT = Guid.parse("9042a9de-23dc-4a38-96fb-7aded080516a");
     public static final Guid GUID_DTB_TABLE = Guid.parse("b1b621d5-f19c-41a5-830b-d9152c69aae0");
     public static final Guid GUID_RISCV_EFI_BOOT = Guid.parse("ccd15fec-6f73-4eec-8395-3e69e4b940bf");
     public static final Guid GUID_RNG_PROTOCOL = Guid.parse("3152bca5-eade-433d-862e-c01cdc291f44");

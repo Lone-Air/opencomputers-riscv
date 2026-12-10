@@ -8,11 +8,14 @@ import java.util.concurrent.Callable;
 
 import net.minecraft.init.Blocks;
 import net.minecraft.item.ItemStack;
+import net.minecraft.server.MinecraftServer;
 import net.minecraftforge.common.MinecraftForge;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import com.ocriscv.display.BlockScreenT4;
+import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.oc.RiscVAnalyzerHandler;
 import com.ocriscv.oc.RiscVArchitecture;
 import com.ocriscv.optical.BlockOpticalBurner;
@@ -34,6 +37,7 @@ import com.ocriscv.storage.RamTier;
 
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Mod;
+import cpw.mods.fml.common.SidedProxy;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLPreInitializationEvent;
 import cpw.mods.fml.common.event.FMLServerStoppingEvent;
@@ -67,6 +71,9 @@ public class OcRiscVMod {
     @Mod.Instance(OcRiscVMod.MODID)
     public static OcRiscVMod instance;
 
+    @SidedProxy(clientSide = "com.ocriscv.ClientProxy", serverSide = "com.ocriscv.CommonProxy")
+    public static CommonProxy proxy;
+
     public static final String BIOS_RESOURCE_PATH = "/assets/" + MODID + "/roms/riscv_bios.bin";
     public static final String BIOS_EEPROM_NAME = "EEPROM (RISC-V BIOS)";
     public static final String LINUX_BOOT_EEPROM_NAME = "EEPROM (RISC-V Linux)";
@@ -74,6 +81,7 @@ public class OcRiscVMod {
 
     public static BlockOpticalDrive blockOpticalDrive;
     public static BlockOpticalBurner blockOpticalBurner;
+    public static BlockScreenT4 blockScreenT4;
     public static ItemOpticalDisc itemOpticalDisc;
     public static ItemLargeHdd itemLargeHdd;
     public static ItemLargeMemory itemLargeMemory;
@@ -90,6 +98,10 @@ public class OcRiscVMod {
         blockOpticalBurner = new BlockOpticalBurner();
         GameRegistry.registerBlock(blockOpticalBurner, "optical_burner");
         GameRegistry.registerTileEntity(TileEntityOpticalBurner.class, MODID + ":optical_burner");
+
+        blockScreenT4 = new BlockScreenT4();
+        GameRegistry.registerBlock(blockScreenT4, "screen_t4");
+        GameRegistry.registerTileEntity(TileEntityScreenT4.class, MODID + ":screen_t4");
 
         OcRiscVNetwork.init();
 
@@ -124,6 +136,9 @@ public class OcRiscVMod {
         LOG.info("Registered decoupled ServerTickEvent OC GPU console flusher");
 
         NetworkRegistry.INSTANCE.registerGuiHandler(this, new OcRiscVGuiHandler());
+        if (proxy != null) {
+            proxy.registerRenderers();
+        }
 
         registerBuiltInBios();
         registerLinuxBootEeprom();
@@ -133,19 +148,51 @@ public class OcRiscVMod {
 
     @Mod.EventHandler
     public void onServerStopping(FMLServerStoppingEvent event) {
+        RiscVArchitecture.beginAutosaveCooperativeYield(5_000_000_000L);
         SparseDiskBlockBackend.flushAllCoalescedSyncs();
     }
 
     /**
      * Lightweight FML server-tick handler flushing dirty RISC-V Linux/UEFI console snapshots to
-     * OpenComputers GPUs on the server thread (up to 20 FPS) without ever pausing CPU worker slices.
+     * OpenComputers GPUs on the server thread (up to 20 FPS) without ever pausing CPU worker slices,
+     * and signaling running VMs to cooperatively release {@code synchronized(machine)} right before
+     * Minecraft's 900-tick periodic world autosave.
      */
     public static final class ConsoleTickHandler {
 
+        private static final int MC_AUTOSAVE_INTERVAL_TICKS = 900;
+        private static final long AUTOSAVE_YIELD_MAX_NANOS = 500_000_000L;
+
         @SubscribeEvent
         public void onServerTick(TickEvent.ServerTickEvent event) {
-            if (event != null && event.phase == TickEvent.Phase.END) {
+            if (event == null) {
+                return;
+            }
+            int tick = currentServerTickCounter();
+            if (event.phase == TickEvent.Phase.START) {
+                if (tick > 0 && (tick % MC_AUTOSAVE_INTERVAL_TICKS) == 0) {
+                    RiscVArchitecture.beginAutosaveCooperativeYield(AUTOSAVE_YIELD_MAX_NANOS);
+                }
+                return;
+            }
+            if (event.phase == TickEvent.Phase.END) {
+                if (tick > 0 && (tick % MC_AUTOSAVE_INTERVAL_TICKS) == (MC_AUTOSAVE_INTERVAL_TICKS - 1)) {
+                    // Tick 899 END -> yield during the ~50ms window before tick 900 saveAllWorlds().
+                    RiscVArchitecture.beginAutosaveCooperativeYield(AUTOSAVE_YIELD_MAX_NANOS);
+                } else if (RiscVArchitecture.isAutosaveYieldActive()) {
+                    // Tick 900 END (autosave finished) or any normal tick -> resume immediately.
+                    RiscVArchitecture.endAutosaveCooperativeYield();
+                }
                 RiscVArchitecture.flushAllPendingConsolesOnServerThread();
+            }
+        }
+
+        private static int currentServerTickCounter() {
+            try {
+                MinecraftServer server = MinecraftServer.getServer();
+                return (server != null) ? server.getTickCounter() : -1;
+            } catch (Throwable ignored) {
+                return -1;
             }
         }
     }
@@ -224,6 +271,25 @@ public class OcRiscVMod {
             transistor,
             'C',
             chip1);
+
+        // Tier 4 TrueColor Pixel Screen
+        Object screen3 = ocOrFallback("screen3", Blocks.glass_pane);
+        Object gpu3 = ocOrFallback("graphicsCard3", net.minecraft.init.Items.diamond);
+        GameRegistry.addShapedRecipe(
+            new ItemStack(blockScreenT4),
+            "GCG",
+            "DSD",
+            "GKG",
+            'G',
+            net.minecraft.init.Items.gold_ingot,
+            'C',
+            chip3,
+            'D',
+            gpu3,
+            'S',
+            screen3,
+            'K',
+            Blocks.glass_pane);
 
         // Optical Disc Burner (powered laser burner)
         Object capacitor = ocOrFallback("capacitor", Blocks.redstone_block);

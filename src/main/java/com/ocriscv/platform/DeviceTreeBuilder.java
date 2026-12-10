@@ -28,6 +28,27 @@ public final class DeviceTreeBuilder {
     public static final int RNG_SEED_BYTES = 64;
 
     private static final SecureRandom RNG = new SecureRandom();
+    private static final ThreadLocal<Boolean> THREAD_DEFAULT_VIRTIO_CONSOLE = new ThreadLocal<Boolean>();
+    private static final ThreadLocal<DisplayConfig> THREAD_DEFAULT_DISPLAY = new ThreadLocal<DisplayConfig>();
+
+    /**
+     * Thread-scoped optional display / input configuration for legacy {@link #build} overloads.
+     */
+    public static final class DisplayConfig {
+
+        public final long framebufferBase;
+        public final int framebufferWidth;
+        public final int framebufferHeight;
+        public final boolean virtioInputEnabled;
+
+        public DisplayConfig(long framebufferBase, int framebufferWidth, int framebufferHeight,
+            boolean virtioInputEnabled) {
+            this.framebufferBase = framebufferBase;
+            this.framebufferWidth = framebufferWidth;
+            this.framebufferHeight = framebufferHeight;
+            this.virtioInputEnabled = virtioInputEnabled;
+        }
+    }
 
     private static final int PHANDLE_CPU_INTC = 1;
     private static final int PHANDLE_PLIC = 2;
@@ -47,12 +68,92 @@ public final class DeviceTreeBuilder {
     }
 
     /**
+     * Enables or disables automatic {@link VirtioConsoleDevice} DTB emission on the calling thread
+     * for legacy {@link #build} overloads that do not accept {@code virtioConsoleEnabled}
+     * explicitly. Always reset in a {@code finally} block.
+     */
+    public static void setThreadDefaultVirtioConsole(boolean enabled) {
+        if (enabled) {
+            THREAD_DEFAULT_VIRTIO_CONSOLE.set(Boolean.TRUE);
+        } else {
+            THREAD_DEFAULT_VIRTIO_CONSOLE.remove();
+        }
+    }
+
+    /**
+     * Enables or disables automatic {@code simple-framebuffer} + {@link VirtioInputDevice} DTB
+     * emission on the calling thread for legacy {@link #build} overloads. Always clear in a
+     * {@code finally} block.
+     */
+    public static void setThreadDefaultDisplay(long fbBase, int fbWidth, int fbHeight, boolean virtioInputEnabled) {
+        if (fbWidth > 0 && fbHeight > 0 || virtioInputEnabled) {
+            THREAD_DEFAULT_DISPLAY.set(new DisplayConfig(fbBase, fbWidth, fbHeight, virtioInputEnabled));
+        } else {
+            THREAD_DEFAULT_DISPLAY.remove();
+        }
+    }
+
+    public static void clearThreadDefaultDisplay() {
+        THREAD_DEFAULT_DISPLAY.remove();
+    }
+
+    /**
      * Builds a complete FDT v17 binary {@code .dtb} blob for a QEMU-{@code virt}-compatible
      * single-hart RV64GC Linux machine, optionally advertising {@link VirtioNetDevice}
      * at {@code 0x10009000} (PLIC IRQ 9) when {@code virtioNetEnabled} is {@code true}.
      */
     public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
         int virtioBlkCount, boolean virtioNetEnabled) {
+        boolean vconEnabled = Boolean.TRUE.equals(THREAD_DEFAULT_VIRTIO_CONSOLE.get());
+        return build(ramBase, ramSize, initrdStart, initrdEnd, bootargs, virtioBlkCount, virtioNetEnabled, vconEnabled);
+    }
+
+    /**
+     * Builds a complete FDT v17 binary {@code .dtb} blob for a QEMU-{@code virt}-compatible
+     * single-hart RV64GC Linux machine with explicit {@link VirtioNetDevice} and
+     * {@link VirtioConsoleDevice} node gating.
+     */
+    public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
+        int virtioBlkCount, boolean virtioNetEnabled, boolean virtioConsoleEnabled) {
+        DisplayConfig disp = THREAD_DEFAULT_DISPLAY.get();
+        if (disp != null) {
+            return build(
+                ramBase,
+                ramSize,
+                initrdStart,
+                initrdEnd,
+                bootargs,
+                virtioBlkCount,
+                virtioNetEnabled,
+                virtioConsoleEnabled,
+                disp.framebufferBase,
+                disp.framebufferWidth,
+                disp.framebufferHeight,
+                disp.virtioInputEnabled);
+        }
+        return build(
+            ramBase,
+            ramSize,
+            initrdStart,
+            initrdEnd,
+            bootargs,
+            virtioBlkCount,
+            virtioNetEnabled,
+            virtioConsoleEnabled,
+            0L,
+            0,
+            0,
+            false);
+    }
+
+    /**
+     * Builds a complete FDT v17 binary {@code .dtb} blob for a QEMU-{@code virt}-compatible
+     * single-hart RV64GC Linux machine with optional {@code simple-framebuffer} (for Linux
+     * {@code simpledrm} / {@code /dev/fb0}) and {@link VirtioInputDevice} (PLIC IRQ 11).
+     */
+    public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
+        int virtioBlkCount, boolean virtioNetEnabled, boolean virtioConsoleEnabled, long framebufferBase,
+        int framebufferWidth, int framebufferHeight, boolean virtioInputEnabled) {
         if (ramSize < 0L) {
             throw new IllegalArgumentException("ramSize must be non-negative: " + ramSize);
         }
@@ -70,7 +171,13 @@ public final class DeviceTreeBuilder {
         w.propString("model", "riscv-virtio,ocriscv");
 
         // /chosen
+        boolean hasFramebuffer = (framebufferBase != 0L && framebufferWidth > 0 && framebufferHeight > 0);
         w.beginNode("chosen");
+        if (hasFramebuffer) {
+            w.propU32("#address-cells", 2);
+            w.propU32("#size-cells", 2);
+            w.propEmpty("ranges");
+        }
         if (bootargs != null && !bootargs.isEmpty()) {
             w.propString("bootargs", bootargs);
         }
@@ -82,6 +189,20 @@ public final class DeviceTreeBuilder {
         byte[] rngSeed = new byte[RNG_SEED_BYTES];
         RNG.nextBytes(rngSeed);
         w.propBytes("rng-seed", rngSeed);
+        if (hasFramebuffer) {
+            int stride = framebufferWidth * FramebufferDevice.BYTES_PER_PIXEL;
+            long fbBytes = (long) stride * (long) framebufferHeight;
+            long regSize = (fbBytes + 4095L) & ~4095L;
+            w.beginNode("framebuffer@" + Long.toHexString(framebufferBase));
+            w.propString("compatible", "simple-framebuffer");
+            w.propU64Array("reg", framebufferBase, regSize);
+            w.propU32("width", framebufferWidth);
+            w.propU32("height", framebufferHeight);
+            w.propU32("stride", stride);
+            w.propString("format", FramebufferDevice.FORMAT_NAME);
+            w.propString("status", "okay");
+            w.endNode();
+        }
         w.endNode();
 
         // /memory@80000000
@@ -177,6 +298,26 @@ public final class DeviceTreeBuilder {
             w.propU64Array("reg", VirtioNetDevice.BASE_ADDR, VirtioNetDevice.SIZE);
             w.propU32("interrupt-parent", PHANDLE_PLIC);
             w.propU32("interrupts", VirtioNetDevice.IRQ_NUM);
+            w.endNode();
+        }
+
+        // /soc/virtio_mmio@1000a000 (VirtIO-Input tablet + keyboard, PLIC IRQ 11 — when T4 Screen attached)
+        if (virtioInputEnabled) {
+            w.beginNode("virtio_mmio@" + Long.toHexString(VirtioInputDevice.BASE_ADDR));
+            w.propString("compatible", "virtio,mmio");
+            w.propU64Array("reg", VirtioInputDevice.BASE_ADDR, VirtioInputDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", VirtioInputDevice.IRQ_NUM);
+            w.endNode();
+        }
+
+        // /soc/virtio_mmio@1000b000 (VirtIO-Console /dev/hvc0 with VIRTIO_CONSOLE_F_SIZE, PLIC IRQ 12)
+        if (virtioConsoleEnabled) {
+            w.beginNode("virtio_mmio@" + Long.toHexString(VirtioConsoleDevice.BASE_ADDR));
+            w.propString("compatible", "virtio,mmio");
+            w.propU64Array("reg", VirtioConsoleDevice.BASE_ADDR, VirtioConsoleDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", VirtioConsoleDevice.IRQ_NUM);
             w.endNode();
         }
 

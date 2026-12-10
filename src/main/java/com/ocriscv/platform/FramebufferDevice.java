@@ -1,0 +1,635 @@
+package com.ocriscv.platform;
+
+import java.io.ByteArrayOutputStream;
+import java.util.Arrays;
+import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.zip.DataFormatException;
+import java.util.zip.Deflater;
+import java.util.zip.Inflater;
+
+import net.minecraft.nbt.NBTTagCompound;
+
+import com.ocriscv.display.ScreenT4Buffer;
+
+/**
+ * Linear 32bpp {@code x8r8g8b8} ({@code BGRX8888}) MMIO framebuffer device for Linux
+ * {@code simple-framebuffer} / {@code simpledrm} and UEFI Graphics Output Protocol (GOP).
+ *
+ * <p>
+ * Mapped at physical address {@code 0x50000000} (size 8 MiB, covering resolutions up to
+ * {@code 1280x720x4} / {@code 1280x768x4}) with zero conflict against CLINT, PLIC, UART,
+ * VirtIO-MMIO slots, or guest RAM ({@code 0x80000000+}).
+ *
+ * <p>
+ * Guest pixel writes mark {@code 32x32} dirty tiles lock-free via {@link AtomicLongArray},
+ * allowing the host server tick to copy only modified tiles into a {@link ScreenT4Buffer}.
+ */
+public final class FramebufferDevice implements MmioDevice {
+
+    public static final long BASE_ADDR = 0x5000_0000L;
+    public static final long MMIO_BASE = BASE_ADDR;
+    public static final long MAX_SIZE = 0x0080_0000L; // 8 MiB
+
+    public static final int DEFAULT_WIDTH = 640;
+    public static final int DEFAULT_HEIGHT = 480;
+    public static final int MIN_WIDTH = 64;
+    public static final int MIN_HEIGHT = 64;
+    public static final int MAX_WIDTH = 1280;
+    public static final int MAX_HEIGHT = 768;
+    public static final int BYTES_PER_PIXEL = 4;
+    public static final int TILE_SIZE = ScreenT4Buffer.TILE_SIZE;
+    public static final String FORMAT_NAME = "x8r8g8b8";
+
+    private static final int MAX_NBT_COMPRESSED_BYTES = 256 * 1024;
+
+    private static final String NBT_WIDTH = "fbWidth";
+    private static final String NBT_HEIGHT = "fbHeight";
+    private static final String NBT_PIXEL_WRITTEN = "fbPixelWritten";
+    private static final String NBT_PIXELS_ZLIB = "fbPixelsZlib";
+
+    private final Object resizeLock = new Object();
+
+    private volatile int width;
+    private volatile int height;
+    private volatile int tilesX;
+    private volatile int tilesY;
+    private volatile int totalTiles;
+    private volatile int[] pixels;
+    private volatile AtomicLongArray dirtyTileBits;
+    private volatile boolean pixelWritten;
+
+    public FramebufferDevice() {
+        this(DEFAULT_WIDTH, DEFAULT_HEIGHT);
+    }
+
+    public FramebufferDevice(int width, int height) {
+        configureInternal(width, height);
+    }
+
+    private void configureInternal(int requestedWidth, int requestedHeight) {
+        int w = clampDimension(requestedWidth, MIN_WIDTH, MAX_WIDTH);
+        int h = clampDimension(requestedHeight, MIN_HEIGHT, MAX_HEIGHT);
+        long byteSize = (long) w * (long) h * BYTES_PER_PIXEL;
+        if (byteSize > MAX_SIZE) {
+            throw new IllegalArgumentException("Framebuffer dimensions exceed 8 MiB MMIO window: " + w + "x" + h);
+        }
+        int tx = (w + TILE_SIZE - 1) / TILE_SIZE;
+        int ty = (h + TILE_SIZE - 1) / TILE_SIZE;
+        int total = tx * ty;
+        int words = (total + 63) >>> 6;
+
+        this.width = w;
+        this.height = h;
+        this.tilesX = tx;
+        this.tilesY = ty;
+        this.totalTiles = total;
+        this.pixels = new int[w * h];
+        this.dirtyTileBits = new AtomicLongArray(Math.max(1, words));
+        this.pixelWritten = false;
+    }
+
+    private static int clampDimension(int val, int min, int max) {
+        if (val < min) {
+            return min;
+        }
+        if (val > max) {
+            return max;
+        }
+        return val;
+    }
+
+    /**
+     * Reconfigures the active framebuffer resolution, clearing pixels and resetting dirty state.
+     */
+    public void configure(int newWidth, int newHeight) {
+        synchronized (resizeLock) {
+            configureInternal(newWidth, newHeight);
+        }
+    }
+
+    @Override
+    public long getBaseAddress() {
+        return BASE_ADDR;
+    }
+
+    @Override
+    public long getSize() {
+        return MAX_SIZE;
+    }
+
+    public int getWidth() {
+        return width;
+    }
+
+    public int getHeight() {
+        return height;
+    }
+
+    public int getStrideBytes() {
+        return width * BYTES_PER_PIXEL;
+    }
+
+    public int getActiveByteSize() {
+        return width * height * BYTES_PER_PIXEL;
+    }
+
+    public String getFormatName() {
+        return FORMAT_NAME;
+    }
+
+    public int getTilesX() {
+        return tilesX;
+    }
+
+    public int getTilesY() {
+        return tilesY;
+    }
+
+    /**
+     * Returns {@code true} once the guest OS or UEFI firmware has written at least one pixel
+     * into the active framebuffer region.
+     */
+    public boolean hasPixelWrites() {
+        return pixelWritten;
+    }
+
+    public void clearPixelWritesFlag() {
+        pixelWritten = false;
+    }
+
+    /**
+     * Reads a single pixel as 24-bit RGB ({@code 0x00RRGGBB}) for host inspection/tests.
+     */
+    public int getPixelRgb24(int x, int y) {
+        int w = width;
+        int h = height;
+        int[] buf = pixels;
+        if (x < 0 || x >= w || y < 0 || y >= h) {
+            return 0;
+        }
+        int idx = y * w + x;
+        if (idx < 0 || idx >= buf.length) {
+            return 0;
+        }
+        return buf[idx] & 0x00FF_FFFF;
+    }
+
+    /**
+     * Returns the number of currently dirty {@code 32x32} tiles.
+     */
+    public int getDirtyTileCount() {
+        AtomicLongArray bits = dirtyTileBits;
+        int count = 0;
+        int len = bits.length();
+        for (int i = 0; i < len; i++) {
+            count += Long.bitCount(bits.get(i));
+        }
+        return count;
+    }
+
+    public boolean hasDirtyTiles() {
+        AtomicLongArray bits = dirtyTileBits;
+        int len = bits.length();
+        for (int i = 0; i < len; i++) {
+            if (bits.get(i) != 0L) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public void markAllDirty() {
+        AtomicLongArray bits = dirtyTileBits;
+        int total = totalTiles;
+        int fullWords = total >>> 6;
+        for (int i = 0; i < fullWords; i++) {
+            bits.set(i, -1L);
+        }
+        int rem = total & 63;
+        if (rem > 0 && fullWords < bits.length()) {
+            bits.set(fullWords, (1L << rem) - 1L);
+        }
+    }
+
+    private void markPixelDirty(int pixelIdx, int w, int tx, AtomicLongArray bits) {
+        int py = pixelIdx / w;
+        int px = pixelIdx - py * w;
+        int tileIdx = (py >>> 5) * tx + (px >>> 5);
+        int wordIdx = tileIdx >>> 6;
+        if (wordIdx < 0 || wordIdx >= bits.length()) {
+            return;
+        }
+        long mask = 1L << (tileIdx & 63);
+        long cur = bits.get(wordIdx);
+        while ((cur & mask) == 0L) {
+            if (bits.compareAndSet(wordIdx, cur, cur | mask)) {
+                break;
+            }
+            cur = bits.get(wordIdx);
+        }
+        if (!pixelWritten) {
+            pixelWritten = true;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // MmioDevice 1 / 2 / 4 / 8-byte little-endian pixel memory access
+    // -------------------------------------------------------------------------
+
+    @Override
+    public int read8(long offset) {
+        if (offset < 0L) {
+            return 0;
+        }
+        int[] buf = pixels;
+        int pixelIdx = (int) (offset >>> 2);
+        if (pixelIdx < 0 || pixelIdx >= buf.length) {
+            return 0;
+        }
+        int shift = (int) ((offset & 3L) << 3);
+        return (buf[pixelIdx] >>> shift) & 0xFF;
+    }
+
+    @Override
+    public int read16(long offset) {
+        if (offset < 0L) {
+            return 0;
+        }
+        if ((offset & 3L) <= 2L) {
+            int[] buf = pixels;
+            int pixelIdx = (int) (offset >>> 2);
+            if (pixelIdx < 0 || pixelIdx >= buf.length) {
+                return 0;
+            }
+            int shift = (int) ((offset & 3L) << 3);
+            return (buf[pixelIdx] >>> shift) & 0xFFFF;
+        }
+        return read8(offset) | (read8(offset + 1L) << 8);
+    }
+
+    @Override
+    public int read32(long offset) {
+        if (offset < 0L) {
+            return 0;
+        }
+        if ((offset & 3L) == 0L) {
+            int[] buf = pixels;
+            int pixelIdx = (int) (offset >>> 2);
+            if (pixelIdx < 0 || pixelIdx >= buf.length) {
+                return 0;
+            }
+            return buf[pixelIdx];
+        }
+        return read8(offset) | (read8(offset + 1L) << 8) | (read8(offset + 2L) << 16) | (read8(offset + 3L) << 24);
+    }
+
+    @Override
+    public long read64(long offset) {
+        if (offset < 0L) {
+            return 0L;
+        }
+        if ((offset & 3L) == 0L) {
+            int[] buf = pixels;
+            int idx0 = (int) (offset >>> 2);
+            long lo = (idx0 >= 0 && idx0 < buf.length) ? (buf[idx0] & 0xFFFF_FFFFL) : 0L;
+            int idx1 = idx0 + 1;
+            long hi = (idx1 >= 0 && idx1 < buf.length) ? (buf[idx1] & 0xFFFF_FFFFL) : 0L;
+            return lo | (hi << 32);
+        }
+        long lo = read32(offset) & 0xFFFF_FFFFL;
+        long hi = read32(offset + 4L) & 0xFFFF_FFFFL;
+        return lo | (hi << 32);
+    }
+
+    @Override
+    public void write8(long offset, int value) {
+        if (offset < 0L) {
+            return;
+        }
+        int[] buf = pixels;
+        int pixelIdx = (int) (offset >>> 2);
+        if (pixelIdx < 0 || pixelIdx >= buf.length) {
+            return;
+        }
+        int shift = (int) ((offset & 3L) << 3);
+        int mask = ~(0xFF << shift);
+        int oldVal = buf[pixelIdx];
+        int newVal = (oldVal & mask) | ((value & 0xFF) << shift);
+        buf[pixelIdx] = newVal;
+        if (newVal != oldVal || !pixelWritten) {
+            markPixelDirty(pixelIdx, width, tilesX, dirtyTileBits);
+        }
+    }
+
+    @Override
+    public void write16(long offset, int value) {
+        if (offset < 0L) {
+            return;
+        }
+        if ((offset & 3L) <= 2L) {
+            int[] buf = pixels;
+            int pixelIdx = (int) (offset >>> 2);
+            if (pixelIdx < 0 || pixelIdx >= buf.length) {
+                return;
+            }
+            int shift = (int) ((offset & 3L) << 3);
+            int mask = ~(0xFFFF << shift);
+            int oldVal = buf[pixelIdx];
+            int newVal = (oldVal & mask) | ((value & 0xFFFF) << shift);
+            buf[pixelIdx] = newVal;
+            if (newVal != oldVal || !pixelWritten) {
+                markPixelDirty(pixelIdx, width, tilesX, dirtyTileBits);
+            }
+            return;
+        }
+        write8(offset, value & 0xFF);
+        write8(offset + 1L, (value >>> 8) & 0xFF);
+    }
+
+    @Override
+    public void write32(long offset, int value) {
+        if (offset < 0L) {
+            return;
+        }
+        if ((offset & 3L) == 0L) {
+            int[] buf = pixels;
+            int pixelIdx = (int) (offset >>> 2);
+            if (pixelIdx < 0 || pixelIdx >= buf.length) {
+                return;
+            }
+            int oldVal = buf[pixelIdx];
+            buf[pixelIdx] = value;
+            if (value != oldVal || !pixelWritten) {
+                markPixelDirty(pixelIdx, width, tilesX, dirtyTileBits);
+            }
+            return;
+        }
+        write8(offset, value & 0xFF);
+        write8(offset + 1L, (value >>> 8) & 0xFF);
+        write8(offset + 2L, (value >>> 16) & 0xFF);
+        write8(offset + 3L, (value >>> 24) & 0xFF);
+    }
+
+    @Override
+    public void write64(long offset, long value) {
+        if (offset < 0L) {
+            return;
+        }
+        if ((offset & 3L) == 0L) {
+            int[] buf = pixels;
+            int w = width;
+            int tx = tilesX;
+            AtomicLongArray bits = dirtyTileBits;
+            int idx0 = (int) (offset >>> 2);
+            int lo = (int) value;
+            int hi = (int) (value >>> 32);
+            if (idx0 >= 0 && idx0 < buf.length) {
+                int old0 = buf[idx0];
+                buf[idx0] = lo;
+                if (lo != old0 || !pixelWritten) {
+                    markPixelDirty(idx0, w, tx, bits);
+                }
+            }
+            int idx1 = idx0 + 1;
+            if (idx1 >= 0 && idx1 < buf.length) {
+                int old1 = buf[idx1];
+                buf[idx1] = hi;
+                if (hi != old1 || !pixelWritten) {
+                    markPixelDirty(idx1, w, tx, bits);
+                }
+            }
+            return;
+        }
+        write32(offset, (int) value);
+        write32(offset + 4L, (int) (value >>> 32));
+    }
+
+    /**
+     * Bulk-copies a rectangle of raw {@code x8r8g8b8} pixels directly into the framebuffer (used by
+     * UEFI GOP {@code Blt} or host helpers) and marks affected tiles dirty.
+     */
+    public void fillRect(int x, int y, int w, int h, int rgb24) {
+        int fbW = width;
+        int fbH = height;
+        int[] buf = pixels;
+        int tx = tilesX;
+        AtomicLongArray bits = dirtyTileBits;
+
+        int x0 = Math.max(0, x);
+        int y0 = Math.max(0, y);
+        int x1 = Math.min(fbW, x + w);
+        int y1 = Math.min(fbH, y + h);
+        if (x0 >= x1 || y0 >= y1) {
+            return;
+        }
+        int val = rgb24 & 0x00FF_FFFF;
+        for (int row = y0; row < y1; row++) {
+            int rowBase = row * fbW;
+            Arrays.fill(buf, rowBase + x0, rowBase + x1, val);
+        }
+        int tX0 = x0 >>> 5;
+        int tX1 = (x1 - 1) >>> 5;
+        int tY0 = y0 >>> 5;
+        int tY1 = (y1 - 1) >>> 5;
+        for (int ty = tY0; ty <= tY1; ty++) {
+            for (int txi = tX0; txi <= tX1; txi++) {
+                int tileIdx = ty * tx + txi;
+                int wordIdx = tileIdx >>> 6;
+                long mask = 1L << (tileIdx & 63);
+                long cur = bits.get(wordIdx);
+                while ((cur & mask) == 0L) {
+                    if (bits.compareAndSet(wordIdx, cur, cur | mask)) {
+                        break;
+                    }
+                    cur = bits.get(wordIdx);
+                }
+            }
+        }
+        pixelWritten = true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Host sync to ScreenT4Buffer (drains dirty 32x32 tiles cleanly)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Drains dirty {@code 32x32} tiles from this MMIO framebuffer into {@code target}, resizing
+     * {@code target} if resolutions differ. Returns the number of tiles copied.
+     */
+    public int syncDirtyTilesTo(ScreenT4Buffer target) {
+        return syncDirtyTilesTo(target, false);
+    }
+
+    /**
+     * Synchronizes modified {@code 32x32} tiles (or all tiles when {@code forceFull} is {@code true})
+     * into {@code target}. Returns the number of tiles copied.
+     */
+    public int syncDirtyTilesTo(ScreenT4Buffer target, boolean forceFull) {
+        if (target == null) {
+            return 0;
+        }
+        int w;
+        int h;
+        int tx;
+        int total;
+        int[] src;
+        AtomicLongArray bits;
+        synchronized (resizeLock) {
+            w = this.width;
+            h = this.height;
+            tx = this.tilesX;
+            total = this.totalTiles;
+            src = this.pixels;
+            bits = this.dirtyTileBits;
+        }
+
+        boolean resized = (target.getWidth() != w || target.getHeight() != h);
+        if (resized) {
+            target.setResolution(w, h);
+        }
+
+        if (forceFull || resized) {
+            // Clear pending dirty bits since we are copying the entire surface.
+            for (int i = 0; i < bits.length(); i++) {
+                bits.set(i, 0L);
+            }
+            target.blitXrgb32(0, 0, w, h, src);
+            return total;
+        }
+
+        int copied = 0;
+        int wordCount = bits.length();
+        for (int wordIdx = 0; wordIdx < wordCount; wordIdx++) {
+            long word = bits.getAndSet(wordIdx, 0L);
+            while (word != 0L) {
+                int bit = Long.numberOfTrailingZeros(word);
+                word &= word - 1L;
+                int tileIdx = (wordIdx << 6) + bit;
+                if (tileIdx >= total) {
+                    break;
+                }
+                int tileY = tileIdx / tx;
+                int tileX = tileIdx - tileY * tx;
+                target.copyTileFromXrgb32(tileX, tileY, src, w, h);
+                copied++;
+            }
+        }
+        return copied;
+    }
+
+    // -------------------------------------------------------------------------
+    // Reset & NBT persistence
+    // -------------------------------------------------------------------------
+
+    @Override
+    public void reset() {
+        synchronized (resizeLock) {
+            Arrays.fill(pixels, 0);
+            int len = dirtyTileBits.length();
+            for (int i = 0; i < len; i++) {
+                dirtyTileBits.set(i, 0L);
+            }
+            pixelWritten = false;
+        }
+    }
+
+    @Override
+    public void save(NBTTagCompound nbt) {
+        synchronized (resizeLock) {
+            nbt.setInteger(NBT_WIDTH, width);
+            nbt.setInteger(NBT_HEIGHT, height);
+            nbt.setBoolean(NBT_PIXEL_WRITTEN, pixelWritten);
+            if (pixelWritten) {
+                byte[] compressed = compressPixels(pixels);
+                if (compressed != null && compressed.length <= MAX_NBT_COMPRESSED_BYTES) {
+                    nbt.setByteArray(NBT_PIXELS_ZLIB, compressed);
+                }
+            }
+        }
+    }
+
+    @Override
+    public void load(NBTTagCompound nbt) {
+        synchronized (resizeLock) {
+            int w = nbt.hasKey(NBT_WIDTH) ? nbt.getInteger(NBT_WIDTH) : DEFAULT_WIDTH;
+            int h = nbt.hasKey(NBT_HEIGHT) ? nbt.getInteger(NBT_HEIGHT) : DEFAULT_HEIGHT;
+            configureInternal(w, h);
+            boolean written = nbt.getBoolean(NBT_PIXEL_WRITTEN);
+            if (written && nbt.hasKey(NBT_PIXELS_ZLIB)) {
+                byte[] compressed = nbt.getByteArray(NBT_PIXELS_ZLIB);
+                if (decompressPixels(compressed, pixels)) {
+                    pixelWritten = true;
+                    markAllDirty();
+                }
+            } else {
+                pixelWritten = written;
+            }
+        }
+    }
+
+    private static byte[] compressPixels(int[] src) {
+        byte[] raw = new byte[src.length * 3];
+        for (int i = 0; i < src.length; i++) {
+            int p = src[i];
+            int base = i * 3;
+            raw[base] = (byte) ((p >>> 16) & 0xFF);
+            raw[base + 1] = (byte) ((p >>> 8) & 0xFF);
+            raw[base + 2] = (byte) (p & 0xFF);
+        }
+        Deflater def = new Deflater(Deflater.BEST_SPEED);
+        try {
+            def.setInput(raw);
+            def.finish();
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(raw.length, 16384));
+            byte[] buf = new byte[4096];
+            while (!def.finished()) {
+                int n = def.deflate(buf);
+                if (n <= 0) {
+                    break;
+                }
+                baos.write(buf, 0, n);
+                if (baos.size() > MAX_NBT_COMPRESSED_BYTES) {
+                    return null;
+                }
+            }
+            return baos.toByteArray();
+        } finally {
+            def.end();
+        }
+    }
+
+    private static boolean decompressPixels(byte[] compressed, int[] dst) {
+        if (compressed == null || compressed.length == 0) {
+            return false;
+        }
+        int expectedLen = dst.length * 3;
+        byte[] raw = new byte[expectedLen];
+        Inflater inf = new Inflater();
+        try {
+            inf.setInput(compressed);
+            int total = 0;
+            while (!inf.finished() && total < expectedLen) {
+                int n = inf.inflate(raw, total, expectedLen - total);
+                if (n <= 0) {
+                    break;
+                }
+                total += n;
+            }
+            if (total != expectedLen) {
+                return false;
+            }
+            for (int i = 0; i < dst.length; i++) {
+                int base = i * 3;
+                int r = raw[base] & 0xFF;
+                int g = raw[base + 1] & 0xFF;
+                int b = raw[base + 2] & 0xFF;
+                dst[i] = (r << 16) | (g << 8) | b;
+            }
+            return true;
+        } catch (DataFormatException e) {
+            return false;
+        } finally {
+            inf.end();
+        }
+    }
+}

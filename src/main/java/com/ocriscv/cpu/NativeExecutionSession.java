@@ -279,13 +279,22 @@ public final class NativeExecutionSession implements AutoCloseable {
     }
 
     /**
+     * Optional cooperative yield predicate polled between MMIO exits inside {@link #runBatch} so
+     * heavy MMIO/VirtIO bursts cannot overrun a slice deadline or ignore server autosave/pause signals.
+     */
+    public interface YieldCheck {
+
+        boolean shouldYield();
+    }
+
+    /**
      * Executes up to {@code maxSteps} instructions natively, servicing any MMIO reads/writes against
      * {@code bus}, synchronizing CLINT {@code mtime} and PLIC interrupt pending bits, and pulling
      * up-to-date CPU registers and CSRs back into {@code cpu} before returning.
      */
     public SliceResult runBatch(RiscVCpu cpu, MemoryBus bus, ClintDevice clint, PlicDevice plic, int maxSteps,
         long ticksPer256Insns) {
-        return runBatch(cpu, bus, clint, plic, findSyscon(bus), maxSteps, ticksPer256Insns);
+        return runBatch(cpu, bus, clint, plic, findSyscon(bus), maxSteps, ticksPer256Insns, 0L, null);
     }
 
     /**
@@ -294,6 +303,16 @@ public final class NativeExecutionSession implements AutoCloseable {
      */
     public SliceResult runBatch(RiscVCpu cpu, MemoryBus bus, ClintDevice clint, PlicDevice plic, SysconDevice syscon,
         int maxSteps, long ticksPer256Insns) {
+        return runBatch(cpu, bus, clint, plic, syscon, maxSteps, ticksPer256Insns, 0L, null);
+    }
+
+    /**
+     * Executes up to {@code maxSteps} instructions natively with an explicit {@link SysconDevice}
+     * handle, optional monotonic {@code deadlineNanos} ({@link System#nanoTime()}), and optional
+     * {@link YieldCheck} evaluated after MMIO exits so MMIO/VirtIO bursts remain strictly bounded.
+     */
+    public SliceResult runBatch(RiscVCpu cpu, MemoryBus bus, ClintDevice clint, PlicDevice plic, SysconDevice syscon,
+        int maxSteps, long ticksPer256Insns, long deadlineNanos, YieldCheck yieldCheck) {
         long h = requireOpenHandle();
         if (cpu == null) {
             throw new IllegalArgumentException("cpu must not be null");
@@ -321,6 +340,7 @@ public final class NativeExecutionSession implements AutoCloseable {
         long finalTrapTval = 0L;
         boolean needPostSyncClint = false;
         long postSyncMtime = 0L;
+        int mmioExitCount = 0;
 
         while (remaining > 0) {
             long[] activeClintParams = null;
@@ -384,6 +404,7 @@ public final class NativeExecutionSession implements AutoCloseable {
 
                 totalSteps++;
                 remaining--;
+                mmioExitCount++;
 
                 if (fault && isUnhandledSyncTrap(csrsBuf, faultCause)) {
                     finalExitCode = NativeCpuBridge.EXIT_UNHANDLED_TRAP;
@@ -395,6 +416,17 @@ public final class NativeExecutionSession implements AutoCloseable {
                 if (syscon != null && syscon.getRequestedAction() != SysconDevice.ACTION_NONE) {
                     finalExitCode = NativeCpuBridge.EXIT_BUDGET;
                     break;
+                }
+
+                // Check wall-clock deadline and cooperative yield periodically on MMIO bursts
+                // (every 16 MMIO ops, or on every VirtIO queue notify) so heavy disk/console I/O
+                // cannot overrun maxSliceMillis or stall server autosave/pause.
+                if ((mmioExitCount & 15) == 0 || (mmioAddr >= 0x1000_1000L && mmioAddr < 0x1000_C000L)) {
+                    if ((deadlineNanos != 0L && System.nanoTime() - deadlineNanos >= 0L)
+                        || (yieldCheck != null && yieldCheck.shouldYield())) {
+                        finalExitCode = NativeCpuBridge.EXIT_BUDGET;
+                        break;
+                    }
                 }
             } else {
                 finalExitCode = exitCode;

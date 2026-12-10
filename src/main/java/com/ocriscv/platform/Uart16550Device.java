@@ -75,7 +75,8 @@ public final class Uart16550Device implements MmioDevice {
     private int dlm;
     private boolean fifoEnabled;
     private boolean txIrqPending;
-    private int txEscState; // 0=normal, 1=ESC, 2=CSI
+    private int txEscState; // 0=normal, 1=ESC, 2=CSI, 3=OSC, 4=OSC_ESC, 5=DCS, 6=DCS_ESC
+    private boolean txOscHasQuery;
     private volatile Runnable txQueryListener;
 
     public Uart16550Device() {
@@ -87,13 +88,18 @@ public final class Uart16550Device implements MmioDevice {
     }
 
     /**
-     * Registers an optional callback invoked immediately after a CSI terminal query terminator
-     * ({@code ESC[...n}, {@code ESC[...t}, {@code ESC[...c}) is written to UART TX so host-side
-     * VT100 replies (e.g. BusyBox {@code resize} {@code ESC[6n}) enter RX without waiting for the
-     * end of an execution chunk.
+     * Registers an optional callback invoked immediately after a terminal query terminator
+     * ({@code ESC[...n/t/c/q/p}, {@code ESC]...?\007}, {@code ESC]...?\x1b\\}, or
+     * {@code ESC P...\x1b\\}) is written to UART TX so host-side VT100/xterm replies
+     * (e.g. {@code tmux} DA1/DA2/XTVERSION/XTWINOPS/OSC 10/11 or BusyBox {@code resize}
+     * {@code ESC[6n}) enter RX immediately without waiting for the end of an execution chunk.
      */
     public void setTxQueryListener(Runnable listener) {
         this.txQueryListener = listener;
+    }
+
+    public synchronized boolean isRxIrqEnabled() {
+        return (ier & IER_RX_AVAILABLE) != 0;
     }
 
     @Override
@@ -152,24 +158,90 @@ public final class Uart16550Device implements MmioDevice {
     }
 
     private boolean trackTxQueryByteLocked(int b) {
-        if (b == 0x1B) {
-            txEscState = 1;
-            return false;
-        }
-        if (txEscState == 1) {
-            txEscState = (b == '[') ? 2 : 0;
-            return false;
-        }
-        if (txEscState == 2) {
-            if (b >= 0x40 && b <= 0x7E) {
+        switch (txEscState) {
+            case 0: // NORMAL
+                if (b == 0x1B) {
+                    txEscState = 1;
+                }
+                return false;
+            case 1: // ESC
+                if (b == '[') {
+                    txEscState = 2;
+                } else if (b == ']') {
+                    txEscState = 3;
+                    txOscHasQuery = false;
+                } else if (b == 'P') {
+                    txEscState = 5;
+                } else if (b == 0x1B) {
+                    txEscState = 1;
+                } else {
+                    txEscState = 0;
+                }
+                return false;
+            case 2: // CSI
+                if (b == 0x1B) {
+                    txEscState = 1;
+                    return false;
+                }
+                if (b >= 0x40 && b <= 0x7E) {
+                    txEscState = 0;
+                    return b == 'n' || b == 't' || b == 'c' || b == 'q' || b == 'p';
+                }
+                if (b < 0x20 || b > 0x3F) {
+                    txEscState = 0;
+                }
+                return false;
+            case 3: // OSC
+                if (b == 0x07) {
+                    txEscState = 0;
+                    boolean trigger = txOscHasQuery;
+                    txOscHasQuery = false;
+                    return trigger;
+                }
+                if (b == 0x1B) {
+                    txEscState = 4;
+                    return false;
+                }
+                if (b == '?') {
+                    txOscHasQuery = true;
+                }
+                return false;
+            case 4: // OSC_ESC
+                if (b == '\\') {
+                    txEscState = 0;
+                    boolean trigger = txOscHasQuery;
+                    txOscHasQuery = false;
+                    return trigger;
+                }
+                if (b == 0x1B) {
+                    return false;
+                }
+                txEscState = 3;
+                if (b == '?') {
+                    txOscHasQuery = true;
+                }
+                return false;
+            case 5: // DCS
+                if (b == 0x1B) {
+                    txEscState = 6;
+                } else if (b == 0x18 || b == 0x1A) {
+                    txEscState = 0;
+                }
+                return false;
+            case 6: // DCS_ESC
+                if (b == '\\') {
+                    txEscState = 0;
+                    return true;
+                }
+                if (b != 0x1B) {
+                    txEscState = 5;
+                }
+                return false;
+            default:
                 txEscState = 0;
-                return b == 'n' || b == 't' || b == 'c';
-            }
-            if (b < 0x20 || b > 0x3F) {
-                txEscState = 0;
-            }
+                txOscHasQuery = false;
+                return false;
         }
-        return false;
     }
 
     private void notifyTxQueryIfTriggered(boolean triggered) {
@@ -412,6 +484,7 @@ public final class Uart16550Device implements MmioDevice {
         fifoEnabled = false;
         txIrqPending = false;
         txEscState = 0;
+        txOscHasQuery = false;
         updateIrq();
     }
 

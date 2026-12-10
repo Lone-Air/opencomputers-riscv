@@ -23,6 +23,7 @@ import com.ocriscv.cpu.TrapException;
 import com.ocriscv.oc.OcConsoleBridge;
 import com.ocriscv.platform.ClintDevice;
 import com.ocriscv.platform.DeviceTreeBuilder;
+import com.ocriscv.platform.FramebufferDevice;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
 import com.ocriscv.platform.VirtioNetDevice;
@@ -167,6 +168,10 @@ public final class UefiFirmware {
     private static final int SVC_RNG_GET_INFO = 111;
     private static final int SVC_RNG_GET_RNG = 112;
 
+    private static final int SVC_GOP_QUERY_MODE = 115;
+    private static final int SVC_GOP_SET_MODE = 116;
+    private static final int SVC_GOP_BLT = 117;
+
     private static final int MAX_SERVICE_ID = 128;
     private static final int MAX_RNG_REQUEST_BYTES = 16 * 1024 * 1024;
     private static final SecureRandom RNG = new SecureRandom();
@@ -213,6 +218,19 @@ public final class UefiFirmware {
             this.efiImageBytes = efiImageBytes;
             this.efiPath = efiPath;
         }
+    }
+
+    /**
+     * Creates a standalone {@link BootCandidate} from an in-memory RV64 PE32+ EFI image (for unit
+     * tests and direct EFI application execution).
+     */
+    public static BootCandidate createStandaloneBootCandidate(byte[] efiImageBytes, String efiPath) {
+        if (efiImageBytes == null || !Pe32PlusLoader.isRiscV64Pe(efiImageBytes)) {
+            throw new IllegalArgumentException("Expected a valid RV64 PE32+ EFI image");
+        }
+        String path = (efiPath != null && !efiPath.isEmpty()) ? efiPath : DEFAULT_BOOT_EFI_PATH;
+        DriveDescriptor dummyDrive = new DriveDescriptor(0, null, false, "Memory");
+        return new BootCandidate(dummyDrive, null, null, efiImageBytes, path);
     }
 
     private static final class MemRegion {
@@ -352,6 +370,8 @@ public final class UefiFirmware {
     private final long ramEnd;
     private final boolean virtioNetEnabled;
     private final byte[] virtioNetMac;
+    private final FramebufferDevice framebuffer;
+    private final boolean virtioInputEnabled;
 
     private final long firmwareBase;
     private final long stubBase;
@@ -372,6 +392,9 @@ public final class UefiFirmware {
     private long waitForKeyEventId;
     private long riscvBootProtoAddr;
     private long rngProtoAddr;
+    private long gopProtoAddr;
+    private long gopModeAddr;
+    private long gopModeInfoAddr;
 
     private boolean bootServicesExited;
     private boolean virtualAddressMapSet;
@@ -408,7 +431,8 @@ public final class UefiFirmware {
     private final List<StartImageFrame> callStack = new ArrayList<StartImageFrame>();
 
     private UefiFirmware(RamMemory ram, ClintDevice clint, Uart16550Device uart, long installedRamBytes,
-        int consoleCols, int consoleRows, boolean virtioNetEnabled, byte[] virtioNetMac) {
+        int consoleCols, int consoleRows, boolean virtioNetEnabled, byte[] virtioNetMac, FramebufferDevice framebuffer,
+        boolean virtioInputEnabled) {
         this.ram = ram;
         this.clint = clint;
         this.uart = uart;
@@ -418,6 +442,8 @@ public final class UefiFirmware {
         this.ramEnd = ramBase + ramSize;
         this.virtioNetEnabled = virtioNetEnabled;
         this.virtioNetMac = (virtioNetMac != null && virtioNetMac.length == 6) ? Arrays.copyOf(virtioNetMac, 6) : null;
+        this.framebuffer = framebuffer;
+        this.virtioInputEnabled = virtioInputEnabled;
         this.firmwareBase = alignDown(ramEnd - FIRMWARE_RESERVE_BYTES, UefiConstants.PAGE_SIZE);
         this.stubBase = firmwareBase + STUB_PAGE_OFFSET;
         this.stubEnd = stubBase + (long) MAX_SERVICE_ID * STUB_STRIDE;
@@ -524,6 +550,29 @@ public final class UefiFirmware {
     public static UefiFirmware boot(BootCandidate bootCandidate, List<DriveDescriptor> allDrives, RiscVCpu cpu,
         ClintDevice clint, Uart16550Device uart, long installedRamBytes, int consoleCols, int consoleRows,
         boolean virtioNetEnabled, byte[] virtioNetMac) {
+        return boot(
+            bootCandidate,
+            allDrives,
+            cpu,
+            clint,
+            uart,
+            installedRamBytes,
+            consoleCols,
+            consoleRows,
+            virtioNetEnabled,
+            virtioNetMac,
+            null,
+            false);
+    }
+
+    /**
+     * Initializes the UEFI firmware environment in guest RAM with optional {@link VirtioNetDevice},
+     * {@link FramebufferDevice} (exposing {@code EFI_GRAPHICS_OUTPUT_PROTOCOL} and DTB
+     * {@code simple-framebuffer}), and {@link com.ocriscv.platform.VirtioInputDevice}.
+     */
+    public static UefiFirmware boot(BootCandidate bootCandidate, List<DriveDescriptor> allDrives, RiscVCpu cpu,
+        ClintDevice clint, Uart16550Device uart, long installedRamBytes, int consoleCols, int consoleRows,
+        boolean virtioNetEnabled, byte[] virtioNetMac, FramebufferDevice framebuffer, boolean virtioInputEnabled) {
         if (bootCandidate == null || cpu == null || cpu.getRam() == null) {
             throw new IllegalArgumentException("BootCandidate and initialized RiscVCpu are required");
         }
@@ -544,7 +593,9 @@ public final class UefiFirmware {
             consoleCols,
             consoleRows,
             virtioNetEnabled,
-            virtioNetMac);
+            virtioNetMac,
+            framebuffer,
+            virtioInputEnabled);
         try {
             fw.initializeAndLoad(bootCandidate, allDrives, cpu);
         } catch (TrapException e) {
@@ -839,6 +890,14 @@ public final class UefiFirmware {
                 case SVC_RNG_GET_RNG:
                     return handleRngGetRng(cpu);
 
+                // EFI_GRAPHICS_OUTPUT_PROTOCOL (Tier 4 TrueColor linear framebuffer)
+                case SVC_GOP_QUERY_MODE:
+                    return handleGopQueryMode(cpu);
+                case SVC_GOP_SET_MODE:
+                    return handleGopSetMode(cpu);
+                case SVC_GOP_BLT:
+                    return handleGopBlt(cpu);
+
                 default:
                     return retVal(cpu, UefiConstants.EFI_UNSUPPORTED);
             }
@@ -901,7 +960,20 @@ public final class UefiFirmware {
 
         // 3. Build FDT (without bootargs/initrd — GRUB2 & Linux EFI stub populate them dynamically!).
         int blkCount = (allDrives != null) ? allDrives.size() : 0;
-        byte[] dtb = DeviceTreeBuilder.build(ramBase, ramSize, 0L, 0L, null, blkCount, virtioNetEnabled);
+        byte[] dtb;
+        if (framebuffer != null || virtioInputEnabled) {
+            long fbBase = (framebuffer != null) ? framebuffer.getBaseAddress() : 0L;
+            int fbW = (framebuffer != null) ? framebuffer.getWidth() : 0;
+            int fbH = (framebuffer != null) ? framebuffer.getHeight() : 0;
+            DeviceTreeBuilder.setThreadDefaultDisplay(fbBase, fbW, fbH, virtioInputEnabled);
+            try {
+                dtb = DeviceTreeBuilder.build(ramBase, ramSize, 0L, 0L, null, blkCount, virtioNetEnabled);
+            } finally {
+                DeviceTreeBuilder.clearThreadDefaultDisplay();
+            }
+        } else {
+            dtb = DeviceTreeBuilder.build(ramBase, ramSize, 0L, 0L, null, blkCount, virtioNetEnabled);
+        }
         ram.writeBytes(fdtBase, dtb);
         configTables.put(UefiConstants.GUID_DTB_TABLE, Long.valueOf(fdtBase));
 
@@ -1075,6 +1147,9 @@ public final class UefiFirmware {
 
         long conOutHandle = allocHandle();
         installProtocolInternal(conOutHandle, UefiConstants.GUID_SIMPLE_TEXT_OUTPUT, conOutAddr);
+        if (framebuffer != null) {
+            installGraphicsOutputProtocol(conOutHandle);
+        }
 
         // Configuration table array
         configTableAddr = allocFirmwareData(MAX_CONFIG_TABLES * UefiConstants.SIZEOF_CONFIG_TABLE_ENTRY);
@@ -1244,6 +1319,17 @@ public final class UefiFirmware {
                     mac[3] & 0xFF,
                     mac[4] & 0xFF,
                     mac[5] & 0xFF));
+        }
+        if (framebuffer != null) {
+            sb.append("Display: [T4 Screen] ")
+                .append(framebuffer.getWidth())
+                .append('x')
+                .append(framebuffer.getHeight())
+                .append(" 24-bit TrueColor (simplefb / UEFI GOP");
+            if (virtioInputEnabled) {
+                sb.append(" + VirtIO-Input");
+            }
+            sb.append(")\r\n");
         }
         sb.append("Booting UEFI: ")
             .append(bootCandidate.drive.label)
@@ -2710,6 +2796,220 @@ public final class UefiFirmware {
         RNG.nextBytes(entropy);
         ram.writeBytes(outPtr, entropy);
         return retVal(cpu, UefiConstants.EFI_SUCCESS);
+    }
+
+    // -------------------------------------------------------------------------
+    // EFI_GRAPHICS_OUTPUT_PROTOCOL (GOP) for Tier 4 TrueColor Framebuffer
+    // -------------------------------------------------------------------------
+
+    private void installGraphicsOutputProtocol(long targetHandle) throws TrapException {
+        int fbW = framebuffer.getWidth();
+        int fbH = framebuffer.getHeight();
+        long fbSize = alignUp((long) fbW * (long) fbH * FramebufferDevice.BYTES_PER_PIXEL, UefiConstants.PAGE_SIZE);
+
+        memRegions.add(
+            new MemRegion(
+                framebuffer.getBaseAddress(),
+                fbSize / UefiConstants.PAGE_SIZE,
+                UefiConstants.EFI_MEMORY_MAPPED_IO));
+
+        gopModeInfoAddr = allocFirmwareData(UefiConstants.SIZEOF_GRAPHICS_OUTPUT_MODE_INFO);
+        writeGopModeInfo(gopModeInfoAddr, fbW, fbH);
+
+        gopModeAddr = allocFirmwareData(UefiConstants.SIZEOF_GRAPHICS_OUTPUT_MODE);
+        ram.write32(gopModeAddr + 0x00L, 1); // MaxMode = 1 (mode 0)
+        ram.write32(gopModeAddr + 0x04L, 0); // Mode = 0
+        ram.write64(gopModeAddr + 0x08L, gopModeInfoAddr); // Info
+        ram.write64(gopModeAddr + 0x10L, UefiConstants.SIZEOF_GRAPHICS_OUTPUT_MODE_INFO); // SizeOfInfo
+        ram.write64(gopModeAddr + 0x18L, framebuffer.getBaseAddress()); // FrameBufferBase
+        ram.write64(gopModeAddr + 0x20L, fbSize); // FrameBufferSize
+
+        gopProtoAddr = allocFirmwareData(UefiConstants.SIZEOF_GRAPHICS_OUTPUT);
+        ram.write64(gopProtoAddr + 0x00L, stubAddr(SVC_GOP_QUERY_MODE));
+        ram.write64(gopProtoAddr + 0x08L, stubAddr(SVC_GOP_SET_MODE));
+        ram.write64(gopProtoAddr + 0x10L, stubAddr(SVC_GOP_BLT));
+        ram.write64(gopProtoAddr + 0x18L, gopModeAddr);
+
+        installProtocolInternal(targetHandle, UefiConstants.GUID_GRAPHICS_OUTPUT, gopProtoAddr);
+    }
+
+    private void writeGopModeInfo(long addr, int fbW, int fbH) throws TrapException {
+        ram.write32(addr + 0x00L, 0); // Version
+        ram.write32(addr + 0x04L, fbW); // HorizontalResolution
+        ram.write32(addr + 0x08L, fbH); // VerticalResolution
+        ram.write32(addr + 0x0CL, UefiConstants.PIXEL_BGR_RESERVED_8BIT_PER_COLOR); // PixelFormat (x8r8g8b8)
+        ram.write32(addr + 0x10L, 0); // PixelInformation.RedMask
+        ram.write32(addr + 0x14L, 0); // GreenMask
+        ram.write32(addr + 0x18L, 0); // BlueMask
+        ram.write32(addr + 0x1CL, 0); // ReservedMask
+        ram.write32(addr + 0x20L, fbW); // PixelsPerScanLine
+    }
+
+    private Action handleGopQueryMode(RiscVCpu cpu) throws TrapException {
+        if (framebuffer == null) {
+            return retVal(cpu, UefiConstants.EFI_UNSUPPORTED);
+        }
+        int modeNumber = (int) cpu.getReg(RiscVCpu.REG_A1);
+        long sizeOfInfoPtr = cpu.getReg(RiscVCpu.REG_A2);
+        long infoPtrPtr = cpu.getReg(RiscVCpu.REG_A3);
+        if (modeNumber != 0 || sizeOfInfoPtr == 0L || infoPtrPtr == 0L) {
+            return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+        }
+        long infoAddr = allocatePoolInternal(
+            UefiConstants.EFI_BOOT_SERVICES_DATA,
+            UefiConstants.SIZEOF_GRAPHICS_OUTPUT_MODE_INFO);
+        if (infoAddr == 0L) {
+            return retVal(cpu, UefiConstants.EFI_OUT_OF_RESOURCES);
+        }
+        writeGopModeInfo(infoAddr, framebuffer.getWidth(), framebuffer.getHeight());
+        ram.write64(sizeOfInfoPtr, UefiConstants.SIZEOF_GRAPHICS_OUTPUT_MODE_INFO);
+        ram.write64(infoPtrPtr, infoAddr);
+        return retVal(cpu, UefiConstants.EFI_SUCCESS);
+    }
+
+    private Action handleGopSetMode(RiscVCpu cpu) {
+        if (framebuffer == null) {
+            return retVal(cpu, UefiConstants.EFI_UNSUPPORTED);
+        }
+        int modeNumber = (int) cpu.getReg(RiscVCpu.REG_A1);
+        if (modeNumber != 0) {
+            return retVal(cpu, UefiConstants.EFI_UNSUPPORTED);
+        }
+        framebuffer.fillRect(0, 0, framebuffer.getWidth(), framebuffer.getHeight(), 0x000000);
+        return retVal(cpu, UefiConstants.EFI_SUCCESS);
+    }
+
+    private Action handleGopBlt(RiscVCpu cpu) throws TrapException {
+        if (framebuffer == null) {
+            return retVal(cpu, UefiConstants.EFI_UNSUPPORTED);
+        }
+        long bltBuffer = cpu.getReg(RiscVCpu.REG_A1);
+        long opLong = cpu.getReg(RiscVCpu.REG_A2);
+        long srcXLong = cpu.getReg(RiscVCpu.REG_A3);
+        long srcYLong = cpu.getReg(RiscVCpu.REG_A4);
+        long dstXLong = cpu.getReg(RiscVCpu.REG_A5);
+        long dstYLong = cpu.getReg(RiscVCpu.REG_A6);
+        long widthLong = cpu.getReg(RiscVCpu.REG_A7);
+        long sp = cpu.getReg(RiscVCpu.REG_SP);
+        long heightLong = ram.read64(sp);
+        long delta = ram.read64(sp + 8L);
+
+        if (opLong < 0L || opLong > 3L) {
+            return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+        }
+        int op = (int) opLong;
+
+        int fbW = framebuffer.getWidth();
+        int fbH = framebuffer.getHeight();
+        long fbWLong = fbW;
+        long fbHLong = fbH;
+
+        if (widthLong < 0L || heightLong < 0L || widthLong > fbWLong || heightLong > fbHLong) {
+            return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+        }
+        if (widthLong == 0L || heightLong == 0L) {
+            return retVal(cpu, UefiConstants.EFI_SUCCESS);
+        }
+        if (delta < 0L || delta > 64L * 1024L * 1024L) {
+            return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+        }
+        int width = (int) widthLong;
+        int height = (int) heightLong;
+        long rowStrideBytes = (delta == 0L) ? ((long) width * 4L) : delta;
+
+        if (op == UefiConstants.BLT_VIDEO_FILL) {
+            if (bltBuffer == 0L || dstXLong < 0L
+                || dstYLong < 0L
+                || dstXLong > fbWLong - widthLong
+                || dstYLong > fbHLong - heightLong) {
+                return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+            }
+            int pixel = ram.read32(bltBuffer);
+            framebuffer.fillRect((int) dstXLong, (int) dstYLong, width, height, pixel & 0x00FF_FFFF);
+            return retVal(cpu, UefiConstants.EFI_SUCCESS);
+        }
+
+        if (op == UefiConstants.BLT_BUFFER_TO_VIDEO) {
+            if (bltBuffer == 0L || srcXLong < 0L
+                || srcYLong < 0L
+                || srcXLong > 0x00FF_FFFFL
+                || srcYLong > 0x00FF_FFFFL
+                || dstXLong < 0L
+                || dstYLong < 0L
+                || dstXLong > fbWLong - widthLong
+                || dstYLong > fbHLong - heightLong) {
+                return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+            }
+            int dstX = (int) dstXLong;
+            int dstY = (int) dstYLong;
+            for (int r = 0; r < height; r++) {
+                long srcRowAddr = bltBuffer + (srcYLong + r) * rowStrideBytes + srcXLong * 4L;
+                long dstRowOff = ((long) (dstY + r) * fbWLong + (long) dstX) * 4L;
+                for (int c = 0; c < width; c++) {
+                    int pixel = ram.read32(srcRowAddr + (long) c * 4L);
+                    framebuffer.write32(dstRowOff + (long) c * 4L, pixel);
+                }
+            }
+            return retVal(cpu, UefiConstants.EFI_SUCCESS);
+        }
+
+        if (op == UefiConstants.BLT_VIDEO_TO_BLT_BUFFER) {
+            if (bltBuffer == 0L || srcXLong < 0L
+                || srcYLong < 0L
+                || srcXLong > fbWLong - widthLong
+                || srcYLong > fbHLong - heightLong
+                || dstXLong < 0L
+                || dstYLong < 0L
+                || dstXLong > 0x00FF_FFFFL
+                || dstYLong > 0x00FF_FFFFL) {
+                return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+            }
+            int srcX = (int) srcXLong;
+            int srcY = (int) srcYLong;
+            for (int r = 0; r < height; r++) {
+                long srcRowOff = ((long) (srcY + r) * fbWLong + (long) srcX) * 4L;
+                long dstRowAddr = bltBuffer + (dstYLong + r) * rowStrideBytes + dstXLong * 4L;
+                for (int c = 0; c < width; c++) {
+                    int pixel = framebuffer.read32(srcRowOff + (long) c * 4L);
+                    ram.write32(dstRowAddr + (long) c * 4L, pixel);
+                }
+            }
+            return retVal(cpu, UefiConstants.EFI_SUCCESS);
+        }
+
+        if (op == UefiConstants.BLT_VIDEO_TO_VIDEO) {
+            if (srcXLong < 0L || srcYLong < 0L
+                || dstXLong < 0L
+                || dstYLong < 0L
+                || srcXLong > fbWLong - widthLong
+                || srcYLong > fbHLong - heightLong
+                || dstXLong > fbWLong - widthLong
+                || dstYLong > fbHLong - heightLong) {
+                return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+            }
+            int srcX = (int) srcXLong;
+            int srcY = (int) srcYLong;
+            int dstX = (int) dstXLong;
+            int dstY = (int) dstYLong;
+            int[] tmp = new int[width * height];
+            for (int r = 0; r < height; r++) {
+                long srcRowOff = ((long) (srcY + r) * fbWLong + (long) srcX) * 4L;
+                int base = r * width;
+                for (int c = 0; c < width; c++) {
+                    tmp[base + c] = framebuffer.read32(srcRowOff + (long) c * 4L);
+                }
+            }
+            for (int r = 0; r < height; r++) {
+                long dstRowOff = ((long) (dstY + r) * fbWLong + (long) dstX) * 4L;
+                int base = r * width;
+                for (int c = 0; c < width; c++) {
+                    framebuffer.write32(dstRowOff + (long) c * 4L, tmp[base + c]);
+                }
+            }
+            return retVal(cpu, UefiConstants.EFI_SUCCESS);
+        }
+
+        return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
     }
 
     private long stubAddr(int serviceId) {

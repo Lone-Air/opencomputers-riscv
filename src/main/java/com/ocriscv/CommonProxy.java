@@ -1,0 +1,54 @@
+package com.ocriscv;
+
+import net.minecraft.entity.player.EntityPlayer;
+
+import com.ocriscv.display.TileEntityScreenT4;
+import com.ocriscv.optical.TileEntityOpticalBurner;
+
+/**
+ * Common (dedicated-server-safe) Forge sided proxy for OpenComputers RISC-V.
+ *
+ * <p>
+ * All client-only UI, OpenGL texture, and TESR interactions route through this proxy so server-loaded
+ * classes never reference {@code net.minecraft.client.*}, {@code org.lwjgl.*}, or
+ * {@code com.ocriscv.display.client.*} in their constant pools.
+ */
+public class CommonProxy {
+
+    /**
+     * Registers client-only TileEntity / block renderers and client lifecycle hooks (no-op on
+     * dedicated servers).
+     */
+    public void registerRenderers() {
+        // No-op on dedicated server.
+    }
+
+    /**
+     * Creates the client-side {@code GuiOpticalBurner} (returns {@code null} on dedicated servers).
+     */
+    public Object createOpticalBurnerGui(EntityPlayer player, TileEntityOpticalBurner burner) {
+        return null;
+    }
+
+    /**
+     * Creates the client-side {@code GuiScreenT4} (returns {@code null} on dedicated servers).
+     */
+    public Object createScreenT4Gui(TileEntityScreenT4 screen) {
+        return null;
+    }
+
+    /**
+     * Applies a received Tier 4 Screen tile delta packet on the client (no-op on dedicated servers).
+     */
+    public void handleScreenT4TilePacket(int x, int y, int z, int width, int height, int seq, byte[] payload) {
+        // No-op on dedicated server.
+    }
+
+    /**
+     * Releases client-side OpenGL resources when a {@link TileEntityScreenT4} unloads (no-op on
+     * dedicated servers).
+     */
+    public void onScreenT4Unloaded(TileEntityScreenT4 screen) {
+        // No-op on dedicated server.
+    }
+}

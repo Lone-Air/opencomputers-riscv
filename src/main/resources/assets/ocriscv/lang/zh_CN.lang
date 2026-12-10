@@ -4,6 +4,7 @@ tile.ocriscv.optical_drive.name=光驱
 container.ocriscv.optical_drive=光驱
 tile.ocriscv.optical_burner.name=光盘刻录机
 container.ocriscv.optical_burner=光盘刻录机
+tile.ocriscv.screen_t4.name=T4 真彩色像素显示屏
 
 item.ocriscv.disc.cdrom.name=CD-ROM 光盘 (700 MB)
 item.ocriscv.disc.cdr.name=CD-R 一次性刻录盘 (700 MB)
@@ -34,6 +35,7 @@ item.ocriscv.ram.512m.name=大容量内存 (512 MB)
 tooltip.ocriscv.optical_drive=读取并启动 CD、DVD、EVD 及可启动 RISC-V Live CD 光盘（仅只读）。
 tooltip.ocriscv.optical_burner=需供电的激光光盘刻录机，支持刻录 CD、DVD、EVD 服务器 ISO 镜像及 RISC-V 自定义数据。
 tooltip.ocriscv.burner.hint=需要 OC 供电。右键可刻录服务器 ISO 镜像，连接 RISC-V 处理器可进行自定义文件刻录。
+tooltip.ocriscv.screen_t4=24 位真彩色逐像素帧缓冲显示屏（640x480 ~ 1280x720），支持 Linux /dev/fb0 (simpledrm)、UEFI GOP 图形协议与 VirtIO-Input 键鼠交互。
 tooltip.ocriscv.disc.cdrom=只读 CD 光盘介质 (700 MB)。
 tooltip.ocriscv.disc.cdr=一次性刻录 CD 光盘介质 (700 MB，支持封盘锁定为只读)。
 tooltip.ocriscv.disc.cdrw=可擦写 CD 光盘介质 (700 MB，支持反复刻录与擦除)。
@@ -58,6 +60,13 @@ gui.ocriscv.burner.refresh=刷新列表
 gui.ocriscv.burner.energy=OC 能量
 gui.ocriscv.burner.burning=刻录中
 gui.ocriscv.burner.ready=就绪
+
+gui.ocriscv.screen_t4.title=T4 真彩色显示屏
+gui.ocriscv.screen_t4.esc_close=ESC: 关闭
+gui.ocriscv.screen_t4.esc_guest=ESC -> 系统
+gui.ocriscv.screen_t4.filter_crisp=滤镜: 锐利
+gui.ocriscv.screen_t4.filter_smooth=滤镜: 平滑
+gui.ocriscv.screen_t4.close=关闭
 
 chat.ocriscv.analyzer.mode.tcg=TCG (JIT)
 chat.ocriscv.analyzer.mode.c=C 解释器 (JNI)

@@ -5,13 +5,14 @@ import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.world.World;
 
+import com.ocriscv.OcRiscVMod;
+import com.ocriscv.display.ScreenT4Packets;
+import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.optical.TileEntityOpticalBurner;
 import com.ocriscv.optical.net.OcRiscVNetwork;
 import com.ocriscv.optical.net.PacketIsoListSync;
 
 import cpw.mods.fml.common.network.IGuiHandler;
-import cpw.mods.fml.relauncher.Side;
-import cpw.mods.fml.relauncher.SideOnly;
 
 /**
  * Forge {@link IGuiHandler} for OpenComputers RISC-V block GUIs.
@@ -19,6 +20,7 @@ import cpw.mods.fml.relauncher.SideOnly;
 public class OcRiscVGuiHandler implements IGuiHandler {
 
     public static final int GUI_OPTICAL_BURNER = 1;
+    public static final int GUI_SCREEN_T4 = ScreenT4Packets.GUI_SCREEN_T4;
 
     @Override
     public Object getServerGuiElement(int id, EntityPlayer player, World world, int x, int y, int z) {
@@ -38,17 +40,20 @@ public class OcRiscVGuiHandler implements IGuiHandler {
 
     @Override
     public Object getClientGuiElement(int id, EntityPlayer player, World world, int x, int y, int z) {
+        if (OcRiscVMod.proxy == null) {
+            return null;
+        }
         if (id == GUI_OPTICAL_BURNER) {
             TileEntity te = world.getTileEntity(x, y, z);
             if (te instanceof TileEntityOpticalBurner) {
-                return createOpticalBurnerGui(player, (TileEntityOpticalBurner) te);
+                return OcRiscVMod.proxy.createOpticalBurnerGui(player, (TileEntityOpticalBurner) te);
+            }
+        } else if (id == GUI_SCREEN_T4) {
+            TileEntity te = world.getTileEntity(x, y, z);
+            if (te instanceof TileEntityScreenT4) {
+                return OcRiscVMod.proxy.createScreenT4Gui((TileEntityScreenT4) te);
             }
         }
         return null;
-    }
-
-    @SideOnly(Side.CLIENT)
-    private static Object createOpticalBurnerGui(EntityPlayer player, TileEntityOpticalBurner burner) {
-        return new GuiOpticalBurner(player.inventory, burner);
     }
 }
