@@ -73,7 +73,7 @@ public final class NativeCpuBridge {
     private NativeCpuBridge() {}
 
     // Lifecycle & memory management
-    public static native long create(long ramBase, int ramSize);
+    public static native long create(long ramBase, long ramSize);
 
     public static native void destroy(long handle);
 
@@ -81,7 +81,7 @@ public final class NativeCpuBridge {
 
     public static native void clearRam(long handle);
 
-    public static native void resizeRam(long handle, int newSize);
+    public static native void resizeRam(long handle, long newSize);
 
     public static native int getAllocatedPageCount(long handle);
 

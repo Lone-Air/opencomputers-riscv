@@ -382,9 +382,12 @@ public final class ClintDevice implements MmioDevice {
         stimecmp = nbt.hasKey(NBT_STIMECMP) ? nbt.getLong(NBT_STIMECMP) : -1L;
         sbiTimerArmed = nbt.getBoolean(NBT_SBI_TIMER_ARMED);
         sbiIpiPending = nbt.getBoolean(NBT_SBI_IPI);
-        resetWallClock();
+        resetWallClock(System.nanoTime());
         if (attachedCsrs != null) {
             syncCsrs(attachedCsrs);
+            if (sbiIpiPending) {
+                attachedCsrs.setMipBits(CsrFile.MIP_SSIP);
+            }
         }
     }
 }

@@ -10,15 +10,17 @@
   - **M/S/U 特权级 + Sv39 MMU**：完整 Machine / Supervisor / User 三态特权级、`medeleg`/`mideleg` 异常与中断委派、Sv39 三级页表（4 KiB / 2 MiB / 1 GiB 大页 + 4096 项直映软件 TLB + 精准单页 `SFENCE.VMA` 失效）、`SRET`/`MRET`/`WFI`
   - **QEMU `virt` 兼容硬件平台 + Host SBI v1.0 + FDT `.dtb` 生成器**：内置 SiFive CLINT（精确 10 MHz 墙钟时间基准，与指令预算解耦）、PLIC（31 路外部中断）、NS16550A 串口（`ttyS0`，`0x10000000` IRQ 10）、SiFive Syscon（`0x00100000` 关机/重启）、Modern VirtIO-MMIO v2 块设备（`0x10001000..0x10008000` IRQ `1..8`，`/dev/vda`..）、**Modern VirtIO-MMIO v2 网卡 + 纯 Java 用户态 NAT 网络协议栈（`0x10009000` IRQ 9，`eth0`）**、Host SBI v1.0（Base/TIME/sPI/RFNC/HSM/SRST/DBCN + Legacy v0.1）与纯 Java 二进制设备树（`.dtb`）构建器（内置 `/chosen/rng-seed` 512 位启动熵种子，并配合 UEFI `EFI_RNG_PROTOCOL` 让 Linux 在 `t=0` 瞬时完成 `crng init done`，消除 OpenRC / `sshd` 等服务的 `getrandom()` 熵阻塞）
   - **VirtIO-Net 虚拟网卡（严格依赖 OpenComputers 网卡组件）**：仅当计算机连入 OpenComputers **因特网卡（`internet` 组件）** 且 OC 配置允许联网时自动挂载 `virtio-net`（`0x10009000`，PLIC IRQ 9，虚拟局域网 `10.0.2.0/24`、网关/DHCP/DNS `10.0.2.2`、租约 `10.0.2.15`），并在**世界重载 / 服务端重启（NBT `load()` + `onConnect()`）时自动重建挂载并恢复 VirtQueue 环路状态**；内置非阻塞 ARP、DHCP（DORA）、**跨平台加固 ICMP（网关与外部主机异步 `ping`：Windows 自动适配 Java 8 与防火墙回退 `ping.exe` 并校验多语言 `TTL=`、Linux/macOS 兼容 BusyBox 标志与 `isReachable()` 回退、策略拦截回包 Type 3 Code 13、TTL 超时回包 Type 11 Code 0）**、异步守护线程 DNS 转发及显式 IPv4 NIO `Selector` TCP/UDP NAT 代理，并完整遵循 OC 的 `internetAccessAllowed`、`tcpEnabled`/`httpEnabled` 及主机/IP 过滤规则；未插 OC 因特网卡时默认离线不暴露网卡设备
-  - **T4 真彩色逐像素帧缓冲显示屏（`ocriscv:screen_t4`、`screen_t4` 组件 + Linux `/dev/fb0` / UEFI GOP + VirtIO-Input 键鼠）**：
-    - 新增可旋转真彩色显示屏方块，支持 24 位 RGB 真彩色逐像素渲染（默认 `640×480`，支持 `800×600`、`1024×768`、`1280×720` 等分辨率）与世界内 OpenGL 实时动态纹理渲染（`32×32` 脏块增量上传 + `Deflate BEST_SPEED` `<= 24 KiB` 分片同步 + 玩家渐进全帧刷新，零服务端卡顿）。
+  - **T4 真彩色逐像素帧缓冲显示屏（`ocriscv:screen_t4`、`screen_t4` 组件 + Linux `/dev/fb0` / UEFI GOP + VirtIO-Input 键鼠 + Angelica OpenGL/Vulkan 全兼容）**：
+    - 新增可旋转真彩色显示屏方块，支持 24 位 RGB 真彩色逐像素渲染（默认 `640×480`，支持 `800×600`、`1024×768`、`1280×720` 等分辨率）与世界内实时动态纹理渲染（`32×32` 脏块增量上传 + `Deflate BEST_SPEED` `<= 24 KiB` 分片同步 + 玩家渐进全帧刷新，零服务端卡顿）；全面适配 **Angelica OpenGL / Angelica Vulkan（`SDLGPURenderBackend`）/ Iris / LWJGL3ify**（单级无 mipmap `GL_RGBA8` 纹理、默认 4 字节对齐零拷贝上传、移除 `glPushAttrib`/`glPopAttrib` 改用显式 GLSM 状态保护与完整法线/亮度/正面 CCW 顶点提交）。
     - 右键打开交互式大屏 GUI：保持纵横比居中显示，支持完整键盘按下/抬起（含 `ESC -> Guest` 穿透开关与 `Ctrl+Shift+Esc` / `Close` 退出）、逐像素精确定位鼠标指针/点击/拖拽/滚轮，以及锐利/平滑纹理滤镜切换。
     - 连接至 RISC-V 电脑时自动暴露 `0x50000000`（8 MiB `x8r8g8b8` 线性帧缓冲）、设备树 `/chosen/framebuffer@50000000`（`simple-framebuffer`，Linux `simpledrm` + `fbcon` 开箱即得 `/dev/fb0` 与 `/dev/dri/card0`）、**UEFI `EFI_GRAPHICS_OUTPUT_PROTOCOL`（GOP `QueryMode`/`SetMode`/`Blt`）** 及 **Modern VirtIO-MMIO v2 `virtio-input`（`0x1000A000`，PLIC IRQ 11，绝对定位触摸板 + 完整 Linux `evdev` 键盘）**；未绘制像素时自动以内置 8×16 点阵字体渲染 24 位真彩色控制台，guest 写入 `/dev/fb0` 或 UEFI GOP 后无缝切换为像素图形帧缓冲。
   - **VT100/ANSI & `ncurses`/`tmux` 深度终端兼容 + `VirtIO-Console`（`/dev/hvc0`）硬件窗口尺寸**：
     - 完整支持备用屏幕缓冲区（`ESC[?1049h/l`）、DEC 制表符（`ESC(0`/`ESC)0`/`SO`/`SI`）、256 色与 24 位真彩色 SGR（兼容分号 `38;2;r;g;b` 与 ITU T.416 冒号 `38:2::r:g:b`）、`REP`/`ICH`/`DCH`/`ECH`/`CHA`/`VPA`/`DECSTBM`（保护底部状态栏不被 `gpu.copy()` 破坏）、`DECCKM`/`DECOM`/`DECAWM`、零泄漏 `DCS`/`OSC`/`APC` 解析，以及零延迟即时回复 `DA1`/`DA2`/`XTVERSION`/`DECRQM`/`OSC 10&11`/`ESC[18t`/`ESC[6n]`。
     - 内置 **Modern VirtIO-MMIO v2 `virtio-console`（`0x1000B000`，PLIC IRQ 12，`/dev/hvc0`）**，支持 `VIRTIO_CONSOLE_F_SIZE` 硬件终端尺寸同步并在 `screen_resized` 时发送配置变更中断（`SIGWINCH`），彻底解决不同 `TERM`（如 `xterm-256color` 与 `tmux-256color`）启动 `tmux` 时的 `80×25` 1/4 屏问题。
-  - **服务端零卡顿与自动存档优化（`v0.10.0`，Config v5）**：
-    - 彻底消除每 45 秒（900 tick）世界自动存档时由大内存 Linux VM 触发的 3～27 秒主线程卡顿与 60～171 MiB 区块 NBT 膨胀：超过 2 MiB 的 Linux VM 存档改为 `< 20 KiB` 轻量元数据（系统数据持久化在 `.svhd` 虚拟硬盘），`SparseDiskBlockBackend.flushAsync()` 异步刷盘零阻塞，世界启动自动跳过旧版超大损坏块并干净冷启动，900 tick 自动存档前主动协作让出 `synchronized(machine)` 锁，且 Config v5 将默认 `maxSliceMillis` 调整为 `40 ms`（`< 1 tick`），同时将引导盘扫描 I/O 移出主线程至 OC 工作线程。
+  - **服务端零卡顿与外部原子虚拟机快照（`v0.10.0`～`v0.11.0`，Config v5）**：
+    - **45 秒（900 tick）常规自动存档零卡顿（`< 5 ms`，`< 20 KiB` 区块 NBT）**：常规自动存档永不向区块 NBT 倾倒大内存 Linux RAM，仅写入 `< 20 KiB` 轻量元数据并调用 `SparseDiskBlockBackend.flushAsync()` 异步刷盘；900 tick 自动存档前主动协作让出 `synchronized(machine)` 锁，且默认 `maxSliceMillis=40 ms`（`< 1 tick`），引导盘扫描 I/O 移出主线程至 OC 工作线程。
+    - **关服与区块卸载完整外部原子快照（`<世界存档>/ocriscv/snapshots/<uuid>.ocsnap`）**：服务端关闭（`FMLServerStoppingEvent` / 关服钩子）或电脑所在区块卸载（`ChunkEvent.Unload`）时，先同步刷盘全部虚拟磁盘（`flushVirtioBlocks(true)`），再以 64 KiB 逐页流式压缩（`Deflater.BEST_SPEED`、零大堆分配）+ CRC32 校验 + `FD.sync()` + 原子 `Files.move` 完整保存全部非零 RAM、CPU/FPR/CSR、CLINT/PLIC/UART/Syscon、VirtIO-Console/Net/Input、T4 帧缓冲、UEFI Runtime Services 及所有 VirtIO-Blk 槽位状态与磁盘指纹，而区块 NBT 仍仅保留 `< 20 KiB` 快照指针。
+    - **重启无损续跑与防 Kernel Panic 冷启动兜底**：重启加载时自动校验魔数、版本、`snapshotId`、CRC32、内存容量及全部虚拟磁盘指纹并平滑重置 CLINT 墙钟基准，无需重启直接从关服瞬间恢复运行（恢复成功后立即消耗删除 `.ocsnap`，防止后续硬崩溃重放旧快照）；遇到宿主机硬断电、快照损坏、内存增减或磁盘被外部修改时，自动安全回退至干净冷启动，彻底消除重启恢复时的 Kernel Panic。
   - **VT100/ANSI 终端桥接与解耦异步 GPU 渲染（`OcConsoleBridge` + `ServerTickEvent` + UEFI `QueryMode`）**：开机（含硬盘 UEFI/直启、重启与世界重载）自动切回屏幕缓冲区、绑定显卡并同步所连 OC 显卡/屏幕实际分辨率与可视视口（`getResolution`/`getViewport`，兼容 T1/T2/T3 及多方块拼接大屏），实时响应 `screen_resized` 并同步更新 UEFI `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` `QueryMode`/`Mode`；Linux/UEFI 运行期采用线程安全脏行快照在 Forge `ServerTickEvent (Phase.END)` 主线程独立刷新（最高 20 FPS），彻底消除 `SynchronizedCall` 主线程等待卡顿与 `EXIT_WFI` 双 tick 停顿，同时内置 `gpu.copy()` 全屏滚屏快路径（滚屏由 25～50 次 `gpu.set` 降至 1 次 `gpu.copy` + 1～2 次 `gpu.set`）并停止逐帧重复查询分辨率；零延迟即时响应 BusyBox `resize` 与标准 VT100/xterm 终端查询（`ESC 7`/`8`、`ESC[r`、`ESC[6n`、`ESC[?6n`、`ESC[14t`/`18t`/`19t`、`ESC[5n`、`ESC[c`/`ESC[>c`），并将 OC 键盘与剪贴板输入转发至 UART RX
 - **无缝接入原版 OC CPU**：在 `FMLInitializationEvent` 中通过 `li.cil.oc.api.Machine.add(RiscVArchitecture.class)` 注册，游戏中**手持任意原版 OC CPU 潜行右键**即可切换为 `RISC-V (RV64GC)` 架构。
 - **内置 RISC-V BIOS、Linux 引导 EEPROM 与默认 RiscOS 系统软盘**：
@@ -53,10 +55,11 @@
     - **托管 OC 硬盘（`filesystem` 组件）**：所有容量 `>= 1 MiB` 的可写宿主机存档硬盘（含原版 OC T1/T2/T3 1/2/4 MB 硬盘与本 Mod 128 MB ～ 4 GB 大容量硬盘，正确兼容 GTNH OC `BufferedFileSystem.fileRoot()` 与 `ReadWriteFileSystem.root()`）无需手动放置 `.img` 文件，开机会自动按硬盘持久 UUID 在 `<世界存档>/ocriscv/disks/<uuid>.svhd` 分配并挂载为可读写 **VirtIO-Blk** 硬盘；换插到其他电脑自动携带全部系统与数据，且不污染 OC Lua 文件列表或 `Capacity` 统计。自动排除易失 `tmpfs`、只读光盘/战利品软盘及 `< 1 MiB` 软盘。
     - **非托管 OC 硬盘（`drive` 组件，如扳手切换为 Unmanaged 模式的硬盘）**：自动直连其底层扇区数据与锁定只读状态暴露为 VirtIO-Blk 设备，支持 `VIRTIO_BLK_T_FLUSH` 与世界保存时持久刷盘。
     - **高速断电安全稀疏虚拟磁盘（`SparseDiskBlockBackend` / `.svhd`）**：采用两级 L1/L2 + 64 KiB 按需分配块与全零块自动回收设计，内置 **16 MiB（256 × 64 KiB）LRU 块缓存**（按块精确追踪非零字节计数，消除部分写零的 64 KiB 回读放大与热点 ext4 元数据系统调用）及脏页合并异步 `FD.sync()`（`diskFlushMode=COALESCED`，约每 250 ms 后台合并刷盘，`close()` / 世界保存 / 关机重启始终强制同步 `FD.sync()`；亦支持 `STRICT` 模式），即使在 4 GB 硬盘上执行 GPT 分区也仅占用 **< 256 KiB** 宿主机空间，跨 Windows NTFS / Linux / macOS 兼具高 IOPS 与完全二进制兼容；同时完全向后兼容已有 `/virtio-disk.img`、`/disk.img`、`/rootfs.img` 原始镜像。
+    - **OpenComputers 软盘 Linux 模式原生兼容（`OcFloppyBlockBackend`，FAT16 + VFAT 长文件名双向同步）**：插入机箱或外置软驱的任意 OC 软盘（含只读战利品软盘如 `RiscOS`/`OpenOS` 及玩家可写 `< 1 MiB` 软盘，自动排除 `tmpfs` 与已有 `.img` 镜像）开机自动合成标准 **FAT16 + VFAT 长文件名（LFN）** 虚拟块设备挂载在光盘与硬盘之后（`VirtIOx: [FLOPPY] ...`，不抢占 UEFI 启动顺序）；在 Linux 内直接执行 `mount /dev/vdX /mnt`（`vfat`）即可读写全部目录与文件，只读软盘强制 `VIRTIO_BLK_F_RO`，可写软盘在 `sync`/`umount`/世界保存/关机重启时自动将新增、修改、删除的文件与目录双向同步回 OC 软盘文件系统。
     - **真实光盘安装 -> 硬盘直启闭环**：同时插入安装 ISO 光盘与空白 OC 硬盘时，UEFI POST 会列出全部设备（如 `VirtIO0: [CD-ROM] ... (RO)` 与 `VirtIO1: [HDD] ... (512 MiB, RW)`），优先从光盘引导进入 Linux，在系统内直接对 `/dev/vdb` 分区、格式化、安装系统与 `/EFI/BOOT/BOOTRISCV64.EFI`；弹出光盘重启后，UEFI 固件自动从硬盘的 GPT/MBR ESP 直接引导已安装的 RISC-V Linux！
-- **大容量 OpenComputers 内存条（16 MB ～ 512 MB）与按需分页稀疏内存**：
+- **大容量 OpenComputers 内存条（16 MB ～ 512 MB）与 64 位按需分页稀疏内存**：
   - 提供 **16 MB / 32 MB**（Tier 1）、**64 MB / 128 MB**（Tier 2）、**256 MB / 512 MB**（Tier 3）六档内存条，直接插入原版 OC `Slot.Memory` 槽位。
-  - `RamMemory` 采用 **64 KiB 稀疏按需分页（Demand-Paged）** 架构：即使装配 512 MB ～ 1 GB 内存，未触及页面零 JVM 堆占用，且 NBT 持久化仅压缩已分配页面（同时向后兼容旧版 `ramZlib` 存档），默认最大内存上限提升至 **1 GiB**（最高可在配置中调整至 **1.5 GiB**）。
+  - `RamMemory` 与原生 JNI/JIT 引擎全链路升级为 **64 位 `long` 内存寻址 + 64 KiB 稀疏按需分页（Demand-Paged）**：未触及页面零 JVM/宿主机内存占用，且 NBT 持久化仅压缩已分配页面；支持在 `config/ocriscv.cfg` 中通过 **`I:maxRamMiB`** 自由调整单台 VM 最大支持内存（默认 **`1024` = 1 GiB**，可配范围 **`1` ～ `16384` MiB [16 GiB]**，Config v6 自动迁移旧版 `maxRamBytes` 配置）。
 - **双格式 EEPROM 启动 & Lua 脚本防误插提示**：开机自动读取安装的 OC `eeprom` 组件，支持 **ELF64 RISC-V** 与 **Raw Flat Binary**；若误插了默认 Lua BIOS 文本脚本，会直接给出清晰错误提示。
 - **ECALL 系统调用 ABI**：完整覆盖组件枚举/方法查询/直接与主线程同步调用（自动处理 `Callback.direct()` 与 `LimitReachedException`）、信号收发（含阻塞休眠唤醒）、`Value` userdata 句柄管理、蜂鸣器、内存/能量/时间查询与关机重启。
 
@@ -73,7 +76,8 @@
 - **开箱即用的跨平台原生库**：Mod JAR 内已随包附带零第三方运行库依赖的编译产物：
   - Linux x86_64：`/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so`（动态符号版本上限 `GLIBC_2.14`，兼容所有主流与老旧 Linux 发行版）
   - Windows x86_64：`/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll`（仅导入系统 `KERNEL32.dll` 与 `msvcrt.dll`，无需 VC++ 运行库）
-  - **配置开关（`config/ocriscv.cfg` -> `general`，Config v5 自动迁移）**：
+  - **配置开关（`config/ocriscv.cfg` -> `general`，Config v6 自动迁移）**：
+    - `I:maxRamMiB=1024`（范围 `1` ～ `16384`，默认 `1024` = **1 GiB**，最高支持 **16 GiB**）：单台 RISC-V 虚拟机允许分配的最大内存上限（单位 MiB，自动迁移旧版 `maxRamBytes` 自定义值）。
     - `B:enableNativeAccelerator=true`：启用随包原生 C11 JNI 加速器（设为 `false` 强制使用纯 Java 引擎）。
     - `B:enableNativeJit=true`：在原生 JNI 加速器内部启用 QEMU TCG 风格 x86_64 动态二进制翻译（需开启 `enableNativeAccelerator=true`）。
     - `B:unlimitedExecutionSpeed=true`（v4+ 默认开启）：解除每 tick 指令数上限，仅受 `maxSliceMillis` 协作让出时间片与实时暂停/停机检测保护，满速释放 TCG-JIT 性能。
@@ -215,7 +219,7 @@ make -C native
 3. **默认内核启动参数**：
    - 存在 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi rdinit=/init`
    - 无 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi root=/dev/vda rw`
-   - 可在 `config/ocriscv.cfg` 中调整 `unlimitedExecutionSpeed`（默认 `true`）、`maxSliceMillis`（默认 `150` ms）、`diskFlushMode`（默认 `COALESCED`）与 `linuxInstructionsPerTickSlice`（默认 `20000000`，最高 `1000000000`）以按需调节 Linux 性能上限、磁盘刷盘策略与服务器 TPS 占用。
+   - 可在 `config/ocriscv.cfg` 中调整 `maxRamMiB`（默认 `1024` = 1 GiB，最高 `16384` MiB = 16 GiB）、`unlimitedExecutionSpeed`（默认 `true`）、`maxSliceMillis`（默认 `40` ms）、`diskFlushMode`（默认 `COALESCED`）与 `linuxInstructionsPerTickSlice`（默认 `20000000`，最高 `1000000000`）以按需调节 VM 最大内存、Linux 性能上限、磁盘刷盘策略与服务器 TPS 占用。
 
 ## 游戏内快速上手
 

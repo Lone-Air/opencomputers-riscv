@@ -2,6 +2,7 @@ package com.ocriscv;
 
 import java.io.File;
 
+import net.minecraftforge.common.config.ConfigCategory;
 import net.minecraftforge.common.config.Configuration;
 import net.minecraftforge.common.config.Property;
 
@@ -10,9 +11,12 @@ import net.minecraftforge.common.config.Property;
  */
 public final class OcRiscVConfig {
 
-    public static final int CURRENT_CONFIG_VERSION = 5;
+    public static final int CURRENT_CONFIG_VERSION = 6;
     public static final int LEGACY_DEFAULT_MAX_RAM_BYTES = 16 * 1024 * 1024;
     public static final int DEFAULT_MAX_RAM_BYTES = 1024 * 1024 * 1024;
+    public static final int MIN_MAX_RAM_MIB = 1;
+    public static final int MAX_MAX_RAM_MIB = 16384;
+    public static final int DEFAULT_MAX_RAM_MIB = 1024;
     public static final int LEGACY_DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE = 1_000_000;
     public static final int DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE = 20_000_000;
     public static final int LEGACY_DEFAULT_MAX_SLICE_MILLIS = 40;
@@ -35,7 +39,13 @@ public final class OcRiscVConfig {
     public static boolean unlimitedExecutionSpeed = DEFAULT_UNLIMITED_EXECUTION_SPEED;
     public static int maxSliceMillis = DEFAULT_MAX_SLICE_MILLIS;
     public static String diskFlushMode = DEFAULT_DISK_FLUSH_MODE;
+    public static int maxRamMiB = DEFAULT_MAX_RAM_MIB;
+    /**
+     * Legacy signed 32-bit byte mirror of {@link #maxRamMiB} (clamped to {@link Integer#MAX_VALUE})
+     * kept for backward compatibility with existing callers and tests. Prefer {@link #getMaxRamBytes()}.
+     */
     public static int maxRamBytes = DEFAULT_MAX_RAM_BYTES;
+    private static int syncedMaxRamBytes = DEFAULT_MAX_RAM_BYTES;
     public static int minRamBytes = DEFAULT_MIN_RAM_BYTES;
     public static int maxValueHandles = DEFAULT_MAX_VALUE_HANDLES;
     public static boolean enableDebugLogging = false;
@@ -43,6 +53,29 @@ public final class OcRiscVConfig {
     public static boolean enableNativeJit = true;
 
     private OcRiscVConfig() {}
+
+    /**
+     * Returns the effective maximum guest RAM in bytes as a 64-bit {@code long}
+     * (supporting up to {@link #MAX_MAX_RAM_MIB} MiB = 16 GiB without 32-bit overflow).
+     */
+    public static long getMaxRamBytes() {
+        if (maxRamBytes != syncedMaxRamBytes) {
+            return Math.max(0L, (long) maxRamBytes);
+        }
+        long clampedMiB = Math.max(MIN_MAX_RAM_MIB, Math.min(MAX_MAX_RAM_MIB, maxRamMiB));
+        return clampedMiB * 1024L * 1024L;
+    }
+
+    /**
+     * Updates {@link #maxRamMiB} and synchronizes the legacy {@link #maxRamBytes} mirror.
+     */
+    public static void setMaxRamMiB(int mib) {
+        int clamped = Math.max(MIN_MAX_RAM_MIB, Math.min(MAX_MAX_RAM_MIB, mib));
+        maxRamMiB = clamped;
+        long bytes = (long) clamped * 1024L * 1024L;
+        maxRamBytes = (int) Math.min(bytes, (long) Integer.MAX_VALUE);
+        syncedMaxRamBytes = maxRamBytes;
+    }
 
     public static boolean isStrictDiskFlushMode() {
         return DISK_FLUSH_MODE_STRICT.equalsIgnoreCase(diskFlushMode);
@@ -57,6 +90,9 @@ public final class OcRiscVConfig {
 
     public static void synchronizeConfiguration(File configFile) {
         Configuration cfg = new Configuration(configFile);
+        ConfigCategory general = cfg.getCategory(Configuration.CATEGORY_GENERAL);
+        boolean hadMaxRamMiB = general.containsKey("maxRamMiB");
+        Property legacyMaxRamProp = general.get("maxRamBytes");
 
         int readConfigVersion = cfg.getInt(
             "configVersion",
@@ -104,13 +140,13 @@ public final class OcRiscVConfig {
             new String[] { DISK_FLUSH_MODE_COALESCED, DISK_FLUSH_MODE_STRICT });
         diskFlushMode = normalizeDiskFlushMode(rawFlushMode);
 
-        maxRamBytes = cfg.getInt(
-            "maxRamBytes",
+        maxRamMiB = cfg.getInt(
+            "maxRamMiB",
             Configuration.CATEGORY_GENERAL,
-            DEFAULT_MAX_RAM_BYTES,
-            64 * 1024,
-            1536 * 1024 * 1024,
-            "Maximum guest RAM in bytes allocated to a single RISC-V computer.");
+            DEFAULT_MAX_RAM_MIB,
+            MIN_MAX_RAM_MIB,
+            MAX_MAX_RAM_MIB,
+            "Maximum guest RAM in MiB allocated to a single RISC-V VM (default: 1024 = 1 GiB).");
 
         minRamBytes = cfg.getInt(
             "minRamBytes",
@@ -148,23 +184,36 @@ public final class OcRiscVConfig {
 
         boolean migrated = false;
         if (readConfigVersion < CURRENT_CONFIG_VERSION) {
-            if (readConfigVersion < 2 && maxRamBytes == LEGACY_DEFAULT_MAX_RAM_BYTES) {
-                maxRamBytes = DEFAULT_MAX_RAM_BYTES;
-                Property maxRamProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
-                    .get("maxRamBytes");
-                if (maxRamProp != null) {
-                    maxRamProp.set(DEFAULT_MAX_RAM_BYTES);
+            if (readConfigVersion < 6 && legacyMaxRamProp != null) {
+                int legacyBytes = legacyMaxRamProp.getInt(DEFAULT_MAX_RAM_BYTES);
+                if (!hadMaxRamMiB) {
+                    if (readConfigVersion < 2 && legacyBytes == LEGACY_DEFAULT_MAX_RAM_BYTES) {
+                        maxRamMiB = DEFAULT_MAX_RAM_MIB;
+                        OcRiscVMod.LOG.info(
+                            "Migrated legacy ocriscv.cfg maxRamBytes={} (16 MiB) to maxRamMiB={} (1 GiB) for UEFI/Linux compatibility.",
+                            LEGACY_DEFAULT_MAX_RAM_BYTES,
+                            DEFAULT_MAX_RAM_MIB);
+                    } else if (legacyBytes >= 64 * 1024 && legacyBytes != DEFAULT_MAX_RAM_BYTES) {
+                        int migratedMiB = (int) Math.max(
+                            MIN_MAX_RAM_MIB,
+                            Math.min(MAX_MAX_RAM_MIB, ((long) legacyBytes + (1024L * 1024L) - 1L) / (1024L * 1024L)));
+                        maxRamMiB = migratedMiB;
+                        OcRiscVMod.LOG
+                            .info("Migrated ocriscv.cfg maxRamBytes={} to maxRamMiB={} MiB.", legacyBytes, migratedMiB);
+                    } else {
+                        maxRamMiB = DEFAULT_MAX_RAM_MIB;
+                    }
+                    Property maxRamMiBProp = general.get("maxRamMiB");
+                    if (maxRamMiBProp != null) {
+                        maxRamMiBProp.set(maxRamMiB);
+                    }
                 }
-                OcRiscVMod.LOG.info(
-                    "Migrated legacy ocriscv.cfg maxRamBytes from {} (16 MiB) to {} (1024 MiB) for UEFI/Linux compatibility.",
-                    LEGACY_DEFAULT_MAX_RAM_BYTES,
-                    DEFAULT_MAX_RAM_BYTES);
+                general.remove("maxRamBytes");
             }
             if (readConfigVersion < 3
                 && linuxInstructionsPerTickSlice == LEGACY_DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE) {
                 linuxInstructionsPerTickSlice = DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE;
-                Property linuxSliceProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
-                    .get("linuxInstructionsPerTickSlice");
+                Property linuxSliceProp = general.get("linuxInstructionsPerTickSlice");
                 if (linuxSliceProp != null) {
                     linuxSliceProp.set(DEFAULT_LINUX_INSTRUCTIONS_PER_TICK_SLICE);
                 }
@@ -176,8 +225,7 @@ public final class OcRiscVConfig {
             if (readConfigVersion < 4) {
                 if (!unlimitedExecutionSpeed) {
                     unlimitedExecutionSpeed = DEFAULT_UNLIMITED_EXECUTION_SPEED;
-                    Property unlimitedProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
-                        .get("unlimitedExecutionSpeed");
+                    Property unlimitedProp = general.get("unlimitedExecutionSpeed");
                     if (unlimitedProp != null) {
                         unlimitedProp.set(DEFAULT_UNLIMITED_EXECUTION_SPEED);
                     }
@@ -187,8 +235,7 @@ public final class OcRiscVConfig {
             }
             if (readConfigVersion < 5 && maxSliceMillis == LEGACY_V4_DEFAULT_MAX_SLICE_MILLIS) {
                 maxSliceMillis = DEFAULT_MAX_SLICE_MILLIS;
-                Property sliceMsProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
-                    .get("maxSliceMillis");
+                Property sliceMsProp = general.get("maxSliceMillis");
                 if (sliceMsProp != null) {
                     sliceMsProp.set(DEFAULT_MAX_SLICE_MILLIS);
                 }
@@ -197,8 +244,7 @@ public final class OcRiscVConfig {
                     LEGACY_V4_DEFAULT_MAX_SLICE_MILLIS,
                     DEFAULT_MAX_SLICE_MILLIS);
             }
-            Property versionProp = cfg.getCategory(Configuration.CATEGORY_GENERAL)
-                .get("configVersion");
+            Property versionProp = general.get("configVersion");
             if (versionProp != null) {
                 versionProp.set(CURRENT_CONFIG_VERSION);
             }
@@ -207,6 +253,10 @@ public final class OcRiscVConfig {
         } else {
             configVersion = readConfigVersion;
         }
+
+        long resolvedBytes = (long) Math.max(MIN_MAX_RAM_MIB, Math.min(MAX_MAX_RAM_MIB, maxRamMiB)) * 1024L * 1024L;
+        maxRamBytes = (int) Math.min(resolvedBytes, (long) Integer.MAX_VALUE);
+        syncedMaxRamBytes = maxRamBytes;
 
         if (migrated || cfg.hasChanged()) {
             cfg.save();

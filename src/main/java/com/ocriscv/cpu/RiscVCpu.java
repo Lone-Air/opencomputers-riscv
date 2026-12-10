@@ -1245,6 +1245,15 @@ public final class RiscVCpu {
     }
 
     public void save(NBTTagCompound nbt) {
+        saveStateWithoutRam(nbt);
+        ram.save(nbt);
+    }
+
+    /**
+     * Saves all architectural CPU state (GPRs, FPRs, CSRs, PC, privilege level, reservation, and
+     * SBI flags) without serializing guest RAM inline. Used by external streaming VM snapshots.
+     */
+    public void saveStateWithoutRam(NBTTagCompound nbt) {
         for (int i = 1; i < 32; i++) {
             nbt.setLong("x" + i, regs[i]);
         }
@@ -1262,11 +1271,17 @@ public final class RiscVCpu {
         NBTTagCompound csrTag = new NBTTagCompound();
         csrs.save(csrTag);
         nbt.setTag("csrs", csrTag);
-
-        ram.save(nbt);
     }
 
     public void load(NBTTagCompound nbt) {
+        loadStateWithoutRam(nbt);
+        ram.load(nbt);
+    }
+
+    /**
+     * Restores all architectural CPU state without reading inline RAM from {@code nbt}.
+     */
+    public void loadStateWithoutRam(NBTTagCompound nbt) {
         regs[0] = 0L;
         for (int i = 1; i < 32; i++) {
             regs[i] = nbt.getLong("x" + i);
@@ -1287,6 +1302,5 @@ public final class RiscVCpu {
             csrs.load(nbt.getCompoundTag("csrs"));
         }
         mmu.flushTlb();
-        ram.load(nbt);
     }
 }

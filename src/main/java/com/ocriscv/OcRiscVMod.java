@@ -9,7 +9,10 @@ import java.util.concurrent.Callable;
 import net.minecraft.init.Blocks;
 import net.minecraft.item.ItemStack;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.chunk.Chunk;
 import net.minecraftforge.common.MinecraftForge;
+import net.minecraftforge.event.world.ChunkEvent;
+import net.minecraftforge.event.world.WorldEvent;
 
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -40,7 +43,10 @@ import cpw.mods.fml.common.Mod;
 import cpw.mods.fml.common.SidedProxy;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLPreInitializationEvent;
+import cpw.mods.fml.common.event.FMLServerStartingEvent;
+import cpw.mods.fml.common.event.FMLServerStoppedEvent;
 import cpw.mods.fml.common.event.FMLServerStoppingEvent;
+import cpw.mods.fml.common.eventhandler.EventPriority;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import cpw.mods.fml.common.network.NetworkRegistry;
@@ -86,6 +92,34 @@ public class OcRiscVMod {
     public static ItemLargeHdd itemLargeHdd;
     public static ItemLargeMemory itemLargeMemory;
 
+    private static volatile boolean serverStopping;
+
+    /**
+     * Returns {@code true} while the Minecraft server is shutting down (between
+     * {@link FMLServerStoppingEvent} and {@link FMLServerStoppedEvent}, or inside the dedicated
+     * server JVM shutdown hook), signaling {@link RiscVArchitecture#save} to write full atomic
+     * external {@code .ocsnap} VM snapshots instead of routine zero-lag autosave markers.
+     */
+    public static boolean isServerStopping() {
+        if (serverStopping) {
+            return true;
+        }
+        try {
+            MinecraftServer server = MinecraftServer.getServer();
+            if (server != null && (!server.isServerRunning() || server.isServerStopped())) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+        String threadName = Thread.currentThread()
+            .getName();
+        return threadName != null && threadName.contains("Server Shutdown");
+    }
+
+    /** Overrides the server-stopping flag for standalone unit tests. */
+    public static void setServerStoppingForTest(boolean stopping) {
+        serverStopping = stopping;
+    }
+
     @Mod.EventHandler
     public void preInit(FMLPreInitializationEvent event) {
         OcRiscVConfig.synchronizeConfiguration(event.getSuggestedConfigurationFile());
@@ -129,6 +163,9 @@ public class OcRiscVMod {
         MinecraftForge.EVENT_BUS.register(new RiscVAnalyzerHandler());
         LOG.info("Registered OpenComputers Analyzer RISC-V diagnostics handler");
 
+        MinecraftForge.EVENT_BUS.register(new VmLifecycleHandler());
+        LOG.info("Registered RISC-V VM chunk/world unload snapshot lifecycle handler");
+
         FMLCommonHandler.instance()
             .bus()
             .register(new ConsoleTickHandler());
@@ -147,9 +184,52 @@ public class OcRiscVMod {
     }
 
     @Mod.EventHandler
+    public void onServerStarting(FMLServerStartingEvent event) {
+        serverStopping = false;
+        RiscVArchitecture.endAutosaveCooperativeYield();
+    }
+
+    @Mod.EventHandler
     public void onServerStopping(FMLServerStoppingEvent event) {
-        RiscVArchitecture.beginAutosaveCooperativeYield(5_000_000_000L);
+        serverStopping = true;
+        RiscVArchitecture.beginAutosaveCooperativeYield(10_000_000_000L);
         SparseDiskBlockBackend.flushAllCoalescedSyncs();
+    }
+
+    @Mod.EventHandler
+    public void onServerStopped(FMLServerStoppedEvent event) {
+        serverStopping = false;
+        RiscVArchitecture.endAutosaveCooperativeYield();
+        SparseDiskBlockBackend.flushAllCoalescedSyncs();
+    }
+
+    /**
+     * Forge world/chunk unload lifecycle handler ensuring RISC-V VMs whose chunks unload save a
+     * full external {@code .ocsnap} snapshot right before Minecraft writes chunk NBT, and flushing
+     * virtual disk backends synchronously before OpenComputers disposes machines on world unload.
+     */
+    public static final class VmLifecycleHandler {
+
+        @SubscribeEvent(priority = EventPriority.HIGH)
+        public void onChunkUnload(ChunkEvent.Unload event) {
+            if (event == null || event.world == null || event.world.isRemote) {
+                return;
+            }
+            Chunk chunk = event.getChunk();
+            if (chunk == null) {
+                return;
+            }
+            RiscVArchitecture.markPendingUnloadSnapshotsForChunk(event.world, chunk.xPosition, chunk.zPosition);
+        }
+
+        @SubscribeEvent(priority = EventPriority.HIGH)
+        public void onWorldUnload(WorldEvent.Unload event) {
+            if (event == null || event.world == null || event.world.isRemote) {
+                return;
+            }
+            RiscVArchitecture.flushActiveArchitecturesForWorld(event.world);
+            SparseDiskBlockBackend.flushAllCoalescedSyncs();
+        }
     }
 
     /**

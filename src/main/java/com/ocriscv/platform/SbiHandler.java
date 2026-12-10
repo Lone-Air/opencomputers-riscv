@@ -300,7 +300,7 @@ public final class SbiHandler {
             }
             RamMemory ram = cpu.getRam();
             long offset = a1 - ram.getBaseAddress();
-            if (offset < 0L || offset > (long) ram.getSize() - maxLen) {
+            if (offset < 0L || offset > ram.getSizeBytes() - (long) maxLen) {
                 setReturn(cpu, SBI_ERR_INVALID_ADDRESS, 0L);
                 return;
             }

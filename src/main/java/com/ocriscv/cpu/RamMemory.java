@@ -36,38 +36,46 @@ public final class RamMemory {
 
     private static final int PAGE_MASK = PAGE_SIZE - 1;
 
+    /** Maximum supported logical guest RAM size (16 GiB). */
+    public static final long MAX_RAM_BYTES = 16L * 1024L * 1024L * 1024L;
+
     private static final String NBT_SIZE = "ramSize";
+    private static final String NBT_SIZE_LONG = "ramSizeLong";
     private static final String NBT_LEGACY_DATA = "ramZlib";
     private static final String NBT_SPARSE_DATA = "ramSparseZlib";
 
     private final long baseAddress;
-    private int sizeBytes;
+    private long sizeBytes;
     private byte[][] pages;
     private long nativeHandle;
 
     public RamMemory(int sizeBytes) {
-        this(RAM_BASE, sizeBytes);
+        this(RAM_BASE, (long) sizeBytes);
     }
 
     public RamMemory(long baseAddress, int sizeBytes) {
-        if (sizeBytes < 0) {
-            throw new IllegalArgumentException("RAM size must be non-negative: " + sizeBytes);
+        this(baseAddress, (long) sizeBytes);
+    }
+
+    public RamMemory(long baseAddress, long sizeBytes) {
+        if (sizeBytes < 0L || sizeBytes > MAX_RAM_BYTES) {
+            throw new IllegalArgumentException("RAM size out of range [0, " + MAX_RAM_BYTES + "]: " + sizeBytes);
         }
         this.baseAddress = baseAddress;
         this.sizeBytes = sizeBytes;
         this.pages = new byte[pageCountForSize(sizeBytes)][];
     }
 
-    private static int pageCountForSize(int sizeBytes) {
-        if (sizeBytes <= 0) {
+    private static int pageCountForSize(long sizeBytes) {
+        if (sizeBytes <= 0L) {
             return 0;
         }
-        return (int) (((long) sizeBytes + PAGE_SIZE - 1L) >>> PAGE_SHIFT);
+        return (int) ((sizeBytes + PAGE_SIZE - 1L) >>> PAGE_SHIFT);
     }
 
     private int pageLength(int pageIndex) {
-        int remaining = sizeBytes - (pageIndex << PAGE_SHIFT);
-        return Math.min(PAGE_SIZE, remaining);
+        long remaining = sizeBytes - (((long) pageIndex) << PAGE_SHIFT);
+        return (int) Math.min((long) PAGE_SIZE, remaining);
     }
 
     private byte[] getOrAllocPage(int pageIndex) {
@@ -79,21 +87,32 @@ public final class RamMemory {
         return page;
     }
 
-    private int readByteUnchecked(int off) {
-        byte[] page = pages[off >>> PAGE_SHIFT];
-        return page == null ? 0 : (page[off & PAGE_MASK] & 0xFF);
+    private int readByteUnchecked(long off) {
+        byte[] page = pages[(int) (off >>> PAGE_SHIFT)];
+        return page == null ? 0 : (page[(int) (off & PAGE_MASK)] & 0xFF);
     }
 
-    private void writeByteUnchecked(int off, byte value) {
-        byte[] page = getOrAllocPage(off >>> PAGE_SHIFT);
-        page[off & PAGE_MASK] = value;
+    private void writeByteUnchecked(long off, byte value) {
+        byte[] page = getOrAllocPage((int) (off >>> PAGE_SHIFT));
+        page[(int) (off & PAGE_MASK)] = value;
     }
 
     public long getBaseAddress() {
         return baseAddress;
     }
 
+    /**
+     * Returns logical guest RAM size clamped to signed 32-bit {@code int} for legacy callers.
+     * Prefer {@link #getSizeBytes()} for full 64-bit RAM configurations (&gt;= 2 GiB).
+     */
     public int getSize() {
+        return (int) Math.min(sizeBytes, (long) Integer.MAX_VALUE);
+    }
+
+    /**
+     * Returns full 64-bit logical guest RAM size in bytes (supports up to {@link #MAX_RAM_BYTES}).
+     */
+    public long getSizeBytes() {
         return sizeBytes;
     }
 
@@ -133,6 +152,140 @@ public final class RamMemory {
     }
 
     /**
+     * Returns the total number of logical 64 KiB page slots covering {@link #getSizeBytes()}.
+     */
+    public int getTotalPageCount() {
+        return pageCountForSize(sizeBytes);
+    }
+
+    /**
+     * Returns the valid byte length of page {@code pageIndex} (always {@link #PAGE_SIZE} except
+     * possibly the final partial page).
+     */
+    public int getPageLength(int pageIndex) {
+        int total = pageCountForSize(sizeBytes);
+        if (pageIndex < 0 || pageIndex >= total) {
+            throw new IndexOutOfBoundsException("pageIndex out of range: " + pageIndex + " / " + total);
+        }
+        return pageLength(pageIndex);
+    }
+
+    /**
+     * Streams all non-zero 64 KiB backing pages to {@code dos} one page at a time using a reusable
+     * {@code scratch64k} buffer (zero large heap allocations) in the format
+     * {@code [int pageIdx, int pageLen, byte[pageLen]]*} terminated by {@code int -1}.
+     *
+     * @return the number of non-zero 64 KiB pages written
+     */
+    public int writeSparsePages(DataOutputStream dos, byte[] scratch64k) throws IOException {
+        if (dos == null) {
+            throw new IllegalArgumentException("dos must not be null");
+        }
+        if (scratch64k == null || scratch64k.length < PAGE_SIZE) {
+            throw new IllegalArgumentException("scratch64k must be at least PAGE_SIZE bytes");
+        }
+        int totalPages = pageCountForSize(sizeBytes);
+        int written = 0;
+        if (nativeHandle != 0L) {
+            if (NativeCpuBridge.getAllocatedPageCount(nativeHandle) > 0) {
+                for (int i = 0; i < totalPages; i++) {
+                    int len = pageLength(i);
+                    long addr = baseAddress + (((long) i) << PAGE_SHIFT);
+                    if (!NativeCpuBridge.readRamBytes(nativeHandle, addr, scratch64k, 0, len)) {
+                        throw new IOException("Native RAM read failed while snapshotting page " + i);
+                    }
+                    if (hasNonZeroByte(scratch64k, len)) {
+                        dos.writeInt(i);
+                        dos.writeInt(len);
+                        dos.write(scratch64k, 0, len);
+                        written++;
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < pages.length; i++) {
+                byte[] page = pages[i];
+                if (page != null && hasNonZeroByte(page, page.length)) {
+                    dos.writeInt(i);
+                    dos.writeInt(page.length);
+                    dos.write(page, 0, page.length);
+                    written++;
+                }
+            }
+        }
+        dos.writeInt(-1);
+        return written;
+    }
+
+    /**
+     * Clears RAM and streams sparse 64 KiB backing pages written by {@link #writeSparsePages} back
+     * into this {@link RamMemory} using a reusable {@code scratch64k} buffer (zero large heap
+     * allocations).
+     *
+     * @return the number of 64 KiB pages restored
+     */
+    public int readSparsePages(DataInputStream dis, byte[] scratch64k) throws IOException {
+        if (dis == null) {
+            throw new IllegalArgumentException("dis must not be null");
+        }
+        if (scratch64k == null || scratch64k.length < PAGE_SIZE) {
+            throw new IllegalArgumentException("scratch64k must be at least PAGE_SIZE bytes");
+        }
+        clear();
+        int totalPages = pageCountForSize(sizeBytes);
+        int restored = 0;
+        int lastPageIndex = -1;
+        while (true) {
+            int pageIndex = dis.readInt();
+            if (pageIndex == -1) {
+                break;
+            }
+            int pageLen = dis.readInt();
+            if (restored >= totalPages || pageIndex <= lastPageIndex
+                || pageIndex >= totalPages
+                || pageLen <= 0
+                || pageLen > PAGE_SIZE) {
+                clear();
+                throw new IOException(
+                    "Invalid sparse RAM page header: index=" + pageIndex
+                        + " lastIndex="
+                        + lastPageIndex
+                        + " restored="
+                        + restored
+                        + " total="
+                        + totalPages
+                        + " len="
+                        + pageLen);
+            }
+            int expectedLen = pageLength(pageIndex);
+            if (pageLen > expectedLen) {
+                clear();
+                throw new IOException(
+                    "Sparse RAM page length exceeds bounds: index=" + pageIndex
+                        + " len="
+                        + pageLen
+                        + " expected="
+                        + expectedLen);
+            }
+            dis.readFully(scratch64k, 0, pageLen);
+            if (nativeHandle != 0L) {
+                long addr = baseAddress + (((long) pageIndex) << PAGE_SHIFT);
+                if (!NativeCpuBridge.writeRamBytes(nativeHandle, addr, scratch64k, 0, pageLen)) {
+                    clear();
+                    throw new IOException("Native RAM write failed while restoring page " + pageIndex);
+                }
+            } else {
+                byte[] page = new byte[expectedLen];
+                System.arraycopy(scratch64k, 0, page, 0, pageLen);
+                pages[pageIndex] = page;
+            }
+            lastPageIndex = pageIndex;
+            restored++;
+        }
+        return restored;
+    }
+
+    /**
      * Returns the number of currently allocated 64 KiB backing pages.
      */
     public int getAllocatedPageCount() {
@@ -160,8 +313,16 @@ public final class RamMemory {
      * Resizes RAM while preserving existing content up to the minimum of old and new sizes.
      */
     public void resize(int newSizeBytes) {
-        if (newSizeBytes < 0) {
-            throw new IllegalArgumentException("RAM size must be non-negative: " + newSizeBytes);
+        resize((long) newSizeBytes);
+    }
+
+    /**
+     * Resizes RAM (up to {@link #MAX_RAM_BYTES}) while preserving existing content up to the
+     * minimum of old and new sizes.
+     */
+    public void resize(long newSizeBytes) {
+        if (newSizeBytes < 0L || newSizeBytes > MAX_RAM_BYTES) {
+            throw new IllegalArgumentException("RAM size out of range [0, " + MAX_RAM_BYTES + "]: " + newSizeBytes);
         }
         if (newSizeBytes == sizeBytes) {
             return;
@@ -172,14 +333,14 @@ public final class RamMemory {
             pages = new byte[pageCountForSize(newSizeBytes)][];
             return;
         }
-        int oldSize = sizeBytes;
+        long oldSize = sizeBytes;
         int newPageCount = pageCountForSize(newSizeBytes);
         byte[][] newPages = Arrays.copyOf(pages, newPageCount);
         sizeBytes = newSizeBytes;
         pages = newPages;
 
-        if (newSizeBytes > oldSize && oldSize > 0) {
-            int oldLastIdx = (oldSize - 1) >>> PAGE_SHIFT;
+        if (newSizeBytes > oldSize && oldSize > 0L) {
+            int oldLastIdx = (int) ((oldSize - 1L) >>> PAGE_SHIFT);
             byte[] oldLastPage = pages[oldLastIdx];
             if (oldLastPage != null) {
                 int expectedLen = pageLength(oldLastIdx);
@@ -187,8 +348,8 @@ public final class RamMemory {
                     pages[oldLastIdx] = Arrays.copyOf(oldLastPage, expectedLen);
                 }
             }
-        } else if (newSizeBytes < oldSize && newSizeBytes > 0) {
-            int newLastIdx = (newSizeBytes - 1) >>> PAGE_SHIFT;
+        } else if (newSizeBytes < oldSize && newSizeBytes > 0L) {
+            int newLastIdx = (int) ((newSizeBytes - 1L) >>> PAGE_SHIFT);
             byte[] newLastPage = pages[newLastIdx];
             if (newLastPage != null) {
                 int expectedLen = pageLength(newLastIdx);
@@ -199,66 +360,66 @@ public final class RamMemory {
         }
     }
 
-    private int translate(long addr, int width, long faultCause) throws TrapException {
+    private long translate(long addr, int width, long faultCause) throws TrapException {
         long offset = addr - baseAddress;
-        if (offset < 0 || offset > (long) sizeBytes - width) {
+        if (offset < 0L || offset > sizeBytes - (long) width) {
             throw new TrapException(
                 faultCause,
                 addr,
                 String.format("Memory access out of bounds: addr=0x%016x width=%d", addr, width));
         }
-        return (int) offset;
+        return offset;
     }
 
     public int fetch16(long addr) throws TrapException {
-        int off = translate(addr, 2, TrapException.CAUSE_INSN_ACCESS_FAULT);
+        long off = translate(addr, 2, TrapException.CAUSE_INSN_ACCESS_FAULT);
         if (nativeHandle != 0L) {
             return NativeCpuBridge.readRam16(nativeHandle, addr) & 0xFFFF;
         }
-        int pageOff = off & PAGE_MASK;
+        int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 2) {
-            byte[] page = pages[off >>> PAGE_SHIFT];
+            byte[] page = pages[(int) (off >>> PAGE_SHIFT)];
             if (page == null) {
                 return 0;
             }
             return (page[pageOff] & 0xFF) | ((page[pageOff + 1] & 0xFF) << 8);
         }
-        return readByteUnchecked(off) | (readByteUnchecked(off + 1) << 8);
+        return readByteUnchecked(off) | (readByteUnchecked(off + 1L) << 8);
     }
 
     public byte read8(long addr) throws TrapException {
-        int off = translate(addr, 1, TrapException.CAUSE_LOAD_ACCESS_FAULT);
+        long off = translate(addr, 1, TrapException.CAUSE_LOAD_ACCESS_FAULT);
         if (nativeHandle != 0L) {
             return (byte) NativeCpuBridge.readRamByte(nativeHandle, addr);
         }
-        byte[] page = pages[off >>> PAGE_SHIFT];
-        return page == null ? 0 : page[off & PAGE_MASK];
+        byte[] page = pages[(int) (off >>> PAGE_SHIFT)];
+        return page == null ? 0 : page[(int) (off & PAGE_MASK)];
     }
 
     public short read16(long addr) throws TrapException {
-        int off = translate(addr, 2, TrapException.CAUSE_LOAD_ACCESS_FAULT);
+        long off = translate(addr, 2, TrapException.CAUSE_LOAD_ACCESS_FAULT);
         if (nativeHandle != 0L) {
             return (short) NativeCpuBridge.readRam16(nativeHandle, addr);
         }
-        int pageOff = off & PAGE_MASK;
+        int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 2) {
-            byte[] page = pages[off >>> PAGE_SHIFT];
+            byte[] page = pages[(int) (off >>> PAGE_SHIFT)];
             if (page == null) {
                 return 0;
             }
             return (short) ((page[pageOff] & 0xFF) | ((page[pageOff + 1] & 0xFF) << 8));
         }
-        return (short) (readByteUnchecked(off) | (readByteUnchecked(off + 1) << 8));
+        return (short) (readByteUnchecked(off) | (readByteUnchecked(off + 1L) << 8));
     }
 
     public int read32(long addr) throws TrapException {
-        int off = translate(addr, 4, TrapException.CAUSE_LOAD_ACCESS_FAULT);
+        long off = translate(addr, 4, TrapException.CAUSE_LOAD_ACCESS_FAULT);
         if (nativeHandle != 0L) {
             return NativeCpuBridge.readRam32(nativeHandle, addr);
         }
-        int pageOff = off & PAGE_MASK;
+        int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 4) {
-            byte[] page = pages[off >>> PAGE_SHIFT];
+            byte[] page = pages[(int) (off >>> PAGE_SHIFT)];
             if (page == null) {
                 return 0;
             }
@@ -266,19 +427,19 @@ public final class RamMemory {
                 | ((page[pageOff + 2] & 0xFF) << 16)
                 | ((page[pageOff + 3] & 0xFF) << 24);
         }
-        return readByteUnchecked(off) | (readByteUnchecked(off + 1) << 8)
-            | (readByteUnchecked(off + 2) << 16)
-            | (readByteUnchecked(off + 3) << 24);
+        return readByteUnchecked(off) | (readByteUnchecked(off + 1L) << 8)
+            | (readByteUnchecked(off + 2L) << 16)
+            | (readByteUnchecked(off + 3L) << 24);
     }
 
     public long read64(long addr) throws TrapException {
-        int off = translate(addr, 8, TrapException.CAUSE_LOAD_ACCESS_FAULT);
+        long off = translate(addr, 8, TrapException.CAUSE_LOAD_ACCESS_FAULT);
         if (nativeHandle != 0L) {
             return NativeCpuBridge.readRam64(nativeHandle, addr);
         }
-        int pageOff = off & PAGE_MASK;
+        int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 8) {
-            byte[] page = pages[off >>> PAGE_SHIFT];
+            byte[] page = pages[(int) (off >>> PAGE_SHIFT)];
             if (page == null) {
                 return 0L;
             }
@@ -290,51 +451,51 @@ public final class RamMemory {
                 | ((page[pageOff + 6] & 0xFFL) << 48)
                 | ((page[pageOff + 7] & 0xFFL) << 56);
         }
-        return (readByteUnchecked(off) & 0xFFL) | ((readByteUnchecked(off + 1) & 0xFFL) << 8)
-            | ((readByteUnchecked(off + 2) & 0xFFL) << 16)
-            | ((readByteUnchecked(off + 3) & 0xFFL) << 24)
-            | ((readByteUnchecked(off + 4) & 0xFFL) << 32)
-            | ((readByteUnchecked(off + 5) & 0xFFL) << 40)
-            | ((readByteUnchecked(off + 6) & 0xFFL) << 48)
-            | ((readByteUnchecked(off + 7) & 0xFFL) << 56);
+        return (readByteUnchecked(off) & 0xFFL) | ((readByteUnchecked(off + 1L) & 0xFFL) << 8)
+            | ((readByteUnchecked(off + 2L) & 0xFFL) << 16)
+            | ((readByteUnchecked(off + 3L) & 0xFFL) << 24)
+            | ((readByteUnchecked(off + 4L) & 0xFFL) << 32)
+            | ((readByteUnchecked(off + 5L) & 0xFFL) << 40)
+            | ((readByteUnchecked(off + 6L) & 0xFFL) << 48)
+            | ((readByteUnchecked(off + 7L) & 0xFFL) << 56);
     }
 
     public void write8(long addr, int value) throws TrapException {
-        int off = translate(addr, 1, TrapException.CAUSE_STORE_ACCESS_FAULT);
+        long off = translate(addr, 1, TrapException.CAUSE_STORE_ACCESS_FAULT);
         if (nativeHandle != 0L) {
             NativeCpuBridge.writeRam8(nativeHandle, addr, value);
             return;
         }
-        byte[] page = getOrAllocPage(off >>> PAGE_SHIFT);
-        page[off & PAGE_MASK] = (byte) value;
+        byte[] page = getOrAllocPage((int) (off >>> PAGE_SHIFT));
+        page[(int) (off & PAGE_MASK)] = (byte) value;
     }
 
     public void write16(long addr, int value) throws TrapException {
-        int off = translate(addr, 2, TrapException.CAUSE_STORE_ACCESS_FAULT);
+        long off = translate(addr, 2, TrapException.CAUSE_STORE_ACCESS_FAULT);
         if (nativeHandle != 0L) {
             NativeCpuBridge.writeRam16(nativeHandle, addr, value);
             return;
         }
-        int pageOff = off & PAGE_MASK;
+        int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 2) {
-            byte[] page = getOrAllocPage(off >>> PAGE_SHIFT);
+            byte[] page = getOrAllocPage((int) (off >>> PAGE_SHIFT));
             page[pageOff] = (byte) value;
             page[pageOff + 1] = (byte) (value >>> 8);
             return;
         }
         writeByteUnchecked(off, (byte) value);
-        writeByteUnchecked(off + 1, (byte) (value >>> 8));
+        writeByteUnchecked(off + 1L, (byte) (value >>> 8));
     }
 
     public void write32(long addr, int value) throws TrapException {
-        int off = translate(addr, 4, TrapException.CAUSE_STORE_ACCESS_FAULT);
+        long off = translate(addr, 4, TrapException.CAUSE_STORE_ACCESS_FAULT);
         if (nativeHandle != 0L) {
             NativeCpuBridge.writeRam32(nativeHandle, addr, value);
             return;
         }
-        int pageOff = off & PAGE_MASK;
+        int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 4) {
-            byte[] page = getOrAllocPage(off >>> PAGE_SHIFT);
+            byte[] page = getOrAllocPage((int) (off >>> PAGE_SHIFT));
             page[pageOff] = (byte) value;
             page[pageOff + 1] = (byte) (value >>> 8);
             page[pageOff + 2] = (byte) (value >>> 16);
@@ -342,20 +503,20 @@ public final class RamMemory {
             return;
         }
         writeByteUnchecked(off, (byte) value);
-        writeByteUnchecked(off + 1, (byte) (value >>> 8));
-        writeByteUnchecked(off + 2, (byte) (value >>> 16));
-        writeByteUnchecked(off + 3, (byte) (value >>> 24));
+        writeByteUnchecked(off + 1L, (byte) (value >>> 8));
+        writeByteUnchecked(off + 2L, (byte) (value >>> 16));
+        writeByteUnchecked(off + 3L, (byte) (value >>> 24));
     }
 
     public void write64(long addr, long value) throws TrapException {
-        int off = translate(addr, 8, TrapException.CAUSE_STORE_ACCESS_FAULT);
+        long off = translate(addr, 8, TrapException.CAUSE_STORE_ACCESS_FAULT);
         if (nativeHandle != 0L) {
             NativeCpuBridge.writeRam64(nativeHandle, addr, value);
             return;
         }
-        int pageOff = off & PAGE_MASK;
+        int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 8) {
-            byte[] page = getOrAllocPage(off >>> PAGE_SHIFT);
+            byte[] page = getOrAllocPage((int) (off >>> PAGE_SHIFT));
             page[pageOff] = (byte) value;
             page[pageOff + 1] = (byte) (value >>> 8);
             page[pageOff + 2] = (byte) (value >>> 16);
@@ -367,7 +528,7 @@ public final class RamMemory {
             return;
         }
         for (int i = 0; i < 8; i++) {
-            writeByteUnchecked(off + i, (byte) (value >>> (i * 8)));
+            writeByteUnchecked(off + (long) i, (byte) (value >>> (i * 8)));
         }
     }
 
@@ -378,7 +539,7 @@ public final class RamMemory {
         if (length == 0) {
             return new byte[0];
         }
-        int off = translate(addr, length, TrapException.CAUSE_LOAD_ACCESS_FAULT);
+        long off = translate(addr, length, TrapException.CAUSE_LOAD_ACCESS_FAULT);
         byte[] out = new byte[length];
         if (nativeHandle != 0L) {
             if (!NativeCpuBridge.readRamBytes(nativeHandle, addr, out, 0, length)) {
@@ -391,10 +552,10 @@ public final class RamMemory {
         }
         int remaining = length;
         int dstOff = 0;
-        int cur = off;
+        long cur = off;
         while (remaining > 0) {
-            int pageIdx = cur >>> PAGE_SHIFT;
-            int pageOff = cur & PAGE_MASK;
+            int pageIdx = (int) (cur >>> PAGE_SHIFT);
+            int pageOff = (int) (cur & PAGE_MASK);
             int chunk = Math.min(remaining, PAGE_SIZE - pageOff);
             byte[] page = pages[pageIdx];
             if (page != null) {
@@ -414,7 +575,7 @@ public final class RamMemory {
         if (length == 0) {
             return;
         }
-        int off = translate(addr, length, TrapException.CAUSE_STORE_ACCESS_FAULT);
+        long off = translate(addr, length, TrapException.CAUSE_STORE_ACCESS_FAULT);
         if (nativeHandle != 0L) {
             if (!NativeCpuBridge.writeRamBytes(nativeHandle, addr, src, srcOff, length)) {
                 throw new TrapException(
@@ -426,10 +587,10 @@ public final class RamMemory {
         }
         int remaining = length;
         int curSrc = srcOff;
-        int cur = off;
+        long cur = off;
         while (remaining > 0) {
-            int pageIdx = cur >>> PAGE_SHIFT;
-            int pageOff = cur & PAGE_MASK;
+            int pageIdx = (int) (cur >>> PAGE_SHIFT);
+            int pageOff = (int) (cur & PAGE_MASK);
             int chunk = Math.min(remaining, PAGE_SIZE - pageOff);
             byte[] page = getOrAllocPage(pageIdx);
             System.arraycopy(src, curSrc, page, pageOff, chunk);
@@ -447,7 +608,7 @@ public final class RamMemory {
         if (length <= 0) {
             return;
         }
-        int off = translate(addr, length, TrapException.CAUSE_STORE_ACCESS_FAULT);
+        long off = translate(addr, length, TrapException.CAUSE_STORE_ACCESS_FAULT);
         if (nativeHandle != 0L) {
             if (!NativeCpuBridge.zeroRamBytes(nativeHandle, addr, length)) {
                 throw new TrapException(
@@ -458,10 +619,10 @@ public final class RamMemory {
             return;
         }
         int remaining = length;
-        int cur = off;
+        long cur = off;
         while (remaining > 0) {
-            int pageIdx = cur >>> PAGE_SHIFT;
-            int pageOff = cur & PAGE_MASK;
+            int pageIdx = (int) (cur >>> PAGE_SHIFT);
+            int pageOff = (int) (cur & PAGE_MASK);
             int pLen = pageLength(pageIdx);
             int chunk = Math.min(remaining, pLen - pageOff);
             byte[] page = pages[pageIdx];
@@ -478,7 +639,8 @@ public final class RamMemory {
     }
 
     public void save(NBTTagCompound nbt) {
-        nbt.setInteger(NBT_SIZE, sizeBytes);
+        nbt.setInteger(NBT_SIZE, (int) Math.min(sizeBytes, (long) Integer.MAX_VALUE));
+        nbt.setLong(NBT_SIZE_LONG, sizeBytes);
         nbt.removeTag(NBT_LEGACY_DATA);
         if (nativeHandle != 0L) {
             byte[] rawSparse = NativeCpuBridge.exportRamSparse(nativeHandle);
@@ -540,13 +702,20 @@ public final class RamMemory {
         }
     }
 
+    private static long readSavedRamSize(NBTTagCompound nbt) {
+        if (nbt.hasKey(NBT_SIZE_LONG)) {
+            return nbt.getLong(NBT_SIZE_LONG);
+        }
+        return (long) nbt.getInteger(NBT_SIZE);
+    }
+
     private void loadSparseNative(NBTTagCompound nbt) {
-        int savedSize = nbt.getInteger(NBT_SIZE);
-        if (savedSize == 0) {
+        long savedSize = readSavedRamSize(nbt);
+        if (savedSize == 0L) {
             clear();
             return;
         }
-        if (savedSize < 0 || savedSize > sizeBytes) {
+        if (savedSize < 0L || savedSize > sizeBytes) {
             return;
         }
         byte[] compressed = nbt.getByteArray(NBT_SPARSE_DATA);
@@ -615,12 +784,12 @@ public final class RamMemory {
     }
 
     private void loadSparse(NBTTagCompound nbt) {
-        int savedSize = nbt.getInteger(NBT_SIZE);
-        if (savedSize == 0) {
+        long savedSize = readSavedRamSize(nbt);
+        if (savedSize == 0L) {
             clear();
             return;
         }
-        if (savedSize < 0 || savedSize > sizeBytes) {
+        if (savedSize < 0L || savedSize > sizeBytes) {
             return;
         }
         byte[] compressed = nbt.getByteArray(NBT_SPARSE_DATA);

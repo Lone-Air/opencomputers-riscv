@@ -59,11 +59,11 @@ public final class NativeExecutionSession implements AutoCloseable {
     private final long[] clintParams = new long[NativeCpuBridge.CLINT_PARAMS_LEN];
     private final long[] outMeta = new long[NativeCpuBridge.OUT_META_LEN];
 
-    public NativeExecutionSession(long ramBase, int ramSize) {
+    public NativeExecutionSession(long ramBase, long ramSize) {
         if (!NativeLoader.isAvailable()) {
             throw new IllegalStateException("Native RV64GC JNI library is not available");
         }
-        if (ramSize < 0) {
+        if (ramSize < 0L) {
             throw new IllegalArgumentException("RAM size must be non-negative: " + ramSize);
         }
         long created = NativeCpuBridge.create(ramBase, ramSize);

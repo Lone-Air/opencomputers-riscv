@@ -345,14 +345,15 @@ public final class LinuxBootLoader {
         }
 
         RamMemory ram = cpu.getRam();
-        if (ram == null || ram.getSize() <= 0) {
+        if (ram == null || ram.getSizeBytes() <= 0L) {
             throw new IllegalArgumentException("Guest RAM is not initialized");
         }
         long ramBase = ram.getBaseAddress();
-        long ramSize = (long) ram.getSize();
+        long ramSize = ram.getSizeBytes();
         long ramEnd = ramBase + ramSize;
 
-        byte[] kernel = unwrapKernelImage(cfg.kernelImage, ram.getSize());
+        int maxKernelUnwrapBytes = (int) Math.min(ramSize, (long) Integer.MAX_VALUE);
+        byte[] kernel = unwrapKernelImage(cfg.kernelImage, maxKernelUnwrapBytes);
         if (kernel == null || kernel.length == 0) {
             throw new IllegalArgumentException("Decompressed Linux kernel image is empty");
         }

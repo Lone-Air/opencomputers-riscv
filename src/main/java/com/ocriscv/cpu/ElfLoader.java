@@ -78,9 +78,9 @@ public final class ElfLoader {
     }
 
     private static long loadRaw(byte[] image, RamMemory ram) {
-        if (image.length > ram.getSize()) {
+        if ((long) image.length > ram.getSizeBytes()) {
             throw new IllegalArgumentException(
-                "Boot image (" + image.length + " bytes) exceeds available RAM (" + ram.getSize() + " bytes)");
+                "Boot image (" + image.length + " bytes) exceeds available RAM (" + ram.getSizeBytes() + " bytes)");
         }
         try {
             ram.writeBytes(ram.getBaseAddress(), image);
@@ -153,7 +153,7 @@ public final class ElfLoader {
                         targetAddr,
                         pMemsz,
                         ram.getBaseAddress(),
-                        ram.getSize()),
+                        ram.getSizeBytes()),
                     e);
             }
             loadedAny = true;

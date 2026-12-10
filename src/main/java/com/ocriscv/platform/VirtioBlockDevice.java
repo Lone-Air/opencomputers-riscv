@@ -127,6 +127,7 @@ public final class VirtioBlockDevice implements MmioDevice {
      */
     public static final class FileBlockBackend implements BlockBackend {
 
+        private final File file;
         private final RandomAccessFile raf;
         private final boolean readOnly;
         private final long sizeBytes;
@@ -135,6 +136,7 @@ public final class VirtioBlockDevice implements MmioDevice {
             if (file == null) {
                 throw new IllegalArgumentException("file must not be null");
             }
+            this.file = file;
             this.readOnly = readOnly;
             this.raf = new RandomAccessFile(file, readOnly ? "r" : "rw");
             this.sizeBytes = raf.length();
@@ -147,12 +149,17 @@ public final class VirtioBlockDevice implements MmioDevice {
             if (fixedSizeBytes < 0L) {
                 throw new IllegalArgumentException("fixedSizeBytes must be non-negative: " + fixedSizeBytes);
             }
+            this.file = file;
             this.readOnly = readOnly;
             this.raf = new RandomAccessFile(file, readOnly ? "r" : "rw");
             if (!readOnly && raf.length() < fixedSizeBytes) {
                 raf.setLength(fixedSizeBytes);
             }
             this.sizeBytes = fixedSizeBytes;
+        }
+
+        public File getFile() {
+            return file;
         }
 
         @Override

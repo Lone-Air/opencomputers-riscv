@@ -1,6 +1,9 @@
 package com.ocriscv.platform;
 
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.zip.DataFormatException;
@@ -564,6 +567,72 @@ public final class FramebufferDevice implements MmioDevice {
             } else {
                 pixelWritten = written;
             }
+        }
+    }
+
+    /**
+     * Streams the full 24-bit RGB pixel buffer into an external compressed VM snapshot stream
+     * without enforcing the inline chunk-NBT size cap.
+     */
+    public void writeSnapshotPixels(DataOutputStream dos) throws IOException {
+        synchronized (resizeLock) {
+            dos.writeInt(width);
+            dos.writeInt(height);
+            dos.writeBoolean(pixelWritten);
+            if (!pixelWritten) {
+                return;
+            }
+            int[] src = pixels;
+            byte[] rowBuf = new byte[width * 3];
+            for (int y = 0; y < height; y++) {
+                int rowBase = y * width;
+                for (int x = 0; x < width; x++) {
+                    int p = src[rowBase + x];
+                    int off = x * 3;
+                    rowBuf[off] = (byte) ((p >>> 16) & 0xFF);
+                    rowBuf[off + 1] = (byte) ((p >>> 8) & 0xFF);
+                    rowBuf[off + 2] = (byte) (p & 0xFF);
+                }
+                dos.write(rowBuf);
+            }
+        }
+    }
+
+    /**
+     * Restores the full framebuffer dimensions and pixel contents from an external VM snapshot
+     * stream and marks all tiles dirty so the attached Tier 4 Screen repaints on the next tick.
+     */
+    public void readSnapshotPixels(DataInputStream dis) throws IOException {
+        synchronized (resizeLock) {
+            int w = dis.readInt();
+            int h = dis.readInt();
+            boolean written = dis.readBoolean();
+            if (w < MIN_WIDTH || w > MAX_WIDTH
+                || h < MIN_HEIGHT
+                || h > MAX_HEIGHT
+                || (long) w * (long) h * BYTES_PER_PIXEL > MAX_SIZE) {
+                throw new IOException("Invalid snapshot framebuffer dimensions: " + w + "x" + h);
+            }
+            configureInternal(w, h);
+            if (!written) {
+                pixelWritten = false;
+                return;
+            }
+            int[] dst = pixels;
+            byte[] rowBuf = new byte[w * 3];
+            for (int y = 0; y < h; y++) {
+                dis.readFully(rowBuf);
+                int rowBase = y * w;
+                for (int x = 0; x < w; x++) {
+                    int off = x * 3;
+                    int r = rowBuf[off] & 0xFF;
+                    int g = rowBuf[off + 1] & 0xFF;
+                    int b = rowBuf[off + 2] & 0xFF;
+                    dst[rowBase + x] = (r << 16) | (g << 8) | b;
+                }
+            }
+            pixelWritten = true;
+            markAllDirty();
         }
     }
 

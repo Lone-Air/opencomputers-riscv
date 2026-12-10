@@ -662,8 +662,8 @@ public class UefiVmIsoBootTest {
             String unwrapped = screen.replace("\n", "");
             assertTrue(
                 "Expected RAM clamping warning in VM POST banner:\n" + screen,
-                unwrapped.contains(
-                    "WARNING: Installed RAM (256 MiB) clamped to 16 MiB by config/ocriscv.cfg (maxRamBytes)"));
+                unwrapped
+                    .contains("WARNING: Installed RAM (256 MiB) clamped to 16 MiB by config/ocriscv.cfg (maxRamMiB)"));
             assertTrue(
                 "Expected low-RAM UEFI warning in VM POST banner:\n" + screen,
                 unwrapped.contains(

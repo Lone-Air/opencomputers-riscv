@@ -39,6 +39,7 @@ public class GuiScreenT4 extends GuiScreen {
     private static final int MARGIN = 8;
 
     private final TileEntityScreenT4 screen;
+    private final AngelicaRenderCompat.SavedRenderState savedState = new AngelicaRenderCompat.SavedRenderState();
     private ScreenT4ClientTexture clientTexture;
 
     private int viewX;
@@ -324,6 +325,16 @@ public class GuiScreenT4 extends GuiScreen {
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
         trackPointerMotion(mouseX, mouseY);
 
+        ScreenT4Buffer buf = screen.getBuffer();
+        if (clientTexture == null) {
+            clientTexture = ScreenT4ClientHandler.getOrCreateTexture(screen);
+        }
+        // Upload dirty framebuffer tiles BEFORE GUI draw calls so Vulkan keeps all GUI quads in a
+        // single contiguous render pass without mid-pass copy splits.
+        if (buf != null) {
+            clientTexture.syncOnly(buf);
+        }
+
         // Dark dimmed backdrop
         drawRect(0, 0, this.width, this.height, 0xCC090B10);
 
@@ -331,8 +342,9 @@ public class GuiScreenT4 extends GuiScreen {
         drawRect(0, 0, this.width, TOP_BAR_H, 0xFF151922);
         drawHorizontalLine(0, this.width - 1, TOP_BAR_H - 1, 0xFF333D4F);
 
-        ScreenT4Buffer buf = screen.getBuffer();
-        String header = "T4 TrueColor  " + buf.getWidth() + "x" + buf.getHeight() + " 24bpp";
+        int fbW = buf != null ? buf.getWidth() : 0;
+        int fbH = buf != null ? buf.getHeight() : 0;
+        String header = "T4 TrueColor  " + fbW + "x" + fbH + " 24bpp";
         if (isInsideViewport(mouseX, mouseY)) {
             header = header + "  [" + mapMouseXToPixel(mouseX) + ", " + mapMouseYToPixel(mouseY) + "]";
         }
@@ -348,26 +360,29 @@ public class GuiScreenT4 extends GuiScreen {
         drawHorizontalLine(viewX - 2, viewX + viewW + 1, viewY + viewH + 1, 0xFF1A202B);
         drawVerticalLine(viewX + viewW + 1, viewY - 2, viewY + viewH + 1, 0xFF1A202B);
 
-        // Live dynamic OpenGL framebuffer texture (preserve GL enable/color/texture state for buttons)
-        if (clientTexture == null) {
-            clientTexture = ScreenT4ClientHandler.getOrCreateTexture(screen);
-        }
-        GL11.glPushAttrib(GL11.GL_ENABLE_BIT | GL11.GL_COLOR_BUFFER_BIT | GL11.GL_TEXTURE_BIT);
-        try {
-            clientTexture.syncAndBind(buf);
-            GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
-            GL11.glEnable(GL11.GL_TEXTURE_2D);
-            GL11.glDisable(GL11.GL_BLEND);
+        // Live dynamic framebuffer texture with explicit Angelica/Vulkan-safe GL state save/restore.
+        if (clientTexture.getGlTexId() != 0) {
+            savedState.capture(false);
+            try {
+                GL11.glDisable(GL11.GL_LIGHTING);
+                GL11.glDisable(GL11.GL_BLEND);
+                GL11.glDisable(GL11.GL_ALPHA_TEST);
+                GL11.glDisable(GL11.GL_DEPTH_TEST);
+                GL11.glEnable(GL11.GL_TEXTURE_2D);
+                clientTexture.bind();
+                GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
 
-            Tessellator tess = Tessellator.instance;
-            tess.startDrawingQuads();
-            tess.addVertexWithUV(viewX, viewY + viewH, this.zLevel, 0.0D, 1.0D);
-            tess.addVertexWithUV(viewX + viewW, viewY + viewH, this.zLevel, 1.0D, 1.0D);
-            tess.addVertexWithUV(viewX + viewW, viewY, this.zLevel, 1.0D, 0.0D);
-            tess.addVertexWithUV(viewX, viewY, this.zLevel, 0.0D, 0.0D);
-            tess.draw();
-        } finally {
-            GL11.glPopAttrib();
+                Tessellator tess = Tessellator.instance;
+                tess.startDrawingQuads();
+                tess.setColorRGBA_F(1.0F, 1.0F, 1.0F, 1.0F);
+                tess.addVertexWithUV(viewX, viewY + viewH, this.zLevel, 0.0D, 1.0D);
+                tess.addVertexWithUV(viewX + viewW, viewY + viewH, this.zLevel, 1.0D, 1.0D);
+                tess.addVertexWithUV(viewX + viewW, viewY, this.zLevel, 1.0D, 0.0D);
+                tess.addVertexWithUV(viewX, viewY, this.zLevel, 0.0D, 0.0D);
+                tess.draw();
+            } finally {
+                savedState.restore();
+            }
         }
 
         super.drawScreen(mouseX, mouseY, partialTicks);
@@ -406,6 +421,7 @@ public class GuiScreenT4 extends GuiScreen {
 
             int textY = this.yPosition + (this.height - 8) / 2;
             drawCenteredString(mc.fontRenderer, this.displayString, this.xPosition + this.width / 2, textY, textColor);
+            GL11.glColor4f(1.0F, 1.0F, 1.0F, 1.0F);
         }
     }
 }

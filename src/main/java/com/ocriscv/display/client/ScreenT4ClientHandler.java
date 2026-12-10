@@ -36,6 +36,7 @@ import cpw.mods.fml.relauncher.SideOnly;
 public final class ScreenT4ClientHandler {
 
     private static final Map<TileEntityScreenT4, ScreenT4ClientTexture> TEXTURES = new IdentityHashMap<TileEntityScreenT4, ScreenT4ClientTexture>();
+    private static final Object DISPOSE_LOCK = new Object();
     private static final List<ScreenT4ClientTexture> PENDING_DISPOSE = new ArrayList<ScreenT4ClientTexture>();
     private static boolean hooksRegistered;
 
@@ -101,7 +102,7 @@ public final class ScreenT4ClientHandler {
 
     /**
      * Invoked when a client {@link TileEntityScreenT4} is unloaded or invalidated, scheduling its
-     * OpenGL texture for safe disposal on the client thread.
+     * GPU texture for safe disposal on the client render thread.
      */
     public static void onTileEntityUnloaded(TileEntityScreenT4 screen) {
         if (screen == null) {
@@ -109,13 +110,13 @@ public final class ScreenT4ClientHandler {
         }
         ScreenT4ClientTexture removed = TEXTURES.remove(screen);
         if (removed != null) {
-            PENDING_DISPOSE.add(removed);
+            enqueueDispose(removed);
         }
     }
 
     /**
-     * Releases all cached OpenGL textures belonging to {@code unloadedWorld} (or all worlds if
-     * {@code unloadedWorld == null}) to prevent {@code WorldClient} and GL VRAM leaks.
+     * Releases all cached GPU textures belonging to {@code unloadedWorld} (or all worlds if
+     * {@code unloadedWorld == null}) to prevent {@code WorldClient} and VRAM leaks.
      */
     public static void onClientWorldUnload(World unloadedWorld) {
         Iterator<Map.Entry<TileEntityScreenT4, ScreenT4ClientTexture>> it = TEXTURES.entrySet()
@@ -127,23 +128,38 @@ public final class ScreenT4ClientHandler {
                 || te.isInvalid()
                 || te.getWorldObj() == null
                 || te.getWorldObj() == unloadedWorld) {
-                entry.getValue()
-                    .dispose();
+                enqueueDispose(entry.getValue());
                 it.remove();
             }
         }
         drainPendingDisposals();
     }
 
-    private static void drainPendingDisposals() {
-        if (PENDING_DISPOSE.isEmpty()) {
+    private static void enqueueDispose(ScreenT4ClientTexture tex) {
+        if (tex == null) {
             return;
         }
-        for (int i = 0; i < PENDING_DISPOSE.size(); i++) {
-            PENDING_DISPOSE.get(i)
+        synchronized (DISPOSE_LOCK) {
+            PENDING_DISPOSE.add(tex);
+        }
+    }
+
+    private static void drainPendingDisposals() {
+        if (!AngelicaRenderCompat.isRenderContextCurrent()) {
+            return;
+        }
+        List<ScreenT4ClientTexture> toDispose;
+        synchronized (DISPOSE_LOCK) {
+            if (PENDING_DISPOSE.isEmpty()) {
+                return;
+            }
+            toDispose = new ArrayList<ScreenT4ClientTexture>(PENDING_DISPOSE);
+            PENDING_DISPOSE.clear();
+        }
+        for (int i = 0; i < toDispose.size(); i++) {
+            toDispose.get(i)
                 .dispose();
         }
-        PENDING_DISPOSE.clear();
     }
 
     private static void pruneInvalidatedTextures() {
@@ -152,6 +168,7 @@ public final class ScreenT4ClientHandler {
         }
         Minecraft mc = Minecraft.getMinecraft();
         World activeWorld = (mc != null) ? mc.theWorld : null;
+        boolean contextReady = AngelicaRenderCompat.isRenderContextCurrent();
         Iterator<Map.Entry<TileEntityScreenT4, ScreenT4ClientTexture>> it = TEXTURES.entrySet()
             .iterator();
         while (it.hasNext()) {
@@ -160,9 +177,13 @@ public final class ScreenT4ClientHandler {
             if (te == null || te.isInvalid()
                 || te.getWorldObj() == null
                 || (activeWorld != null && te.getWorldObj() != activeWorld)) {
-                entry.getValue()
-                    .dispose();
+                ScreenT4ClientTexture tex = entry.getValue();
                 it.remove();
+                if (contextReady) {
+                    tex.dispose();
+                } else {
+                    enqueueDispose(tex);
+                }
             }
         }
     }

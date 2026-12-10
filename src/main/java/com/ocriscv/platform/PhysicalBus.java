@@ -46,7 +46,7 @@ public final class PhysicalBus implements MemoryBus {
 
     private boolean isRamAccess(long physAddr, int width) {
         long offset = physAddr - ram.getBaseAddress();
-        return offset >= 0L && offset <= (long) ram.getSize() - width;
+        return offset >= 0L && offset <= ram.getSizeBytes() - (long) width;
     }
 
     private MmioDevice findDevice(long physAddr, int width) {

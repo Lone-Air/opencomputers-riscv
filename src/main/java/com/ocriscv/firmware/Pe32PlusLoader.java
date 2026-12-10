@@ -200,7 +200,7 @@ public final class Pe32PlusLoader {
     public static LoadedPe load(byte[] peBytes, RamMemory ram, long loadAddr) throws TrapException {
         PeHeaderInfo info = inspect(peBytes);
         long ramBase = ram.getBaseAddress();
-        long ramEnd = ramBase + (long) ram.getSize();
+        long ramEnd = ramBase + ram.getSizeBytes();
         if (loadAddr < ramBase || loadAddr + (long) info.sizeOfImage > ramEnd) {
             throw new IllegalArgumentException(
                 String.format(

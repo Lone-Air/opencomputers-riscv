@@ -44,6 +44,7 @@ import com.ocriscv.firmware.UefiFirmware;
 import com.ocriscv.optical.Iso9660FileSystem;
 import com.ocriscv.optical.ReadOnlyFileSystem;
 import com.ocriscv.platform.ClintDevice;
+import com.ocriscv.platform.OcFloppyBlockBackend;
 import com.ocriscv.platform.PhysicalBus;
 import com.ocriscv.platform.PlicDevice;
 import com.ocriscv.platform.SbiHandler;
@@ -543,14 +544,17 @@ public class HddCompatTest {
             assertTrue("Expected clean UEFI shutdown, got: " + describe(res), res instanceof ExecutionResult.Shutdown);
             assertTrue(arch.isLinuxMode());
 
-            // Exactly 5 VirtIO-Blk slots attached: CD-ROM, 512M HDD, 4G HDD, 2M RW drive, 1M RO drive.
-            assertEquals("Expected exactly 5 VirtIO-Blk devices", 5, arch.getVirtioBlockCount());
+            // 7 VirtIO-Blk slots attached: CD-ROM, 512M HDD, 4G HDD, 2M RW drive, 1M RO drive, plus
+            // 512K RW floppy & RO loot floppy synthesized as FAT16 VirtIO-Blk devices (tmpfs still excluded!).
+            assertEquals("Expected 7 VirtIO-Blk devices (5 HDD/CD + 2 OC floppies)", 7, arch.getVirtioBlockCount());
 
             VirtioBlockDevice d0 = arch.getVirtioBlock(0);
             VirtioBlockDevice d1 = arch.getVirtioBlock(1);
             VirtioBlockDevice d2 = arch.getVirtioBlock(2);
             VirtioBlockDevice d3 = arch.getVirtioBlock(3);
             VirtioBlockDevice d4 = arch.getVirtioBlock(4);
+            VirtioBlockDevice d5 = arch.getVirtioBlock(5);
+            VirtioBlockDevice d6 = arch.getVirtioBlock(6);
 
             assertTrue(
                 d0.getBackend()
@@ -588,6 +592,15 @@ public class HddCompatTest {
                 1024L * 1024L,
                 d4.getBackend()
                     .getSizeBytes());
+
+            assertTrue(d5.getBackend() instanceof OcFloppyBlockBackend);
+            assertFalse(
+                d5.getBackend()
+                    .isReadOnly());
+            assertTrue(d6.getBackend() instanceof OcFloppyBlockBackend);
+            assertTrue(
+                d6.getBackend()
+                    .isReadOnly());
 
             // Verify .svhd files live in <worldSave>/ocriscv/disks/<uuid>.svhd (outside opencomputers/<uuid>!).
             File expectedSvhd1 = new File(new File(new File(worldSave, "ocriscv"), "disks"), hddBufferedUuid + ".svhd");

@@ -16,6 +16,8 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.zip.CRC32;
 
+import net.minecraft.nbt.NBTTagCompound;
+
 import com.ocriscv.cpu.CsrFile;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.RiscVCpu;
@@ -191,13 +193,20 @@ public final class UefiFirmware {
         public final int slotIndex;
         public final VirtioBlockDevice.BlockBackend backend;
         public final boolean cdrom;
+        public final boolean floppy;
         public final String label;
 
         public DriveDescriptor(int slotIndex, VirtioBlockDevice.BlockBackend backend, boolean cdrom, String label) {
+            this(slotIndex, backend, cdrom, false, label);
+        }
+
+        public DriveDescriptor(int slotIndex, VirtioBlockDevice.BlockBackend backend, boolean cdrom, boolean floppy,
+            String label) {
             this.slotIndex = slotIndex;
             this.backend = backend;
             this.cdrom = cdrom;
-            this.label = (label != null && !label.isEmpty()) ? label : (cdrom ? "CD-ROM" : "HDD");
+            this.floppy = floppy;
+            this.label = (label != null && !label.isEmpty()) ? label : (cdrom ? "CD-ROM" : (floppy ? "Floppy" : "HDD"));
         }
     }
 
@@ -437,7 +446,7 @@ public final class UefiFirmware {
         this.clint = clint;
         this.uart = uart;
         this.ramBase = ram.getBaseAddress();
-        this.ramSize = ram.getSize();
+        this.ramSize = ram.getSizeBytes();
         this.installedRamBytes = Math.max(this.ramSize, installedRamBytes);
         this.ramEnd = ramBase + ramSize;
         this.virtioNetEnabled = virtioNetEnabled;
@@ -465,7 +474,7 @@ public final class UefiFirmware {
         }
         for (int i = 0; i < drives.size(); i++) {
             DriveDescriptor d = drives.get(i);
-            if (d == null || d.backend == null) {
+            if (d == null || d.backend == null || d.floppy) {
                 continue;
             }
             try {
@@ -501,8 +510,8 @@ public final class UefiFirmware {
      */
     public static UefiFirmware boot(BootCandidate bootCandidate, List<DriveDescriptor> allDrives, RiscVCpu cpu,
         ClintDevice clint, Uart16550Device uart) {
-        long activeRam = (cpu != null && cpu.getRam() != null) ? (long) cpu.getRam()
-            .getSize() : 0L;
+        long activeRam = (cpu != null && cpu.getRam() != null) ? cpu.getRam()
+            .getSizeBytes() : 0L;
         return boot(bootCandidate, allDrives, cpu, clint, uart, activeRam);
     }
 
@@ -577,12 +586,12 @@ public final class UefiFirmware {
             throw new IllegalArgumentException("BootCandidate and initialized RiscVCpu are required");
         }
         RamMemory ram = cpu.getRam();
-        if (ram.getSize() < MIN_UEFI_RAM_BYTES) {
+        if (ram.getSizeBytes() < MIN_UEFI_RAM_BYTES) {
             throw new IllegalArgumentException(
                 String.format(
                     "UEFI firmware requires at least %d MiB RAM (installed: %d MiB)",
                     MIN_UEFI_RAM_BYTES / (1024L * 1024L),
-                    Math.max(1L, ram.getSize() / (1024L * 1024L))));
+                    Math.max(1L, ram.getSizeBytes() / (1024L * 1024L))));
         }
 
         UefiFirmware fw = new UefiFirmware(
@@ -644,8 +653,72 @@ public final class UefiFirmware {
         return bootServicesExited;
     }
 
+    public boolean isVirtualAddressMapSet() {
+        return virtualAddressMapSet;
+    }
+
+    public long getRuntimeVirtualOffset() {
+        return runtimeVirtualOffset;
+    }
+
     public long getSystemTableAddr() {
         return systemTableAddr;
+    }
+
+    public long getRuntimeServicesAddr() {
+        return runtimeServicesAddr;
+    }
+
+    /**
+     * Saves UEFI Runtime Services state after {@code ExitBootServices()} so Linux {@code efivars},
+     * {@code SetVirtualAddressMap}, and {@code ResetSystem} continue working seamlessly after VM
+     * snapshot restore.
+     */
+    public void saveRuntimeState(NBTTagCompound nbt) {
+        if (nbt == null) {
+            return;
+        }
+        nbt.setBoolean("bootServicesExited", bootServicesExited);
+        nbt.setBoolean("virtualAddressMapSet", virtualAddressMapSet);
+        nbt.setLong("runtimeVirtualOffset", runtimeVirtualOffset);
+        nbt.setLong("systemTableAddr", systemTableAddr);
+        nbt.setLong("runtimeServicesAddr", runtimeServicesAddr);
+        nbt.setLong("monotonicCount", monotonicCount);
+        nbt.setInteger("consoleCols", consoleCols);
+        nbt.setInteger("consoleRows", consoleRows);
+    }
+
+    /**
+     * Restores a post-{@code ExitBootServices()} {@link UefiFirmware} instance capable of servicing
+     * UEFI Runtime Services hypercalls ({@code SetVirtualAddressMap}, {@code GetVariable},
+     * {@code ResetSystem}, etc.) from a resumed Linux VM snapshot.
+     */
+    public static UefiFirmware restoreRuntimeState(NBTTagCompound nbt, RamMemory ram, ClintDevice clint,
+        Uart16550Device uart, long installedRamBytes, FramebufferDevice framebuffer, boolean virtioNetEnabled,
+        byte[] virtioNetMac, boolean virtioInputEnabled) {
+        if (nbt == null || ram == null || !nbt.getBoolean("bootServicesExited")) {
+            return null;
+        }
+        int cols = nbt.hasKey("consoleCols") ? nbt.getInteger("consoleCols") : DEFAULT_CONSOLE_COLS;
+        int rows = nbt.hasKey("consoleRows") ? nbt.getInteger("consoleRows") : DEFAULT_CONSOLE_ROWS;
+        UefiFirmware fw = new UefiFirmware(
+            ram,
+            clint,
+            uart,
+            installedRamBytes,
+            cols,
+            rows,
+            virtioNetEnabled,
+            virtioNetMac,
+            framebuffer,
+            virtioInputEnabled);
+        fw.bootServicesExited = true;
+        fw.virtualAddressMapSet = nbt.getBoolean("virtualAddressMapSet");
+        fw.runtimeVirtualOffset = nbt.getLong("runtimeVirtualOffset");
+        fw.systemTableAddr = nbt.getLong("systemTableAddr");
+        fw.runtimeServicesAddr = nbt.getLong("runtimeServicesAddr");
+        fw.monotonicCount = nbt.hasKey("monotonicCount") ? nbt.getLong("monotonicCount") : 1L;
+        return fw;
     }
 
     public long getStubBase() {
@@ -1184,7 +1257,7 @@ public final class UefiFirmware {
         registerBlockIoHandle(
             drive.backend,
             drive.slotIndex + 1,
-            drive.cdrom,
+            drive.cdrom || drive.floppy,
             false,
             drive.backend.isReadOnly(),
             wholeBlockSize,
@@ -1285,7 +1358,7 @@ public final class UefiFirmware {
                 .append(installedRamBytes / (1024L * 1024L))
                 .append(" MiB) clamped to ")
                 .append(activeMiB)
-                .append(" MiB by config/ocriscv.cfg (maxRamBytes)\r\n");
+                .append(" MiB by config/ocriscv.cfg (maxRamMiB)\r\n");
         }
         if (ramSize < RECOMMENDED_UEFI_RAM_BYTES) {
             sb.append("WARNING: Only ")
@@ -1296,10 +1369,11 @@ public final class UefiFirmware {
             for (int i = 0; i < allDrives.size(); i++) {
                 DriveDescriptor d = allDrives.get(i);
                 long mb = Math.max(1L, d.backend.getSizeBytes() / (1024L * 1024L));
+                String kind = d.cdrom ? "[CD-ROM] " : (d.floppy ? "[FLOPPY] " : "[HDD]    ");
                 sb.append("VirtIO")
                     .append(d.slotIndex)
                     .append(": ")
-                    .append(d.cdrom ? "[CD-ROM] " : "[HDD]    ")
+                    .append(kind)
                     .append(d.label)
                     .append(" (")
                     .append(mb)
