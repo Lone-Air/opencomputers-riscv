@@ -32,17 +32,21 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
+import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 
 import org.junit.Test;
 
+import com.ocriscv.cpu.CsrFile;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.TrapException;
+import com.ocriscv.oc.RiscVArchitecture;
 import com.ocriscv.platform.DeviceTreeBuilder;
 import com.ocriscv.platform.PlicDevice;
 import com.ocriscv.platform.VirtioNetDevice;
 
 import li.cil.oc.api.machine.Machine;
+import li.cil.oc.api.machine.MachineHost;
 
 public class VirtioNetStackTest {
 
@@ -1348,6 +1352,350 @@ public class VirtioNetStackTest {
         assertFalse(offlinePolicy.isDnsAllowed("localhost"));
         assertFalse(offlinePolicy.isDnsAllowed("printer.local"));
         assertTrue(offlinePolicy.isDnsAllowed("deb.debian.org"));
+    }
+
+    @Test
+    public void testLinuxPingWireFormatOddZeroPayloadsIpv4OptionsAndAsyncWfiWakeup() throws Exception {
+        final int targetIp = NetPacketUtil.ipToInt(223, 5, 5, 5);
+        final byte[] customMac = new byte[] { 0x52, 0x54, 0x00, 0x77, (byte) 0x88, (byte) 0x99 };
+        final CountDownLatch probeGate = new CountDownLatch(1);
+
+        UserModeNetStack.IcmpProber delayedProber = new UserModeNetStack.IcmpProber() {
+
+            @Override
+            public boolean isReachable(InetAddress addr, int timeoutMs) {
+                try {
+                    probeGate.await(2L, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread()
+                        .interrupt();
+                    return false;
+                }
+                return NetPacketUtil.ipv4BytesToInt(addr.getAddress()) == targetIp;
+            }
+        };
+
+        RamMemory ram = new RamMemory(65536);
+        PlicDevice plic = new PlicDevice();
+        CsrFile csrs = new CsrFile();
+        plic.attachCsrs(csrs);
+        // Enable PLIC IRQ 9 (VirtIO-Net) for S-mode context 1 with priority 1, threshold 0
+        plic.write32(PlicDevice.PRIORITY_BASE + (long) VirtioNetDevice.IRQ_NUM * 4L, 1);
+        plic.write32(PlicDevice.ENABLE_CTX1_OFFSET, 1 << VirtioNetDevice.IRQ_NUM);
+        plic.write32(PlicDevice.THRESHOLD_CTX1_OFFSET, 0);
+
+        UserModeNetStack stack = new UserModeNetStack(allowAllPolicy(), TEST_GUEST_MAC, null, delayedProber);
+        VirtioNetDevice dev = new VirtioNetDevice(ram, plic, stack, customMac);
+        try {
+            long base = ram.getBaseAddress();
+            long rxDesc = base + 0x1000L;
+            long rxAvail = base + 0x2000L;
+            long rxUsed = base + 0x2400L;
+            long txDesc = base + 0x3000L;
+            long txAvail = base + 0x4000L;
+            long txUsed = base + 0x4400L;
+            setupVirtQueue(dev, VirtioNetDevice.QUEUE_RX, 8, rxDesc, rxAvail, rxUsed);
+            setupVirtQueue(dev, VirtioNetDevice.QUEUE_TX, 8, txDesc, txAvail, txUsed);
+
+            // Post RX buffer (12-byte virtio_net_hdr_v1 + 2048-byte Ethernet frame)
+            long rxBuf = base + 0x6000L;
+            writeDescriptor(ram, rxDesc, 0, rxBuf, 2060, VirtioNetDevice.VRING_DESC_F_WRITE, 0);
+            ram.write16(rxAvail + 4L, 0);
+            ram.write16(rxAvail + 2L, 1);
+
+            // Build exact 98-byte Ethernet / 84-byte IPv4 / 64-byte ICMP Linux `ping` frame
+            // (56-byte data: 16-byte struct timeval + 0x10..0x37 pattern, DF=1, TTL=64, custom guest MAC)
+            byte[] linuxPayload = new byte[56];
+            for (int i = 0; i < linuxPayload.length; i++) {
+                linuxPayload[i] = (byte) (i & 0xFF);
+            }
+            byte[] icmp = new byte[8 + linuxPayload.length];
+            icmp[0] = (byte) NetPacketUtil.ICMP_TYPE_ECHO_REQUEST;
+            icmp[1] = 0;
+            NetPacketUtil.putU16(icmp, 4, 0x0701);
+            NetPacketUtil.putU16(icmp, 6, 0);
+            System.arraycopy(linuxPayload, 0, icmp, 8, linuxPayload.length);
+            NetPacketUtil.putU16(icmp, 2, NetPacketUtil.internetChecksum(icmp, 0, icmp.length));
+            byte[] reqFrame = NetPacketUtil.buildIpv4Frame(
+                UserModeNetStack.GATEWAY_MAC,
+                customMac,
+                UserModeNetStack.GUEST_IP,
+                targetIp,
+                NetPacketUtil.IP_PROTO_ICMP,
+                0x55AA,
+                icmp,
+                0,
+                icmp.length);
+            assertEquals(98, reqFrame.length);
+
+            long txBuf = base + 0x5000L;
+            byte[] txPacket = new byte[VirtioNetDevice.VIRTIO_NET_HDR_SIZE + reqFrame.length];
+            System.arraycopy(reqFrame, 0, txPacket, VirtioNetDevice.VIRTIO_NET_HDR_SIZE, reqFrame.length);
+            ram.writeBytes(txBuf, txPacket, 0, txPacket.length);
+            writeDescriptor(ram, txDesc, 0, txBuf, txPacket.length, 0, 0);
+            ram.write16(txAvail + 4L, 0);
+            ram.write16(txAvail + 2L, 1);
+
+            // Notify TX -> completes TX ring, triggers async ICMP probe, then guest ACKs TX IRQ and enters WFI
+            dev.write32(VirtioNetDevice.REG_QUEUE_NOTIFY, VirtioNetDevice.QUEUE_TX);
+            assertEquals(1, ram.read16(txUsed + 2L) & 0xFFFF);
+            assertEquals(0, ram.read16(rxUsed + 2L) & 0xFFFF);
+            assertEquals(0, stack.getActiveTcpCount());
+            assertEquals(0, stack.getActiveUdpCount());
+
+            // Simulate guest claiming & completing TX IRQ before sleeping in WFI
+            assertEquals(VirtioNetDevice.IRQ_NUM, plic.read32(PlicDevice.CLAIM_CTX1_OFFSET));
+            dev.write32(VirtioNetDevice.REG_INTERRUPT_ACK, 1);
+            plic.write32(PlicDevice.CLAIM_CTX1_OFFSET, VirtioNetDevice.IRQ_NUM);
+            plic.updateCsrs(csrs);
+            assertEquals("MIP_SEIP must be clear while guest sleeps in WFI", 0L, csrs.getMip() & CsrFile.MIP_SEIP);
+
+            // Release async ICMP probe; poll() must drain RX and raise PLIC IRQ 9 + MIP_SEIP even with 0 TCP/UDP
+            probeGate.countDown();
+            long deadline = System.currentTimeMillis() + 2000L;
+            while ((ram.read16(rxUsed + 2L) & 0xFFFF) == 0 && System.currentTimeMillis() < deadline) {
+                dev.poll();
+                plic.updateCsrs(csrs);
+                Thread.sleep(5L);
+            }
+
+            assertEquals("Expected RX ring to receive async ICMP Echo Reply", 1, ram.read16(rxUsed + 2L) & 0xFFFF);
+            assertTrue("PLIC IRQ 9 must be pending for WFI wakeup", plic.isIrqPending(VirtioNetDevice.IRQ_NUM));
+            assertTrue("MIP_SEIP must be set for S-mode WFI wakeup", (csrs.getMip() & CsrFile.MIP_SEIP) != 0L);
+
+            int writtenLen = ram.read32(rxUsed + 8L);
+            assertEquals(VirtioNetDevice.VIRTIO_NET_HDR_SIZE + 98, writtenLen);
+            byte[] rxEth = ram.readBytes(rxBuf + VirtioNetDevice.VIRTIO_NET_HDR_SIZE, 98);
+            assertArrayEquals("Reply must target incoming guest srcMac", customMac, Arrays.copyOfRange(rxEth, 0, 6));
+            assertArrayEquals(UserModeNetStack.GATEWAY_MAC, Arrays.copyOfRange(rxEth, 6, 12));
+            assertEquals(0, NetPacketUtil.internetChecksum(rxEth, 14, 20));
+            assertEquals(targetIp, NetPacketUtil.getU32(rxEth, 26));
+            assertEquals(UserModeNetStack.GUEST_IP, NetPacketUtil.getU32(rxEth, 30));
+            assertEquals(NetPacketUtil.ICMP_TYPE_ECHO_REPLY, rxEth[34] & 0xFF);
+            assertEquals(0, NetPacketUtil.internetChecksum(rxEth, 34, 64));
+            assertEquals(0x0701, NetPacketUtil.getU16(rxEth, 38));
+            assertEquals(0, NetPacketUtil.getU16(rxEth, 40));
+            assertArrayEquals(linuxPayload, Arrays.copyOfRange(rxEth, 42, 98));
+
+            // Also verify odd-length payload (`ping -s 55`), zero-length payload (`ping -s 0`), and IPv4 options
+            // (IHL=24)
+            byte[] oddPayload = new byte[55];
+            Arrays.fill(oddPayload, (byte) 0xA5);
+            stack.onGuestTxFrame(buildIcmpEchoRequestFrame(UserModeNetStack.GATEWAY_IP, 0x2001, 1, oddPayload, 64));
+            byte[] oddReply = stack.pollRxFrame();
+            assertNotNull("Expected reply for odd-length ICMP payload", oddReply);
+            assertEquals(0, NetPacketUtil.internetChecksum(oddReply, 34, 8 + 55));
+            assertArrayEquals(oddPayload, Arrays.copyOfRange(oddReply, 42, 42 + 55));
+
+            stack.onGuestTxFrame(buildIcmpEchoRequestFrame(UserModeNetStack.GATEWAY_IP, 0x2002, 2, new byte[0], 64));
+            byte[] zeroReply = stack.pollRxFrame();
+            assertNotNull("Expected reply for zero-length ICMP payload", zeroReply);
+            assertEquals(14 + 20 + 8, zeroReply.length);
+            assertEquals(0, NetPacketUtil.internetChecksum(zeroReply, 34, 8));
+            assertEquals(0x2002, NetPacketUtil.getU16(zeroReply, 38));
+
+            // IPv4 packet with 4 bytes of IPv4 NOP options (IHL=6 -> 24 bytes)
+            byte[] optFrame = new byte[14 + 24 + 8];
+            System.arraycopy(UserModeNetStack.GATEWAY_MAC, 0, optFrame, 0, 6);
+            System.arraycopy(customMac, 0, optFrame, 6, 6);
+            NetPacketUtil.putU16(optFrame, 12, NetPacketUtil.ETH_TYPE_IPV4);
+            optFrame[14] = 0x46; // IPv4, IHL = 6 (24 bytes)
+            NetPacketUtil.putU16(optFrame, 16, 24 + 8);
+            optFrame[22] = 64;
+            optFrame[23] = (byte) NetPacketUtil.IP_PROTO_ICMP;
+            NetPacketUtil.putU32(optFrame, 26, UserModeNetStack.GUEST_IP);
+            NetPacketUtil.putU32(optFrame, 30, UserModeNetStack.GATEWAY_IP);
+            Arrays.fill(optFrame, 34, 38, (byte) 1); // 4x NOP option
+            NetPacketUtil.putU16(optFrame, 24, NetPacketUtil.internetChecksum(optFrame, 14, 24));
+            optFrame[38] = (byte) NetPacketUtil.ICMP_TYPE_ECHO_REQUEST;
+            NetPacketUtil.putU16(optFrame, 42, 0x2003);
+            NetPacketUtil.putU16(optFrame, 44, 3);
+            NetPacketUtil.putU16(optFrame, 40, NetPacketUtil.internetChecksum(optFrame, 38, 8));
+            stack.onGuestTxFrame(optFrame);
+            byte[] optReply = stack.pollRxFrame();
+            assertNotNull("Expected reply for IPv4-with-options ICMP request", optReply);
+            assertEquals(0, NetPacketUtil.internetChecksum(optReply, 14, 20));
+            assertEquals(0, NetPacketUtil.internetChecksum(optReply, 34, 8));
+            assertEquals(0x2003, NetPacketUtil.getU16(optReply, 38));
+        } finally {
+            dev.close();
+        }
+    }
+
+    @Test
+    public void testSystemIcmpProberPlatformHelpers() {
+        // Java major version detection (Java 8 on Windows lacks unprivileged IcmpSendEcho)
+        assertFalse(UserModeNetStack.isJava9OrNewer(null));
+        assertFalse(UserModeNetStack.isJava9OrNewer(""));
+        assertFalse(UserModeNetStack.isJava9OrNewer("1.8"));
+        assertFalse(UserModeNetStack.isJava9OrNewer("1.8.0_422"));
+        assertTrue(UserModeNetStack.isJava9OrNewer("9"));
+        assertTrue(UserModeNetStack.isJava9OrNewer("11"));
+        assertTrue(UserModeNetStack.isJava9OrNewer("17.0.12"));
+        assertTrue(UserModeNetStack.isJava9OrNewer("25"));
+
+        // Windows ping.exe Echo Reply parser (locale-independent TTL=<digits>, rejects exit-0 false positives)
+        assertTrue(UserModeNetStack.isWindowsPingEchoReply("Reply from 223.5.5.5: bytes=32 time=16ms TTL=51\r\n"));
+        assertTrue(UserModeNetStack.isWindowsPingEchoReply("来自 223.5.5.5 的回复: 字节=32 时间=16ms TTL=51\r\n"));
+        assertTrue(UserModeNetStack.isWindowsPingEchoReply("Antwort von 8.8.8.8: Bytes=32 Zeit=12ms ttl=115"));
+        assertFalse(UserModeNetStack.isWindowsPingEchoReply("Reply from 10.0.0.1: Destination host unreachable.\r\n"));
+        assertFalse(UserModeNetStack.isWindowsPingEchoReply("Reply from 10.0.0.1: TTL expired in transit.\r\n"));
+        assertFalse(UserModeNetStack.isWindowsPingEchoReply("Request timed out.\r\n"));
+        assertFalse(UserModeNetStack.isWindowsPingEchoReply(""));
+        assertFalse(UserModeNetStack.isWindowsPingEchoReply(null));
+
+        // Unix ping command builder (Linux -W vs macOS -t, optional -n for BusyBox fallback)
+        assertEquals(
+            Arrays.asList("ping", "-c", "1", "-W", "2", "-n", "223.5.5.5"),
+            UserModeNetStack.buildUnixPingCommand("223.5.5.5", 2, false, true));
+        assertEquals(
+            Arrays.asList("ping", "-c", "1", "-W", "2", "223.5.5.5"),
+            UserModeNetStack.buildUnixPingCommand("223.5.5.5", 2, false, false));
+        assertEquals(
+            Arrays.asList("ping", "-c", "1", "-t", "3", "-n", "8.8.8.8"),
+            UserModeNetStack.buildUnixPingCommand("8.8.8.8", 3, true, true));
+    }
+
+    @Test
+    public void testRiscVArchitectureRestoresVirtioNetAcrossNbtSaveLoadAndOnConnect() throws Exception {
+        final Map<String, String> liveComponents = new HashMap<String, String>();
+        final MachineHost host = (MachineHost) Proxy.newProxyInstance(
+            MachineHost.class.getClassLoader(),
+            new Class<?>[] { MachineHost.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("internalComponents".equals(method.getName())) {
+                        return Collections.<ItemStack>emptyList();
+                    }
+                    return null;
+                }
+            });
+        final Machine machine = (Machine) Proxy.newProxyInstance(
+            Machine.class.getClassLoader(),
+            new Class<?>[] { Machine.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String name = method.getName();
+                    if ("host".equals(name)) {
+                        return host;
+                    }
+                    if ("components".equals(name)) {
+                        return liveComponents;
+                    }
+                    if ("invoke".equals(name) && args != null && args.length >= 2) {
+                        String cb = String.valueOf(args[1]);
+                        if ("isTcpEnabled".equals(cb) || "isHttpEnabled".equals(cb)) {
+                            return new Object[] { Boolean.TRUE };
+                        }
+                    }
+                    Class<?> rt = method.getReturnType();
+                    if (rt == boolean.class) {
+                        return Boolean.FALSE;
+                    }
+                    if (rt == int.class) {
+                        return Integer.valueOf(0);
+                    }
+                    if (rt == long.class) {
+                        return Long.valueOf(0L);
+                    }
+                    if (rt == double.class) {
+                        return Double.valueOf(0.0);
+                    }
+                    return null;
+                }
+            });
+
+        // Build saved NBT tag representing a running Linux VM with an active VirtIO-Net device
+        RamMemory tmpRam = new RamMemory(65536);
+        VirtioNetDevice savedDev = new VirtioNetDevice(
+            tmpRam,
+            new PlicDevice(),
+            new RecordingBackend(),
+            TEST_GUEST_MAC);
+        long base = tmpRam.getBaseAddress();
+        setupVirtQueue(savedDev, VirtioNetDevice.QUEUE_RX, 8, base + 0x1000L, base + 0x2000L, base + 0x2400L);
+        setupVirtQueue(savedDev, VirtioNetDevice.QUEUE_TX, 8, base + 0x3000L, base + 0x4000L, base + 0x4400L);
+        savedDev.write32(VirtioNetDevice.REG_STATUS, 0x0F);
+
+        RiscVArchitecture srcArch = new RiscVArchitecture(machine) {
+
+            @Override
+            protected int computeMemoryBytes(Iterable<ItemStack> comps) {
+                return 65536;
+            }
+        };
+        RiscVArchitecture dstArch = new RiscVArchitecture(machine) {
+
+            @Override
+            protected int computeMemoryBytes(Iterable<ItemStack> comps) {
+                return 65536;
+            }
+        };
+        try {
+            assertTrue(srcArch.initialize());
+            NBTTagCompound root = new NBTTagCompound();
+            srcArch.save(root);
+            NBTTagCompound netTag = new NBTTagCompound();
+            savedDev.save(netTag);
+            root.getCompoundTag("ocRiscV")
+                .setTag("virtioNet", netTag);
+
+            // Simulate OpenComputers world reload: load() runs BEFORE components connect to the OC network
+            assertTrue(liveComponents.isEmpty());
+            dstArch.load(root);
+            assertFalse("VirtIO-Net must not attach before Internet Card connects", dstArch.isVirtioNetAttached());
+
+            // Now OC connects components and calls onConnect() -> VirtIO-Net MUST be restored with rings intact!
+            liveComponents.put("inet-1", "internet");
+            dstArch.onConnect();
+            assertTrue("VirtIO-Net MUST be restored after NBT load + onConnect()", dstArch.isVirtioNetAttached());
+            VirtioNetDevice restored = dstArch.getVirtioNet();
+            assertNotNull(restored);
+            assertEquals(0x0F, restored.read32(VirtioNetDevice.REG_STATUS));
+            assertArrayEquals(TEST_GUEST_MAC, restored.getMacAddress());
+
+            // Verify restored VirtIO-Net handles a live ICMP Echo Request to 10.0.2.2 over its restored rings!
+            RamMemory restoredRam = dstArch.getCpu()
+                .getRam();
+            long rxBuf = base + 0x6000L;
+            long txBuf = base + 0x5000L;
+            writeDescriptor(restoredRam, base + 0x1000L, 0, rxBuf, 2060, VirtioNetDevice.VRING_DESC_F_WRITE, 0);
+            restoredRam.write16(base + 0x2000L + 4L, 0);
+            restoredRam.write16(base + 0x2000L + 2L, 1);
+
+            byte[] req = buildIcmpEchoRequestFrame(
+                UserModeNetStack.GATEWAY_IP,
+                0x3141,
+                5,
+                "reload-ping".getBytes(StandardCharsets.US_ASCII),
+                64);
+            byte[] txPkt = new byte[VirtioNetDevice.VIRTIO_NET_HDR_SIZE + req.length];
+            System.arraycopy(req, 0, txPkt, VirtioNetDevice.VIRTIO_NET_HDR_SIZE, req.length);
+            restoredRam.writeBytes(txBuf, txPkt, 0, txPkt.length);
+            writeDescriptor(restoredRam, base + 0x3000L, 0, txBuf, txPkt.length, 0, 0);
+            restoredRam.write16(base + 0x4000L + 4L, 0);
+            restoredRam.write16(base + 0x4000L + 2L, 1);
+
+            restored.write32(VirtioNetDevice.REG_QUEUE_NOTIFY, VirtioNetDevice.QUEUE_TX);
+            assertEquals(
+                "Restored VirtIO-Net must deliver Echo Reply to RX ring",
+                1,
+                restoredRam.read16(base + 0x2400L + 2L) & 0xFFFF);
+            int rxLen = restoredRam.read32(base + 0x2400L + 8L);
+            byte[] rxFrame = restoredRam
+                .readBytes(rxBuf + VirtioNetDevice.VIRTIO_NET_HDR_SIZE, rxLen - VirtioNetDevice.VIRTIO_NET_HDR_SIZE);
+            assertEquals(NetPacketUtil.ICMP_TYPE_ECHO_REPLY, rxFrame[34] & 0xFF);
+            assertEquals(0x3141, NetPacketUtil.getU16(rxFrame, 38));
+            assertEquals(5, NetPacketUtil.getU16(rxFrame, 40));
+        } finally {
+            savedDev.close();
+            srcArch.close();
+            dstArch.close();
+        }
     }
 
     @Test

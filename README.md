@@ -4,12 +4,12 @@
 
 ## 核心特性
 
-- **三档执行引擎 RV64GC + Sv39 仿真器（JNI x86_64 TCG-JIT v2 + JNI C11 解释器 + 纯 Java 自动回退）**：编译为 Java 8 字节码，兼容 GTNH 1.7.10（Java 8 及 lwjgl3ify Java 17/21/25），内置 **Linux x86_64（`.so`，最高仅依赖 `GLIBC_2.14`）** 与 **Windows x86_64（`.dll`，仅依赖系统 `KERNEL32.dll`/`msvcrt.dll`）** 零外部依赖原生加速库，默认启用 **QEMU TCG 风格 x86_64 优化动态二进制翻译器（JIT v2）**（整数循环实测 **~10,800 MIPS / 108x vs Java**、Sv39 虚存访存 **~1,500 MIPS**、RV64D FMA3 浮点 **~1,900 MIPS / 916x vs Java**、间接 `JALR` 调用 **~2,200 MIPS**）；在非 x86_64 平台或手动关闭配置项时无缝回退 JNI C 解释器或纯 Java 解释器，且跨后端 NBT 存档完全互通。
+- **三档执行引擎 RV64GC + Sv39 仿真器（JNI x86_64 TCG-JIT v3 + JNI C11 解释器 + 纯 Java 自动回退）**：编译为 Java 8 字节码，兼容 GTNH 1.7.10（Java 8 及 lwjgl3ify Java 17/21/25），内置 **Linux x86_64（`.so`，最高仅依赖 `GLIBC_2.14`）** 与 **Windows x86_64（`.dll`，仅依赖系统 `KERNEL32.dll`/`msvcrt.dll`）** 零外部依赖原生加速库，默认启用 **QEMU TCG 风格 x86_64 优化动态二进制翻译器（JIT v3）**（整数循环实测 **~15,300 MIPS / 123x vs Java**、Sv39 虚存访存 **~1,770 MIPS**、RV64D FMA3 浮点 **~2,220 MIPS / 889x vs Java**、间接 `JALR` 调用 **~2,160 MIPS**；真实 Alpine Linux 3.25 `riscv64` 完整 UEFI 启动至 `login:` 仅 **~13 秒**，真实 Linux 内核+用户态吞吐 **300 ～ 780 MIPS**，JIT 命中率 **99.994%**）；在非 x86_64 平台或手动关闭配置项时无缝回退 JNI C 解释器或纯 Java 解释器，且跨后端 NBT 存档完全互通。
   - `RV64I` / `RV64M` / `RV64A` / `RV64C`：完整 64 位整数、乘除法（含精确 128 位高位乘法）、`LR/SC` 与全部 `AMO*` 原子指令、16 位压缩指令（含 `C.FLD`/`C.FSD`/`C.FLDSP`/`C.FSDSP`）
   - `RV64F` / `RV64D`：完整单/双精度 IEEE 754 浮点单元（含 NaN-boxing、精确 FMA、舍入/饱和转换、`FCLASS`、`fcsr`/`frm`/`fflags` 及 `mstatus.FS` 脏位追踪）
-  - **M/S/U 特权级 + Sv39 MMU**：完整 Machine / Supervisor / User 三态特权级、`medeleg`/`mideleg` 异常与中断委派、Sv39 三级页表（4 KiB / 2 MiB / 1 GiB 大页 + 1024 项直映软件 TLB + `SFENCE.VMA`）、`SRET`/`MRET`/`WFI`
+  - **M/S/U 特权级 + Sv39 MMU**：完整 Machine / Supervisor / User 三态特权级、`medeleg`/`mideleg` 异常与中断委派、Sv39 三级页表（4 KiB / 2 MiB / 1 GiB 大页 + 4096 项直映软件 TLB + 精准单页 `SFENCE.VMA` 失效）、`SRET`/`MRET`/`WFI`
   - **QEMU `virt` 兼容硬件平台 + Host SBI v1.0 + FDT `.dtb` 生成器**：内置 SiFive CLINT（精确 10 MHz 墙钟时间基准，与指令预算解耦）、PLIC（31 路外部中断）、NS16550A 串口（`ttyS0`，`0x10000000` IRQ 10）、SiFive Syscon（`0x00100000` 关机/重启）、Modern VirtIO-MMIO v2 块设备（`0x10001000..0x10008000` IRQ `1..8`，`/dev/vda`..）、**Modern VirtIO-MMIO v2 网卡 + 纯 Java 用户态 NAT 网络协议栈（`0x10009000` IRQ 9，`eth0`）**、Host SBI v1.0（Base/TIME/sPI/RFNC/HSM/SRST/DBCN + Legacy v0.1）与纯 Java 二进制设备树（`.dtb`）构建器
-  - **VirtIO-Net 虚拟网卡（严格依赖 OpenComputers 网卡组件）**：仅当计算机连入 OpenComputers **因特网卡（`internet` 组件）** 且 OC 配置允许联网时自动挂载 `virtio-net`（`0x10009000`，PLIC IRQ 9，虚拟局域网 `10.0.2.0/24`、网关/DHCP/DNS `10.0.2.2`、租约 `10.0.2.15`）；内置非阻塞 ARP、DHCP（DORA）、**完整 ICMP（网关与外部主机异步 `ping`、策略拦截回包 Type 3 Code 13、TTL 超时回包 Type 11 Code 0）**、异步守护线程 DNS 转发及显式 IPv4 NIO `Selector` TCP/UDP NAT 代理，并完整遵循 OC 的 `internetAccessAllowed`、`tcpEnabled`/`httpEnabled` 及主机/IP 过滤规则；未插 OC 因特网卡时默认离线不暴露网卡设备
+  - **VirtIO-Net 虚拟网卡（严格依赖 OpenComputers 网卡组件）**：仅当计算机连入 OpenComputers **因特网卡（`internet` 组件）** 且 OC 配置允许联网时自动挂载 `virtio-net`（`0x10009000`，PLIC IRQ 9，虚拟局域网 `10.0.2.0/24`、网关/DHCP/DNS `10.0.2.2`、租约 `10.0.2.15`），并在**世界重载 / 服务端重启（NBT `load()` + `onConnect()`）时自动重建挂载并恢复 VirtQueue 环路状态**；内置非阻塞 ARP、DHCP（DORA）、**跨平台加固 ICMP（网关与外部主机异步 `ping`：Windows 自动适配 Java 8 与防火墙回退 `ping.exe` 并校验多语言 `TTL=`、Linux/macOS 兼容 BusyBox 标志与 `isReachable()` 回退、策略拦截回包 Type 3 Code 13、TTL 超时回包 Type 11 Code 0）**、异步守护线程 DNS 转发及显式 IPv4 NIO `Selector` TCP/UDP NAT 代理，并完整遵循 OC 的 `internetAccessAllowed`、`tcpEnabled`/`httpEnabled` 及主机/IP 过滤规则；未插 OC 因特网卡时默认离线不暴露网卡设备
   - **VT100/ANSI 终端桥接与 OC 屏幕自适应（`OcConsoleBridge` + UEFI `QueryMode`）**：开机（含硬盘 UEFI/直启、重启与世界重载）自动切回屏幕缓冲区、绑定显卡并同步所连 OC 显卡/屏幕实际分辨率与可视视口（`getResolution`/`getViewport`，兼容 T1/T2/T3 及多方块拼接大屏），实时响应 `screen_resized` 并同步更新 UEFI `EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL` `QueryMode`/`Mode`；将 Linux `ttyS0` 串口输出实时解析为 16 色/256 色 ANSI 帧缓冲按脏行刷新，零延迟即时响应 BusyBox `resize` 与标准 VT100/xterm 终端查询（`ESC 7`/`8`、`ESC[r`、`ESC[6n`、`ESC[?6n`、`ESC[14t`/`18t`/`19t`、`ESC[5n`、`ESC[c`/`ESC[>c`），并将 OC 键盘（含方向键/Home/End/Delete/Ctrl+C/D）与剪贴板输入转发至 UART RX
 - **无缝接入原版 OC CPU**：在 `FMLInitializationEvent` 中通过 `li.cil.oc.api.Machine.add(RiscVArchitecture.class)` 注册，游戏中**手持任意原版 OC CPU 潜行右键**即可切换为 `RISC-V (RV64GC)` 架构。
 - **内置 RISC-V BIOS、Linux 引导 EEPROM 与默认 RiscOS 系统软盘**：
@@ -54,7 +54,10 @@
 ## 原生 JNI 加速与 QEMU TCG 风格 x86_64 JIT 引擎（Linux & Windows x86_64）
 
 - **三档执行架构（自动选择与无感回退）**：
-  1. **JNI x86_64 TCG-JIT v2（默认，`enableNativeAccelerator=true`, `enableNativeJit=true`）**：内置 QEMU TCG 风格的现代优化动态二进制翻译器（8 MiB 可执行代码缓冲、16384 项 32B Translation Block 缓存、单 TB 最高 96 条指令、双趟动态寄存器分配器：5 槽 GPR `r9/r10/r11/rsi/rdi` + 3 槽双精度 FP `xmm3..xmm5`、自循环预头固定与单指令预扣预算回边、块内常量传播与 `LUI+ADDI`/`AUIPC+ADDI`/比较-分支 `ZF` 复用/`SLLI+ADD -> LEA` 宏指令融合、同页无条件 `JAL` 跟踪内联、运行时 `CPUID` 检测 `BMI2` (`shlx/shrx/sarx`) 与 `AVX/FMA3` (`vfmadd213*`) 硬件加速、完整 `RV64IMAFDC` 含 SSE2/FMA3 浮点与精确 `fflags`/`mstatus.FS` 同步、内联 `RV64A` 原子指令 `LR/SC/AMO` 与高频 CSR 读写、Bare RAM 与 Sv39 1024 项软件 TLB 访存快路径、4 KiB 物理页粒度 SMC 自动失效，以及 Linux SysV AMD64 / Windows Win64 双 ABI 跳板）。
+  1. **JNI x86_64 TCG-JIT v3（默认，`enableNativeAccelerator=true`, `enableNativeJit=true`）**：内置 QEMU TCG 风格的现代优化动态二进制翻译器：
+     - **零刷新物理 PC 缓存与 O(1) L1 虚拟跳转缓存**：64 MiB 按需分页可执行代码缓冲 + 131,072 项物理 PC 链式 TB 哈希表（`(pa_pc, va_pc, flags)` 跨 `SATP` 进程切换与 `SFENCE.VMA` 持久复用，彻底消除全量缓存刷新风暴）+ 16,384 项代数标记 L1 虚拟 PC 跳转缓存与 4096 桶代码页过滤器（数据页单 VA `SFENCE.VMA` 零 L1 失效）；同页静态分支直接 `jmp rel32` 链接，跨页分支与 `JALR`/`RET` 通过共享 `l1_lookup` 留在 x86_64 内部执行；4 KiB 物理页单页粒度定向 SMC 失效（`FENCE`/`FENCE.I` 零刷新内联）。
+     - **全链路内联 Linux 热路径**：4096 项 Sv39 TLB + 大页追踪单 VA `SFENCE.VMA` + 共享 `tlb_refill` 跳板（Sv39 RAM TLB miss 直接在 x86_64 内部重填零回退）；跨 4 KiB 页边界 `0xFFE` 4 字节指令完整编译；内联 `SRET`、`SFENCE.VMA`、`CSR_TIME`、`sstatus` 全套读写（含精确 `SD`/`FS`/`SUM`/`MXR`/`SIE` 与中断即时触发）、`sie`/`sip`/`sepc`/`scause`/`stval`/`stvec`/`sscratch`/`mscratch` 以及 `res_valid!=0` 存储/AMO 保留位内联失效。
+     - **双趟优化编译器与硬件指令加速**：单 TB 最高 96 条指令、5 槽 GPR (`r9/r10/r11/rsi/rdi`) + 3 槽双精度 FP (`xmm3..xmm5`) 动态寄存器分配、自循环预头固定、常量传播与宏融合（`LUI+ADDI`/`AUIPC+ADDI`/`ZF` 复用/`SLLI+ADD -> LEA`）、同页 `JAL` 跟踪内联、运行时 `CPUID` 启用 `BMI2` 与 `AVX/FMA3`、完整 `RV64IMAFDC` 含 SSE2/FMA3 浮点与精确 `fflags`/`mstatus.FS` 同步，以及 Linux SysV AMD64 / Windows Win64 双 ABI 跳板。
   2. **JNI C11 解释器（`enableNativeAccelerator=true`, `enableNativeJit=false`）**：完整 RV64GC + Sv39 纯 C11 解释执行，JIT 遇到特殊舍入模式/特权 CSR/MMIO/异常时也由该层无缝衔接。
   3. **纯 Java RV64GC 解释器（`enableNativeAccelerator=false` 或非 x86_64 平台自动回退）**：`NativeLoader` 在不支持的操作系统/CPU 架构或加载失败时自动静默回退，永不崩溃。三档引擎的 NBT 存档格式（含稀疏分页内存 `ramSparseZlib`）完全互通。
 - **游戏内分析器实时诊断（OpenComputers Analyzer）**：对正在运行的 RISC-V 电脑机箱、服务器机架、微控制器、机器人（潜行右键）或无人机（右键）使用原版 OC **分析器（Analyzer）**，会在保留 OC 原有信息的同时额外输出当前执行引擎（`TCG (JIT)` / `C 解释器 (JNI)` / `Java 解释器`，非 JIT 时附带回退原因）、Guest 状态（`Linux` / `Linux / UEFI` / `M-mode BIOS`）、实时 `MIPS` 速率，以及 TCG-JIT 模式下的 **JIT 命中率 / 回退指令数 / 已编译 TB 数 / 缓存刷新次数**，便于直观排查是否存在 TCG 静默回退导致的性能下降。
@@ -63,19 +66,20 @@
   - Windows x86_64：`/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll`（仅导入系统 `KERNEL32.dll` 与 `msvcrt.dll`，无需 VC++ 运行库）
 - **配置开关（`config/ocriscv.cfg` -> `general`，Config v3 自动迁移）**：
   - `B:enableNativeAccelerator=true`：启用随包原生 C11 JNI 加速器（设为 `false` 强制使用纯 Java 引擎）。
-  - `B:enableNativeJit=true`：在原生 JNI 加速器内部启用 QEMU TCG 风格 x86_64 动态二进制翻译（JIT v2，需开启 `enableNativeAccelerator=true`）。
-  - `B:unlimitedExecutionSpeed=false`：解除每 tick 指令数上限，仅受 `maxSliceMillis` 协作让出时间片保护（满速全核发挥 TCG-JIT v2 性能）。
+  - `B:enableNativeJit=true`：在原生 JNI 加速器内部启用 QEMU TCG 风格 x86_64 动态二进制翻译（JIT v3，需开启 `enableNativeAccelerator=true`）。
+  - `B:unlimitedExecutionSpeed=false`：解除每 tick 指令数上限，仅受 `maxSliceMillis` 协作让出时间片保护（满速全核发挥 TCG-JIT v3 性能）。
   - `I:maxSliceMillis=40`（范围 `5` ～ `500`）：单次运行切片的最大墙钟毫秒数，配合分块协作让出避免卡顿与 MC 线程阻塞；同时 CLINT 10 MHz 定时器已与指令预算完全解耦，不会随预算提高变慢。
   - `I:linuxInstructionsPerTickSlice=20000000`（范围 `10,000` ～ `1,000,000,000`，旧版 v1/v2 默认 `1,000,000` 自动迁移至 `20,000,000`）：Linux 模式单 tick 指令预算；配合轻量级原生寄存器同步（消除常规 ECALL 不必要的 JIT 缓存清空），真实 Alpine/Debian `riscv64` UEFI 启动大幅提速。
   - `I:instructionsPerTickSlice=100000`（范围 `1,000` ～ `100,000,000`）：M-mode 固件/BIOS 单 tick 指令预算上限提升至 1 亿条。
 - **实测三方多负载对比基准（`NativeCpuParityTest`，3 引擎位级精确一致）**：
 
-| 测试负载 | 纯 Java 解释器 | JNI C11 解释器 | JNI x86_64 TCG-JIT v2 | 相对纯 Java 加速 | 相对 JNI 解释器加速 |
+| 测试负载 | 纯 Java 解释器 | JNI C11 解释器 | JNI x86_64 TCG-JIT v3 | 相对纯 Java 加速 | 相对 JNI 解释器加速 |
 |---|---|---|---|---|---|
-| **20M 整数 ALU 循环** | `201.18 ms` (`99.4 MIPS`) | `86.17 ms` (`232.1 MIPS`) | **`1.85 ms` (`10,825.5 MIPS`)** | **`108.89x`** | **`46.64x`** |
-| **10M Sv39 虚存 `ld`/`sd` 循环** | `160.04 ms` (`62.5 MIPS`) | `89.98 ms` (`111.1 MIPS`) | **`6.64 ms` (`1,506.5 MIPS`)** | **`24.11x`** | **`13.56x`** |
-| **10M RV64D 浮点/FMA3 循环** | `4,777.79 ms` (`2.1 MIPS`) | `75.10 ms` (`133.2 MIPS`) | **`5.21 ms` (`1,918.3 MIPS`)** | **`916.52x`** | **`14.41x`** |
-| **5M `JALR` 间接调用/返回** | `46.60 ms` (`107.3 MIPS`) | `27.46 ms` (`182.1 MIPS`) | **`2.27 ms` (`2,199.2 MIPS`)** | **`20.50x`** | **`12.08x`** |
+| **20M 整数 ALU 循环** | `160.99 ms` (`124.2 MIPS`) | `98.50 ms` (`203.1 MIPS`) | **`1.30 ms` (`15,338.8 MIPS`)** | **`123.47x`** | **`75.54x`** |
+| **10M Sv39 虚存 `ld`/`sd` 循环** | `125.09 ms` (`79.9 MIPS`) | `65.26 ms` (`153.2 MIPS`) | **`5.64 ms` (`1,774.0 MIPS`)** | **`22.19x`** | **`11.58x`** |
+| **10M RV64D 浮点/FMA3 循环** | `3,992.98 ms` (`2.5 MIPS`) | `77.94 ms` (`128.3 MIPS`) | **`4.49 ms` (`2,227.7 MIPS`)** | **`889.52x`** | **`17.36x`** |
+| **5M `JALR` 间接调用/返回** | `40.05 ms` (`124.9 MIPS`) | `24.90 ms` (`200.8 MIPS`) | **`2.31 ms` (`2,164.9 MIPS`)** | **`17.34x`** | **`10.78x`** |
+| **真实 Alpine Linux 3.25 UEFI 完整启动至 `login:`** | — | — | **`13.00 s` (`300 ~ 780 MIPS`, JIT `99.994%`, 仅 `18` 次缓存刷新)** | — | 较 JIT v2 真实 Linux 提速 **~10x–50x**，刷新降低 **99.99%** |
 
 - **重新编译原生库**：源码位于 `native/`（含 `ocriscv_native.{h,c}` 与 `ocriscv_jit.{h,c}`），可通过以下命令重新编译：
 

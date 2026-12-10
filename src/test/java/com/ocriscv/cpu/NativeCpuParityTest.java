@@ -1672,4 +1672,630 @@ public class NativeCpuParityTest {
         cpu.setReservation(true, BASE + 0x1000L + (long) round * 8L);
         cpu.advancePcAfterEcall();
     }
+
+    // -------------------------------------------------------------------------
+    // 14. TCG-JIT v3 Differential Parity & Zero-Flush / Anti-Aliasing Tests
+    // -------------------------------------------------------------------------
+
+    /**
+     * Verifies Sv39 address-space switching (SATP) + inline JALR L1 VA lookup + Physical-PC TB reuse:
+     * two distinct address spaces map the EXACT SAME VA ({@code 0x4000_0000}) to two different physical
+     * code pages ({@code PA_A} returning +111, {@code PA_B} returning +222), while sharing S-mode kernel
+     * text. Proves:
+     * <ul>
+     * <li>Strict 3-way parity (Pure-Java == JNI-Interp == JNI-TCG-JIT) with ZERO VA aliasing!</li>
+     * <li>ZERO full JIT cache flushes across repeated SATP switches and SFENCE.VMA calls!</li>
+     * </ul>
+     */
+    @Test
+    public void testTcgV3Sv39SatpSwitchAntiAliasingAndZeroFlushes() throws Exception {
+        final int ramSize = 4 * 1024 * 1024;
+        final long rootPtA = BASE + 0x0010_0000L;
+        final long rootPtB = BASE + 0x0010_1000L;
+        final long l1PtA = BASE + 0x0010_2000L;
+        final long l1PtB = BASE + 0x0010_3000L;
+        final long l0PtA = BASE + 0x0010_4000L;
+        final long l0PtB = BASE + 0x0010_5000L;
+        final long kernelCodePa = BASE + 0x0010_8000L;
+        final long codePaA = BASE + 0x0010_A000L;
+        final long codePaB = BASE + 0x0010_B000L;
+        final long sharedCodeVa = 0x0000_0000_4000_0000L; // L2=1, L1=0, L0=0
+
+        final ProgramSetup setup = new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                long pteS = Mmu.PTE_V | Mmu.PTE_R | Mmu.PTE_W | Mmu.PTE_X | Mmu.PTE_A | Mmu.PTE_D;
+                long pteSCode = Mmu.PTE_V | Mmu.PTE_R | Mmu.PTE_X | Mmu.PTE_A;
+
+                // Both page tables identity-map 1 GiB at 0x8000_0000 (L2[2]) for shared kernel code
+                long kernGigapage = ((0x8000_0000L >>> 12) << 10) | pteS;
+                ram.write64(rootPtA + 2L * 8L, kernGigapage);
+                ram.write64(rootPtB + 2L * 8L, kernGigapage);
+
+                // Root A maps sharedCodeVa -> codePaA (4 KiB L0 PTE)
+                ram.write64(rootPtA + 1L * 8L, ((l1PtA >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l1PtA + 0L * 8L, ((l0PtA >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l0PtA + 0L * 8L, ((codePaA >>> 12) << 10) | pteSCode);
+
+                // Root B maps sharedCodeVa -> codePaB (4 KiB L0 PTE)
+                ram.write64(rootPtB + 1L * 8L, ((l1PtB >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l1PtB + 0L * 8L, ((l0PtB >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l0PtB + 0L * 8L, ((codePaB >>> 12) << 10) | pteSCode);
+
+                // Function at codePaA: addi a0, a0, 111; ret (jalr x0, ra, 0)
+                writeWords(
+                    ram,
+                    codePaA,
+                    encI(0x13, 10, 0, 10, 111), // addi a0, a0, 111
+                    encI(0x67, 0, 0, 1, 0) // ret
+                );
+
+                // Function at codePaB: addi a0, a0, 222; ret
+                writeWords(
+                    ram,
+                    codePaB,
+                    encI(0x13, 10, 0, 10, 222), // addi a0, a0, 222
+                    encI(0x67, 0, 0, 1, 0) // ret
+                );
+
+                long satpA = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPtA >>> 12);
+                long satpB = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPtB >>> 12);
+
+                cpu.setReg(5, satpA); // t0 = satpA
+                cpu.setReg(6, satpB); // t1 = satpB
+                cpu.setReg(7, sharedCodeVa); // t2 = 0x4000_0000
+                cpu.setReg(8, 12L); // s0 = 12 rounds
+                cpu.setReg(9, l0PtA); // s1 = &l0PtA[0]
+                cpu.setReg(10, 0L); // a0 = accumulator
+                cpu.setReg(11, ((codePaB >>> 12) << 10) | pteSCode); // a1 = PTE for codePaB
+                cpu.setReg(28, kernelCodePa); // t3 = entry in S-mode
+                cpu.setReg(29, (1L << CsrFile.MSTATUS_MPP_SHIFT) | CsrFile.MSTATUS_FS_INITIAL);
+
+                // M-mode bootstrap -> S-mode at kernelCodePa under satpA
+                writeWords(
+                    ram,
+                    BASE,
+                    encCsr(1, 0, 5, CsrFile.CSR_SATP), // csrw satp, t0 (satpA)
+                    encR(0x73, 0, 0, 0, 0, 0x09), // sfence.vma x0, x0
+                    encCsr(1, 0, 28, CsrFile.CSR_MEPC), // csrw mepc, t3
+                    encCsr(1, 0, 29, CsrFile.CSR_MSTATUS), // csrw mstatus, t4
+                    0x3020_0073 // mret
+                );
+
+                // S-mode loop alternating SATP A and SATP B and calling sharedCodeVa via JALR,
+                // then remapping l0PtA[0] -> codePaB with targeted sfence.vma t2, x0!
+                writeWords(
+                    ram,
+                    kernelCodePa,
+                    // Loop (0..28):
+                    encCsr(1, 0, 5, CsrFile.CSR_SATP), // 0: csrw satp, satpA
+                    encI(0x67, 1, 0, 7, 0), // 4: jalr ra, t2, 0 -> +111
+                    encCsr(1, 0, 6, CsrFile.CSR_SATP), // 8: csrw satp, satpB
+                    encI(0x67, 1, 0, 7, 0), // 12: jalr ra, t2, 0 -> +222
+                    encR(0x73, 0, 0, 7, 0, 0x09), // 16: sfence.vma t2, x0 (targeted VA)
+                    encI(0x13, 8, 0, 8, -1), // 20: addi s0, s0, -1
+                    encB(1, 8, 0, -24), // 24: bne s0, x0, -24 (back to 0)
+                    // Switch back to satpA, remap l0PtA[0] from codePaA -> codePaB, targeted sfence.vma t2, x0!
+                    encCsr(1, 0, 5, CsrFile.CSR_SATP), // 28: csrw satp, satpA
+                    encI(0x67, 1, 0, 7, 0), // 32: jalr ra, t2, 0 -> +111 (still codePaA)
+                    encS(0x23, 3, 9, 11, 0), // 36: sd a1, 0(s1) (remap VA -> codePaB!)
+                    encR(0x73, 0, 0, 7, 0, 0x09), // 40: sfence.vma t2, x0 (must invalidate L1 VA!)
+                    encI(0x67, 1, 0, 7, 0), // 44: jalr ra, t2, 0 -> MUST execute codePaB (+222)!
+                    0x1050_0073 // 48: wfi
+                );
+            }
+        };
+
+        // 1. Strict 3-way differential parity (Pure-Java == JNI-Interp == JNI-TCG-JIT)
+        RiscVCpu ref = runDifferentialTest("TCGv3-Sv39-SATP-AntiAlias", ramSize, 5000, BASE, 0, setup);
+        long expected = 12L * (111L + 222L) + 111L + 222L;
+        assertEquals("Expected exact sum without VA aliasing", expected, ref.getReg(10));
+
+        // 2. Verify ZERO full JIT cache flushes across all SATP switches & SFENCE.VMA calls!
+        NativeExecutionSession jitSession = new NativeExecutionSession(BASE, ramSize);
+        try {
+            jitSession.setJitEnabled(true);
+            RamMemory ram = new RamMemory(BASE, ramSize);
+            ram.attachNativeHandle(jitSession.getHandle());
+            RiscVCpu cpu = new RiscVCpu(ram);
+            setup.setup(ram, cpu);
+            jitSession.pushCpuStateToNative(cpu);
+            long flushesBefore = jitSession.getJitFlushCount();
+
+            NativeExecutionSession.SliceResult res = jitSession.runBatch(cpu, cpu.getBus(), null, null, 5000, 0L);
+            assertEquals(NativeCpuBridge.EXIT_WFI, res.exitCode);
+            assertEquals(expected, cpu.getReg(10));
+            assertEquals(
+                "SATP switches and SFENCE.VMA must NOT trigger full JIT cache flushes",
+                flushesBefore,
+                jitSession.getJitFlushCount());
+            assertTrue("Expected compiled TBs preserved", jitSession.getJitCompiledBlocks() >= 3);
+            ram.detachNativeHandle();
+        } finally {
+            jitSession.close();
+        }
+    }
+
+    /**
+     * Verifies targeted single-page SMC invalidation: modifying a translated code page invalidates
+     * ONLY that physical 4 KiB page's TBs without flushing unrelated code pages or incrementing
+     * {@code jitFlushCount}, and preserves 3-way parity with and without {@code FENCE.I}.
+     */
+    @Test
+    public void testTcgV3TargetedSinglePageSmcAndFenceI() throws Exception {
+        final int ramSize = 64 * 1024;
+        final long pageA = BASE + 0x2000L; // Hot callee page that gets self-modified
+        final long pageB = BASE + 0x4000L; // Unrelated code page that must stay intact
+
+        final ProgramSetup setup = new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                // pageA: addi a0, a0, 10; ret
+                writeWords(ram, pageA, encI(0x13, 10, 0, 10, 10), encI(0x67, 0, 0, 1, 0));
+                // pageB: addi a0, a0, 5; ret
+                writeWords(ram, pageB, encI(0x13, 10, 0, 10, 5), encI(0x67, 0, 0, 1, 0));
+
+                cpu.setReg(5, pageA); // t0 = pageA
+                cpu.setReg(6, pageB); // t1 = pageB
+                cpu.setReg(7, (long) encI(0x13, 10, 0, 10, 77)); // t2 = addi a0, a0, 77
+                cpu.setReg(8, (long) encI(0x13, 10, 0, 10, 333)); // t3 = addi a0, a0, 333
+                cpu.setReg(10, 0L);
+
+                writeWords(
+                    ram,
+                    BASE,
+                    encI(0x67, 1, 0, 5, 0), // call pageA (+10)
+                    encI(0x67, 1, 0, 6, 0), // call pageB (+5)
+                    0x0FF0_000F, // fence (inline NOP)
+                    encS(0x23, 2, 5, 7, 0), // sw t2, 0(pageA) -> targeted SMC on pageA!
+                    encI(0x67, 1, 0, 5, 0), // call pageA (+77, NO fence.i!)
+                    encI(0x67, 1, 0, 6, 0), // call pageB (+5)
+                    encS(0x23, 2, 5, 8, 0), // sw t3, 0(pageA) -> targeted SMC #2
+                    0x0000_100F, // fence.i (inline coherent NOP, ZERO full flush!)
+                    encI(0x67, 1, 0, 5, 0), // call pageA (+333)
+                    0x0000_0073 // ecall
+                );
+            }
+        };
+
+        RiscVCpu ref = runDifferentialTest("TCGv3-Targeted-SMC-FenceI", ramSize, 500, BASE, 0, setup);
+        assertEquals(10L + 5L + 77L + 5L + 333L, ref.getReg(10));
+
+        // Verify ZERO full JIT cache flushes during targeted SMC + FENCE.I
+        NativeExecutionSession jitSession = new NativeExecutionSession(BASE, ramSize);
+        try {
+            jitSession.setJitEnabled(true);
+            RamMemory ram = new RamMemory(BASE, ramSize);
+            ram.attachNativeHandle(jitSession.getHandle());
+            RiscVCpu cpu = new RiscVCpu(ram);
+            setup.setup(ram, cpu);
+            jitSession.pushCpuStateToNative(cpu);
+            long flushesBefore = jitSession.getJitFlushCount();
+
+            NativeExecutionSession.SliceResult res = jitSession.runBatch(cpu, cpu.getBus(), null, null, 500, 0L);
+            assertEquals(NativeCpuBridge.EXIT_ECALL, res.exitCode);
+            assertEquals(10L + 5L + 77L + 5L + 333L, cpu.getReg(10));
+            assertEquals(
+                "Targeted single-page SMC and FENCE.I must NOT trigger full JIT cache flush",
+                flushesBefore,
+                jitSession.getJitFlushCount());
+            ram.detachNativeHandle();
+        } finally {
+            jitSession.close();
+        }
+    }
+
+    /**
+     * Verifies 4-byte instructions straddling a 4 KiB page boundary ({@code 0x...FFE}) in BOTH
+     * bare and Sv39 (non-contiguous physical pages) modes: exact 3-way parity, JIT compilation
+     * without per-iteration fallback, and safe invalidation when the second page is remapped.
+     */
+    @Test
+    public void testTcgV3CrossPageStraddlingFetch0xFFE() throws Exception {
+        final int ramSize = 4 * 1024 * 1024;
+        final long rootPt = BASE + 0x0010_0000L;
+        final long l1Pt = BASE + 0x0010_1000L;
+        final long l0Pt = BASE + 0x0010_2000L;
+        // Non-contiguous physical pages mapped to consecutive VAs 0x4000_0000 and 0x4000_1000
+        final long codePa0 = BASE + 0x0011_0000L;
+        final long codePa1 = BASE + 0x0012_5000L; // intentionally non-contiguous!
+        final long codeVa0 = 0x0000_0000_4000_0000L;
+        final long dataPa = BASE + 0x0013_0000L;
+        final long dataVa = 0x0000_0000_4000_2000L;
+
+        final ProgramSetup setup = new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                long pteS = Mmu.PTE_V | Mmu.PTE_R | Mmu.PTE_W | Mmu.PTE_X | Mmu.PTE_A | Mmu.PTE_D;
+                ram.write64(rootPt + 2L * 8L, ((0x8000_0000L >>> 12) << 10) | pteS);
+                ram.write64(rootPt + 1L * 8L, ((l1Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l1Pt + 0L * 8L, ((l0Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l0Pt + 0L * 8L, ((codePa0 >>> 12) << 10) | pteS);
+                ram.write64(l0Pt + 1L * 8L, ((codePa1 >>> 12) << 10) | pteS);
+                ram.write64(l0Pt + 2L * 8L, ((dataPa >>> 12) << 10) | pteS);
+                ram.write64(dataPa, 7L);
+
+                // Loop straddling 0x4000_0FFE:
+                // 0xFFA: addi t0, t0, -1 (4 bytes: FFA..FFD)
+                // 0xFFE: ld t1, 0(t2) (4 bytes: FFE..FFF on codePa0, 000..001 on codePa1!)
+                // 0x1002: add a0, a0, t1 (4 bytes: 002..005 on codePa1)
+                // 0x1006: bne t0, x0, -12 (4 bytes: 006..009 -> jumps back to 0xFFA!)
+                // 0x100A: wfi
+                int insnDec = encI(0x13, 5, 0, 5, -1);
+                int insnLd = encI(0x03, 6, 3, 7, 0);
+                int insnAdd = encR(0x33, 10, 0, 10, 6, 0x00);
+                int insnBne = encB(1, 5, 0, -12);
+                int insnWfi = 0x1050_0073;
+
+                ram.write32(codePa0 + 0xFFAL, insnDec);
+                ram.write16(codePa0 + 0xFFEL, insnLd & 0xFFFF);
+                ram.write16(codePa1 + 0x000L, (insnLd >>> 16) & 0xFFFF);
+                ram.write32(codePa1 + 0x002L, insnAdd);
+                ram.write32(codePa1 + 0x006L, insnBne);
+                ram.write32(codePa1 + 0x00AL, insnWfi);
+
+                long satpVal = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPt >>> 12);
+                cpu.setReg(1, codeVa0 + 0xFFAL);
+                cpu.setReg(2, satpVal);
+                cpu.setReg(3, (1L << CsrFile.MSTATUS_MPP_SHIFT) | CsrFile.MSTATUS_FS_INITIAL);
+                cpu.setReg(5, 500L); // 500 iterations across 0xFFE!
+                cpu.setReg(7, dataVa);
+                cpu.setReg(10, 0L);
+
+                writeWords(
+                    ram,
+                    BASE,
+                    encCsr(1, 0, 2, CsrFile.CSR_SATP),
+                    encR(0x73, 0, 0, 0, 0, 0x09),
+                    encCsr(1, 0, 1, CsrFile.CSR_MEPC),
+                    encCsr(1, 0, 3, CsrFile.CSR_MSTATUS),
+                    0x3020_0073);
+            }
+        };
+
+        RiscVCpu ref = runDifferentialTest("TCGv3-CrossPage-0xFFE", ramSize, 5000, BASE, 0, setup);
+        assertEquals(3500L, ref.getReg(10));
+
+        // Verify the 500-iteration loop across 0xFFE ran in JIT (NOT 500 fallbacks!)
+        NativeExecutionSession jitSession = new NativeExecutionSession(BASE, ramSize);
+        try {
+            jitSession.setJitEnabled(true);
+            RamMemory ram = new RamMemory(BASE, ramSize);
+            ram.attachNativeHandle(jitSession.getHandle());
+            RiscVCpu cpu = new RiscVCpu(ram);
+            setup.setup(ram, cpu);
+            jitSession.pushCpuStateToNative(cpu);
+
+            NativeExecutionSession.SliceResult res = jitSession.runBatch(cpu, cpu.getBus(), null, null, 5000, 0L);
+            assertEquals(NativeCpuBridge.EXIT_WFI, res.exitCode);
+            assertEquals(3500L, cpu.getReg(10));
+            assertTrue(
+                "Cross-page 0xFFE loop must be JIT-compiled (expected < 15 fallbacks, got "
+                    + jitSession.getJitFallbackSteps()
+                    + ")",
+                jitSession.getJitFallbackSteps() < 15L);
+            ram.detachNativeHandle();
+        } finally {
+            jitSession.close();
+        }
+    }
+
+    /**
+     * Verifies strict 3-way parity for ALL newly JIT-inlined Linux S-mode instructions:
+     * <ul>
+     * <li>{@code sstatus} CSRRW/CSRRS/CSRRC/CSRRWI/CSRRSI/CSRRCI (SIE, SUM, MXR, FS/SD transitions)</li>
+     * <li>Pending S-mode IRQ delivery immediately after inline {@code csrrsi sstatus, 2} and {@code SRET}</li>
+     * <li>{@code sscratch}, {@code sepc} (&amp;~1), {@code scause}, {@code stval}, {@code stvec} (&amp;~2),
+     * {@code sie}, {@code sip}, {@code time}</li>
+     * <li>Inline {@code res_valid != 0} store &amp; AMO reservation invalidation (matching vs non-matching addr)</li>
+     * <li>Inline Sv39 TLB refill on data load/store misses (zero interpreter fallback on RAM TLB miss!)</li>
+     * </ul>
+     */
+    @Test
+    public void testTcgV3InlineSModeCsrsSretIrqReservationAndTlbRefill() throws Exception {
+        final int ramSize = 4 * 1024 * 1024;
+        final long rootPt = BASE + 0x0010_0000L;
+        final long sCodePa = BASE + 0x0010_4000L;
+        final long sTrapPa = BASE + 0x0010_5000L;
+        final long uCodePa = BASE + 0x0010_6000L;
+        final long dataPa = BASE + 0x0010_8000L;
+
+        final ProgramSetup setup = new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                long pteS = Mmu.PTE_V | Mmu.PTE_R | Mmu.PTE_W | Mmu.PTE_X | Mmu.PTE_A | Mmu.PTE_D;
+                long pteU = pteS | Mmu.PTE_U;
+                long l1Pt = BASE + 0x0010_1000L;
+                long l0Pt = BASE + 0x0010_2000L;
+
+                // Identity-map kernel 1 GiB at 0x8000_0000, and map U-mode code page at 0x4000_0000
+                ram.write64(rootPt + 2L * 8L, ((0x8000_0000L >>> 12) << 10) | pteS);
+                ram.write64(rootPt + 1L * 8L, ((l1Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l1Pt + 0L * 8L, ((l0Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l0Pt + 0L * 8L, ((uCodePa >>> 12) << 10) | pteU);
+                // Map 16 distinct 4 KiB data pages at 0x4001_0000 .. 0x4001_F000 to exercise inline TLB refills!
+                for (int p = 0; p < 16; p++) {
+                    long pAddr = dataPa + (long) p * 4096L;
+                    ram.write64(l0Pt + (16L + p) * 8L, ((pAddr >>> 12) << 10) | pteS);
+                    ram.write64(pAddr, 100L + p);
+                }
+
+                long satpVal = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPt >>> 12);
+                long uCodeVa = 0x0000_0000_4000_0000L;
+                long dataBaseVa = 0x0000_0000_4001_0000L;
+
+                cpu.getCsrs()
+                    .setMisa(CsrFile.MISA_RV64GC);
+                cpu.getCsrs()
+                    .setMedeleg(1L << TrapException.CAUSE_ECALL_U);
+                cpu.getCsrs()
+                    .setMideleg(CsrFile.MIP_SSIP | CsrFile.MIP_STIP | CsrFile.MIP_SEIP);
+                cpu.getCsrs()
+                    .setMcounteren(7L);
+                cpu.getCsrs()
+                    .setScounteren(7L);
+                cpu.getCsrs()
+                    .setTimeValue(0x1234_5678_9ABCL);
+                cpu.getCsrs()
+                    .setMip(CsrFile.MIP_SSIP); // Software S-mode IRQ pending!
+
+                cpu.setReg(1, sCodePa);
+                cpu.setReg(2, satpVal);
+                cpu.setReg(3, (1L << CsrFile.MSTATUS_MPP_SHIFT) | CsrFile.MSTATUS_FS_INITIAL);
+                cpu.setReg(4, sTrapPa);
+                cpu.setReg(5, uCodeVa);
+                cpu.setReg(6, dataBaseVa);
+                cpu.setReg(7, CsrFile.MSTATUS_SUM | CsrFile.MSTATUS_FS_DIRTY);
+                cpu.setReg(8, CsrFile.MSTATUS_FS_CLEAN);
+
+                // U-mode program at uCodePa: read time, compute, ecall back to S-mode
+                writeWords(
+                    ram,
+                    uCodePa,
+                    encCsr(2, 20, 0, CsrFile.CSR_TIME), // csrr s4, time (inline!)
+                    encI(0x13, 21, 0, 0, 99), // addi s5, x0, 99
+                    0x0000_0073 // ecall -> traps to sTrapPa
+                );
+
+                // S-mode trap handler at sTrapPa:
+                // - If interrupt (scause < 0): clear SSIP via csrrc sip, add 1000 to a0, sret!
+                // - If U-mode ecall (scause == 8): add 500 to a0, advance sepc+4? No, return to sCodePa+resume!
+                writeWords(
+                    ram,
+                    sTrapPa,
+                    encCsr(2, 22, 0, CsrFile.CSR_SCAUSE), // 0: csrr s6, scause
+                    encB(5, 22, 0, 20), // 4: bge s6, x0, +20 (non-irq -> offset 24)
+                    // Interrupt path (SSIP):
+                    encI(0x13, 10, 0, 10, 1000), // 8: addi a0, a0, 1000
+                    encCsr(7, 0, 2, CsrFile.CSR_SIP), // 12: csrrci x0, sip, 2 (clear SSIP)
+                    encCsr(2, 23, 0, CsrFile.CSR_SEPC), // 16: csrr s7, sepc
+                    0x1020_0073, // 20: sret (inline!)
+                    // Sync ECALL from U-mode:
+                    encI(0x13, 10, 0, 10, 500), // 24: addi a0, a0, 500
+                    0x1050_0073 // 28: wfi (done!)
+                );
+
+                // M-mode bootstrap -> S-mode at sCodePa
+                writeWords(
+                    ram,
+                    BASE,
+                    encCsr(1, 0, 2, CsrFile.CSR_SATP),
+                    encR(0x73, 0, 0, 0, 0, 0x09),
+                    encCsr(1, 0, 1, CsrFile.CSR_MEPC),
+                    encCsr(1, 0, 3, CsrFile.CSR_MSTATUS),
+                    0x3020_0073);
+
+                // S-mode comprehensive inline CSR + reservation + TLB refill + SRET test
+                writeWords(
+                    ram,
+                    sCodePa,
+                    // 1. Inline stvec/sepc/scause/stval/sscratch/sie/sip/time
+                    encCsr(1, 0, 4, CsrFile.CSR_STVEC), // csrw stvec, sTrapPa
+                    encCsr(1, 11, 5, CsrFile.CSR_SEPC), // csrrw a1, sepc, uCodeVa
+                    encCsr(6, 0, 1, CsrFile.CSR_SEPC), // csrrsi x0, sepc, 1 (low bit masked to 0!)
+                    encCsr(2, 12, 0, CsrFile.CSR_SEPC), // csrr a2, sepc (must equal uCodeVa!)
+                    encCsr(1, 0, 6, CsrFile.CSR_SSCRATCH), // csrw sscratch, dataBaseVa
+                    encCsr(1, 0, 7, CsrFile.CSR_STVAL), // csrw stval, t2
+                    encCsr(2, 13, 0, CsrFile.CSR_TIME), // csrr a3, time
+                    encCsr(2, 14, 0, CsrFile.CSR_SIP), // csrr a4, sip (SSIP=2)
+                    // 2. Inline sstatus writes: set FS=DIRTY (must set SD!), then set FS=CLEAN (must clear SD!)
+                    encCsr(2, 15, 7, CsrFile.CSR_SSTATUS), // csrrs a5, sstatus, SUM|FS_DIRTY
+                    encCsr(2, 16, 0, CsrFile.CSR_SSTATUS), // csrr a6, sstatus (SD=1, SUM=1, FS=3)
+                    encCsr(3, 0, 8, CsrFile.CSR_SSTATUS), // csrrc x0, sstatus, FS_CLEAN (FS becomes 1 -> SD=0!)
+                    encCsr(2, 17, 0, CsrFile.CSR_SSTATUS), // csrr a7, sstatus (SD=0!)
+                    // 3. Inline reservation invalidation on stores & AMOs with res_valid != 0
+                    encAmo(0x02, 3, 24, 6, 0), // lr.d s8, (dataBaseVa) -> res_valid=1 at dataBaseVa
+                    encS(0x23, 3, 6, 24, 16), // sd s8, 16(dataBaseVa) -> DIFFERENT 8B line! res_valid stays 1!
+                    encAmo(0x00, 3, 25, 6, 24), // amoadd.d s9, s8, (dataBaseVa) -> SAME 8B line! clears res_valid!
+                    encAmo(0x03, 3, 26, 6, 24), // sc.d s10, s8, (dataBaseVa) -> MUST fail (returns 1)!
+                    // 4. Touch all 16 distinct 4 KiB data pages to exercise inline Sv39 TLB refill
+                    encI(0x13, 27, 0, 6, 0), // mv s11, dataBaseVa
+                    encI(0x13, 28, 0, 0, 16), // li t3, 16
+                    // loop (72..88):
+                    encI(0x03, 29, 3, 27, 0), // ld t4, 0(s11) (inline TLB refill on miss!)
+                    encR(0x33, 10, 0, 10, 29, 0x00), // add a0, a0, t4
+                    encS(0x23, 3, 27, 10, 8), // sd a0, 8(s11) (inline TLB refill store!)
+                    encI(0x13, 27, 0, 27, 0x400), // addi s11, s11, 1024
+                    encI(0x13, 27, 0, 27, 0x400), // addi s11, s11, 1024
+                    encI(0x13, 27, 0, 27, 0x400), // addi s11, s11, 1024
+                    encI(0x13, 27, 0, 27, 0x400), // addi s11, s11, 1024 (+4096)
+                    encI(0x13, 28, 0, 28, -1), // addi t3, t3, -1
+                    encB(1, 28, 0, -32), // bne t3, x0, -32
+                    // 5. Enable SIE + SSIE -> immediate S-mode software IRQ delivered right after csrrsi!
+                    encCsr(6, 0, 2, CsrFile.CSR_SIE), // csrrsi x0, sie, 2 (enable SSIE)
+                    encCsr(6, 18, 0 | 2, CsrFile.CSR_SSTATUS), // csrrsi s2, sstatus, 2 (enable SIE -> IRQ fires!)
+                    encCsr(7, 19, 0 | 2, CsrFile.CSR_SSTATUS), // csrrci s3, sstatus, 2 (disable SIE inline)
+                    // 6. Drop to U-mode at uCodeVa via inline SRET!
+                    encCsr(1, 0, 5, CsrFile.CSR_SEPC), // csrw sepc, uCodeVa
+                    0x1020_0073 // sret -> enters U-mode, reads time, ecalls to sTrapPa -> WFI!
+                );
+            }
+        };
+
+        RiscVCpu ref = runDifferentialTest("TCGv3-Inline-SMode-CSRs-SRET-TLBRefill", ramSize, 5000, dataPa, 32, setup);
+        assertEquals("SC.D after overlapping AMO must fail (1)", 1L, ref.getReg(26));
+        assertEquals("U-mode CSR_TIME read", 0x1234_5678_9ABCL, ref.getReg(20));
+        assertEquals("U-mode marker", 99L, ref.getReg(21));
+        assertTrue("SD must be set when FS=DIRTY", ref.getReg(16) < 0L);
+        assertTrue("SD must be cleared when FS!=DIRTY", ref.getReg(17) >= 0L);
+
+        // Verify inline TLB refill + inline CSRs + inline SRET kept fallback steps minimal!
+        NativeExecutionSession jitSession = new NativeExecutionSession(BASE, ramSize);
+        try {
+            jitSession.setJitEnabled(true);
+            RamMemory ram = new RamMemory(BASE, ramSize);
+            ram.attachNativeHandle(jitSession.getHandle());
+            RiscVCpu cpu = new RiscVCpu(ram);
+            setup.setup(ram, cpu);
+            jitSession.pushCpuStateToNative(cpu);
+
+            NativeExecutionSession.SliceResult res = jitSession.runBatch(cpu, cpu.getBus(), null, null, 5000, 0L);
+            assertEquals(NativeCpuBridge.EXIT_WFI, res.exitCode);
+            assertCpuStateEquals("TCGv3-Inline-Check", ref, cpu);
+            assertTrue(
+                "Expected <= 10 interpreter fallbacks (only M-mode bootstrap SATP/MRET, U-ECALL, SIP write, WFI), got "
+                    + jitSession.getJitFallbackSteps(),
+                jitSession.getJitFallbackSteps() <= 10L);
+            ram.detachNativeHandle();
+        } finally {
+            jitSession.close();
+        }
+    }
+
+    /**
+     * Regression test for TCG-JIT v3 Audit Defect 1 (cross-4KiB-page {@code 0xFFE} self-branch and
+     * self-JAL budget double-decrement) and Audit Defect 2 (inline {@code CSR_SIE} enabling {@code STIE}
+     * while CLINT {@code ticksPer256Insns > 0} must re-clamp JIT budget and take the timer interrupt
+     * at the exact instruction boundary).
+     */
+    @Test
+    public void testTcgV3AuditRegressionsCrossPageSelfBranchAndClintSieTimer() throws Exception {
+        // Regression 1a: cross-page 0xFFE self-targeting BRANCH (not-taken) with maxSteps = 1
+        final long crossPc = BASE + 0x1FFEL;
+        runDifferentialTest("TCGv3-Audit1a-0xFFE-SelfBranch", 64 * 1024, 1, BASE, 0, new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                cpu.reset(crossPc);
+                cpu.setReg(10, 1L); // a0 != 0 -> beq a0, x0, 0 is NOT taken
+                int beqSelf = encB(0, 10, 0, 0); // beq a0, x0, 0 (self-targeting!)
+                ram.write16(crossPc, beqSelf & 0xFFFF);
+                ram.write16(crossPc + 2L, (beqSelf >>> 16) & 0xFFFF);
+                ram.write32(crossPc + 4L, 0x0000_0073); // ecall
+            }
+        });
+
+        // Regression 1b: cross-page 0xFFE self-targeting JAL (jal x0, 0) with maxSteps = 1 and maxSteps = 5
+        for (int steps : new int[] { 1, 5 }) {
+            runDifferentialTest("TCGv3-Audit1b-0xFFE-SelfJal-" + steps, 64 * 1024, steps, BASE, 0, new ProgramSetup() {
+
+                @Override
+                public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                    cpu.reset(crossPc);
+                    int jalSelf = encJ(0, 0); // jal x0, 0
+                    ram.write16(crossPc, jalSelf & 0xFFFF);
+                    ram.write16(crossPc + 2L, (jalSelf >>> 16) & 0xFFFF);
+                }
+            });
+        }
+
+        // Regression 2: inline CSR_SIE enabling STIE with CLINT ticksPer256Insns > 0 must deliver
+        // S-mode timer IRQ at the exact instruction boundary (matching Pure-Java and JNI C-Interp!)
+        final int ramSize = 64 * 1024;
+        final long trapPc = BASE + 0x0200L;
+        final int maxSteps = 50_000;
+        final long ticksPer256 = 10L;
+
+        // 1. Pure-Java reference with ClintDevice ticking every 256 insns
+        RamMemory javaRam = new RamMemory(BASE, ramSize);
+        RiscVCpu javaCpu = new RiscVCpu(javaRam);
+        com.ocriscv.platform.ClintDevice javaClint = new com.ocriscv.platform.ClintDevice();
+        setupClintSieTimerProgram(javaRam, javaCpu, javaClint, trapPc);
+        int javaExit = NativeCpuBridge.EXIT_BUDGET;
+        int clintAccum = 0;
+        for (int i = 0; i < maxSteps; i++) {
+            RiscVCpu.StepOutcome out = javaCpu.step();
+            clintAccum++;
+            if (clintAccum >= 256) {
+                clintAccum -= 256;
+                javaClint.tick(ticksPer256, javaCpu.getCsrs());
+            }
+            if (out != RiscVCpu.StepOutcome.CONTINUE) {
+                javaExit = outcomeToExitCode(out);
+                break;
+            }
+        }
+        assertEquals("Pure-Java must take timer IRQ and halt at WFI", NativeCpuBridge.EXIT_WFI, javaExit);
+        assertEquals(
+            "Pure-Java scause must be S-mode timer IRQ",
+            TrapException.INTERRUPT_BIT | TrapException.IRQ_S_TIMER,
+            javaCpu.getCsrs()
+                .getScause());
+        assertTrue("Pure-Java must trap well before 50,000 insns", javaCpu.getReg(10) < 2000L);
+
+        // 2. JNI C-Interp & 3. JNI TCG-JIT v3 must match Pure-Java bit-for-bit!
+        boolean[] jitModes = new boolean[] { false, true };
+        for (int m = 0; m < jitModes.length; m++) {
+            boolean useJit = jitModes[m];
+            String tag = useJit ? "TCGv3-Audit2-ClintSie-JIT" : "TCGv3-Audit2-ClintSie-Interp";
+            NativeExecutionSession session = new NativeExecutionSession(BASE, ramSize);
+            try {
+                session.setJitEnabled(useJit);
+                RamMemory ram = new RamMemory(BASE, ramSize);
+                ram.attachNativeHandle(session.getHandle());
+                RiscVCpu cpu = new RiscVCpu(ram);
+                com.ocriscv.platform.ClintDevice clint = new com.ocriscv.platform.ClintDevice();
+                setupClintSieTimerProgram(ram, cpu, clint, trapPc);
+                session.pushCpuStateToNative(cpu);
+
+                NativeExecutionSession.SliceResult res = session
+                    .runBatch(cpu, cpu.getBus(), clint, null, maxSteps, ticksPer256);
+                assertEquals(tag + " exitCode", javaExit, res.exitCode);
+                assertCpuStateEquals(tag, javaCpu, cpu);
+                assertEquals(tag + " mtime", javaClint.getMtime(), clint.getMtime());
+                ram.detachNativeHandle();
+            } finally {
+                session.close();
+            }
+        }
+    }
+
+    private static void setupClintSieTimerProgram(RamMemory ram, RiscVCpu cpu, com.ocriscv.platform.ClintDevice clint,
+        long trapPc) throws TrapException {
+        cpu.reset(BASE);
+        cpu.setPrivilege(RiscVCpu.PRIV_S);
+        cpu.getCsrs()
+            .setMisa(CsrFile.MISA_RV64GC);
+        cpu.getCsrs()
+            .setMideleg(CsrFile.MIP_STIP);
+        cpu.getCsrs()
+            .setMstatus(CsrFile.MSTATUS_SIE | CsrFile.MSTATUS_FS_INITIAL);
+        cpu.getCsrs()
+            .setMie(0L); // STIE initially 0!
+        cpu.getCsrs()
+            .setStvec(trapPc);
+        clint.attachCsrs(cpu.getCsrs());
+        clint.setSbiTimer(40L, cpu.getCsrs()); // fires once mtime reaches 40 (at 4 * 256 = 1024 insns)
+        cpu.setReg(5, CsrFile.MIP_STIP); // t0 = STIE (0x20)
+        cpu.setReg(10, 0L); // a0 = loop counter
+
+        writeWords(
+            ram,
+            BASE,
+            encCsr(2, 0, 5, CsrFile.CSR_SIE), // csrs sie, t0 (enables STIE inside JIT!)
+            encI(0x13, 10, 0, 10, 1), // loop: addi a0, a0, 1
+            encJ(0, -4) // j loop
+        );
+        writeWords(
+            ram,
+            trapPc,
+            encI(0x13, 11, 0, 0, 42), // addi a1, x0, 42
+            encCsr(3, 0, 5, CsrFile.CSR_SIE), // csrc sie, t0 (clear STIE so WFI halts cleanly)
+            0x1050_0073 // wfi
+        );
+    }
 }

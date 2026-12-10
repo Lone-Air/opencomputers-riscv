@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
@@ -17,6 +18,7 @@ import java.nio.channels.DatagramChannel;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -145,6 +147,12 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         }
     };
 
+    private static volatile boolean windowsNativeIcmpVerified;
+    private static volatile boolean windowsPreferPingExe;
+    private static volatile boolean unixPingNumericFlagSupported = true;
+
+    private static final int PING_OUTPUT_CAPTURE_LIMIT = 4096;
+
     private static final IcmpProber SYSTEM_ICMP_PROBER = new IcmpProber() {
 
         @Override
@@ -156,43 +164,240 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             String os = System.getProperty("os.name", "")
                 .toLowerCase(Locale.ROOT);
             if (os.contains("win")) {
-                // On Windows, JDK calls Win32 IcmpSendEcho natively (real unprivileged ICMP).
-                return addr.isReachable(clampedMs);
+                return probeWindowsIcmp(addr, clampedMs);
             }
             if (addr instanceof Inet4Address) {
-                String ipLiteral = NetPacketUtil.ipv4IntToString(NetPacketUtil.ipv4BytesToInt(addr.getAddress()));
-                int timeoutSec = Math.max(1, (clampedMs + 999) / 1000);
-                ProcessBuilder pb = os.contains("mac")
-                    ? new ProcessBuilder("ping", "-c", "1", "-t", String.valueOf(timeoutSec), "-n", ipLiteral)
-                    : new ProcessBuilder("ping", "-c", "1", "-W", String.valueOf(timeoutSec), "-n", ipLiteral);
-                File devNull = new File("/dev/null");
-                if (devNull.exists()) {
-                    pb.redirectOutput(devNull);
-                    pb.redirectError(devNull);
-                } else {
-                    pb.redirectErrorStream(true);
-                }
-                Process proc = null;
-                try {
-                    proc = pb.start();
-                    boolean finished = proc.waitFor(clampedMs + 500L, TimeUnit.MILLISECONDS);
-                    return finished && proc.exitValue() == 0;
-                } catch (InterruptedException e) {
-                    Thread.currentThread()
-                        .interrupt();
-                    return false;
-                } catch (IOException e) {
-                    // Fallback when the system ping binary is unavailable.
-                    return addr.isReachable(clampedMs);
-                } finally {
-                    if (proc != null) {
-                        proc.destroyForcibly();
-                    }
-                }
+                return probeUnixIpv4Icmp(addr, os.contains("mac"), clampedMs);
             }
             return addr.isReachable(clampedMs);
         }
     };
+
+    private static boolean probeWindowsIcmp(InetAddress addr, int clampedMs) throws IOException {
+        boolean isIpv4 = addr instanceof Inet4Address;
+        String ipLiteral = isIpv4 ? NetPacketUtil.ipv4IntToString(NetPacketUtil.ipv4BytesToInt(addr.getAddress()))
+            : null;
+        boolean java9Plus = isJava9OrNewer(System.getProperty("java.specification.version", ""));
+
+        // On Windows Java 8 (pre-JDK-8133015), InetAddress.isReachable() does NOT call Win32
+        // IcmpSendEcho for unprivileged processes and falls back to TCP port 7 (100% loss on the
+        // internet). Also bypass isReachable() once ping.exe is latched (e.g. firewall blocking java.exe).
+        if (isIpv4 && (!java9Plus || windowsPreferPingExe)) {
+            Boolean exeResult = tryWindowsPingExe(ipLiteral, clampedMs);
+            if (exeResult != null) {
+                return exeResult.booleanValue();
+            }
+            return addr.isReachable(clampedMs);
+        }
+
+        boolean nativeFailedFastOrThrew = false;
+        long t0 = System.nanoTime();
+        try {
+            if (addr.isReachable(clampedMs)) {
+                windowsNativeIcmpVerified = true;
+                return true;
+            }
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            if (elapsedMs < (clampedMs / 2)) {
+                nativeFailedFastOrThrew = true;
+            }
+        } catch (IOException e) {
+            nativeFailedFastOrThrew = true;
+            if (!isIpv4) {
+                throw e;
+            }
+        }
+
+        // Fall back to Windows ping.exe if native IcmpSendEcho threw, failed fast (Winsock/firewall
+        // rejection), or has never succeeded on this JVM yet (e.g. Windows Defender Firewall silently
+        // dropping ICMP for java.exe while permitting ping.exe).
+        if (isIpv4 && (nativeFailedFastOrThrew || !windowsNativeIcmpVerified)) {
+            Boolean exeResult = tryWindowsPingExe(ipLiteral, clampedMs);
+            if (Boolean.TRUE.equals(exeResult)) {
+                windowsPreferPingExe = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Boolean tryWindowsPingExe(String ipLiteral, int clampedMs) {
+        ProcessBuilder pb = new ProcessBuilder("ping", "-n", "1", "-w", String.valueOf(clampedMs), ipLiteral);
+        pb.redirectErrorStream(true);
+        Process proc = null;
+        try {
+            proc = pb.start();
+            boolean finished = proc.waitFor(clampedMs + 1000L, TimeUnit.MILLISECONDS);
+            if (!finished) {
+                return Boolean.FALSE;
+            }
+            String out = readBoundedOutput(proc.getInputStream(), PING_OUTPUT_CAPTURE_LIMIT);
+            // Windows ping.exe can exit 0 on "Destination host unreachable" (Type 3); require TTL=<digits>.
+            return Boolean.valueOf(proc.exitValue() == 0 && isWindowsPingEchoReply(out));
+        } catch (InterruptedException e) {
+            Thread.currentThread()
+                .interrupt();
+            return Boolean.FALSE;
+        } catch (IOException e) {
+            return null;
+        } finally {
+            if (proc != null) {
+                proc.destroyForcibly();
+            }
+        }
+    }
+
+    private static boolean probeUnixIpv4Icmp(InetAddress addr, boolean isMac, int clampedMs) throws IOException {
+        String ipLiteral = NetPacketUtil.ipv4IntToString(NetPacketUtil.ipv4BytesToInt(addr.getAddress()));
+        int timeoutSec = Math.max(1, (clampedMs + 999) / 1000);
+        boolean useNumeric = unixPingNumericFlagSupported;
+
+        long t0 = System.nanoTime();
+        Integer exitCode = tryUnixPing(buildUnixPingCommand(ipLiteral, timeoutSec, isMac, useNumeric), clampedMs);
+        if (exitCode == null) {
+            return addr.isReachable(clampedMs);
+        }
+        if (exitCode.intValue() == 0) {
+            return true;
+        }
+        long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+
+        // If ping exited non-zero immediately with -n (e.g. BusyBox builds lacking -n), retry without -n.
+        if (useNumeric && elapsedMs < 500L) {
+            long t1 = System.nanoTime();
+            Integer retryExit = tryUnixPing(buildUnixPingCommand(ipLiteral, timeoutSec, isMac, false), clampedMs);
+            if (retryExit != null && retryExit.intValue() == 0) {
+                unixPingNumericFlagSupported = false;
+                return true;
+            }
+            elapsedMs = (System.nanoTime() - t1) / 1_000_000L;
+        }
+
+        // If system ping failed immediately (e.g. container lacking cap_net_raw / ping_group_range),
+        // fall back to JVM InetAddress.isReachable().
+        if (elapsedMs < 500L) {
+            return addr.isReachable(clampedMs);
+        }
+        return false;
+    }
+
+    private static Integer tryUnixPing(List<String> cmd, int clampedMs) {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        File devNull = new File("/dev/null");
+        boolean redirectedToDevNull = devNull.exists();
+        if (redirectedToDevNull) {
+            pb.redirectOutput(devNull);
+            pb.redirectError(devNull);
+        } else {
+            pb.redirectErrorStream(true);
+        }
+        Process proc = null;
+        try {
+            proc = pb.start();
+            boolean finished = proc.waitFor(clampedMs + 500L, TimeUnit.MILLISECONDS);
+            if (!finished) {
+                return Integer.valueOf(-1);
+            }
+            if (!redirectedToDevNull) {
+                readBoundedOutput(proc.getInputStream(), PING_OUTPUT_CAPTURE_LIMIT);
+            }
+            return Integer.valueOf(proc.exitValue());
+        } catch (InterruptedException e) {
+            Thread.currentThread()
+                .interrupt();
+            return Integer.valueOf(-1);
+        } catch (IOException e) {
+            return null;
+        } finally {
+            if (proc != null) {
+                proc.destroyForcibly();
+            }
+        }
+    }
+
+    private static String readBoundedOutput(InputStream in, int maxBytes) {
+        if (in == null || maxBytes <= 0) {
+            return "";
+        }
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(256);
+        byte[] buf = new byte[256];
+        int remaining = maxBytes;
+        try {
+            while (remaining > 0) {
+                int n = in.read(buf, 0, Math.min(buf.length, remaining));
+                if (n <= 0) {
+                    break;
+                }
+                baos.write(buf, 0, n);
+                remaining -= n;
+            }
+        } catch (IOException ignored) {
+            // Best-effort read of subprocess output.
+        }
+        return new String(baos.toByteArray(), StandardCharsets.ISO_8859_1);
+    }
+
+    static List<String> buildUnixPingCommand(String ipLiteral, int timeoutSec, boolean isMac, boolean includeNumeric) {
+        List<String> cmd = new ArrayList<String>(7);
+        cmd.add("ping");
+        cmd.add("-c");
+        cmd.add("1");
+        cmd.add(isMac ? "-t" : "-W");
+        cmd.add(String.valueOf(Math.max(1, timeoutSec)));
+        if (includeNumeric) {
+            cmd.add("-n");
+        }
+        cmd.add(ipLiteral);
+        return cmd;
+    }
+
+    static boolean isJava9OrNewer(String javaSpecVersion) {
+        if (javaSpecVersion == null) {
+            return false;
+        }
+        String trimmed = javaSpecVersion.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith("1.")) {
+            return false;
+        }
+        int end = 0;
+        while (end < trimmed.length() && trimmed.charAt(end) >= '0' && trimmed.charAt(end) <= '9') {
+            end++;
+        }
+        if (end == 0) {
+            return false;
+        }
+        try {
+            return Integer.parseInt(trimmed.substring(0, end)) >= 9;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Checks whether Windows {@code ping.exe} output contains a genuine Echo Reply {@code TTL=<digits>}
+     * token (locale-independent across English/Chinese/etc.), rejecting Windows {@code ping.exe}'s
+     * exit-code-0 false positives such as {@code Destination host unreachable}.
+     */
+    static boolean isWindowsPingEchoReply(String output) {
+        if (output == null || output.isEmpty()) {
+            return false;
+        }
+        String lower = output.toLowerCase(Locale.ROOT);
+        int idx = 0;
+        while ((idx = lower.indexOf("ttl=", idx)) >= 0) {
+            int digitPos = idx + 4;
+            boolean boundaryBefore = (idx == 0) || Character.isWhitespace(lower.charAt(idx - 1))
+                || lower.charAt(idx - 1) == ':';
+            if (boundaryBefore && digitPos < lower.length()) {
+                char c = lower.charAt(digitPos);
+                if (c >= '0' && c <= '9') {
+                    return true;
+                }
+            }
+            idx += 4;
+        }
+        return false;
+    }
 
     private enum TcpState {
         SYN_SENT,

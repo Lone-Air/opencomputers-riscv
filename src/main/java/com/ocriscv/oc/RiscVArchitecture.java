@@ -96,6 +96,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     /** Snappy inner execution chunk sizes for cooperative wall-clock yielding and 10 MHz CLINT sync. */
     private static final int NATIVE_CHUNK_INSNS = 262_144;
+    private static final int NATIVE_JIT_CHUNK_INSNS = 1_048_576;
     private static final int JAVA_CHUNK_INSNS = 16_384;
 
     private static final String[] LINUX_BOOT_CONFIG_PATHS = new String[] { "/boot/grub/grub.cfg", "/grub/grub.cfg",
@@ -310,6 +311,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private OcConsoleBridge consoleBridge;
     private final List<VirtioBlockDevice> virtioBlocks = new ArrayList<VirtioBlockDevice>();
     private VirtioNetDevice virtioNet;
+    private NBTTagCompound pendingVirtioNetState;
 
     private int memoryBytes;
     private long installedMemoryBytes;
@@ -671,6 +673,30 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             virtioNet.close();
             virtioNet = null;
         }
+        pendingVirtioNetState = null;
+    }
+
+    private void tryRestorePendingVirtioNet(boolean allowComponentProbe) {
+        NBTTagCompound saved = pendingVirtioNetState;
+        if (saved == null || cpu == null || physicalBus == null || plic == null) {
+            return;
+        }
+        if (virtioNet == null) {
+            OcInternetAccessPolicy netPolicy = createInternetAccessPolicy();
+            if (allowComponentProbe) {
+                netPolicy.probeInternetComponent();
+            }
+            if (netPolicy.isNetworkingEnabled()) {
+                UserModeNetStack netStack = new UserModeNetStack(netPolicy, VirtioNetDevice.DEFAULT_MAC);
+                this.virtioNet = new VirtioNetDevice(cpu.getRam(), plic, netStack, VirtioNetDevice.DEFAULT_MAC);
+                physicalBus.registerDevice(this.virtioNet);
+            }
+        }
+        if (virtioNet != null) {
+            virtioNet.load(saved);
+            pendingVirtioNetState = null;
+            plic.updateCsrs(cpu.getCsrs());
+        }
     }
 
     private void pollVirtioNet() {
@@ -759,7 +785,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     @Override
     public void onConnect() {
-        // Boot image is fetched from the attached EEPROM component on first runThreaded().
+        // Restore VirtIO-Net if load() ran before OpenComputers connected network components.
+        tryRestorePendingVirtioNet(true);
     }
 
     @Override
@@ -952,9 +979,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         long sliceSteps = 0L;
         nativeSession.pushCpuRegsToNative(cpu);
 
+        int maxChunk = nativeSession.isJitActive() ? NATIVE_JIT_CHUNK_INSNS : NATIVE_CHUNK_INSNS;
         try {
             while (remaining > 0L) {
-                int chunkLimit = (int) Math.min(remaining, NATIVE_CHUNK_INSNS);
+                int chunkLimit = (int) Math.min(remaining, maxChunk);
                 NativeExecutionSession.SliceResult res = nativeSession
                     .runBatch(cpu, physicalBus, null, null, null, chunkLimit, 0L);
                 sliceSteps += res.stepsExecuted;
@@ -1020,6 +1048,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private ExecutionResult runLinuxSlice() {
+        if (pendingVirtioNetState != null && virtioNet == null) {
+            tryRestorePendingVirtioNet(false);
+        }
         if (nativeSession != null && nativeSession.isOpen()) {
             return runNativeLinuxSlice();
         }
@@ -1162,9 +1193,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             : Math.max(10_000L, (long) OcRiscVConfig.linuxInstructionsPerTickSlice);
         long sliceSteps = 0L;
 
+        int maxChunk = nativeSession.isJitActive() ? NATIVE_JIT_CHUNK_INSNS : NATIVE_CHUNK_INSNS;
         try {
             sliceLoop: while (remaining > 0L) {
-                int chunkLimit = (int) Math.min(remaining, NATIVE_CHUNK_INSNS);
+                int chunkLimit = (int) Math.min(remaining, maxChunk);
                 NativeExecutionSession.SliceResult res = nativeSession
                     .runBatch(cpu, physicalBus, clint, plic, syscon, chunkLimit, 0L);
                 sliceSteps += res.stepsExecuted;
@@ -3728,6 +3760,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             NBTTagCompound netTag = new NBTTagCompound();
             virtioNet.save(netTag);
             tag.setTag("virtioNet", netTag);
+        } else if (pendingVirtioNetState != null) {
+            tag.setTag("virtioNet", pendingVirtioNetState.copy());
         }
 
         nbt.setTag(NBT_ROOT, tag);
@@ -3779,8 +3813,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             consoleBridge.load(tag.getCompoundTag("console"));
         }
         wireConsoleAndUart();
-        if (virtioNet != null && tag.hasKey("virtioNet")) {
-            virtioNet.load(tag.getCompoundTag("virtioNet"));
+        if (tag.hasKey("virtioNet")) {
+            pendingVirtioNetState = (NBTTagCompound) tag.getCompoundTag("virtioNet")
+                .copy();
+            tryRestorePendingVirtioNet(true);
+        } else {
+            pendingVirtioNetState = null;
         }
         if (nativeSession != null && nativeSession.isOpen()) {
             nativeSession.setJitEnabled(OcRiscVConfig.enableNativeJit);
