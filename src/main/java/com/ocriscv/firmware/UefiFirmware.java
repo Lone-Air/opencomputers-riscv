@@ -3,6 +3,7 @@ package com.ocriscv.firmware;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -163,8 +164,12 @@ public final class UefiFirmware {
     private static final int SVC_BLKIO_FLUSH_BLOCKS = 103;
 
     private static final int SVC_RISCV_GET_BOOT_HARTID = 110;
+    private static final int SVC_RNG_GET_INFO = 111;
+    private static final int SVC_RNG_GET_RNG = 112;
 
     private static final int MAX_SERVICE_ID = 128;
+    private static final int MAX_RNG_REQUEST_BYTES = 16 * 1024 * 1024;
+    private static final SecureRandom RNG = new SecureRandom();
 
     /** Result of executing a UEFI firmware hypercall. */
     public enum Action {
@@ -366,6 +371,7 @@ public final class UefiFirmware {
     private long conInExAddr;
     private long waitForKeyEventId;
     private long riscvBootProtoAddr;
+    private long rngProtoAddr;
 
     private boolean bootServicesExited;
     private boolean virtualAddressMapSet;
@@ -827,6 +833,12 @@ public final class UefiFirmware {
                     return retVal(cpu, UefiConstants.EFI_SUCCESS);
                 }
 
+                // EFI_RNG_PROTOCOL (UEFI 2.4+ boot-time cryptographic entropy for Linux EFI stub & KASLR)
+                case SVC_RNG_GET_INFO:
+                    return handleRngGetInfo(cpu);
+                case SVC_RNG_GET_RNG:
+                    return handleRngGetRng(cpu);
+
                 default:
                     return retVal(cpu, UefiConstants.EFI_UNSUPPORTED);
             }
@@ -896,12 +908,18 @@ public final class UefiFirmware {
         // 4. Build Core Tables: BootServices, RuntimeServices, ConOut, ConIn, ConInEx, SystemTable.
         buildCoreTables();
 
-        // 5. Register RISCV_EFI_BOOT_PROTOCOL handle.
+        // 5. Register RISCV_EFI_BOOT_PROTOCOL and EFI_RNG_PROTOCOL handles.
         long riscvBootHandle = allocHandle();
         riscvBootProtoAddr = allocFirmwareData(UefiConstants.SIZEOF_RISCV_BOOT_PROTOCOL);
         ram.write64(riscvBootProtoAddr + 0x00L, 0x0001_0000L);
         ram.write64(riscvBootProtoAddr + 0x08L, stubAddr(SVC_RISCV_GET_BOOT_HARTID));
         installProtocolInternal(riscvBootHandle, UefiConstants.GUID_RISCV_EFI_BOOT, riscvBootProtoAddr);
+
+        long rngHandle = allocHandle();
+        rngProtoAddr = allocFirmwareData(UefiConstants.SIZEOF_RNG_PROTOCOL);
+        ram.write64(rngProtoAddr + 0x00L, stubAddr(SVC_RNG_GET_INFO));
+        ram.write64(rngProtoAddr + 0x08L, stubAddr(SVC_RNG_GET_RNG));
+        installProtocolInternal(rngHandle, UefiConstants.GUID_RNG_PROTOCOL, rngProtoAddr);
 
         // 6. Register EFI_BLOCK_IO_PROTOCOL + EFI_DEVICE_PATH_PROTOCOL for every VirtIO drive & partition.
         long bootDeviceHandle = 0L;
@@ -2652,6 +2670,46 @@ public final class UefiFirmware {
 
     private UefiConstants.Guid readGuid(long guidPtr) throws TrapException {
         return new UefiConstants.Guid(ram.readBytes(guidPtr, 16));
+    }
+
+    private Action handleRngGetInfo(RiscVCpu cpu) throws TrapException {
+        long listSizePtr = cpu.getReg(RiscVCpu.REG_A1);
+        long listPtr = cpu.getReg(RiscVCpu.REG_A2);
+        if (listSizePtr == 0L) {
+            return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+        }
+        long avail = ram.read64(listSizePtr);
+        ram.write64(listSizePtr, 16L);
+        if (Long.compareUnsigned(avail, 16L) < 0) {
+            return retVal(cpu, UefiConstants.EFI_BUFFER_TOO_SMALL);
+        }
+        if (listPtr == 0L) {
+            return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+        }
+        ram.writeBytes(listPtr, UefiConstants.GUID_RNG_ALGORITHM_RAW.bytes);
+        return retVal(cpu, UefiConstants.EFI_SUCCESS);
+    }
+
+    private Action handleRngGetRng(RiscVCpu cpu) throws TrapException {
+        long algPtr = cpu.getReg(RiscVCpu.REG_A1);
+        long len = cpu.getReg(RiscVCpu.REG_A2);
+        long outPtr = cpu.getReg(RiscVCpu.REG_A3);
+        if (len == 0L || outPtr == 0L) {
+            return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
+        }
+        if (Long.compareUnsigned(len, (long) MAX_RNG_REQUEST_BYTES) > 0) {
+            return retVal(cpu, UefiConstants.EFI_OUT_OF_RESOURCES);
+        }
+        if (algPtr != 0L) {
+            UefiConstants.Guid alg = readGuid(algPtr);
+            if (!UefiConstants.GUID_RNG_ALGORITHM_RAW.equals(alg)) {
+                return retVal(cpu, UefiConstants.EFI_UNSUPPORTED);
+            }
+        }
+        byte[] entropy = new byte[(int) len];
+        RNG.nextBytes(entropy);
+        ram.writeBytes(outPtr, entropy);
+        return retVal(cpu, UefiConstants.EFI_SUCCESS);
     }
 
     private long stubAddr(int serviceId) {

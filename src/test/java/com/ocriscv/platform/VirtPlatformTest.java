@@ -11,6 +11,7 @@ import static org.junit.Assert.fail;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -721,6 +722,9 @@ public class VirtPlatformTest {
         assertEquals("/soc/serial@10000000", propStr(chosen.get("stdout-path")));
         assertEquals(initrdStart, readBe64(chosen.get("linux,initrd-start"), 0));
         assertEquals(initrdEnd, readBe64(chosen.get("linux,initrd-end"), 0));
+        byte[] rngSeed = chosen.get("rng-seed");
+        assertNotNull("Expected /chosen/rng-seed for immediate Linux CRNG initialization", rngSeed);
+        assertEquals(DeviceTreeBuilder.RNG_SEED_BYTES, rngSeed.length);
 
         // /memory@80000000
         Map<String, byte[]> mem = tree.get("/memory@80000000");
@@ -809,6 +813,46 @@ public class VirtPlatformTest {
             tree2.get("/chosen")
                 .get("linux,initrd-end"));
         assertNull(tree2.get("/soc/virtio_mmio@10001000"));
+        assertNotNull(
+            tree2.get("/chosen")
+                .get("rng-seed"));
+        assertEquals(
+            DeviceTreeBuilder.RNG_SEED_BYTES,
+            tree2.get("/chosen")
+                .get("rng-seed").length);
+    }
+
+    @Test
+    public void testDeviceTreeBuilderEmitsFreshCryptographicRngSeedPerBoot() {
+        long ramBase = 0x8000_0000L;
+        long ramSize = 64L * 1024L * 1024L;
+        byte[] dtb1 = DeviceTreeBuilder.build(ramBase, ramSize, 0L, 0L, null, 1, false);
+        byte[] dtb2 = DeviceTreeBuilder.build(ramBase, ramSize, 0L, 0L, null, 1, true);
+
+        Map<String, Map<String, byte[]>> tree1 = parseFdt(
+            dtb1,
+            readBe32(dtb1, 8),
+            readBe32(dtb1, 36),
+            readBe32(dtb1, 12),
+            readBe32(dtb1, 32));
+        Map<String, Map<String, byte[]>> tree2 = parseFdt(
+            dtb2,
+            readBe32(dtb2, 8),
+            readBe32(dtb2, 36),
+            readBe32(dtb2, 12),
+            readBe32(dtb2, 32));
+
+        byte[] seed1 = tree1.get("/chosen")
+            .get("rng-seed");
+        byte[] seed2 = tree2.get("/chosen")
+            .get("rng-seed");
+        assertNotNull(seed1);
+        assertNotNull(seed2);
+        assertEquals(DeviceTreeBuilder.RNG_SEED_BYTES, seed1.length);
+        assertEquals(DeviceTreeBuilder.RNG_SEED_BYTES, seed2.length);
+        assertFalse("rng-seed must not be all zeros", Arrays.equals(seed1, new byte[seed1.length]));
+        assertFalse("rng-seed must not be all zeros", Arrays.equals(seed2, new byte[seed2.length]));
+        assertFalse("Consecutive DTB builds must emit fresh rng-seed entropy", Arrays.equals(seed1, seed2));
     }
 
     @Test

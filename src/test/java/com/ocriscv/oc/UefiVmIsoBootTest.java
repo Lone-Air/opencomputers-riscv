@@ -18,6 +18,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -229,6 +230,91 @@ public class UefiVmIsoBootTest {
             assertTrue("Expected VirtIO0 CD-ROM in POST:\n" + screen, screen.contains("VirtIO0: [CD-ROM]"));
             assertTrue("Expected PE32+ ConOut output 'UEFI-VM-OK':\n" + screen, screen.contains("UEFI-VM-OK"));
             assertTrue("Expected ExitBootServices confirmation 'EBS-OK':\n" + screen, screen.contains("EBS-OK"));
+
+            arch.close();
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+            isoFs.close();
+        }
+    }
+
+    @Test
+    public void testUefiRngProtocolGetInfoGetRngAndErrorHandling() throws Exception {
+        byte[] efiApp = buildSyntheticUefiRngTestAppPe();
+        byte[] fat12Esp = buildMinimalFat12Esp("bootriscv64.efi", efiApp);
+        byte[] isoBytes = buildHybridElToritoGptIso(fat12Esp);
+
+        File isoFile = new File(this.tempDir, "synthetic_uefi_rng.iso");
+        try (FileOutputStream fos = new FileOutputStream(isoFile)) {
+            fos.write(isoBytes);
+        }
+
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        Iso9660FileSystem isoFs = new Iso9660FileSystem(isoFile);
+        try {
+            ReadOnlyFileSystem roFs = new ReadOnlyFileSystem(isoFs);
+            UefiArchSimEnv env = new UefiArchSimEnv(roFs);
+            RiscVArchitecture arch = env.createArch(32 * 1024 * 1024);
+            assertTrue(arch.initialize());
+
+            ExecutionResult res = runUntilStop(arch, 60);
+            assertTrue(
+                "Expected clean UEFI shutdown after EFI_RNG_PROTOCOL checks, got: " + describe(res),
+                res instanceof ExecutionResult.Shutdown);
+            assertFalse(((ExecutionResult.Shutdown) res).reboot);
+
+            RiscVCpu cpu = arch.getCpu();
+            RamMemory ram = cpu.getRam();
+            long dataBase = cpu.getReg(21); // s5 holds .data base
+            assertTrue("Expected valid .data base in s5", dataBase >= RamMemory.RAM_BASE);
+
+            // Verify every UEFI status returned by BS->LocateProtocol, GetInfo, and GetRNG
+            assertEquals("LocateProtocol(EFI_RNG_PROTOCOL)", UefiConstants.EFI_SUCCESS, ram.read64(dataBase + 0x100L));
+            assertTrue("Non-null EFI_RNG_PROTOCOL interface pointer", ram.read64(dataBase + 0x0A0L) != 0L);
+
+            assertEquals(
+                "GetInfo with size=0 must return EFI_BUFFER_TOO_SMALL",
+                UefiConstants.EFI_BUFFER_TOO_SMALL,
+                ram.read64(dataBase + 0x108L));
+            assertEquals("GetInfo must report required buffer size 16", 16L, ram.read64(dataBase + 0x0A8L));
+
+            assertEquals(
+                "GetInfo with size=16 must return EFI_SUCCESS",
+                UefiConstants.EFI_SUCCESS,
+                ram.read64(dataBase + 0x110L));
+            assertEquals("GetInfo written size must be 16", 16L, ram.read64(dataBase + 0x0B0L));
+            assertArrayEquals(
+                "GetInfo must advertise EFI_RNG_ALGORITHM_RAW",
+                UefiConstants.GUID_RNG_ALGORITHM_RAW.bytes,
+                ram.readBytes(dataBase + 0x0C0L, 16));
+
+            assertEquals(
+                "GetRNG(RAW, 32) must return EFI_SUCCESS",
+                UefiConstants.EFI_SUCCESS,
+                ram.read64(dataBase + 0x118L));
+            assertEquals(
+                "GetRNG(NULL, 32) must return EFI_SUCCESS",
+                UefiConstants.EFI_SUCCESS,
+                ram.read64(dataBase + 0x120L));
+            assertEquals(
+                "GetRNG(unknown alg) must return EFI_UNSUPPORTED",
+                UefiConstants.EFI_UNSUPPORTED,
+                ram.read64(dataBase + 0x128L));
+            assertEquals(
+                "GetRNG(len=0) must return EFI_INVALID_PARAMETER",
+                UefiConstants.EFI_INVALID_PARAMETER,
+                ram.read64(dataBase + 0x130L));
+            assertEquals(
+                "GetRNG(out=NULL) must return EFI_INVALID_PARAMETER",
+                UefiConstants.EFI_INVALID_PARAMETER,
+                ram.read64(dataBase + 0x138L));
+
+            byte[] rand1 = ram.readBytes(dataBase + 0x200L, 32);
+            byte[] rand2 = ram.readBytes(dataBase + 0x240L, 32);
+            assertFalse("First 32-byte RNG output must not be all zeros", Arrays.equals(rand1, new byte[32]));
+            assertFalse("Second 32-byte RNG output must not be all zeros", Arrays.equals(rand2, new byte[32]));
+            assertFalse("Two consecutive GetRNG calls must produce distinct entropy", Arrays.equals(rand1, rand2));
 
             arch.close();
         } finally {
@@ -1024,6 +1110,126 @@ public class UefiVmIsoBootTest {
         // Fallback loop
         a.emit(0x0000_006F);
 
+        return buildSyntheticPe32Plus(0L, a.toBytes(), data, null);
+    }
+
+    /**
+     * Builds a synthetic RV64 PE32+ UEFI application exercising {@code EFI_RNG_PROTOCOL} ({@code GetInfo} and
+     * {@code GetRNG} with raw algorithm, default NULL algorithm, unsupported algorithm, zero length, and NULL
+     * output buffer), recording all {@code EFI_STATUS} codes and random buffers into {@code .data} (pointed to by
+     * {@code s5}) before invoking {@code ResetSystem(EfiResetShutdown)}.
+     */
+    private static byte[] buildSyntheticUefiRngTestAppPe() {
+        // .data layout (RVA 0x2000):
+        // +0x000: GUID_RNG_PROTOCOL (16 bytes)
+        // +0x010: GUID_RNG_ALGORITHM_RAW (16 bytes)
+        // +0x020: Unknown algorithm GUID (16 bytes)
+        // +0x0A0: rngProtoPtr
+        // +0x0A8: size0 (initially 0)
+        // +0x0B0: size16 (initially 16)
+        // +0x0C0: algOutBuf (16 bytes)
+        // +0x100..+0x138: recorded EFI_STATUS results (8 x u64)
+        // +0x200: randBuf1 (32 bytes)
+        // +0x240: randBuf2 (32 bytes)
+        byte[] data = new byte[1024];
+        System.arraycopy(UefiConstants.GUID_RNG_PROTOCOL.bytes, 0, data, 0x000, 16);
+        System.arraycopy(UefiConstants.GUID_RNG_ALGORITHM_RAW.bytes, 0, data, 0x010, 16);
+        System.arraycopy(UefiConstants.GUID_GLOBAL_VARIABLE.bytes, 0, data, 0x020, 16);
+        putU64LE(data, 0x0A8, 0L);
+        putU64LE(data, 0x0B0, 16L);
+
+        RvAsm a = new RvAsm();
+        a.mv(9, 11); // s1 = SystemTable
+        a.ld(18, 9, 0x60); // s2 = BootServices
+        a.ld(19, 9, 0x58); // s3 = RuntimeServices
+
+        int auipcPos = a.size();
+        int dataRel = 0x1000 - auipcPos;
+        int hi = (dataRel + 0x800) & ~0xFFF;
+        int lo = dataRel - hi;
+        a.auipc(21, hi);
+        a.addi(21, 21, lo); // s5 = .data base (preserved across UEFI calls!)
+
+        // 1. BS->LocateProtocol(&GUID_RNG_PROTOCOL, NULL, &rngProtoPtr)
+        a.addi(10, 21, 0x000);
+        a.addi(11, 0, 0);
+        a.addi(12, 21, 0x0A0);
+        a.ld(5, 18, 0x140);
+        a.jalr(1, 5, 0);
+        a.sd(10, 21, 0x100);
+
+        a.ld(20, 21, 0x0A0); // s4 = rngProto
+
+        // 2. rng->GetInfo(rng, &size0, NULL) -> EFI_BUFFER_TOO_SMALL, size0=16
+        a.mv(10, 20);
+        a.addi(11, 21, 0x0A8);
+        a.addi(12, 0, 0);
+        a.ld(5, 20, 0x00);
+        a.jalr(1, 5, 0);
+        a.sd(10, 21, 0x108);
+
+        // 3. rng->GetInfo(rng, &size16, &algOutBuf) -> EFI_SUCCESS
+        a.mv(10, 20);
+        a.addi(11, 21, 0x0B0);
+        a.addi(12, 21, 0x0C0);
+        a.ld(5, 20, 0x00);
+        a.jalr(1, 5, 0);
+        a.sd(10, 21, 0x110);
+
+        // 4. rng->GetRNG(rng, &GUID_RNG_ALGORITHM_RAW, 32, &randBuf1) -> EFI_SUCCESS
+        a.mv(10, 20);
+        a.addi(11, 21, 0x010);
+        a.addi(12, 0, 32);
+        a.addi(13, 21, 0x200);
+        a.ld(5, 20, 0x08);
+        a.jalr(1, 5, 0);
+        a.sd(10, 21, 0x118);
+
+        // 5. rng->GetRNG(rng, NULL, 32, &randBuf2) -> EFI_SUCCESS
+        a.mv(10, 20);
+        a.addi(11, 0, 0);
+        a.addi(12, 0, 32);
+        a.addi(13, 21, 0x240);
+        a.ld(5, 20, 0x08);
+        a.jalr(1, 5, 0);
+        a.sd(10, 21, 0x120);
+
+        // 6. rng->GetRNG(rng, &UNKNOWN_GUID, 32, &randBuf2) -> EFI_UNSUPPORTED
+        a.mv(10, 20);
+        a.addi(11, 21, 0x020);
+        a.addi(12, 0, 32);
+        a.addi(13, 21, 0x240);
+        a.ld(5, 20, 0x08);
+        a.jalr(1, 5, 0);
+        a.sd(10, 21, 0x128);
+
+        // 7. rng->GetRNG(rng, NULL, 0, &randBuf2) -> EFI_INVALID_PARAMETER
+        a.mv(10, 20);
+        a.addi(11, 0, 0);
+        a.addi(12, 0, 0);
+        a.addi(13, 21, 0x240);
+        a.ld(5, 20, 0x08);
+        a.jalr(1, 5, 0);
+        a.sd(10, 21, 0x130);
+
+        // 8. rng->GetRNG(rng, NULL, 32, NULL) -> EFI_INVALID_PARAMETER
+        a.mv(10, 20);
+        a.addi(11, 0, 0);
+        a.addi(12, 0, 32);
+        a.addi(13, 0, 0);
+        a.ld(5, 20, 0x08);
+        a.jalr(1, 5, 0);
+        a.sd(10, 21, 0x138);
+
+        // 9. RS->ResetSystem(EFI_RESET_SHUTDOWN, 0, 0, NULL)
+        a.addi(10, 0, UefiConstants.EFI_RESET_SHUTDOWN);
+        a.addi(11, 0, 0);
+        a.addi(12, 0, 0);
+        a.addi(13, 0, 0);
+        a.ld(5, 19, 0x68);
+        a.jalr(1, 5, 0);
+
+        a.emit(0x0000_006F);
         return buildSyntheticPe32Plus(0L, a.toBytes(), data, null);
     }
 

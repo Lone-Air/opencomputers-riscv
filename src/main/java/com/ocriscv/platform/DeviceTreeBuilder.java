@@ -2,6 +2,7 @@ package com.ocriscv.platform;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -23,6 +24,10 @@ public final class DeviceTreeBuilder {
 
     public static final int HEADER_SIZE = 40;
     public static final int MEM_RSVMAP_SIZE = 16;
+    /** Number of cryptographically random bytes emitted in {@code /chosen/rng-seed} (512 bits). */
+    public static final int RNG_SEED_BYTES = 64;
+
+    private static final SecureRandom RNG = new SecureRandom();
 
     private static final int PHANDLE_CPU_INTC = 1;
     private static final int PHANDLE_PLIC = 2;
@@ -74,6 +79,9 @@ public final class DeviceTreeBuilder {
             w.propU64("linux,initrd-start", initrdStart);
             w.propU64("linux,initrd-end", initrdEnd);
         }
+        byte[] rngSeed = new byte[RNG_SEED_BYTES];
+        RNG.nextBytes(rngSeed);
+        w.propBytes("rng-seed", rngSeed);
         w.endNode();
 
         // /memory@80000000

@@ -93,6 +93,7 @@ public final class UefiConstants {
     public static final int SIZEOF_BLOCK_IO = 48;
     public static final int SIZEOF_BLOCK_IO_MEDIA = 32;
     public static final int SIZEOF_RISCV_BOOT_PROTOCOL = 16;
+    public static final int SIZEOF_RNG_PROTOCOL = 16;
     public static final int SIZEOF_CONFIG_TABLE_ENTRY = 24;
 
     // EFI_LOADED_IMAGE_PROTOCOL offsets
@@ -119,6 +120,8 @@ public final class UefiConstants {
     public static final Guid GUID_SIMPLE_TEXT_OUTPUT = Guid.parse("387477c2-69c7-11d2-8e39-00a0c969723b");
     public static final Guid GUID_DTB_TABLE = Guid.parse("b1b621d5-f19c-41a5-830b-d9152c69aae0");
     public static final Guid GUID_RISCV_EFI_BOOT = Guid.parse("ccd15fec-6f73-4eec-8395-3e69e4b940bf");
+    public static final Guid GUID_RNG_PROTOCOL = Guid.parse("3152bca5-eade-433d-862e-c01cdc291f44");
+    public static final Guid GUID_RNG_ALGORITHM_RAW = Guid.parse("e43176d7-b6e8-4827-b784-7ffdc4b68561");
     public static final Guid GUID_LOAD_FILE2 = Guid.parse("4006c0c1-fcb3-403e-996d-4a6c8724e06d");
     public static final Guid GUID_LINUX_INITRD_MEDIA = Guid.parse("5568e427-68fc-4f3d-ac74-ca555231cc68");
     public static final Guid GUID_GLOBAL_VARIABLE = Guid.parse("8be4df61-93ca-11d2-aa0d-00e098032b8c");
