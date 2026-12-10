@@ -1,11 +1,16 @@
 package com.ocriscv;
 
+import java.util.List;
+
 import net.minecraft.entity.player.EntityPlayer;
 
 import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.display.client.ScreenT4ClientHandler;
 import com.ocriscv.optical.TileEntityOpticalBurner;
+import com.ocriscv.optical.TileEntityOpticalDiscMaker;
 import com.ocriscv.optical.gui.GuiOpticalBurner;
+import com.ocriscv.optical.gui.GuiOpticalDiscMaker;
+import com.ocriscv.optical.net.PacketDiscMakerSync;
 
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
@@ -25,6 +30,17 @@ public class ClientProxy extends CommonProxy {
     @Override
     public Object createOpticalBurnerGui(EntityPlayer player, TileEntityOpticalBurner burner) {
         return new GuiOpticalBurner(player.inventory, burner);
+    }
+
+    @Override
+    public Object createDiscMakerGui(EntityPlayer player, TileEntityOpticalDiscMaker maker) {
+        return new GuiOpticalDiscMaker(player.inventory, maker);
+    }
+
+    @Override
+    public void handleDiscMakerSync(int x, int y, int z, int formatId, int modeId, String selectedImageId,
+        String status, List<PacketDiscMakerSync.IsoInfo> isos) {
+        GuiOpticalDiscMaker.handleServerSync(x, y, z, formatId, modeId, selectedImageId, status, isos);
     }
 
     @Override

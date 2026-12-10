@@ -29,6 +29,8 @@ public final class DeviceTreeBuilder {
 
     private static final SecureRandom RNG = new SecureRandom();
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_VIRTIO_CONSOLE = new ThreadLocal<Boolean>();
+    private static final ThreadLocal<Boolean> THREAD_DEFAULT_GFX_ACCEL = new ThreadLocal<Boolean>();
+    private static final ThreadLocal<Boolean> THREAD_DEFAULT_OC_BRIDGE = new ThreadLocal<Boolean>();
     private static final ThreadLocal<DisplayConfig> THREAD_DEFAULT_DISPLAY = new ThreadLocal<DisplayConfig>();
 
     /**
@@ -85,6 +87,40 @@ public final class DeviceTreeBuilder {
         } else {
             THREAD_DEFAULT_VIRTIO_CONSOLE.remove();
         }
+    }
+
+    /**
+     * Enables or disables automatic {@link GfxAccelDevice} ({@code 0x1000_E000}, IRQ 15) and
+     * {@link VirtioGfxChannelDevice} ({@code 0x1000_F000}, IRQ 16) DTB emission on the calling
+     * thread for legacy {@link #build} overloads. Always reset in a {@code finally} block.
+     */
+    public static void setThreadDefaultGfxAccel(boolean enabled) {
+        if (enabled) {
+            THREAD_DEFAULT_GFX_ACCEL.set(Boolean.TRUE);
+        } else {
+            THREAD_DEFAULT_GFX_ACCEL.remove();
+        }
+    }
+
+    public static boolean isThreadDefaultGfxAccel() {
+        return Boolean.TRUE.equals(THREAD_DEFAULT_GFX_ACCEL.get());
+    }
+
+    /**
+     * Enables or disables automatic {@link VirtioOcBridgeDevice} ({@code 0x1000_D000}, IRQ 14) DTB
+     * emission on the calling thread for legacy {@link #build} overloads. Always reset in a
+     * {@code finally} block.
+     */
+    public static void setThreadDefaultOcBridge(boolean enabled) {
+        if (enabled) {
+            THREAD_DEFAULT_OC_BRIDGE.set(Boolean.TRUE);
+        } else {
+            THREAD_DEFAULT_OC_BRIDGE.remove();
+        }
+    }
+
+    public static boolean isThreadDefaultOcBridge() {
+        return Boolean.TRUE.equals(THREAD_DEFAULT_OC_BRIDGE.get());
     }
 
     /**
@@ -193,6 +229,64 @@ public final class DeviceTreeBuilder {
     public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
         int virtioBlkCount, boolean virtioNetEnabled, boolean virtioConsoleEnabled, long framebufferBase,
         int framebufferWidth, int framebufferHeight, boolean virtioInputEnabled, boolean virtioGpuEnabled) {
+        return build(
+            ramBase,
+            ramSize,
+            initrdStart,
+            initrdEnd,
+            bootargs,
+            virtioBlkCount,
+            virtioNetEnabled,
+            virtioConsoleEnabled,
+            framebufferBase,
+            framebufferWidth,
+            framebufferHeight,
+            virtioInputEnabled,
+            virtioGpuEnabled,
+            isThreadDefaultGfxAccel());
+    }
+
+    /**
+     * Builds a complete FDT v17 binary {@code .dtb} blob for a QEMU-{@code virt}-compatible
+     * single-hart RV64GC Linux machine with optional {@code simple-framebuffer},
+     * {@link VirtioInputDevice} (PLIC IRQ 11), {@link VirtioGpuDevice} (PLIC IRQ 13), and Tier 3
+     * Graphics Accelerator ({@link GfxAccelDevice} at {@code 0x1000_E000} IRQ 15 +
+     * {@link VirtioGfxChannelDevice} at {@code 0x1000_F000} IRQ 16).
+     */
+    public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
+        int virtioBlkCount, boolean virtioNetEnabled, boolean virtioConsoleEnabled, long framebufferBase,
+        int framebufferWidth, int framebufferHeight, boolean virtioInputEnabled, boolean virtioGpuEnabled,
+        boolean gfxAccelEnabled) {
+        return build(
+            ramBase,
+            ramSize,
+            initrdStart,
+            initrdEnd,
+            bootargs,
+            virtioBlkCount,
+            virtioNetEnabled,
+            virtioConsoleEnabled,
+            framebufferBase,
+            framebufferWidth,
+            framebufferHeight,
+            virtioInputEnabled,
+            virtioGpuEnabled,
+            gfxAccelEnabled,
+            isThreadDefaultOcBridge());
+    }
+
+    /**
+     * Builds a complete FDT v17 binary {@code .dtb} blob for a QEMU-{@code virt}-compatible
+     * single-hart RV64GC Linux machine with optional {@code simple-framebuffer},
+     * {@link VirtioInputDevice} (PLIC IRQ 11), {@link VirtioGpuDevice} (PLIC IRQ 13), Tier 2 OC
+     * World Bridge ({@link VirtioOcBridgeDevice} at {@code 0x1000_D000} IRQ 14), and Tier 3
+     * Graphics Accelerator ({@link GfxAccelDevice} at {@code 0x1000_E000} IRQ 15 +
+     * {@link VirtioGfxChannelDevice} at {@code 0x1000_F000} IRQ 16).
+     */
+    public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
+        int virtioBlkCount, boolean virtioNetEnabled, boolean virtioConsoleEnabled, long framebufferBase,
+        int framebufferWidth, int framebufferHeight, boolean virtioInputEnabled, boolean virtioGpuEnabled,
+        boolean gfxAccelEnabled, boolean ocBridgeEnabled) {
         if (ramSize < 0L) {
             throw new IllegalArgumentException("ramSize must be non-negative: " + ramSize);
         }
@@ -367,6 +461,33 @@ public final class DeviceTreeBuilder {
             w.propU64Array("reg", VirtioGpuDevice.BASE_ADDR, VirtioGpuDevice.SIZE);
             w.propU32("interrupt-parent", PHANDLE_PLIC);
             w.propU32("interrupts", VirtioGpuDevice.IRQ_NUM);
+            w.endNode();
+        }
+
+        // /soc/virtio_mmio@1000d000 (VirtIO-Console multiport "org.ocriscv.bridge", PLIC IRQ 14 — oc_bridge card)
+        if (ocBridgeEnabled) {
+            w.beginNode("virtio_mmio@" + Long.toHexString(VirtioOcBridgeDevice.BASE_ADDR));
+            w.propString("compatible", "virtio,mmio");
+            w.propU64Array("reg", VirtioOcBridgeDevice.BASE_ADDR, VirtioOcBridgeDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", VirtioOcBridgeDevice.IRQ_NUM);
+            w.endNode();
+        }
+
+        // /soc/gfx_accel@1000e000 + /soc/virtio_mmio@1000f000 (Tier 3 Graphics Accelerator Card, IRQs 15 & 16)
+        if (gfxAccelEnabled) {
+            w.beginNode("gfx_accel@" + Long.toHexString(GfxAccelDevice.BASE_ADDR));
+            w.propString("compatible", "ocriscv,gfx-accel");
+            w.propU64Array("reg", GfxAccelDevice.BASE_ADDR, GfxAccelDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", GfxAccelDevice.IRQ_NUM);
+            w.endNode();
+
+            w.beginNode("virtio_mmio@" + Long.toHexString(VirtioGfxChannelDevice.BASE_ADDR));
+            w.propString("compatible", "virtio,mmio");
+            w.propU64Array("reg", VirtioGfxChannelDevice.BASE_ADDR, VirtioGfxChannelDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", VirtioGfxChannelDevice.IRQ_NUM);
             w.endNode();
         }
 

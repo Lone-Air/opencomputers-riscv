@@ -145,4 +145,11 @@ public final class NativeCpuBridge {
     public static native long getJitFallbackSteps(long handle);
 
     public static native long getJitVmExitSteps(long handle);
+
+    // Native linear 32bpp VRAM aperture (zero JNI VM-exit framebuffer fast path)
+    public static native void nativeConfigureVram(long handle, long base, int width, int height);
+
+    public static native void nativeWriteVramPixels(long handle, int[] srcPixels, boolean markDirty, boolean hasWrites);
+
+    public static native boolean nativeDrainVramDirtyTiles(long handle, int[] dstPixels, long[] outDirtyBits);
 }

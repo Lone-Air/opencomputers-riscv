@@ -54,8 +54,9 @@ public class GuiScreenT4 extends GuiScreen {
 
     private int lastSentPx = -1;
     private int lastSentPy = -1;
-    private int activeMouseButton = -1;
+    private int heldButtonsMask;
     private boolean captureEscape;
+    private long showKeyboardMissingUntilMs;
 
     private GuiButton btnDisplayMode;
     private GuiButton btnResolution;
@@ -132,8 +133,23 @@ public class GuiScreenT4 extends GuiScreen {
         Keyboard.enableRepeatEvents(false);
         TileEntityScreenT4 orig = resolveOrigin();
         if (orig != null) {
+            if (heldButtonsMask != 0) {
+                int rx = Math.max(0, lastSentPx);
+                int ry = Math.max(0, lastSentPy);
+                for (int btn = 0; btn <= 2; btn++) {
+                    if ((heldButtonsMask & (1 << btn)) != 0) {
+                        ScreenT4Packets.getChannel()
+                            .sendToServer(
+                                PacketScreenT4Input
+                                    .mouseButton(orig.xCoord, orig.yCoord, orig.zCoord, false, rx, ry, btn, 0));
+                    }
+                }
+                heldButtonsMask = 0;
+            }
             ScreenT4Packets.getChannel()
                 .sendToServer(PacketScreenT4Input.guiState(orig.xCoord, orig.yCoord, orig.zCoord, false));
+        } else {
+            heldButtonsMask = 0;
         }
         super.onGuiClosed();
     }
@@ -306,19 +322,26 @@ public class GuiScreenT4 extends GuiScreen {
 
         int mods = computeModifiers();
         boolean ctrlShift = (mods & PacketScreenT4Input.MOD_CTRL) != 0 && (mods & PacketScreenT4Input.MOD_SHIFT) != 0;
+        TileEntityScreenT4 orig = resolveOrigin();
+        boolean hasKb = (orig != null && orig.hasKeyboard());
 
         if (key == Keyboard.KEY_ESCAPE && pressed) {
-            if (!captureEscape || ctrlShift) {
+            if (!captureEscape || ctrlShift || !hasKb) {
                 this.mc.displayGuiScreen(null);
                 return;
             }
         }
 
-        TileEntityScreenT4 orig = resolveOrigin();
         if (orig != null && (key > 0 || (pressed && typed != '\0'))) {
-            ScreenT4Packets.getChannel()
-                .sendToServer(
-                    PacketScreenT4Input.keyEvent(orig.xCoord, orig.yCoord, orig.zCoord, pressed, key, typed, mods));
+            if (!hasKb) {
+                if (pressed) {
+                    showKeyboardMissingUntilMs = System.currentTimeMillis() + 1500L;
+                }
+            } else {
+                ScreenT4Packets.getChannel()
+                    .sendToServer(
+                        PacketScreenT4Input.keyEvent(orig.xCoord, orig.yCoord, orig.zCoord, pressed, key, typed, mods));
+            }
         }
 
         if (this.mc != null) {
@@ -392,9 +415,23 @@ public class GuiScreenT4 extends GuiScreen {
                 int delta = dWheel > 0 ? 1 : -1;
                 ScreenT4Packets.getChannel()
                     .sendToServer(
-                        PacketScreenT4Input.mouseScroll(orig.xCoord, orig.yCoord, orig.zCoord, px, py, delta));
+                        PacketScreenT4Input
+                            .mouseScroll(orig.xCoord, orig.yCoord, orig.zCoord, px, py, delta, computeModifiers()));
             }
         }
+    }
+
+    private int primaryHeldButton() {
+        if ((heldButtonsMask & (1 << 0)) != 0) {
+            return 0;
+        }
+        if ((heldButtonsMask & (1 << 1)) != 0) {
+            return 1;
+        }
+        if ((heldButtonsMask & (1 << 2)) != 0) {
+            return 2;
+        }
+        return -1;
     }
 
     @Override
@@ -405,28 +442,43 @@ public class GuiScreenT4 extends GuiScreen {
         }
         TileEntityScreenT4 orig = resolveOrigin();
         if (orig != null && isInsideViewport(mouseX, mouseY) && mouseButton >= 0 && mouseButton <= 2) {
-            activeMouseButton = mouseButton;
+            heldButtonsMask |= (1 << mouseButton);
             int px = mapMouseXToPixel(mouseX);
             int py = mapMouseYToPixel(mouseY);
             lastSentPx = px;
             lastSentPy = py;
             ScreenT4Packets.getChannel()
                 .sendToServer(
-                    PacketScreenT4Input.mouseButton(orig.xCoord, orig.yCoord, orig.zCoord, true, px, py, mouseButton));
+                    PacketScreenT4Input.mouseButton(
+                        orig.xCoord,
+                        orig.yCoord,
+                        orig.zCoord,
+                        true,
+                        px,
+                        py,
+                        mouseButton,
+                        computeModifiers()));
         }
+    }
+
+    @Override
+    protected void mouseClickMove(int mouseX, int mouseY, int clickedMouseButton, long timeSinceLastClick) {
+        super.mouseClickMove(mouseX, mouseY, clickedMouseButton, timeSinceLastClick);
+        trackPointerMotion(mouseX, mouseY);
     }
 
     @Override
     protected void mouseMovedOrUp(int mouseX, int mouseY, int state) {
         super.mouseMovedOrUp(mouseX, mouseY, state);
         TileEntityScreenT4 orig = resolveOrigin();
-        if (orig != null && state >= 0 && state <= 2 && activeMouseButton == state) {
+        if (orig != null && state >= 0 && state <= 2 && (heldButtonsMask & (1 << state)) != 0) {
             int px = mapMouseXToPixel(mouseX);
             int py = mapMouseYToPixel(mouseY);
-            activeMouseButton = -1;
+            heldButtonsMask &= ~(1 << state);
             ScreenT4Packets.getChannel()
                 .sendToServer(
-                    PacketScreenT4Input.mouseButton(orig.xCoord, orig.yCoord, orig.zCoord, false, px, py, state));
+                    PacketScreenT4Input
+                        .mouseButton(orig.xCoord, orig.yCoord, orig.zCoord, false, px, py, state, computeModifiers()));
         }
     }
 
@@ -440,10 +492,12 @@ public class GuiScreenT4 extends GuiScreen {
         if (px != lastSentPx || py != lastSentPy) {
             lastSentPx = px;
             lastSentPy = py;
-            int heldBtnPlusOne = activeMouseButton >= 0 ? (activeMouseButton + 1) : 0;
+            int heldBtn = primaryHeldButton();
+            int heldBtnPlusOne = heldBtn >= 0 ? (heldBtn + 1) : 0;
             ScreenT4Packets.getChannel()
                 .sendToServer(
-                    PacketScreenT4Input.mouseMove(orig.xCoord, orig.yCoord, orig.zCoord, px, py, heldBtnPlusOne));
+                    PacketScreenT4Input
+                        .mouseMove(orig.xCoord, orig.yCoord, orig.zCoord, px, py, heldBtnPlusOne, computeModifiers()));
         }
     }
 
@@ -497,7 +551,35 @@ public class GuiScreenT4 extends GuiScreen {
                 .append(mapMouseYToPixel(mouseY))
                 .append(']');
         }
-        fontRendererObj.drawStringWithShadow(header.toString(), 6, 5, 0xFFDCE6F4);
+        String headerText = header.toString();
+        fontRendererObj.drawStringWithShadow(headerText, 6, 5, 0xFFDCE6F4);
+
+        if (!orig.hasKeyboard()) {
+            long now = System.currentTimeMillis();
+            boolean flashing = now < showKeyboardMissingUntilMs;
+            String shortLabel = tr("gui.ocriscv.screen_t4.no_keyboard", "[No Keyboard]");
+            String warnLabel = flashing ? tr("gui.ocriscv.screen_t4.keyboard_required", "Attach OC Keyboard to type!")
+                : shortLabel;
+            int badgeX = 6 + fontRendererObj.getStringWidth(headerText) + 6;
+            int rightLimit = (btnDisplayMode != null ? btnDisplayMode.xPosition : this.width) - 4;
+            int availW = rightLimit - badgeX;
+            String label = warnLabel;
+            int labelW = fontRendererObj.getStringWidth(label);
+            if (labelW + 8 > availW && !label.equals(shortLabel)) {
+                label = shortLabel;
+                labelW = fontRendererObj.getStringWidth(label);
+            }
+            if (labelW + 8 <= availW) {
+                int badgeW = labelW + 8;
+                boolean pulseBright = flashing && ((now / 150L) & 1L) == 0L;
+                int borderCol = flashing ? (pulseBright ? 0xFFFF6666 : 0xFFCC3333) : 0xFFD99A26;
+                int bgCol = flashing ? (pulseBright ? 0xFF8C1D1D : 0xFF661414) : 0xFF4A3610;
+                int textCol = flashing ? 0xFFFFFFFF : 0xFFFFD670;
+                drawRect(badgeX, 2, badgeX + badgeW, 16, borderCol);
+                drawRect(badgeX + 1, 3, badgeX + badgeW - 1, 15, bgCol);
+                fontRendererObj.drawStringWithShadow(label, badgeX + 4, 5, textCol);
+            }
+        }
 
         // Monitor bezel around viewport
         drawRect(viewX - 3, viewY - 3, viewX + viewW + 3, viewY + viewH + 3, 0xFF0A0D12);

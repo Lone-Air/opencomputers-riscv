@@ -18,15 +18,22 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import com.ocriscv.display.BlockScreenT4;
+import com.ocriscv.display.DriverGraphicsAccelerator;
+import com.ocriscv.display.ItemGraphicsAccelerator;
 import com.ocriscv.display.TileEntityScreenT4;
+import com.ocriscv.oc.DriverOcBridgeCard;
+import com.ocriscv.oc.ItemOcBridgeCard;
 import com.ocriscv.oc.RiscVAnalyzerHandler;
 import com.ocriscv.oc.RiscVArchitecture;
 import com.ocriscv.optical.BlockOpticalBurner;
+import com.ocriscv.optical.BlockOpticalDiscMaker;
 import com.ocriscv.optical.BlockOpticalDrive;
+import com.ocriscv.optical.ItemBlockDiscMaker;
 import com.ocriscv.optical.ItemOpticalDisc;
 import com.ocriscv.optical.OcRiscVCreativeTab;
 import com.ocriscv.optical.ServerIsoRegistry;
 import com.ocriscv.optical.TileEntityOpticalBurner;
+import com.ocriscv.optical.TileEntityOpticalDiscMaker;
 import com.ocriscv.optical.TileEntityOpticalDrive;
 import com.ocriscv.optical.gui.OcRiscVGuiHandler;
 import com.ocriscv.optical.net.OcRiscVNetwork;
@@ -84,13 +91,17 @@ public class OcRiscVMod {
     public static final String BIOS_EEPROM_NAME = "EEPROM (RISC-V BIOS)";
     public static final String LINUX_BOOT_EEPROM_NAME = "EEPROM (RISC-V Linux)";
     public static final String RISCOS_FLOPPY_NAME = "RiscOS (RISC-V)";
+    public static final String LIBOC_SDK_FLOPPY_NAME = "OC-RISC-V C SDK (liboc)";
 
     public static BlockOpticalDrive blockOpticalDrive;
     public static BlockOpticalBurner blockOpticalBurner;
+    public static BlockOpticalDiscMaker blockOpticalDiscMaker;
     public static BlockScreenT4 blockScreenT4;
     public static ItemOpticalDisc itemOpticalDisc;
     public static ItemLargeHdd itemLargeHdd;
     public static ItemLargeMemory itemLargeMemory;
+    public static ItemGraphicsAccelerator itemGraphicsAccelerator;
+    public static ItemOcBridgeCard itemOcBridgeCard;
 
     private static volatile boolean serverStopping;
 
@@ -133,6 +144,10 @@ public class OcRiscVMod {
         GameRegistry.registerBlock(blockOpticalBurner, "optical_burner");
         GameRegistry.registerTileEntity(TileEntityOpticalBurner.class, MODID + ":optical_burner");
 
+        blockOpticalDiscMaker = new BlockOpticalDiscMaker();
+        GameRegistry.registerBlock(blockOpticalDiscMaker, ItemBlockDiscMaker.class, "disc_maker");
+        GameRegistry.registerTileEntity(TileEntityOpticalDiscMaker.class, MODID + ":disc_maker");
+
         blockScreenT4 = new BlockScreenT4();
         GameRegistry.registerBlock(blockScreenT4, "screen_t4");
         GameRegistry.registerTileEntity(TileEntityScreenT4.class, MODID + ":screen_t4");
@@ -148,6 +163,12 @@ public class OcRiscVMod {
 
         itemLargeMemory = new ItemLargeMemory();
         GameRegistry.registerItem(itemLargeMemory, "large_memory");
+
+        itemGraphicsAccelerator = new ItemGraphicsAccelerator();
+        GameRegistry.registerItem(itemGraphicsAccelerator, ItemGraphicsAccelerator.REGISTRY_NAME);
+
+        itemOcBridgeCard = new ItemOcBridgeCard();
+        GameRegistry.registerItem(itemOcBridgeCard, ItemOcBridgeCard.REGISTRY_NAME);
     }
 
     @Mod.EventHandler
@@ -158,7 +179,9 @@ public class OcRiscVMod {
 
         Driver.add(new DriverLargeHdd(itemLargeHdd));
         Driver.add(new DriverLargeMemory(itemLargeMemory));
-        LOG.info("Registered OpenComputers Large HDD and Large Memory drivers");
+        Driver.add(new DriverGraphicsAccelerator(itemGraphicsAccelerator));
+        Driver.add(new DriverOcBridgeCard(itemOcBridgeCard));
+        LOG.info("Registered OpenComputers Large HDD, Large Memory, Graphics Accelerator, and OC Bridge drivers");
 
         MinecraftForge.EVENT_BUS.register(new RiscVAnalyzerHandler());
         LOG.info("Registered OpenComputers Analyzer RISC-V diagnostics handler");
@@ -180,6 +203,7 @@ public class OcRiscVMod {
         registerBuiltInBios();
         registerLinuxBootEeprom();
         registerRiscOsFloppy();
+        registerLibocSdkFloppy();
         registerOpticalAndStorageRecipes();
     }
 
@@ -253,6 +277,9 @@ public class OcRiscVMod {
                 if (tick > 0 && (tick % MC_AUTOSAVE_INTERVAL_TICKS) == 0) {
                     RiscVArchitecture.beginAutosaveCooperativeYield(AUTOSAVE_YIELD_MAX_NANOS);
                 }
+                // Sync T4 framebuffer/GPU/2D-accel displays BEFORE World.updateEntities() runs
+                // TileEntityScreenT4.updateEntity(), eliminating 50 ms (1-tick) frame lag!
+                RiscVArchitecture.syncAllT4DisplaysOnServerThread();
                 return;
             }
             if (event.phase == TickEvent.Phase.END) {
@@ -264,6 +291,7 @@ public class OcRiscVMod {
                     RiscVArchitecture.endAutosaveCooperativeYield();
                 }
                 RiscVArchitecture.flushAllPendingConsolesOnServerThread();
+                RiscVArchitecture.drainAllOcBridgesOnServerThread();
             }
         }
 
@@ -331,6 +359,26 @@ public class OcRiscVMod {
         }
     }
 
+    private void registerLibocSdkFloppy() {
+        ItemStack floppy = Items.registerFloppy(LIBOC_SDK_FLOPPY_NAME, 12, new Callable<li.cil.oc.api.fs.FileSystem>() {
+
+            @Override
+            public li.cil.oc.api.fs.FileSystem call() {
+                return FileSystem.fromClass(OcRiscVMod.class, MODID, "loot/liboc_sdk");
+            }
+        }, true);
+        LOG.info("Registered OpenComputers loot floppy '{}'", LIBOC_SDK_FLOPPY_NAME);
+
+        ItemInfo baseFloppy = Items.get("floppy");
+        if (floppy != null && baseFloppy != null) {
+            ItemStack emptyFloppy = baseFloppy.createItemStack(1);
+            if (emptyFloppy != null) {
+                GameRegistry
+                    .addShapelessRecipe(floppy.copy(), emptyFloppy, new ItemStack(net.minecraft.init.Items.book));
+            }
+        }
+    }
+
     private void registerOpticalAndStorageRecipes() {
         Object chip1 = ocOrFallback("chip1", net.minecraft.init.Items.redstone);
         Object chip2 = ocOrFallback("chip2", net.minecraft.init.Items.gold_ingot);
@@ -371,6 +419,41 @@ public class OcRiscVMod {
             'K',
             Blocks.glass_pane);
 
+        // Tier 3 RISC-V Graphics Accelerator Card (Turbo T4 + 2D Hardware Accelerator + VirtIO-Gfx)
+        GameRegistry.addShapedRecipe(
+            new ItemStack(itemGraphicsAccelerator),
+            "GDG",
+            "RCR",
+            "GMG",
+            'G',
+            net.minecraft.init.Items.gold_ingot,
+            'D',
+            net.minecraft.init.Items.diamond,
+            'R',
+            net.minecraft.init.Items.redstone,
+            'C',
+            chip3,
+            'M',
+            gpu3);
+
+        // Tier 2 OC World Bridge Card (Linux org.ocriscv.bridge RPC + OC components & live signals)
+        Object redstoneCard1 = ocOrFallback("redstoneCard1", Blocks.redstone_block);
+        GameRegistry.addShapedRecipe(
+            new ItemStack(itemOcBridgeCard),
+            "GEG",
+            "ICI",
+            "GRG",
+            'G',
+            net.minecraft.init.Items.gold_ingot,
+            'E',
+            net.minecraft.init.Items.ender_pearl,
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'C',
+            chip2,
+            'R',
+            redstoneCard1);
+
         // Optical Disc Burner (powered laser burner)
         Object capacitor = ocOrFallback("capacitor", Blocks.redstone_block);
         GameRegistry.addShapedRecipe(
@@ -391,135 +474,22 @@ public class OcRiscVMod {
             'P',
             capacitor);
 
-        // Blank Optical Discs (CD: 700 MB, DVD: 4.7 GB, EVD: 8.5 GB)
-        ItemStack cdrom = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_CDROM);
-        ItemStack cdr = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_CDR);
-        ItemStack cdrw = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_CDRW);
-        ItemStack dvdrom = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_DVDROM);
-        ItemStack dvdr = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_DVDR);
-        ItemStack dvdrw = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_DVDRW);
-        ItemStack evdrom = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_EVDROM);
-        ItemStack evdr = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_EVDR);
-        ItemStack evdrw = ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_EVDRW);
-
+        // Optical Disc Maker (powered optical press & ROM ISO stamper; replaces all 12 crafting-table disc recipes)
         GameRegistry.addShapedRecipe(
-            cdrom.copy(),
-            " G ",
-            "GIG",
-            " G ",
-            'G',
-            Blocks.glass_pane,
-            'I',
-            net.minecraft.init.Items.iron_ingot);
-
-        GameRegistry.addShapedRecipe(
-            cdr.copy(),
-            " G ",
-            "GUG",
-            " R ",
-            'G',
-            Blocks.glass_pane,
-            'U',
-            net.minecraft.init.Items.gold_ingot,
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        GameRegistry.addShapedRecipe(
-            cdrw.copy(),
-            " G ",
-            "GDG",
-            " R ",
-            'G',
-            Blocks.glass_pane,
-            'D',
-            net.minecraft.init.Items.diamond,
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        ItemStack lapis = new ItemStack(net.minecraft.init.Items.dye, 1, 4);
-        GameRegistry.addShapedRecipe(dvdrom.copy(), " L ", "LCL", " L ", 'L', lapis, 'C', cdrom.copy());
-
-        GameRegistry.addShapedRecipe(
-            dvdr.copy(),
-            " L ",
+            new ItemStack(blockOpticalDiscMaker),
+            "IPI",
             "GCG",
-            " R ",
-            'L',
-            lapis,
+            "IKI",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'P',
+            Blocks.piston,
             'G',
-            net.minecraft.init.Items.gold_ingot,
+            Blocks.glass_pane,
             'C',
-            cdr.copy(),
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        GameRegistry.addShapedRecipe(
-            dvdrw.copy(),
-            " L ",
-            "DCD",
-            " R ",
-            'L',
-            lapis,
-            'D',
-            net.minecraft.init.Items.diamond,
-            'C',
-            cdrw.copy(),
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        GameRegistry.addShapedRecipe(
-            evdrom.copy(),
-            " B ",
-            "RDR",
-            " B ",
-            'B',
-            net.minecraft.init.Items.blaze_powder,
-            'R',
-            Blocks.redstone_block,
-            'D',
-            dvdrom.copy());
-
-        GameRegistry.addShapedRecipe(
-            evdr.copy(),
-            " B ",
-            "EDE",
-            " R ",
-            'B',
-            net.minecraft.init.Items.blaze_powder,
-            'E',
-            net.minecraft.init.Items.emerald,
-            'D',
-            dvdr.copy(),
-            'R',
-            Blocks.redstone_block);
-
-        GameRegistry.addShapedRecipe(
-            evdrw.copy(),
-            " E ",
-            "BDB",
-            " R ",
-            'E',
-            net.minecraft.init.Items.emerald,
-            'B',
-            net.minecraft.init.Items.blaze_powder,
-            'D',
-            dvdrw.copy(),
-            'R',
-            Blocks.redstone_block);
-
-        // Bootable RISC-V Linux Live CDs (blank CD-ROM + dye)
-        GameRegistry.addShapelessRecipe(
-            ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_ALPINE),
-            cdrom.copy(),
-            new ItemStack(net.minecraft.init.Items.dye, 1, 6)); // Cyan dye
-        GameRegistry.addShapelessRecipe(
-            ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_TINYCORE),
-            cdrom.copy(),
-            new ItemStack(net.minecraft.init.Items.dye, 1, 2)); // Cactus green dye
-        GameRegistry.addShapelessRecipe(
-            ItemOpticalDisc.createDisc(itemOpticalDisc, ItemOpticalDisc.META_DEBIAN),
-            cdrom.copy(),
-            new ItemStack(net.minecraft.init.Items.dye, 1, 1)); // Rose red dye
+            chip1,
+            'K',
+            capacitor);
 
         // Progressive High-Capacity Hard Disk Drives (128 MB .. 4 GB)
         ItemStack hdd128 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_128);

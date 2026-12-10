@@ -14,10 +14,20 @@
     - 支持 OpenComputers 风格**多方块矩形拼接**（默认最大 `8×6`，可在 `config/ocriscv.cfg` 配置）与全部 **12 态朝向**（4 竖直墙面 + 4 地板朝上 + 4 天花板朝下，完全兼容 `v0.10`/`v0.11` 存档）；仅由左下角 `origin` 分配像素缓冲并对外暴露单一 `screen_t4` OC 组件（从方块零显存浪费、任意方块仍可连接 OC 线缆与右键打开大屏），原点左/下迁移时无缝继承运行中的 VM 与监听；拼接大屏无缝隐藏内部边框并由 `origin` 单次连续绘制整面大屏与完整渲染包围盒（零视锥误裁剪、全 12 朝向严格右手 CCW 绕序，全面兼容 **Angelica OpenGL / Angelica Vulkan / Iris / LWJGL3ify**）。
     - **智能多方块自适应高分辨率（最高 `1920×1200`，16 像素对齐）**：默认开启 `t4AutoRes`——单方块 `1×1` 默认 **`1280×960`**（让 Alpine Linux `TER16x32` 字体开箱即得标准 `80×30` 控制台、`8×16` 文本模式 `160×60`，彻底消除旧版 `640×480` 下 `40×15` 字体过大/截断问题），多方块 `W×H` 按精确纵横比自动缩放（如 `2×1` → `1600×800`、`3×2` → `1536×1024`、`4×3` → `1600×1200`、`4×2` → `1920×960`、`5×3` → `1920×1152`、`8×5` → `1920×1200`）；`Deflate BEST_SPEED` 分片包严格 `<= 24 KiB`，打开 GUI 时提升至最高 4+4 包/tick 流畅推流 1080p。
     - 交互式大屏 GUI 新增紧凑工具栏 **`Mode`（`Auto / Text / Pixel`）** 与 **`Res`（`Auto / 640×480 .. 1920×1080`）** 实时切换按钮（服务端按完整多方块 AABB 校验玩家交互距离），并继续保留完整键盘/ESC 穿透、逐像素鼠标/拖拽/滚轮与锐利/平滑滤镜切换。
-    - 连接至 RISC-V 电脑时自动暴露 **`0x50000000`（16 MiB `x8r8g8b8` 线性帧缓冲，分辨率变更时无损等比缩放而不再强制覆写回启动分辨率）**、**多模式 UEFI `EFI_GRAPHICS_OUTPUT_PROTOCOL`（GOP `QueryMode`/`SetMode` 实时重配帧缓冲并修补 FDT `simple-framebuffer`）**、**Modern VirtIO-MMIO v2 2D `virtio-gpu`（`0x1000C000`，PLIC IRQ 13，`device_id=16`，支持 `GET_DISPLAY_INFO`/2D 资源/DMA 传输/刷新与 `VIRTIO_GPU_EVENT_DISPLAY` 实时热缩放中断及快照持久化）**、**Modern VirtIO-MMIO v2 `virtio-input`（`0x1000A000`，PLIC IRQ 11）**，并在屏幕分辨率动态变化时同步更新 `OcConsoleBridge`、UEFI `ConOut`、`VirtIO-Console`（触发 `/dev/hvc0` `SIGWINCH`）、`VirtIO-GPU` 与 OC `screen_resized` 信号。
+    - **多终端严格输入隔离、T4 OC 键盘校验与全栈鼠标/滚轮（`v0.13.0`）**：
+      - **严格输入隔离**：T4 像素模式（`VirtIO-Input` 驱动就绪且非 UEFI）仅路由至 `VirtIO-Input`，文本/UEFI 阶段仅路由至 `OcConsoleBridge`（`ttyS0`/`hvc0`），且挂载监听时屏蔽 OC 线缆广播防止跨机串台或重复键入；经典 OC 屏幕仅接收绑定键盘与绑定屏幕的鼠标信号。
+      - **T4 键盘强校验**：与原版 OC 屏幕保持一致，需在 T4 多方块任意外侧附着原版 OC 键盘（`keyboard`）方可输入字符（未接键盘时 GUI 显示 `[无键盘]` 徽章与闪烁红字提示，服务端同步拒绝键盘输入包，鼠标/滚轮与 `ESC` 关窗不受影响）。
+      - **完整终端鼠标与滚轮**：实现 X10/Normal（`?9`/`?1000`/`?1002`/`?1003`，原始字节无 UTF-8 损坏）、SGR `?1006`、URXVT `?1015`、`DECRQM`、MC→XTerm 按键映射、Shift/Ctrl/Alt 修饰键与滚轮，覆盖经典 OC 屏幕（`touch`/`drag`/`drop`/`scroll` 含精准模式）、T4 文本模式与 T4 像素模式（`VirtIO-Input`）。
+    - 连接至 RISC-V 电脑时自动暴露 **`0x50000000`（16 MiB `x8r8g8b8` 线性帧缓冲，分辨率变更时无损等比缩放而不再强制覆写回启动分辨率）**、**多模式 UEFI `EFI_GRAPHICS_OUTPUT_PROTOCOL`（GOP `QueryMode`/`SetMode` 实时重配帧缓冲并修补 FDT `simple-framebuffer`）**、**Modern VirtIO-MMIO v2 2D `virtio-gpu`（`0x1000C000`，PLIC IRQ 13，`device_id=16`，支持 O(1) 散列表 DMA、64×64 硬件光标、`VIRTIO_GPU_EVENT_DISPLAY` 实时热缩放中断及快照持久化）**、**Modern VirtIO-MMIO v2 `virtio-input`（`0x1000A000`，PLIC IRQ 11）**，并在屏幕分辨率动态变化时同步更新 `OcConsoleBridge`、UEFI `ConOut`、`VirtIO-Console`（触发 `/dev/hvc0` `SIGWINCH`）、`VirtIO-GPU` 与 OC `screen_resized` 信号。
+  - **Tier 3 RISC-V 图形加速卡（`v0.13.0`，`ocriscv:card_gfx_accel` / `riscv_gpu` 组件）与高速 T4 显示管线**：
+    - **原生零 VM-Exit VRAM 光圈 + `ScreenT4Buffer` v2 + `Phase.START` 推流**：TCG-JIT / JNI 引擎原生直通 `0x50000000` 帧缓冲并自动追踪脏图块位图（`1280×960` 全帧写入实测 **`47.81 ms`** vs 旧版 MMIO `266.12 ms`，**5.6x～8.6x 提速、0 VM-Exit**）；`ScreenT4Buffer` v2 零分配编解码（线协议 `0x02` 支持 `SOLID`/`RLE`/`RAW`/`COPY_TILE`/`RGB565_FAST` 与空闲无损细化，实测桌面 UI **降包 12.3x、CPU 编码提速 2.6x**），并在 `ServerTickEvent.Phase.START` 提前同步消除 1-tick 画面延迟。
+    - **硬件 2D 加速与 Turbo T4**：在 T3 机箱/服务器插入 **RISC-V 图形加速卡**（合成：`金锭 + 钻石 + 红石 + T3 芯片 + T3 显卡`）即可解锁 Turbo T4 高速流式推流（GUI 最高 `12` 包/tick、自适应 RGB565 快动编码）、硬件 2D 光栅/DMA 引擎（`0x1000E000`，PLIC IRQ 15）与非特权 Linux 加速通道 **`org.ocriscv.gfx`**（`0x1000F000`，PLIC IRQ 16，`OCG1` 协议，支持清屏、矩形填充/拷贝、画线、多格式 Blit、文本渲染、硬件光标与 `PRESENT`）。
+  - **Tier 2 OC 世界桥接卡（`v0.13.0`，`ocriscv:card_oc_bridge` / `oc_bridge` 组件）与纯 C11 `liboc` / `oc_gfx` SDK**：
+    - **Linux 直连 OpenComputers 世界**：在 T2/T3 机箱或服务器机架插入 **OC 世界桥接卡**（合成：`金锭 + 末影珍珠 + 铁锭 + T2 芯片 + T1 红石卡`），Linux 自动识别 Multiport VirtIO-Console 通道 **`org.ocriscv.bridge`**（`0x1000D000`，PLIC IRQ 14），通过 16 指令 `OCB1` 二进制 RPC 协议调用任意 OC 组件、管理 `Value` 句柄、触发蜂鸣器/电源操作并订阅实时 OC 信号事件；元数据与直接方法零等待工作线程执行，间接方法在 `ServerTickEvent.Phase.END` 有界队列排空（零主线程卡顿、零死锁）。
+    - **内置纯 C11 开发套件软盘（`OC-RISC-V C SDK (liboc)`）**：使用 **空软盘 + 书** 即可合成（源码位于仓库 `sdk/liboc/`），以 VFAT 软盘挂载至 Linux 后开箱即用，包含 `oc.h`/`oc.c`（全套 `OCB1` RPC、红石与调制解调器封装）、`oc_gfx.h`/`oc_gfx.c`（`OCG1` 2D 硬件加速 + 可选 `/dev/mem` MMIO 回退）、`Makefile` 与 5 个完整示例（`oc_ls.c`、`oc_invoke.c`、`oc_redstone.c`、`oc_events.c`、`oc_gfx_demo.c`）。
   - **VT100/ANSI & `ncurses`/`tmux` 深度终端兼容 + `VirtIO-Console`（`/dev/hvc0`）硬件窗口尺寸**：
-    - 完整支持备用屏幕缓冲区（`ESC[?1049h/l`）、DEC 制表符（`ESC(0`/`ESC)0`/`SO`/`SI`）、256 色与 24 位真彩色 SGR（兼容分号 `38;2;r;g;b` 与 ITU T.416 冒号 `38:2::r:g:b`）、`REP`/`ICH`/`DCH`/`ECH`/`CHA`/`VPA`/`DECSTBM`（保护底部状态栏不被 `gpu.copy()` 破坏）、`DECCKM`/`DECOM`/`DECAWM`、零泄漏 `DCS`/`OSC`/`APC` 解析，以及零延迟即时回复 `DA1`/`DA2`/`XTVERSION`/`DECRQM`/`OSC 10&11`/`ESC[18t`/`ESC[6n]`。
-    - 内置 **Modern VirtIO-MMIO v2 `virtio-console`（`0x1000B000`，PLIC IRQ 12，`/dev/hvc0`）**，支持 `VIRTIO_CONSOLE_F_SIZE` 硬件终端尺寸同步并在 `screen_resized` 时发送配置变更中断（`SIGWINCH`），彻底解决不同 `TERM`（如 `xterm-256color` 与 `tmux-256color`）启动 `tmux` 时的 `80×25` 1/4 屏问题。
+    - 完整支持备用屏幕缓冲区（`ESC[?1049h/l`）、DEC 制表符（`ESC(0`/`ESC)0`/`SO`/`SI`）、256 色与 24 位真彩色 SGR（兼容分号 `38;2;r;g;b` 与 ITU T.416 冒号 `38:2::r:g:b`）、`REP`/`ICH`/`DCH`/`ECH`/`CHA`/`VPA`/`DECSTBM`（保护底部状态栏不被 `gpu.copy()` 破坏）、`DECCKM`/`DECOM`/`DECAWM`、零泄漏 `DCS`/`OSC`/`APC` 解析，以及零延迟即时回复 `DA1`/`DA2`/`XTVERSION`/`DECRQM`/`OSC 10&11`/`ESC[16t`/`ESC[18t`/`ESC[6n]`。
+    - 内置 **Modern VirtIO-MMIO v2 `virtio-console`（`0x1000B000`，PLIC IRQ 12，`/dev/hvc0`）**，支持 `VIRTIO_CONSOLE_F_SIZE` 硬件终端尺寸同步、默认内核参数优先 `console=ttyS0 console=hvc0 earlycon=sbi`（自动加载 `virtio_console`），并在快照/世界重载与 `screen_resized` 时实时同步行列并发出 `SIGWINCH`，彻底解决不同 `TERM` 启动 `tmux` 时的 `80×24`/`80×25` 1/4 屏问题。
   - **服务端零卡顿与外部原子虚拟机快照（`v0.10.0`～`v0.11.0`，Config v5）**：
     - **45 秒（900 tick）常规自动存档零卡顿（`< 5 ms`，`< 20 KiB` 区块 NBT）**：常规自动存档永不向区块 NBT 倾倒大内存 Linux RAM，仅写入 `< 20 KiB` 轻量元数据并调用 `SparseDiskBlockBackend.flushAsync()` 异步刷盘；900 tick 自动存档前主动协作让出 `synchronized(machine)` 锁，且默认 `maxSliceMillis=40 ms`（`< 1 tick`），引导盘扫描 I/O 移出主线程至 OC 工作线程。
     - **关服与区块卸载完整外部原子快照（`<世界存档>/ocriscv/snapshots/<uuid>.ocsnap`）**：服务端关闭（`FMLServerStoppingEvent` / 关服钩子）或电脑所在区块卸载（`ChunkEvent.Unload`）时，先同步刷盘全部虚拟磁盘（`flushVirtioBlocks(true)`），再以 64 KiB 逐页流式压缩（`Deflater.BEST_SPEED`、零大堆分配）+ CRC32 校验 + `FD.sync()` + 原子 `Files.move` 完整保存全部非零 RAM、CPU/FPR/CSR、CLINT/PLIC/UART/Syscon、VirtIO-Console/Net/Input、T4 帧缓冲、UEFI Runtime Services 及所有 VirtIO-Blk 槽位状态与磁盘指纹，而区块 NBT 仍仅保留 `< 20 KiB` 快照指针。
@@ -30,24 +40,35 @@
     - **真实虚拟机 UEFI 引导主路径**：自动枚举光驱/刻录机中的原始 `.iso`（只读 `VIRTIO_BLK_F_RO`）、**全部已安装的 OpenComputers 托管硬盘**（原版 OC T1/T2/T3 硬盘与本 Mod 的 `128 MB ~ 4 GB` 大容量硬盘，自动按 UUID 挂载为持久化 64 KiB 分块稀疏磁盘 `.svhd`）、**非托管原生块硬盘（`drive` 组件）**以及旧版显式镜像（`virtio-disk.img`/`disk.img`/`rootfs.img`），统一暴露为多槽位 **VirtIO-MMIO v2 块设备**（`0x10001000..0x10008000`，PLIC IRQ `1..8`，`/dev/vda`..`/dev/vdh`）；直接从原始块设备扇区解析 **El Torito（Sector 17，Platform `0xEF`）/ GPT / MBR** 与 **FAT12/16/32 ESP**，优先从可引导光盘启动、无光盘时自动从已安装系统的 UEFI 硬盘（`/EFI/BOOT/BOOTRISCV64.EFI`）启动，原生运行未经修改的 **GNU GRUB 2** 与 Linux PE32+ EFI Stub，在 OC 屏幕上直接呈现真实 GRUB 交互菜单并引导 Linux 内核！
     - **非 UEFI 镜像无缝回退**：对于不含 UEFI ESP 的精简磁盘或 Buildroot 镜像，自动解析 `grub.cfg`/`extlinux.conf` 或动态扫描 `/boot/` 中的 `vmlinuz*`（含 gzip 与 `CONFIG_EFI_ZBOOT` `"zimg"` 容器）、`Image*`、`vmlinux*` 与配套 `initramfs*`/`initrd*` 直启内核。支持创造/NEI 获取或使用 **空 EEPROM + 指南针** 合成。
   - `RiscOS (RISC-V)` 可启动软盘：默认可选的原生 RV64IMAC 交互式微型操作系统（`/boot/kernel.bin`），支持 `help`、`info`（读取真实 `misa/mcycle/minstret` CSR）、`ls`、`cat`、`lsdev`、`beep`、`echo`、`clear`、`reboot`、`shutdown`。支持创造/NEI、软盘循环合成或使用 **空软盘 + 红石火把** 合成。
-- **光驱（只读）与通电光盘刻录机（CD / DVD / EVD + 服务端 ISO 9660 镜像）**：
-  - **`光驱`（`optical_drive` 组件，严格只读）**：支持漏斗/管道自动化（`ISidedInventory`）、比较器输出（插盘为 15，空盘为 0）、右键插盘、空手或潜行右键弹出。插盘后将光盘以只读方式挂载为全网络可见（`Visibility.Network`）的 OpenComputers `filesystem` 组件，用于读取数据与引导启动，**不允许刻录或修改**。
-  - **`光盘刻录机`（`optical_burner` 组件，需接入 OC 电力）**：内置 `4000` OC 能量缓存（通过 OC 线缆 / 电源转换器 / 电容供电），拥有三种前面板状态灯（空置 / 已插盘 / 激光刻录中）与交互式 GUI：
-    - **GUI 直接通电刻录服务端 `.iso` 镜像**：将任意标准 ISO 9660（支持 Joliet UTF-16BE / Rock Ridge 长文件名 / 多 Extent）镜像文件放入服务端 `config/ocriscv/isos/` 目录，右键打开刻录机 GUI 选择镜像并点击 `Burn ISO` 即可耗电刻录（自动校验光盘容量，支持 `Erase RW` 擦除与 `Finalize` 封盘），也可通过任意 OC 电脑调用 `optical_burner.burnServerIso(name)` 触发。
+- **三方块光学存储生态：光驱（只读）、通电光盘刻录机与通电光盘制造机（`v0.13.0`，CD / DVD / EVD + 服务端 ISO 9660 ROM 压制）**：
+  - **`光驱`（`ocriscv:optical_drive` / `optical_drive` 组件，严格只读）**：支持漏斗/管道自动化（`ISidedInventory`）、比较器输出（插盘为 15，空盘为 0）、右键插盘、空手或潜行右键弹出。插盘后将光盘以只读方式挂载为全网络可见（`Visibility.Network`）的 OpenComputers `filesystem` 组件，用于读取数据与 UEFI/Linux 引导启动，**不允许刻录或修改**。
+  - **`光盘制造机`（`ocriscv:disc_maker` / `disc_maker` 组件，需接入 OC 电力，`v0.13.0` 新增）**：
+    - **全新光盘获取途径**：取代原全部 12 个工作台直合光盘配方（创造模式物品栏保留不变）；光盘制造机自身由 `铁锭 + 活塞 + 玻璃板 + T1 芯片 + 电容` 合成（零光盘前置循环依赖），内置 `6000` OC 能量缓存、3 个互不重叠的专属原料槽（槽 0 基板 / 槽 1 介质层 / 槽 2 镀膜层，自带半透明虚影配方提示与绿/红数量统计，支持 Shift-Click 与漏斗/管道零配置分拣）与 1 个仅允许提取的成品槽（槽 3），支持比较器输出（`15` 成品就绪 / `7` 压制中 / `0` 空闲）、NBT 断点续压与低电自动暂停（保留进度与原料，完工瞬间原子扣料，取消零损耗）。
+    - **严格 ROM 镜像压制与空白可写盘制造**：
+      - **`ROM` 模式**：必须选择三款内置可启动 Live CD（`builtin:alpine_rv` / `builtin:tinycore_rv` / `builtin:debian_rv`，自动锁定 CD 规格）或服务端 `config/ocriscv/isos/` 中的 `.iso` 镜像（GUI 点击任意镜像自动切换至 `ROM` 并选定最小适配规格 `CD → DVD → EVD`，服务端严格校验路径穿越与容量上限），直接压制出永久只读的 `CD-ROM` / `DVD-ROM` / `EVD-ROM` 或 Live CD（刻录机严格拒绝二次刻录/擦除/封盘，放入光驱即可 O(1) 内存挂载 ISO 9660 文件系统并用于 UEFI/Linux 引导）。
+      - **`-R` / `-RW` 模式**：服务端严格忽略任何镜像参数，仅制造空白可写光盘，供后续在光盘刻录机中刻录自定义数据或 ISO。
+  - **`光盘刻录机`（`ocriscv:optical_burner` / `optical_burner` 组件，需接入 OC 电力）**：内置 `4000` OC 能量缓存（通过 OC 线缆 / 电源转换器 / 电容供电），拥有三种前面板状态灯（空置 / 已插盘 / 激光刻录中）与交互式 GUI：
+    - **GUI 直接通电刻录服务端 `.iso` 镜像**：将任意标准 ISO 9660（支持 Joliet UTF-16BE / Rock Ridge 长文件名 / 多 Extent）镜像文件放入服务端 `config/ocriscv/isos/` 目录，右键打开刻录机 GUI 选择镜像并点击 `Burn ISO` 即可耗电刻录到已有可写 `-R`/`-RW` 光盘（自动校验容量，支持 `Erase RW` 擦除与 `Finalize` 封盘，严格拒绝修改 ROM 盘），也可通过任意 OC 电脑调用 `optical_burner.burnServerIso(name)` 触发。
     - **RISC-V 专属自定义内容刻录**：`burnFile`、`appendFile`、`deleteFile`、`mkdir`、`setLabel`、`erase`、`finalizeDisc` 等自定义刻录接口**仅允许运行 `RISC-V (RV64GC)` 架构的计算机调用**且消耗 OC 能量。
-  - **9 种真实容量光盘介质与存档级 UUID 持久化**：
+  - **9 种真实容量光盘介质、制造机配方与存档级 UUID 持久化**：
     - 写入存档的自定义光盘文件采用流式持久化存储于 `<世界存档>/ocriscv_discs/<uuid>/` 目录（光盘物品 NBT 仅保存元数据与 UUID，杜绝大文件撑爆物品 NBT；测试/无存档上下文自动回退 512 KiB 压缩 NBT 并自动迁移旧存档）。
 
-| 介质系列 | 只读压制盘（ROM） | 一次性刻录盘（-R，可封盘） | 可擦写光盘（-RW，可反复擦除） | 真实容量 |
-|---|---|---|---|---|
-| **CD** | `CD-ROM` | `CD-R` | `CD-RW` | **700 MB** (`734,003,200 B`) |
-| **DVD** | `DVD-ROM` | `DVD-R` | `DVD-RW` | **4.7 GB** (`4,700,000,000 B`) |
-| **EVD** | `EVD-ROM` | `EVD-R` | `EVD-RW` | **8.5 GB** (`8,500,000,000 B`) |
+| 规格（真实容量） | 模式 | 槽 0（基板） | 槽 1（介质层） | 槽 2（镀膜层） | OC 耗电 | 耗时 | 产出 |
+|---|---|---|---|---|---|---|---|
+| **CD** (`700 MB` / `734,003,200 B`) | **ROM** | `4× 玻璃板` | `1× 铁锭` | *(无)* | `400 OC` (`20/t`) | `20t` (1.0s) | 压制 `CD-ROM` / 3 款 Live CD |
+| **CD** (`700 MB`) | **-R** | `3× 玻璃板` | `1× 金锭` | `1× 红石` | `600 OC` (`20/t`) | `30t` (1.5s) | 空白 `CD-R`（可封盘） |
+| **CD** (`700 MB`) | **-RW** | `3× 玻璃板` | `1× 钻石` | `1× 红石` | `800 OC` (`20/t`) | `40t` (2.0s) | 空白 `CD-RW`（可反复擦写） |
+| **DVD** (`4.7 GB` / `4,700,000,000 B`) | **ROM** | `4× 玻璃板` | `2× 铁锭` | `4× 青金石` | `1000 OC` (`25/t`) | `40t` (2.0s) | 压制 `DVD-ROM` (ISO) |
+| **DVD** (`4.7 GB`) | **-R** | `4× 玻璃板` | `2× 金锭` | `4× 青金石` | `1250 OC` (`25/t`) | `50t` (2.5s) | 空白 `DVD-R`（可封盘） |
+| **DVD** (`4.7 GB`) | **-RW** | `4× 玻璃板` | `2× 钻石` | `4× 青金石` | `1500 OC` (`25/t`) | `60t` (3.0s) | 空白 `DVD-RW`（可反复擦写） |
+| **EVD** (`8.5 GB` / `8,500,000,000 B`) | **ROM** | `6× 玻璃板` | `2× 铁锭` | `2× 烈焰粉` | `1800 OC` (`30/t`) | `60t` (3.0s) | 压制 `EVD-ROM` (ISO) |
+| **EVD** (`8.5 GB`) | **-R** | `6× 玻璃板` | `2× 金锭` | `2× 绿宝石` | `2400 OC` (`30/t`) | `80t` (4.0s) | 空白 `EVD-R`（可封盘） |
+| **EVD** (`8.5 GB`) | **-RW** | `6× 玻璃板` | `2× 钻石` | `2× 绿宝石` | `3000 OC` (`30/t`) | `100t` (5.0s) | 空白 `EVD-RW`（可反复擦写） |
 
-- **三款预制可启动 RISC-V Linux Live CD**：
-  - **Alpine-RV 3.20 Live CD**（`CD-ROM + 青色染料`）：青白配色终端（`alpine-rv:~# `），精简 Alpine 风格 Live 环境。
-  - **TinyCore-RV 15 Rescue CD**（`CD-ROM + 仙人掌绿`）：绿白配色救援光盘（`tc@tinycore-rv:~$ `），适合快速维护与光盘刻录。
-  - **Debian-RV 12 Minimal Live CD**（`CD-ROM + 玫瑰红`）：红白配色 Debian 精简终端（`root@debian-rv:~# `）。
+- **三款预制可启动 RISC-V Linux Live CD（在光盘制造机中选择内置 ROM 预设压制）**：
+  - **Alpine-RV 3.20 Live CD**（`builtin:alpine_rv`）：青白配色终端（`alpine-rv:~# `），精简 Alpine 风格 Live 环境。
+  - **TinyCore-RV 15 Rescue CD**（`builtin:tinycore_rv`）：绿白配色救援光盘（`tc@tinycore-rv:~$ `），适合快速维护与光盘刻录。
+  - **Debian-RV 12 Minimal Live CD**（`builtin:debian_rv`）：红白配色 Debian 精简终端（`root@debian-rv:~# `）。
   - 全部三款 Live CD 均为真实编译的 RV64IMAC+Zicsr 原生内核（<= 28 KiB，兼容 192 KiB 内存与 T1/T2/T3 显卡），内置命令：`help`、`uname [-a]`、`dmesg`、`free`、`uptime`、`ls`、`cat`、`lsblk`/`lsdev`、`cdinfo`（同时展示只读 `optical_drive` 与通电 `optical_burner` 状态/能量/进度/ISO 名）、`isolist`（列出服务端 `config/ocriscv/isos/` 可刻录镜像及大小）、`burniso <filename>`（命令行触发通电 ISO 刻录）、`burn <path> <text>`、`burnclone`（将当前启动的 Live CD 内核与配置克隆到刻录机中的可写 CD/DVD/EVD 光盘）、`erase`、`finalize`、`eject`、`neofetch`、`memtest`、`clear`、`echo`、`beep`、`reboot`、`poweroff`。
 - **大容量 OpenComputers 硬盘（128 MB ～ 4 GB）与 RISC-V VM 硬盘原生兼容**：
   - 提供 **128 MB**（Tier 1）、**256 MB / 512 MB**（Tier 2）、**1 GB / 4 GB**（Tier 3）五档硬盘，直接插入原版 OC 机箱、服务器、机器人、平板与 RAID 的 `Slot.HDD` 槽位。
@@ -116,7 +137,7 @@ make -C native
 
 构建产物位于 `build/libs/`。将其放入 GTNH 客户端/服务端的 `mods/` 目录（需要安装 GTNH 版 `OpenComputers`）。
 
-## 光驱（`optical_drive`）与刻录机（`optical_burner`）组件 API
+## 光驱（`optical_drive`）、光盘制造机（`disc_maker`）与刻录机（`optical_burner`）组件 API
 
 ### 只读光驱（`optical_drive`）
 
@@ -134,6 +155,20 @@ make -C native
 | `getUsed(): number` | direct | 返回已用空间（字节） |
 | `getFilesystemAddress(): string\|nil` | direct | 返回挂载的只读 `filesystem` 组件地址 |
 | `eject(): boolean` | sync | 从光驱正面弹出当前光盘 |
+
+### 通电光盘制造机（`disc_maker`）
+
+需连接 OC 电网（`6000` OC 能量缓存）。用于压制带服务端 `.iso` / 内置 Live CD 的只读 ROM 光盘或制造空白可写 `-R`/`-RW` 光盘；输入槽 `0..2` 接受对应原料（支持 OreDictionary），输出槽 `3` 仅支持提取。
+
+| 方法 | 类型 | 说明 |
+|---|---|---|
+| `isBusy(): boolean` | direct | 返回当前是否正在压制（含低电暂停状态） |
+| `getProgress(): number, number, number, boolean` | direct | 返回进度百分比（`0..100`）、已完成 tick、总 tick 与是否低电暂停 |
+| `getEnergy(): number, number, number` | direct | 返回 `localBuffer, localBufferSize, globalBuffer` |
+| `getStatus(): string` | direct | 返回当前人类可读状态信息 |
+| `listImages(): table` | direct | 返回可用 ROM 镜像表（3 款 `builtin:*` Live CD 与服务端 `.iso` 文件名 → 字节数，内置镜像为 `0`） |
+| `makeDisc(format: string, mode: string[, imageId: string]): boolean, string` | sync | 发起制造任务：`format` 为 `"cd"`/`"dvd"`/`"evd"`，`mode` 为 `"rom"`/`"r"`/`"rw"`；`rom` 必须指定有效且适配容量的 `imageId`，`r`/`rw` 严格忽略 `imageId` 产出空白盘 |
+| `cancel(): boolean, string` | sync | 取消当前任务，不损耗任何已放入的原材料 |
 
 ### 通电光盘刻录机（`optical_burner`）
 
@@ -156,19 +191,22 @@ make -C native
 | `finalizeDisc(): boolean[, string]` | sync | **仅 RISC-V** + 耗电（GUI 可直接封盘） | 封盘 CD-R / DVD-R / EVD-R，永久锁定为只读 |
 | `eject(): boolean[, string]` | sync | 刻录中禁用 | 从刻录机正面弹出当前光盘 |
 
-### 服务端 ISO 刻录与自定义刻录示例
+### 服务端 ISO 压制、刻录与自定义刻录示例
 
-1. **服务端 ISO 镜像刻录（GUI 或命令行）**：
-   - 将 `.iso` 镜像（例如 `alpine-riscv64.iso` 或自定义 ISO 9660 镜像）放入服务端目录 `config/ocriscv/isos/`。
-   - 将 **光盘刻录机** 接入 OC 电网，右键打开 GUI，放入容量匹配的空白 `CD-R/RW`（700 MB）、`DVD-R/RW`（4.7 GB）或 `EVD-R/RW`（8.5 GB），选中 ISO 点击 `Burn ISO`；或在 RISC-V Linux 终端执行 `isolist` 与 `burniso <filename>`。
-   - 刻录完成后取出光盘放入任意只读 **光驱**，即可挂载并通过纯 Java ISO 9660/Joliet/Rock Ridge 驱动零内存压力直接读取或启动！
-2. **RISC-V 自定义内容刻录与克隆**：
-   - 将 **光驱** 放入 `Alpine-RV 3.20 Live CD`，**光盘刻录机** 接入电源并放入空白 `CD-R`/`DVD-R`/`EVD-RW`，连入同一 RISC-V 计算机的 OC 网络。
+1. **服务端 ISO 镜像直接压制 ROM 光盘（推荐，光盘制造机）**：
+   - 将 `.iso` 镜像（例如 `alpine-standard-*-riscv64.iso` 或自定义 ISO 9660 镜像）放入服务端目录 `config/ocriscv/isos/`。
+   - 将 **光盘制造机** 接入 OC 电网，右键打开 GUI，点击列表中的目标 `.iso`（自动切换为 `ROM` 模式并选定最小适配规格 `CD`/`DVD`/`EVD`），按槽位虚影放入对应原料并点击 `Make`（或通过 OC 电脑调用 `disc_maker.makeDisc("dvd", "rom", "alpine.iso")`）。
+   - 压制完成的 `CD-ROM`/`DVD-ROM`/`EVD-ROM` 为永久只读介质（刻录机禁止修改），直接放入只读 **光驱** 即可 O(1) 内存挂载 ISO 9660 文件系统或启动 UEFI/Linux！
+2. **空白可写盘制造与服务端 ISO 刻录（光盘制造机 + 光盘刻录机）**：
+   - 先在 **光盘制造机** 切换 `-R` 或 `-RW` 模式制造空白可写光盘；
+   - 再将空白光盘放入通电的 **光盘刻录机**，右键打开 GUI 选择 `.iso` 点击 `Burn ISO`，或在 RISC-V 终端执行 `isolist` 与 `burniso <filename>`。
+3. **RISC-V 自定义内容刻录与克隆**：
+   - 在 **光盘制造机** 压制 `Alpine-RV 3.20 Live CD` 并放入 **光驱**，另造一张空白 `CD-R`/`DVD-R`/`EVD-RW` 放入通电的 **光盘刻录机**，连入同一 RISC-V 计算机的 OC 网络。
    - 开机后执行 `cdinfo` 查看光驱与刻录机能量/状态，输入 `burn /notes.txt hello risc-v` 刻录单个文件，或输入 `burnclone` 将当前可启动系统克隆到空白光盘；随后 `finalize` 封盘并 `eject` 取出即可带到其他 RISC-V 计算机启动。
 
 ## 启动约定（Guest ABI）
 
-- **物理内存布局**：`RAM_BASE = 0x80000000`，大小等于计算机内安装的 OC 内存条总容量（默认最小 `64 KiB`，最大 `1 GiB`，最高可配置 `1.5 GiB`，可在 `config/ocriscv.cfg` 调整）。
+- **物理内存布局**：`RAM_BASE = 0x80000000`，大小等于计算机内安装的 OC 内存条总容量（默认最小 `64 KiB`，最大 `1 GiB`，最高可配置 `16 GiB`，可在 `config/ocriscv.cfg` 调整）。
 - **入口寄存器状态**：
   - `pc`：ELF64 `e_entry` 或 Raw Binary 的 `0x80000000`
   - `sp (x2)`：`RAM_BASE + ramSize`
@@ -218,7 +256,7 @@ make -C native
    - （可选联网）插入 OpenComputers **因特网卡（Internet Card）** 并确保 OC 配置允许联网，系统将自动挂载 `VirtIO-Net`（`eth0`，`10.0.2.15/24`，网关/DNS `10.0.2.2`，支持 `udhcpc`/`dhclient`/`ping`/`dig`/`ntp`/`apk`/`wget`/`curl`）；
    - 机箱 EEPROM 槽放入 **`EEPROM (RISC-V Linux)`**（合成：`空 EEPROM + 指南针`）。
 2. **准备内核与镜像（任选其一）**：
-   - **方式一（标准 UEFI 光盘 ISO + OC 硬盘 — 真实虚拟机引导与安装）**：将官方 `riscv64` Linux `.iso`（如 `alpine-standard-*-riscv64.iso`）放入服务端 `config/ocriscv/isos/`，使用光盘刻录机刻录到 CD/DVD/EVD 后插入光驱，并在机箱插入任意 OC 硬盘（推荐本 Mod 的 `512 MB ~ 4 GB` 硬盘）。内置 RISC-V64 UEFI 固件会自动将光盘挂载为 `/dev/vda`（RO）、OC 硬盘挂载为 `/dev/vdb`（RW，持久化至 `<世界存档>/ocriscv/disks/<uuid>.svhd`），按 El Torito / GPT 找到 FAT ESP 并原生运行 **`/EFI/BOOT/BOOTRISCV64.EFI`**；将系统安装至 `/dev/vdb` 并弹出光盘后，下次开机自动从硬盘 UEFI ESP 启动。
+   - **方式一（标准 UEFI 光盘 ISO + OC 硬盘 — 真实虚拟机引导与安装）**：将官方 `riscv64` Linux `.iso`（如 `alpine-standard-*-riscv64.iso`）放入服务端 `config/ocriscv/isos/`，使用 **光盘制造机** 直接压制为只读 `CD-ROM`/`DVD-ROM`/`EVD-ROM`（或刻录至 `-R`/`-RW`）后插入光驱，并在机箱插入任意 OC 硬盘（推荐本 Mod 的 `512 MB ~ 4 GB` 硬盘）。内置 RISC-V64 UEFI 固件会自动将光盘挂载为 `/dev/vda`（RO）、OC 硬盘挂载为 `/dev/vdb`（RW，持久化至 `<世界存档>/ocriscv/disks/<uuid>.svhd`），按 El Torito / GPT 找到 FAT ESP 并原生运行 **`/EFI/BOOT/BOOTRISCV64.EFI`**；将系统安装至 `/dev/vdb` 并弹出光盘后，下次开机自动从硬盘 UEFI ESP 启动。
    - **方式二（OC 硬盘显式镜像 / 非 UEFI 镜像回退）**：在硬盘放入持久化虚拟磁盘镜像（`/virtio-disk.img`、`/disk.img`、`/boot/rootfs.img`）或直接放入 `/boot/vmlinuz-*` / `/boot/Image(.gz)`（支持 gzip 与 EFI `zimg` 容器）、可选 `initramfs*`/`initrd*` 与 `/boot/cmdline.txt` 直接引导。
 3. **默认内核启动参数**：
    - 存在 initrd 且未提供 `/boot/cmdline.txt` 时默认：`console=ttyS0 earlycon=sbi rdinit=/init`
@@ -231,7 +269,7 @@ make -C native
 2. 在机箱 EEPROM 槽放入 **`EEPROM (RISC-V BIOS)`**（用于 RiscOS / Live CD，合成：`空 EEPROM + 红石火把`）或 **`EEPROM (RISC-V Linux)`**（用于真实 `riscv64` Linux / UEFI ISO，合成：`空 EEPROM + 指南针`）。
 3. 选择以下任一启动介质：
    - 在机箱软驱槽或外置磁盘驱动器放入 **`RiscOS (RISC-V)`** 软盘；或
-   - 在与机箱相连的 **光驱** 中放入 **`Alpine-RV 3.20`** / **`TinyCore-RV 15`** / **`Debian-RV 12`** Live CD。
+   - 在与机箱相连的 **光驱** 中放入由 **光盘制造机** 压制的 **`Alpine-RV 3.20`** / **`TinyCore-RV 15`** / **`Debian-RV 12`** Live CD 或服务端 `.iso` ROM 光盘。
 4. 开机后 BIOS 将自动加载 `/boot/kernel.bin` 并进入交互式终端。
 
 ## BIOS 引导协议与固件重新编译

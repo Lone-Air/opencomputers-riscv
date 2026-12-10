@@ -107,10 +107,12 @@ public class AlpineIsoBootTest {
         String adapted = RiscVArchitecture.adaptBootloaderCmdline(grubEntry.cmdline, true);
         assertNotNull(adapted);
         assertTrue("Expected console=ttyS0 in: " + adapted, adapted.contains("console=ttyS0"));
+        assertTrue("Expected console=hvc0 in: " + adapted, adapted.contains("console=hvc0"));
         assertTrue("Expected earlycon=sbi in: " + adapted, adapted.contains("earlycon=sbi"));
         assertFalse("Expected quiet to be removed in: " + adapted, adapted.contains("quiet"));
         assertTrue("Expected virtio_mmio module in: " + adapted, adapted.contains("virtio_mmio"));
         assertTrue("Expected virtio_blk module in: " + adapted, adapted.contains("virtio_blk"));
+        assertTrue("Expected virtio_console module in: " + adapted, adapted.contains("virtio_console"));
         assertTrue("Expected isofs module in: " + adapted, adapted.contains("isofs"));
 
         // Preserve explicit console= if present.

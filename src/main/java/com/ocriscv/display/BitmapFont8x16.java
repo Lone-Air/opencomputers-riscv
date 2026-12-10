@@ -112,6 +112,54 @@ public final class BitmapFont8x16 {
     }
 
     /**
+     * Renders a single 8x16 glyph at pixel position {@code (x, y)} and returns {@code true} only
+     * if at least one pixel in {@code pixels} actually changed.
+     */
+    public static boolean renderGlyphDiff(int[] pixels, int stride, int bufWidth, int bufHeight, int x, int y, char ch,
+        int fgRgb24, int bgRgb24) {
+        if (pixels == null || bufWidth <= 0 || bufHeight <= 0 || stride < bufWidth) {
+            return false;
+        }
+        if (x >= bufWidth || y >= bufHeight || x + GLYPH_WIDTH <= 0 || y + GLYPH_HEIGHT <= 0) {
+            return false;
+        }
+
+        byte[] glyph = lookupGlyph(ch);
+        if (glyph == null) {
+            if (ch >= 0x2800 && ch <= 0x28FF) {
+                glyph = new byte[GLYPH_HEIGHT];
+                synthesizeBraille(ch - 0x2800, glyph);
+            } else {
+                glyph = FALLBACK_GLYPH;
+            }
+        }
+
+        int fgArgb = 0xFF00_0000 | (fgRgb24 & 0x00FF_FFFF);
+        int bgArgb = 0xFF00_0000 | (bgRgb24 & 0x00FF_FFFF);
+
+        int rowStart = Math.max(0, -y);
+        int rowEnd = Math.min(GLYPH_HEIGHT, bufHeight - y);
+        int colStart = Math.max(0, -x);
+        int colEnd = Math.min(GLYPH_WIDTH, bufWidth - x);
+
+        boolean changed = false;
+        for (int r = rowStart; r < rowEnd; r++) {
+            int bits = glyph[r] & 0xFF;
+            int rowBase = (y + r) * stride + x;
+            for (int c = colStart; c < colEnd; c++) {
+                boolean lit = (bits & (0x80 >>> c)) != 0;
+                int val = lit ? fgArgb : bgArgb;
+                int idx = rowBase + c;
+                if (pixels[idx] != val) {
+                    pixels[idx] = val;
+                    changed = true;
+                }
+            }
+        }
+        return changed;
+    }
+
+    /**
      * Renders only foreground ("lit") pixels of a glyph, leaving background pixels untouched.
      */
     public static void renderGlyphTransparentBg(int[] pixels, int stride, int bufWidth, int bufHeight, int x, int y,

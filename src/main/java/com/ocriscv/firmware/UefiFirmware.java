@@ -383,6 +383,8 @@ public final class UefiFirmware {
     private final FramebufferDevice framebuffer;
     private final boolean virtioInputEnabled;
     private final boolean virtioGpuEnabled;
+    private final boolean fdtGfxAccelEnabled;
+    private final boolean fdtOcBridgeEnabled;
     private int fdtBlkCount;
     private boolean fdtVirtioConsoleEnabled;
 
@@ -461,6 +463,8 @@ public final class UefiFirmware {
         this.framebuffer = framebuffer;
         this.virtioInputEnabled = virtioInputEnabled;
         this.virtioGpuEnabled = virtioGpuEnabled;
+        this.fdtGfxAccelEnabled = DeviceTreeBuilder.isThreadDefaultGfxAccel();
+        this.fdtOcBridgeEnabled = DeviceTreeBuilder.isThreadDefaultOcBridge();
         this.firmwareBase = alignDown(ramEnd - FIRMWARE_RESERVE_BYTES, UefiConstants.PAGE_SIZE);
         this.stubBase = firmwareBase + STUB_PAGE_OFFSET;
         this.stubEnd = stubBase + (long) MAX_SERVICE_ID * STUB_STRIDE;
@@ -2934,7 +2938,9 @@ public final class UefiFirmware {
             fbW,
             fbH,
             virtioInputEnabled,
-            virtioGpuEnabled);
+            virtioGpuEnabled,
+            fdtGfxAccelEnabled,
+            fdtOcBridgeEnabled);
         long maxFdtBytes = STACK_AREA_OFFSET - FDT_AREA_OFFSET;
         if (dtb.length <= maxFdtBytes) {
             ram.writeBytes(fdtBase, dtb);
@@ -3125,6 +3131,7 @@ public final class UefiFirmware {
                 || dstYLong > fbHLong - heightLong) {
                 return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
             }
+            framebuffer.snapshotVramToJava();
             int dstX = (int) dstXLong;
             int dstY = (int) dstYLong;
             for (int r = 0; r < height; r++) {
@@ -3135,6 +3142,7 @@ public final class UefiFirmware {
                     framebuffer.write32(dstRowOff + (long) c * 4L, pixel);
                 }
             }
+            framebuffer.syncJavaToNativeVram();
             return retVal(cpu, UefiConstants.EFI_SUCCESS);
         }
 
@@ -3149,6 +3157,7 @@ public final class UefiFirmware {
                 || dstYLong > 0x00FF_FFFFL) {
                 return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
             }
+            framebuffer.snapshotVramToJava();
             int srcX = (int) srcXLong;
             int srcY = (int) srcYLong;
             for (int r = 0; r < height; r++) {
@@ -3172,6 +3181,7 @@ public final class UefiFirmware {
                 || dstYLong > fbHLong - heightLong) {
                 return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
             }
+            framebuffer.snapshotVramToJava();
             int srcX = (int) srcXLong;
             int srcY = (int) srcYLong;
             int dstX = (int) dstXLong;
@@ -3191,6 +3201,7 @@ public final class UefiFirmware {
                     framebuffer.write32(dstRowOff + (long) c * 4L, tmp[base + c]);
                 }
             }
+            framebuffer.syncJavaToNativeVram();
             return retVal(cpu, UefiConstants.EFI_SUCCESS);
         }
 

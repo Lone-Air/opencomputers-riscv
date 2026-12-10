@@ -50,7 +50,8 @@ public final class NativeExecutionSession implements AutoCloseable {
         }
     }
 
-    private long handle;
+    private final Object vramLock = new Object();
+    private volatile long handle;
 
     // Reusable per-session scratch arrays to avoid heap allocation in hot execution slices.
     private final long[] regsBuf = new long[32];
@@ -83,10 +84,12 @@ public final class NativeExecutionSession implements AutoCloseable {
 
     @Override
     public synchronized void close() {
-        if (handle != 0L) {
-            long h = handle;
-            handle = 0L;
-            NativeCpuBridge.destroy(h);
+        synchronized (vramLock) {
+            if (handle != 0L) {
+                long h = handle;
+                handle = 0L;
+                NativeCpuBridge.destroy(h);
+            }
         }
     }
 
@@ -149,6 +152,48 @@ public final class NativeExecutionSession implements AutoCloseable {
 
     public long getJitVmExitSteps() {
         return NativeCpuBridge.getJitVmExitSteps(requireOpenHandle());
+    }
+
+    /**
+     * Configures (or disables when {@code base == 0 || width <= 0 || height <= 0}) the native
+     * linear 32bpp VRAM aperture for zero-VM-exit framebuffer reads and writes.
+     */
+    public void configureVram(long base, int width, int height) {
+        synchronized (vramLock) {
+            long h = this.handle;
+            if (h != 0L) {
+                NativeCpuBridge.nativeConfigureVram(h, base, width, height);
+            }
+        }
+    }
+
+    /**
+     * Copies Java pixel data into the active native VRAM aperture (or clears native VRAM to zero
+     * when {@code srcPixels == null}), updating dirty bits and write flag cleanly.
+     */
+    public void writeVramPixels(int[] srcPixels, boolean markDirty, boolean hasWrites) {
+        synchronized (vramLock) {
+            long h = this.handle;
+            if (h != 0L) {
+                NativeCpuBridge.nativeWriteVramPixels(h, srcPixels, markDirty, hasWrites);
+            }
+        }
+    }
+
+    /**
+     * Atomically drains dirty {@code 32x32} tiles from native VRAM into {@code dstPixels} and
+     * records their bitset words into {@code outDirtyBits} in one bulk JNI call.
+     *
+     * @return {@code true} if guest pixel writes have occurred in native VRAM
+     */
+    public boolean drainVramDirtyTiles(int[] dstPixels, long[] outDirtyBits) {
+        synchronized (vramLock) {
+            long h = this.handle;
+            if (h == 0L) {
+                return false;
+            }
+            return NativeCpuBridge.nativeDrainVramDirtyTiles(h, dstPixels, outDirtyBits);
+        }
     }
 
     private void packCpuState(RiscVCpu cpu) {
@@ -423,9 +468,9 @@ public final class NativeExecutionSession implements AutoCloseable {
                 }
 
                 // Check wall-clock deadline and cooperative yield periodically on MMIO bursts
-                // (every 16 MMIO ops, or on every VirtIO queue notify) so heavy disk/console I/O
+                // (every 16 MMIO ops, or on every VirtIO/GfxAccel queue notify) so heavy disk/console/gfx I/O
                 // cannot overrun maxSliceMillis or stall server autosave/pause.
-                if ((mmioExitCount & 15) == 0 || (mmioAddr >= 0x1000_1000L && mmioAddr < 0x1000_D000L)) {
+                if ((mmioExitCount & 15) == 0 || (mmioAddr >= 0x1000_1000L && mmioAddr < 0x1001_0000L)) {
                     if ((deadlineNanos != 0L && System.nanoTime() - deadlineNanos >= 0L)
                         || (yieldCheck != null && yieldCheck.shouldYield())) {
                         finalExitCode = NativeCpuBridge.EXIT_BUDGET;

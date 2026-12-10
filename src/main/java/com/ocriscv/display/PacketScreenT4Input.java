@@ -31,6 +31,13 @@ public class PacketScreenT4Input implements IMessage {
     public static final int MOD_CTRL = 1 << 1;
     public static final int MOD_ALT = 1 << 2;
 
+    /**
+     * Bit shift for keyboard modifier bits ({@link #MOD_SHIFT}/{@link #MOD_CTRL}/{@link #MOD_ALT}) in mouse packets.
+     */
+    public static final int MOUSE_KEY_MODS_SHIFT = 4;
+    /** 3-bit mask for Shift/Ctrl/Alt modifiers after shifting right by {@link #MOUSE_KEY_MODS_SHIFT}. */
+    public static final int MOUSE_KEY_MODS_MASK = 0x07;
+
     /** Maximum allowed player distance squared for interactive input (16 blocks). */
     public static final double MAX_INPUT_DIST_SQ = 16.0D * 16.0D;
 
@@ -70,20 +77,37 @@ public class PacketScreenT4Input implements IMessage {
     }
 
     public static PacketScreenT4Input mouseMove(int x, int y, int z, int px, int py) {
-        return new PacketScreenT4Input(x, y, z, TYPE_MOUSE_MOVE, px, py, '\0', 0);
+        return mouseMove(x, y, z, px, py, 0, 0);
     }
 
     public static PacketScreenT4Input mouseMove(int x, int y, int z, int px, int py, int heldButtonPlusOne) {
-        return new PacketScreenT4Input(x, y, z, TYPE_MOUSE_MOVE, px, py, '\0', heldButtonPlusOne & 0x0F);
+        return mouseMove(x, y, z, px, py, heldButtonPlusOne, 0);
+    }
+
+    public static PacketScreenT4Input mouseMove(int x, int y, int z, int px, int py, int heldButtonPlusOne,
+        int keyMods) {
+        int packed = (heldButtonPlusOne & 0x0F) | ((keyMods & MOUSE_KEY_MODS_MASK) << MOUSE_KEY_MODS_SHIFT);
+        return new PacketScreenT4Input(x, y, z, TYPE_MOUSE_MOVE, px, py, '\0', packed);
     }
 
     public static PacketScreenT4Input mouseButton(int x, int y, int z, boolean pressed, int px, int py, int button) {
-        return new PacketScreenT4Input(x, y, z, pressed ? TYPE_MOUSE_DOWN : TYPE_MOUSE_UP, px, py, '\0', button & 0x0F);
+        return mouseButton(x, y, z, pressed, px, py, button, 0);
+    }
+
+    public static PacketScreenT4Input mouseButton(int x, int y, int z, boolean pressed, int px, int py, int button,
+        int keyMods) {
+        int packed = (button & 0x0F) | ((keyMods & MOUSE_KEY_MODS_MASK) << MOUSE_KEY_MODS_SHIFT);
+        return new PacketScreenT4Input(x, y, z, pressed ? TYPE_MOUSE_DOWN : TYPE_MOUSE_UP, px, py, '\0', packed);
     }
 
     public static PacketScreenT4Input mouseScroll(int x, int y, int z, int px, int py, int delta) {
+        return mouseScroll(x, y, z, px, py, delta, 0);
+    }
+
+    public static PacketScreenT4Input mouseScroll(int x, int y, int z, int px, int py, int delta, int keyMods) {
         byte clampedDelta = (byte) Math.max(-127, Math.min(127, delta));
-        return new PacketScreenT4Input(x, y, z, TYPE_MOUSE_SCROLL, px, py, '\0', clampedDelta);
+        char packedMods = (char) (keyMods & MOUSE_KEY_MODS_MASK);
+        return new PacketScreenT4Input(x, y, z, TYPE_MOUSE_SCROLL, px, py, packedMods, clampedDelta);
     }
 
     public static PacketScreenT4Input guiState(int x, int y, int z, boolean open) {

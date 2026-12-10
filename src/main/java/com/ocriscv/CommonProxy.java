@@ -1,9 +1,13 @@
 package com.ocriscv;
 
+import java.util.List;
+
 import net.minecraft.entity.player.EntityPlayer;
 
 import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.optical.TileEntityOpticalBurner;
+import com.ocriscv.optical.TileEntityOpticalDiscMaker;
+import com.ocriscv.optical.net.PacketDiscMakerSync;
 
 /**
  * Common (dedicated-server-safe) Forge sided proxy for OpenComputers RISC-V.
@@ -28,6 +32,21 @@ public class CommonProxy {
      */
     public Object createOpticalBurnerGui(EntityPlayer player, TileEntityOpticalBurner burner) {
         return null;
+    }
+
+    /**
+     * Creates the client-side {@code GuiOpticalDiscMaker} (returns {@code null} on dedicated servers).
+     */
+    public Object createDiscMakerGui(EntityPlayer player, TileEntityOpticalDiscMaker maker) {
+        return null;
+    }
+
+    /**
+     * Applies a received {@link PacketDiscMakerSync} on the client (no-op on dedicated servers).
+     */
+    public void handleDiscMakerSync(int x, int y, int z, int formatId, int modeId, String selectedImageId,
+        String status, List<PacketDiscMakerSync.IsoInfo> isos) {
+        // No-op on dedicated server.
     }
 
     /**

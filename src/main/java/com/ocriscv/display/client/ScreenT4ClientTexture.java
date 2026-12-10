@@ -2,6 +2,7 @@ package com.ocriscv.display.client;
 
 import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
+import java.util.List;
 
 import net.minecraft.client.renderer.texture.TextureUtil;
 
@@ -34,10 +35,9 @@ import cpw.mods.fml.relauncher.SideOnly;
 @SideOnly(Side.CLIENT)
 public final class ScreenT4ClientTexture {
 
-    private static final int MAX_TILE_UPLOADS_PER_FRAME = 128;
-
     private final ByteBuffer tileUploadBuf = BufferUtils
         .createByteBuffer(ScreenT4Buffer.TILE_SIZE * ScreenT4Buffer.TILE_SIZE * 4);
+    private final int[] tileRectScratch = new int[4];
     private final AngelicaRenderCompat.PixelUnpackGuard unpackGuard = new AngelicaRenderCompat.PixelUnpackGuard();
 
     private ByteBuffer fullUploadBuf;
@@ -164,49 +164,92 @@ public final class ScreenT4ClientTexture {
             return;
         }
 
-        int[] dirty = buffer.drainDirtyTileIndices(MAX_TILE_UPLOADS_PER_FRAME);
+        int totalTiles = buffer.getTotalTiles();
+        int[] dirty = buffer.drainDirtyTileIndices(totalTiles);
         if (dirty.length == 0) {
             return;
         }
 
-        // When a single frame saturates the per-frame tile cap (for example full-screen clear or
-        // scroll), coalesce into a single full-frame glTexSubImage2D transfer to avoid tearing and
-        // minimize Vulkan copy-pass submissions.
-        if (dirty.length >= MAX_TILE_UPLOADS_PER_FRAME) {
-            uploadFullSubImage(buffer, w, h);
+        List<int[]> rects = ScreenT4Buffer.coalesceDirtyTiles(dirty, buffer.getTilesX(), buffer.getTilesY(), w, h);
+        if (rects.isEmpty()) {
             return;
+        }
+
+        // Single full-frame coalesced upload when dirty area exceeds 65%
+        if (rects.size() == 1) {
+            int[] only = rects.get(0);
+            if (only[0] == 0 && only[1] == 0 && only[2] == w && only[3] == h) {
+                uploadFullSubImage(buffer, w, h);
+                return;
+            }
         }
 
         unpackGuard.begin();
         try {
-            for (int i = 0; i < dirty.length; i++) {
-                if (buffer.getResolutionGeneration() != lastResGen) {
-                    break;
+            if (dirty.length <= 8) {
+                // Fast individual tile path (zero heap allocation, <= 4 KiB per tile)
+                for (int i = 0; i < dirty.length; i++) {
+                    if (buffer.getResolutionGeneration() != lastResGen) {
+                        break;
+                    }
+                    if (!buffer.copyTileRgba(dirty[i], tileUploadBuf, tileRectScratch)) {
+                        continue;
+                    }
+                    int rx = tileRectScratch[0];
+                    int ry = tileRectScratch[1];
+                    int rw = tileRectScratch[2];
+                    int rh = tileRectScratch[3];
+                    if (rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || rx + rw > texWidth || ry + rh > texHeight) {
+                        continue;
+                    }
+                    if (tileUploadBuf.remaining() < rw * rh * 4) {
+                        continue;
+                    }
+                    GL11.glTexSubImage2D(
+                        GL11.GL_TEXTURE_2D,
+                        0,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        GL11.GL_RGBA,
+                        GL11.GL_UNSIGNED_BYTE,
+                        tileUploadBuf);
                 }
-                int[] rect = buffer.copyTileRgba(dirty[i], tileUploadBuf);
-                if (rect == null) {
-                    continue;
+            } else {
+                // Coalesced horizontal-strip / dirty-bbox uploads (<= 8 GL copy commands, zero-copy Vulkan safe!)
+                for (int i = 0; i < rects.size(); i++) {
+                    if (buffer.getResolutionGeneration() != lastResGen) {
+                        break;
+                    }
+                    int[] rect = rects.get(i);
+                    int rx = rect[0];
+                    int ry = rect[1];
+                    int rw = rect[2];
+                    int rh = rect[3];
+                    if (rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || rx + rw > texWidth || ry + rh > texHeight) {
+                        continue;
+                    }
+                    int neededBytes = rw * rh * 4;
+                    ByteBuffer uploadBuf = (neededBytes <= tileUploadBuf.capacity()) ? tileUploadBuf
+                        : ensureFullUploadBuffer(rw, rh);
+                    if (!buffer.copyRectRgba(rx, ry, rw, rh, uploadBuf)) {
+                        continue;
+                    }
+                    if (uploadBuf.remaining() < neededBytes) {
+                        continue;
+                    }
+                    GL11.glTexSubImage2D(
+                        GL11.GL_TEXTURE_2D,
+                        0,
+                        rx,
+                        ry,
+                        rw,
+                        rh,
+                        GL11.GL_RGBA,
+                        GL11.GL_UNSIGNED_BYTE,
+                        uploadBuf);
                 }
-                int rx = rect[0];
-                int ry = rect[1];
-                int rw = rect[2];
-                int rh = rect[3];
-                if (rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || rx + rw > texWidth || ry + rh > texHeight) {
-                    continue;
-                }
-                if (tileUploadBuf.remaining() < rw * rh * 4) {
-                    continue;
-                }
-                GL11.glTexSubImage2D(
-                    GL11.GL_TEXTURE_2D,
-                    0,
-                    rx,
-                    ry,
-                    rw,
-                    rh,
-                    GL11.GL_RGBA,
-                    GL11.GL_UNSIGNED_BYTE,
-                    tileUploadBuf);
             }
         } finally {
             unpackGuard.end();

@@ -6,6 +6,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -72,13 +73,19 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     /** In-world live view radius squared (48 blocks). */
     private static final double VIEW_RANGE_SQ = 48.0D * 48.0D;
     /** Maximum dirty-tile delta packets broadcast per server tick (idle / GUI open). */
-    private static final int MAX_LIVE_PACKETS_PER_TICK_IDLE = 2;
-    private static final int MAX_LIVE_PACKETS_PER_TICK_GUI = 4;
+    public static final int MAX_LIVE_PACKETS_PER_TICK_IDLE = 2;
+    public static final int MAX_LIVE_PACKETS_PER_TICK_GUI = 4;
+    /** Turbo-mode live delta packet budgets unlocked by the Tier 3 Graphics Accelerator Card. */
+    public static final int TURBO_LIVE_PACKETS_PER_TICK_IDLE = 6;
+    public static final int TURBO_LIVE_PACKETS_PER_TICK_GUI = 12;
     /** Maximum progressive full-sync packets sent per server tick (idle / GUI open). */
     private static final int MAX_SYNC_PACKETS_PER_TICK_IDLE = 2;
     private static final int MAX_SYNC_PACKETS_PER_TICK_GUI = 4;
-    /** Maximum tiles attempted per packet before adaptive binary search enforces &lt;= 24 KiB. */
-    private static final int TILES_PER_BATCH_HINT = 64;
+    /** Maximum tiles attempted per packet before streaming packer stops cleanly &lt;= 24 KiB. */
+    public static final int TILES_PER_BATCH_HINT = 64;
+    public static final int TURBO_TILES_PER_BATCH_HINT = 128;
+    /** Dirty tile backlog threshold activating adaptive RGB565 fast-motion mode in Turbo streaming. */
+    public static final int TURBO_FAST_MOTION_DIRTY_THRESHOLD = 512;
     /** Minimum ticks between consecutive full-sync restarts per player (same resolution). */
     private static final long FULL_SYNC_COOLDOWN_TICKS = 20L;
 
@@ -90,11 +97,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
         void onKeyEvent(int lwjglKeyCode, int linuxKeyCode, char typedChar, boolean pressed, int modifiers);
 
-        void onMouseMove(int px, int py, int screenWidth, int screenHeight);
+        void onMouseMove(int px, int py, int screenWidth, int screenHeight, int heldButton, int keyMods);
 
-        void onMouseButton(int button, boolean pressed, int px, int py, int screenWidth, int screenHeight);
+        void onMouseButton(int button, boolean pressed, int px, int py, int screenWidth, int screenHeight, int keyMods);
 
-        void onMouseScroll(int delta, int px, int py, int screenWidth, int screenHeight);
+        void onMouseScroll(int delta, int px, int py, int screenWidth, int screenHeight, int keyMods);
     }
 
     private static final class PlayerSyncCursor {
@@ -142,6 +149,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private volatile InputListener inputListener;
     private volatile VirtioInputDevice attachedVirtioInput;
     private volatile Uart16550Device attachedUart;
+    private volatile boolean turboStreamingEnabled;
 
     // Client-side tracking (plain primitives; zero client-only class fields!)
     private int clientLastSeq;
@@ -295,6 +303,25 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         getOrigin().attachedUart = uart;
     }
 
+    public void setTurboStreamingEnabled(boolean enabled) {
+        getOrigin().turboStreamingEnabled = enabled;
+    }
+
+    public boolean isTurboStreamingEnabled() {
+        return getOrigin().turboStreamingEnabled;
+    }
+
+    public int getEffectiveMaxLivePacketsPerTick(boolean guiOpen) {
+        if (isTurboStreamingEnabled()) {
+            return guiOpen ? TURBO_LIVE_PACKETS_PER_TICK_GUI : TURBO_LIVE_PACKETS_PER_TICK_IDLE;
+        }
+        return guiOpen ? MAX_LIVE_PACKETS_PER_TICK_GUI : MAX_LIVE_PACKETS_PER_TICK_IDLE;
+    }
+
+    public int getEffectiveTilesPerBatchHint() {
+        return isTurboStreamingEnabled() ? TURBO_TILES_PER_BATCH_HINT : TILES_PER_BATCH_HINT;
+    }
+
     public void scheduleMultiBlockCheck() {
         this.shouldCheckMultiBlock = true;
     }
@@ -354,18 +381,126 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     // -------------------------------------------------------------------------
 
     /**
-     * Looks up a neighboring {@link TileEntityScreenT4} at {@code (x, y, z)}. Protected so unit
-     * tests can provide an in-memory coordinate grid without bootstrapping a full Minecraft world.
+     * Looks up a neighboring {@link TileEntity} at {@code (x, y, z)}. Protected so unit tests can
+     * provide an in-memory coordinate grid without bootstrapping a full Minecraft world.
      */
-    protected TileEntityScreenT4 getScreenAt(int x, int y, int z) {
+    protected TileEntity getTileEntityAt(int x, int y, int z) {
         if (worldObj == null || !worldObj.blockExists(x, y, z)) {
             return null;
         }
         TileEntity te = worldObj.getTileEntity(x, y, z);
+        return (te != null && !te.isInvalid()) ? te : null;
+    }
+
+    /**
+     * Looks up a neighboring {@link TileEntityScreenT4} at {@code (x, y, z)}. Protected so unit
+     * tests can provide an in-memory coordinate grid without bootstrapping a full Minecraft world.
+     */
+    protected TileEntityScreenT4 getScreenAt(int x, int y, int z) {
+        TileEntity te = getTileEntityAt(x, y, z);
         if (te instanceof TileEntityScreenT4 && !te.isInvalid()) {
             return (TileEntityScreenT4) te;
         }
         return null;
+    }
+
+    /**
+     * Returns whether {@code te} is an OpenComputers Keyboard that is validly connected on
+     * {@code sideOnKeyboard} (matching native OC {@code Screen.hasKeyboard()} and
+     * {@code Keyboard.hasNodeOnSide()} on both server and client without hard-depending on OC
+     * internal Scala classes).
+     */
+    static boolean isAttachedOcKeyboard(TileEntity te, ForgeDirection sideOnKeyboard) {
+        if (te == null || te.isInvalid() || sideOnKeyboard == null || sideOnKeyboard == ForgeDirection.UNKNOWN) {
+            return false;
+        }
+        boolean isOcKeyboardClass = "li.cil.oc.common.tileentity.Keyboard".equals(
+            te.getClass()
+                .getName());
+        boolean isKeyboardComponent = false;
+        if (!isOcKeyboardClass && te instanceof Environment) {
+            Node n = ((Environment) te).node();
+            if (n instanceof Component && "keyboard".equals(((Component) n).name())) {
+                isKeyboardComponent = true;
+            }
+        }
+        if (!isOcKeyboardClass && !isKeyboardComponent) {
+            return false;
+        }
+        if (te instanceof SidedEnvironment && !((SidedEnvironment) te).canConnect(sideOnKeyboard)) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Returns whether any block in this Tier 4 multiblock screen has an adjacent, validly oriented
+     * OpenComputers Keyboard attached (matching native OC {@code Screen.hasKeyboard()}).
+     */
+    public boolean hasKeyboard() {
+        TileEntityScreenT4 orig = getOrigin();
+        if (orig == null || orig.isInvalid()) {
+            return false;
+        }
+        if (orig.screens.isEmpty()) {
+            return hasKeyboardAdjacentToBlock(orig);
+        }
+        for (TileEntityScreenT4 member : orig.screens) {
+            if (member != null && !member.isInvalid() && hasKeyboardAdjacentToBlock(member)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasKeyboardAdjacentToBlock(TileEntityScreenT4 member) {
+        for (int i = 0; i < ForgeDirection.VALID_DIRECTIONS.length; i++) {
+            ForgeDirection dir = ForgeDirection.VALID_DIRECTIONS[i];
+            TileEntity neighbor = member
+                .getTileEntityAt(member.xCoord + dir.offsetX, member.yCoord + dir.offsetY, member.zCoord + dir.offsetZ);
+            if (isAttachedOcKeyboard(neighbor, dir.getOpposite())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns the OpenComputers component addresses of all keyboards physically attached to any
+     * constituent block of this Tier 4 multiblock screen.
+     */
+    public List<String> getAttachedKeyboardAddresses() {
+        TileEntityScreenT4 orig = getOrigin();
+        if (orig == null || orig.isInvalid()) {
+            return Collections.emptyList();
+        }
+        Set<String> addresses = new LinkedHashSet<String>();
+        if (orig.screens.isEmpty()) {
+            collectAdjacentKeyboardAddresses(orig, addresses);
+        } else {
+            for (TileEntityScreenT4 member : orig.screens) {
+                if (member != null && !member.isInvalid()) {
+                    collectAdjacentKeyboardAddresses(member, addresses);
+                }
+            }
+        }
+        return new ArrayList<String>(addresses);
+    }
+
+    private static void collectAdjacentKeyboardAddresses(TileEntityScreenT4 member, Set<String> out) {
+        for (int i = 0; i < ForgeDirection.VALID_DIRECTIONS.length; i++) {
+            ForgeDirection dir = ForgeDirection.VALID_DIRECTIONS[i];
+            TileEntity neighbor = member
+                .getTileEntityAt(member.xCoord + dir.offsetX, member.yCoord + dir.offsetY, member.zCoord + dir.offsetZ);
+            if (isAttachedOcKeyboard(neighbor, dir.getOpposite()) && neighbor instanceof Environment) {
+                Node node = ((Environment) neighbor).node();
+                if (node != null && node.address() != null
+                    && !node.address()
+                        .isEmpty()) {
+                    out.add(node.address());
+                }
+            }
+        }
     }
 
     private TileEntityScreenT4 getCompatibleOriginAt(TileEntityScreenT4 baseOrigin, int offsetR, int offsetU) {
@@ -610,6 +745,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         InputListener savedListener = oldOrig.inputListener;
         VirtioInputDevice savedVinp = oldOrig.attachedVirtioInput;
         Uart16550Device savedUart = oldOrig.attachedUart;
+        boolean savedTurbo = oldOrig.turboStreamingEnabled;
         boolean savedAutoRes = oldOrig.autoResolution;
         int savedMode = (oldOrig.buffer != null) ? oldOrig.buffer.getDisplayMode() : ScreenT4Buffer.MODE_AUTO;
         int savedW = (oldOrig.buffer != null) ? oldOrig.buffer.getWidth() : ScreenT4Buffer.DEFAULT_WIDTH;
@@ -636,6 +772,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         excluded.inputListener = null;
         excluded.attachedVirtioInput = null;
         excluded.attachedUart = null;
+        excluded.turboStreamingEnabled = false;
         excluded.guiOpenPlayers.clear();
         excluded.fullSyncQueues.clear();
 
@@ -652,6 +789,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             s.inputListener = null;
             s.attachedVirtioInput = null;
             s.attachedUart = null;
+            s.turboStreamingEnabled = false;
             s.guiOpenPlayers.clear();
             s.fullSyncQueues.clear();
             s.autoResolution = savedAutoRes;
@@ -708,6 +846,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             primarySurvivor.inputListener = savedListener;
             primarySurvivor.attachedVirtioInput = savedVinp;
             primarySurvivor.attachedUart = savedUart;
+            primarySurvivor.turboStreamingEnabled = savedTurbo;
             primarySurvivor.guiOpenPlayers.addAll(savedGuiPlayers);
         }
 
@@ -735,6 +874,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 excluded.inputListener = savedListener;
                 excluded.attachedVirtioInput = savedVinp;
                 excluded.attachedUart = savedUart;
+                excluded.turboStreamingEnabled = savedTurbo;
                 excluded.guiOpenPlayers.addAll(savedGuiPlayers);
             }
             excluded.checkMultiBlock();
@@ -848,16 +988,25 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
         ScreenT4Buffer buf = ensureBufferAllocated();
         boolean guiOpen = !guiOpenPlayers.isEmpty();
-        int maxLive = guiOpen ? MAX_LIVE_PACKETS_PER_TICK_GUI : MAX_LIVE_PACKETS_PER_TICK_IDLE;
+        boolean turbo = this.turboStreamingEnabled;
+        int maxLive = getEffectiveMaxLivePacketsPerTick(guiOpen);
+        int batchHint = getEffectiveTilesPerBatchHint();
         int maxSync = guiOpen ? MAX_SYNC_PACKETS_PER_TICK_GUI : MAX_SYNC_PACKETS_PER_TICK_IDLE;
         int maxPacketsThisTick = maxLive + maxSync;
         int totalPacketsSent = 0;
 
+        // If idle (no fresh dirty tiles), auto-refine any Turbo fast-motion RGB565 tiles to lossless RGB24!
+        if (!buf.hasDirtyTiles() && buf.hasRefinementTiles()) {
+            buf.promoteLossyTilesForRefinement();
+        }
+
         // 1. Broadcast live dirty-tile deltas (<= 24 KiB each).
+        boolean allowCleanCopy = fullSyncQueues.isEmpty();
         int liveSent = 0;
         while (liveSent < maxLive && totalPacketsSent < maxPacketsThisTick && buf.hasDirtyTiles()) {
+            boolean useFastRgb565 = turbo && buf.getDirtyTileCount() > TURBO_FAST_MOTION_DIRTY_THRESHOLD;
             ScreenT4Buffer.EncodedBatch batch = buf
-                .encodeDirtyBatch(TILES_PER_BATCH_HINT, ScreenT4Buffer.MAX_PACKET_PAYLOAD_BYTES);
+                .encodeDirtyBatch(batchHint, ScreenT4Buffer.MAX_PACKET_PAYLOAD_BYTES, allowCleanCopy, useFastRgb565);
             if (batch == null) {
                 break;
             }
@@ -908,7 +1057,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 ScreenT4Buffer.EncodedBatch batch = buf.encodeTilesBatch(
                     cursor.tileOrder,
                     cursor.nextIndex,
-                    TILES_PER_BATCH_HINT,
+                    batchHint,
                     ScreenT4Buffer.MAX_PACKET_PAYLOAD_BYTES);
                 if (batch == null || batch.tileCount <= 0) {
                     it.remove();
@@ -1080,6 +1229,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         Uart16550Device uart = this.attachedUart;
 
         if (eventType == PacketScreenT4Input.TYPE_KEY_DOWN || eventType == PacketScreenT4Input.TYPE_KEY_UP) {
+            // Authoritative server gate matching native OC screens: keyboard input requires an
+            // attached OC Keyboard block adjacent to any block of this T4 multiblock screen.
+            if (!hasKeyboard()) {
+                return;
+            }
             boolean pressed = (eventType == PacketScreenT4Input.TYPE_KEY_DOWN);
             int lwjglKey = arg0 & 0xFF;
             int linuxKey = VirtioInputDevice.lwjglToLinuxKey(lwjglKey);
@@ -1094,7 +1248,10 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             if (uart != null && pressed) {
                 forwardKeyToUart(uart, lwjglKey, typedChar, mods);
             }
-            if (screenNode != null && screenNode.network() != null) {
+            // When driven by an active RISC-V Linux VM (listener != null), do NOT broadcast
+            // key_down/key_up over the OC cable network (prevents duplicate delivery into the VM
+            // and stops leaking keystrokes to other computers sharing the cable).
+            if (listener == null && screenNode != null && screenNode.network() != null) {
                 screenNode.sendToReachable(
                     "computer.signal",
                     pressed ? "key_down" : "key_up",
@@ -1110,40 +1267,45 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int py = Math.max(0, Math.min(fbHeight - 1, arg1));
 
         if (eventType == PacketScreenT4Input.TYPE_MOUSE_MOVE) {
+            int heldBtnPlusOne = modifiers & 0x0F;
+            int heldButton = (heldBtnPlusOne >= 1 && heldBtnPlusOne <= 3) ? (heldBtnPlusOne - 1) : -1;
+            int keyMods = (modifiers >>> PacketScreenT4Input.MOUSE_KEY_MODS_SHIFT)
+                & PacketScreenT4Input.MOUSE_KEY_MODS_MASK;
             if (listener != null) {
-                listener.onMouseMove(px, py, fbWidth, fbHeight);
+                listener.onMouseMove(px, py, fbWidth, fbHeight, heldButton, keyMods);
             }
             if (virtio != null) {
                 virtio.pushMouseMovePixel(px, py, fbWidth, fbHeight);
             }
-            if (screenNode != null && screenNode.network() != null && (modifiers & 0x0F) != 0) {
+            if (listener == null && screenNode != null && screenNode.network() != null && heldButton >= 0) {
                 screenNode.sendToReachable(
                     "computer.signal",
                     "drag",
                     screenNode.address(),
                     Integer.valueOf(px),
                     Integer.valueOf(py),
-                    Integer.valueOf((modifiers & 0x0F) - 1),
+                    Integer.valueOf(heldButton),
                     playerName);
             }
         } else if (eventType == PacketScreenT4Input.TYPE_MOUSE_DOWN || eventType == PacketScreenT4Input.TYPE_MOUSE_UP) {
             boolean pressed = (eventType == PacketScreenT4Input.TYPE_MOUSE_DOWN);
             int button = modifiers & 0x0F;
+            int keyMods = (modifiers >>> PacketScreenT4Input.MOUSE_KEY_MODS_SHIFT)
+                & PacketScreenT4Input.MOUSE_KEY_MODS_MASK;
             if (button > 2) {
                 return;
             }
             if (listener != null) {
-                listener.onMouseMove(px, py, fbWidth, fbHeight);
-                listener.onMouseButton(button, pressed, px, py, fbWidth, fbHeight);
+                listener.onMouseButton(button, pressed, px, py, fbWidth, fbHeight, keyMods);
             }
             if (virtio != null) {
                 virtio.pushMouseMovePixel(px, py, fbWidth, fbHeight);
                 virtio.pushMouseButton(button, pressed);
             }
-            if (pressed && screenNode != null && screenNode.network() != null) {
+            if (listener == null && screenNode != null && screenNode.network() != null) {
                 screenNode.sendToReachable(
                     "computer.signal",
-                    "touch",
+                    pressed ? "touch" : "drop",
                     screenNode.address(),
                     Integer.valueOf(px),
                     Integer.valueOf(py),
@@ -1152,13 +1314,15 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             }
         } else if (eventType == PacketScreenT4Input.TYPE_MOUSE_SCROLL) {
             int delta = modifiers; // signed byte
+            int keyMods = typedChar & PacketScreenT4Input.MOUSE_KEY_MODS_MASK;
             if (listener != null) {
-                listener.onMouseScroll(delta, px, py, fbWidth, fbHeight);
+                listener.onMouseScroll(delta, px, py, fbWidth, fbHeight, keyMods);
             }
             if (virtio != null) {
+                virtio.pushMouseMovePixel(px, py, fbWidth, fbHeight);
                 virtio.pushMouseWheel(delta);
             }
-            if (screenNode != null && screenNode.network() != null) {
+            if (listener == null && screenNode != null && screenNode.network() != null) {
                 screenNode.sendToReachable(
                     "computer.signal",
                     "scroll",
@@ -1332,7 +1496,18 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
     @Override
     public Node sidedNode(ForgeDirection side) {
-        return canConnect(side) ? screenNode : null;
+        if (canConnect(side)) {
+            return screenNode;
+        }
+        // Match native OC Screen.sidedNode: allow a keyboard mounted directly on the front face
+        // to connect to this screen's network node.
+        if (side != null && side != ForgeDirection.UNKNOWN) {
+            TileEntity neighbor = getTileEntityAt(xCoord + side.offsetX, yCoord + side.offsetY, zCoord + side.offsetZ);
+            if (isAttachedOcKeyboard(neighbor, side.getOpposite())) {
+                return screenNode;
+            }
+        }
+        return null;
     }
 
     @Override
@@ -1705,5 +1880,13 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     public Object[] getTextResolution(Context context, Arguments args) {
         ScreenT4Buffer buf = getBuffer();
         return new Object[] { Integer.valueOf(buf.getTextColumns()), Integer.valueOf(buf.getTextRows()) };
+    }
+
+    @Callback(
+        direct = true,
+        doc = "function():table -- Returns the list of OpenComputers keyboard addresses attached to this screen.")
+    public Object[] getKeyboards(Context context, Arguments args) {
+        List<String> keyboards = getAttachedKeyboardAddresses();
+        return new Object[] { keyboards.toArray(new String[keyboards.size()]) };
     }
 }

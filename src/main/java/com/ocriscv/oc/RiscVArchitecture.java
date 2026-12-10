@@ -36,6 +36,7 @@ import com.ocriscv.cpu.NativeLoader;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.RiscVCpu;
 import com.ocriscv.cpu.TrapException;
+import com.ocriscv.display.GraphicsAcceleratorEnvironment;
 import com.ocriscv.display.PacketScreenT4Input;
 import com.ocriscv.display.ScreenT4Buffer;
 import com.ocriscv.display.TileEntityScreenT4;
@@ -49,6 +50,7 @@ import com.ocriscv.optical.TileEntityOpticalDrive;
 import com.ocriscv.platform.ClintDevice;
 import com.ocriscv.platform.DeviceTreeBuilder;
 import com.ocriscv.platform.FramebufferDevice;
+import com.ocriscv.platform.GfxAccelDevice;
 import com.ocriscv.platform.OcFloppyBlockBackend;
 import com.ocriscv.platform.PhysicalBus;
 import com.ocriscv.platform.PlicDevice;
@@ -58,9 +60,11 @@ import com.ocriscv.platform.SysconDevice;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
 import com.ocriscv.platform.VirtioConsoleDevice;
+import com.ocriscv.platform.VirtioGfxChannelDevice;
 import com.ocriscv.platform.VirtioGpuDevice;
 import com.ocriscv.platform.VirtioInputDevice;
 import com.ocriscv.platform.VirtioNetDevice;
+import com.ocriscv.platform.VirtioOcBridgeDevice;
 
 import li.cil.oc.api.Driver;
 import li.cil.oc.api.driver.Item;
@@ -69,6 +73,7 @@ import li.cil.oc.api.fs.Handle;
 import li.cil.oc.api.fs.Mode;
 import li.cil.oc.api.machine.Architecture;
 import li.cil.oc.api.machine.Callback;
+import li.cil.oc.api.machine.Context;
 import li.cil.oc.api.machine.ExecutionResult;
 import li.cil.oc.api.machine.LimitReachedException;
 import li.cil.oc.api.machine.Machine;
@@ -147,7 +152,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private static final String[] LINUX_ROOTFS_PATHS = new String[] { "/virtio-disk.img", "/disk.img",
         "/boot/rootfs.ext2", "/boot/rootfs.img", "/rootfs.img" };
 
-    private static final String ALPINE_DEFAULT_BOOTARGS = "console=ttyS0 earlycon=sbi modules=loop,squashfs,sd-mod,usb-storage,virtio_mmio,virtio_blk,virtio_net,virtio_console,virtio_input,virtio_gpu,isofs";
+    private static final String ALPINE_DEFAULT_BOOTARGS = "console=ttyS0 console=hvc0 earlycon=sbi modules=loop,squashfs,sd-mod,usb-storage,virtio_mmio,virtio_blk,virtio_net,virtio_console,virtio_input,virtio_gpu,isofs";
 
     /** Execution engine mode currently driving a RISC-V machine instance. */
     public enum ExecutionMode {
@@ -383,6 +388,40 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     /**
+     * Synchronizes dirty Tier 4 TrueColor screen displays (2D Graphics Accelerator, VirtIO-GPU,
+     * native VRAM framebuffer, or TrueColor text) for all active RISC-V machines on
+     * {@code ServerTickEvent (Phase.START)}, right before {@code World.updateEntities()} ticks
+     * {@link TileEntityScreenT4#updateEntity()} — eliminating 50 ms (1-tick) frame lag while
+     * keeping classic OpenComputers GPU flushes safely on {@code Phase.END}.
+     */
+    public static void syncAllT4DisplaysOnServerThread() {
+        List<RiscVArchitecture> snapshot;
+        synchronized (ACTIVE_ARCHITECTURES) {
+            expungeStaleArchitecturesLocked();
+            if (ACTIVE_ARCHITECTURES.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<RiscVArchitecture>(ACTIVE_ARCHITECTURES.values());
+        }
+        for (int i = 0; i < snapshot.size(); i++) {
+            RiscVArchitecture arch = snapshot.get(i);
+            if (arch == null || !arch.linuxMode) {
+                continue;
+            }
+            Machine m = arch.machine;
+            if (m == null) {
+                continue;
+            }
+            try {
+                if (!safeMachineIsRunning(m) || safeMachineIsPaused(m)) {
+                    continue;
+                }
+                arch.syncT4DisplayOnServerThread();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
      * Flushes dirty console snapshots for all active running RISC-V machines on the Minecraft
      * server thread. Invoked once per server tick (up to 20 FPS) from FML
      * {@code TickEvent.ServerTickEvent (Phase.END)}.
@@ -410,6 +449,38 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     continue;
                 }
                 arch.flushPendingConsoleOnServerThread();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * Drains queued server-thread OC World Bridge RPC calls (indirect component/value invokes,
+     * {@code LimitReachedException} retries, beep/power) and expired {@code SIGNAL_PULL} waits
+     * across all active running Linux RISC-V machines on {@code ServerTickEvent.Phase.END}.
+     */
+    public static void drainAllOcBridgesOnServerThread() {
+        List<RiscVArchitecture> snapshot;
+        synchronized (ACTIVE_ARCHITECTURES) {
+            expungeStaleArchitecturesLocked();
+            if (ACTIVE_ARCHITECTURES.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<RiscVArchitecture>(ACTIVE_ARCHITECTURES.values());
+        }
+        for (int i = 0; i < snapshot.size(); i++) {
+            RiscVArchitecture arch = snapshot.get(i);
+            if (arch == null || !arch.linuxMode || arch.virtioOcBridge == null) {
+                continue;
+            }
+            Machine m = arch.machine;
+            if (m == null) {
+                continue;
+            }
+            try {
+                if (!safeMachineIsRunning(m) || safeMachineIsPaused(m)) {
+                    continue;
+                }
+                arch.drainOcBridgeOnServerThread();
             } catch (Throwable ignored) {}
         }
     }
@@ -543,11 +614,25 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private FramebufferDevice framebuffer;
     private VirtioInputDevice virtioInput;
     private VirtioGpuDevice virtioGpu;
+    private GfxAccelDevice gfxAccel;
+    private VirtioGfxChannelDevice virtioGfxChannel;
+    private volatile GraphicsAcceleratorEnvironment attachedGfxAccelEnv;
+    private VirtioOcBridgeDevice virtioOcBridge;
+    private volatile OcBridgeEnvironment attachedOcBridgeEnv;
     private volatile TileEntityScreenT4 attachedScreenT4;
     private volatile boolean screenT4WasPixelMode;
     private volatile boolean screenT4WasVirtioGpu;
-    private volatile int lastScreenT4ResGen;
+    private volatile boolean screenT4WasGfxAccel;
+    private volatile int lastScreenT4ResGen = -1;
     private volatile boolean pendingScreenT4Bind;
+    private volatile boolean pendingConsoleResolutionSync;
+    private volatile String boundClassicScreenForKeyboards;
+    private volatile Set<String> boundScreenKeyboards = Collections.emptySet();
+    private volatile boolean boundScreenKeyboardsKnown;
+    private volatile boolean boundScreenKeyboardsDirty = true;
+    private volatile long lastKeyboardRefreshWorldTime = Long.MIN_VALUE;
+    private int lastClassicMouseCol = 1;
+    private int lastClassicMouseRow = 1;
     private volatile boolean pendingUnloadSnapshot;
     private volatile boolean snapshotWrittenThisLifecycle;
     private PendingExternalSnapshot pendingExternalSnapshot;
@@ -754,6 +839,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return virtioGpu;
     }
 
+    public GfxAccelDevice getGfxAccel() {
+        return gfxAccel;
+    }
+
+    public VirtioGfxChannelDevice getVirtioGfxChannel() {
+        return virtioGfxChannel;
+    }
+
+    public boolean hasGraphicsAccelerator() {
+        return gfxAccel != null;
+    }
+
+    public VirtioOcBridgeDevice getVirtioOcBridge() {
+        return virtioOcBridge;
+    }
+
+    public boolean hasOcBridge() {
+        return virtioOcBridge != null;
+    }
+
     public TileEntityScreenT4 getAttachedScreenT4() {
         TileEntityScreenT4 cur = attachedScreenT4;
         return (cur != null) ? cur.getOrigin() : null;
@@ -932,6 +1037,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private void closeNativeSession() {
+        if (framebuffer != null) {
+            framebuffer.detachNativeSession();
+        }
         if (cpu != null && cpu.getRam() != null) {
             cpu.getRam()
                 .detachNativeHandle();
@@ -966,6 +1074,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private void initPlatform(RamMemory ram) {
         closeNativeSession();
         detachScreenT4Display();
+        detachOcBridge();
         closeVirtioBlocks();
         resetTelemetry();
         if (!OcRiscVConfig.enableNativeAccelerator) {
@@ -1148,18 +1257,195 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return orig;
     }
 
+    private void detachGraphicsAccelerator() {
+        GraphicsAcceleratorEnvironment prevEnv = this.attachedGfxAccelEnv;
+        this.attachedGfxAccelEnv = null;
+        if (prevEnv != null) {
+            prevEnv.unbindRuntimeDevices();
+        }
+        this.gfxAccel = null;
+        this.virtioGfxChannel = null;
+        this.screenT4WasGfxAccel = false;
+    }
+
+    private VirtioOcBridgeDevice.BridgeHost createOcBridgeHost() {
+        return new VirtioOcBridgeDevice.BridgeHost() {
+
+            @Override
+            public Machine getMachine() {
+                return machine;
+            }
+
+            @Override
+            public Component findVisibleComponent(String address) {
+                return RiscVArchitecture.this.findVisibleComponent(address);
+            }
+
+            @Override
+            public long getTotalMemoryBytes() {
+                RiscVCpu c = cpu;
+                return (c != null && c.getRam() != null) ? c.getRam()
+                    .getSizeBytes() : memoryBytes;
+            }
+
+            @Override
+            public long getFreeMemoryBytes() {
+                RiscVCpu c = cpu;
+                if (c == null || c.getRam() == null) {
+                    return 0L;
+                }
+                long total = c.getRam()
+                    .getSizeBytes();
+                long used = (long) c.getRam()
+                    .getAllocatedPageCount() * (long) RamMemory.PAGE_SIZE;
+                return Math.max(0L, total - used);
+            }
+
+            @Override
+            public void requestPower(boolean reboot) {
+                SysconDevice sc = syscon;
+                if (sc != null) {
+                    sc.write32(0L, reboot ? SysconDevice.FINISHER_RESET : SysconDevice.FINISHER_PASS);
+                } else if (!reboot && machine != null) {
+                    machine.stop();
+                }
+            }
+        };
+    }
+
+    private void detachOcBridge() {
+        OcBridgeEnvironment prevEnv = this.attachedOcBridgeEnv;
+        this.attachedOcBridgeEnv = null;
+        if (prevEnv != null) {
+            prevEnv.unbindRuntimeDevice();
+        }
+        VirtioOcBridgeDevice prevBridge = this.virtioOcBridge;
+        this.virtioOcBridge = null;
+        if (prevBridge != null) {
+            prevBridge.closeBridge();
+        }
+    }
+
+    private boolean hasOcBridgeComponent() {
+        return !findComponentsOfType(OcBridgeEnvironment.COMPONENT_NAME).isEmpty();
+    }
+
+    private OcBridgeEnvironment findOcBridgeEnvironment() {
+        List<String> addrs = findComponentsOfType(OcBridgeEnvironment.COMPONENT_NAME);
+        for (int i = 0; i < addrs.size(); i++) {
+            Component comp = findVisibleComponent(addrs.get(i));
+            if (comp != null && comp.host() instanceof OcBridgeEnvironment) {
+                return (OcBridgeEnvironment) comp.host();
+            }
+        }
+        return null;
+    }
+
+    private void attachOcBridgeIfPresent() {
+        detachOcBridge();
+        if (!hasOcBridgeComponent() || cpu == null || physicalBus == null || plic == null) {
+            return;
+        }
+        VirtioOcBridgeDevice bridge = new VirtioOcBridgeDevice(cpu.getRam(), plic, createOcBridgeHost());
+        this.virtioOcBridge = bridge;
+        physicalBus.registerDevice(bridge);
+
+        OcBridgeEnvironment env = findOcBridgeEnvironment();
+        this.attachedOcBridgeEnv = env;
+        if (env != null) {
+            env.bindRuntimeDevice(bridge);
+        }
+    }
+
+    /**
+     * Drains queued server-thread OC World Bridge RPC calls for this VM on the Minecraft server
+     * thread, asserting PLIC IRQ 14 and syncing CSRs if any replies or signal timeouts were emitted.
+     */
+    public int drainOcBridgeOnServerThread() {
+        VirtioOcBridgeDevice bridge = this.virtioOcBridge;
+        if (bridge == null) {
+            return 0;
+        }
+        if (this.attachedOcBridgeEnv == null) {
+            OcBridgeEnvironment env = findOcBridgeEnvironment();
+            if (env != null) {
+                this.attachedOcBridgeEnv = env;
+                env.bindRuntimeDevice(bridge);
+            }
+        }
+        int emitted = bridge.drainServerThreadCalls();
+        if (emitted > 0 && plic != null && cpu != null) {
+            plic.updateCsrs(cpu.getCsrs());
+        }
+        return emitted;
+    }
+
+    private boolean hasGraphicsAcceleratorComponent() {
+        return !findComponentsOfType(GraphicsAcceleratorEnvironment.COMPONENT_NAME).isEmpty();
+    }
+
+    private GraphicsAcceleratorEnvironment findGraphicsAcceleratorEnvironment() {
+        List<String> addrs = findComponentsOfType(GraphicsAcceleratorEnvironment.COMPONENT_NAME);
+        for (int i = 0; i < addrs.size(); i++) {
+            Component comp = findVisibleComponent(addrs.get(i));
+            if (comp != null && comp.host() instanceof GraphicsAcceleratorEnvironment) {
+                return (GraphicsAcceleratorEnvironment) comp.host();
+            }
+        }
+        return null;
+    }
+
+    private void attachGraphicsAcceleratorIfPresent(TileEntityScreenT4 screenT4) {
+        detachGraphicsAccelerator();
+        TileEntityScreenT4 orig = (screenT4 != null && !screenT4.isInvalid()) ? screenT4.getOrigin() : null;
+        if (!hasGraphicsAcceleratorComponent() || cpu == null || physicalBus == null || plic == null) {
+            if (orig != null) {
+                orig.setTurboStreamingEnabled(false);
+            }
+            return;
+        }
+        int initW = (orig != null) ? orig.getBuffer()
+            .getWidth() : ((framebuffer != null) ? framebuffer.getWidth() : ScreenT4Buffer.DEFAULT_WIDTH);
+        int initH = (orig != null) ? orig.getBuffer()
+            .getHeight() : ((framebuffer != null) ? framebuffer.getHeight() : ScreenT4Buffer.DEFAULT_HEIGHT);
+        GfxAccelDevice accel = new GfxAccelDevice(cpu.getRam(), plic, initW, initH);
+        VirtioGfxChannelDevice channel = new VirtioGfxChannelDevice(cpu.getRam(), plic, accel);
+        this.gfxAccel = accel;
+        this.virtioGfxChannel = channel;
+        this.screenT4WasGfxAccel = false;
+        physicalBus.registerDevice(accel);
+        physicalBus.registerDevice(channel);
+
+        GraphicsAcceleratorEnvironment env = findGraphicsAcceleratorEnvironment();
+        this.attachedGfxAccelEnv = env;
+        if (env != null) {
+            env.bindRuntimeDevices(accel, channel, orig);
+        } else {
+            accel.setTurboMode(true);
+            if (orig != null) {
+                orig.setTurboStreamingEnabled(true);
+            }
+        }
+    }
+
     private void detachScreenT4Display() {
         TileEntityScreenT4 prev = this.attachedScreenT4;
         if (prev != null) {
             prev.setInputListener(null);
+            prev.setTurboStreamingEnabled(false);
             this.attachedScreenT4 = null;
         }
-        this.framebuffer = null;
+        if (this.framebuffer != null) {
+            this.framebuffer.detachNativeSession();
+            this.framebuffer = null;
+        }
         this.virtioInput = null;
         this.virtioGpu = null;
+        detachGraphicsAccelerator();
         this.screenT4WasPixelMode = false;
         this.screenT4WasVirtioGpu = false;
-        this.lastScreenT4ResGen = 0;
+        this.screenT4WasGfxAccel = false;
+        this.lastScreenT4ResGen = -1;
         this.pendingScreenT4Bind = false;
     }
 
@@ -1171,6 +1457,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         TileEntityScreenT4 orig = screen.getOrigin();
         ScreenT4Buffer buf = orig.getBuffer();
         FramebufferDevice fb = new FramebufferDevice(buf.getWidth(), buf.getHeight());
+        if (this.nativeSession != null && this.nativeSession.isOpen()) {
+            fb.attachNativeSession(this.nativeSession);
+        }
         VirtioInputDevice vinp = new VirtioInputDevice(cpu.getRam(), plic);
         VirtioGpuDevice vgpu = new VirtioGpuDevice(cpu.getRam(), plic, buf.getWidth(), buf.getHeight());
         this.framebuffer = fb;
@@ -1178,12 +1467,55 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.virtioGpu = vgpu;
         this.screenT4WasPixelMode = false;
         this.screenT4WasVirtioGpu = false;
-        this.lastScreenT4ResGen = buf.getResolutionGeneration();
+        this.screenT4WasGfxAccel = false;
+        this.lastScreenT4ResGen = -1;
 
         physicalBus.registerDevice(fb);
         physicalBus.registerDevice(vinp);
         physicalBus.registerDevice(vgpu);
         bindScreenT4Listener(orig);
+    }
+
+    private boolean isScreenT4PixelInputActive() {
+        VirtioInputDevice dev = this.virtioInput;
+        return this.screenT4WasPixelMode && !isUefiActive() && dev != null && dev.isDriverReady();
+    }
+
+    private OcConsoleBridge.ReplySink getActiveConsoleSink() {
+        final VirtioConsoleDevice hvc = this.virtioConsole;
+        final Uart16550Device u = this.uart;
+        boolean routeToHvc = hvc != null && hvc.isDriverReady()
+            && hvc.hasTxActivity()
+            && (virtioConsoleLastTx || u == null || !u.isRxIrqEnabled());
+        if (routeToHvc) {
+            return new OcConsoleBridge.ReplySink() {
+
+                @Override
+                public void pushRxBytes(byte[] bytes) {
+                    hvc.pushRxBytes(bytes);
+                }
+            };
+        }
+        if (u != null) {
+            return new OcConsoleBridge.ReplySink() {
+
+                @Override
+                public void pushRxBytes(byte[] bytes) {
+                    u.pushRxBytes(bytes);
+                }
+            };
+        }
+        return null;
+    }
+
+    private static int clampInt(int value, int min, int max) {
+        if (value < min) {
+            return min;
+        }
+        if (value > max) {
+            return max;
+        }
+        return value;
     }
 
     private void bindScreenT4Listener(TileEntityScreenT4 screen) {
@@ -1201,45 +1533,92 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
             @Override
             public void onKeyEvent(int lwjglKeyCode, int linuxKeyCode, char typedChar, boolean pressed, int modifiers) {
-                VirtioInputDevice dev = virtioInput;
-                if (dev != null && linuxKeyCode > 0) {
-                    dev.pushKey(linuxKeyCode, pressed);
+                if (isScreenT4PixelInputActive()) {
+                    // Pixel mode: route EXCLUSIVELY to VirtIO-Input (tty1..tty6 / GUI), never ttyS0/hvc0!
+                    VirtioInputDevice dev = virtioInput;
+                    if (dev != null && linuxKeyCode > 0) {
+                        dev.pushKey(linuxKeyCode, pressed);
+                    }
+                    return;
                 }
+                // Text mode (or UEFI / pre-driver): route EXCLUSIVELY to OcConsoleBridge (ttyS0/hvc0), never
+                // VirtIO-Input!
                 if (pressed) {
                     forwardScreenT4KeyToConsole(lwjglKeyCode, typedChar, modifiers);
                 }
             }
 
             @Override
-            public void onMouseMove(int px, int py, int screenWidth, int screenHeight) {
-                VirtioInputDevice dev = virtioInput;
-                if (dev != null) {
-                    dev.pushMouseMovePixel(px, py, screenWidth, screenHeight);
+            public void onMouseMove(int px, int py, int screenWidth, int screenHeight, int heldButton, int keyMods) {
+                if (isScreenT4PixelInputActive()) {
+                    VirtioInputDevice dev = virtioInput;
+                    if (dev != null) {
+                        dev.pushMouseMovePixel(px, py, screenWidth, screenHeight);
+                    }
+                    return;
+                }
+                OcConsoleBridge bridge = consoleBridge;
+                OcConsoleBridge.ReplySink sink = getActiveConsoleSink();
+                if (bridge != null && sink != null) {
+                    int col = clampInt((px / 8) + 1, 1, bridge.getWidth());
+                    int row = clampInt((py / 16) + 1, 1, bridge.getHeight());
+                    if (heldButton >= 0) {
+                        bridge.feedMouseDrag(sink, col, row, heldButton, keyMods);
+                    } else {
+                        bridge.feedMouseMove(sink, col, row, keyMods);
+                    }
                 }
             }
 
             @Override
-            public void onMouseButton(int button, boolean pressed, int px, int py, int screenWidth, int screenHeight) {
-                VirtioInputDevice dev = virtioInput;
-                if (dev != null) {
-                    dev.pushMouseMovePixel(px, py, screenWidth, screenHeight);
-                    dev.pushMouseButton(button, pressed);
+            public void onMouseButton(int button, boolean pressed, int px, int py, int screenWidth, int screenHeight,
+                int keyMods) {
+                if (isScreenT4PixelInputActive()) {
+                    VirtioInputDevice dev = virtioInput;
+                    if (dev != null) {
+                        dev.pushMouseMovePixel(px, py, screenWidth, screenHeight);
+                        dev.pushMouseButton(button, pressed);
+                    }
+                    return;
+                }
+                OcConsoleBridge bridge = consoleBridge;
+                OcConsoleBridge.ReplySink sink = getActiveConsoleSink();
+                if (bridge != null && sink != null) {
+                    int col = clampInt((px / 8) + 1, 1, bridge.getWidth());
+                    int row = clampInt((py / 16) + 1, 1, bridge.getHeight());
+                    if (pressed) {
+                        bridge.feedMousePress(sink, col, row, button, keyMods);
+                    } else {
+                        bridge.feedMouseRelease(sink, col, row, button, keyMods);
+                    }
                 }
             }
 
             @Override
-            public void onMouseScroll(int delta, int px, int py, int screenWidth, int screenHeight) {
-                VirtioInputDevice dev = virtioInput;
-                if (dev != null) {
-                    dev.pushMouseWheel(delta);
+            public void onMouseScroll(int delta, int px, int py, int screenWidth, int screenHeight, int keyMods) {
+                if (isScreenT4PixelInputActive()) {
+                    VirtioInputDevice dev = virtioInput;
+                    if (dev != null) {
+                        dev.pushMouseMovePixel(px, py, screenWidth, screenHeight);
+                        dev.pushMouseWheel(delta);
+                    }
+                    return;
+                }
+                OcConsoleBridge bridge = consoleBridge;
+                OcConsoleBridge.ReplySink sink = getActiveConsoleSink();
+                if (bridge != null && sink != null) {
+                    int col = clampInt((px / 8) + 1, 1, bridge.getWidth());
+                    int row = clampInt((py / 16) + 1, 1, bridge.getHeight());
+                    bridge.feedMouseWheel(sink, col, row, delta, keyMods);
                 }
             }
         });
     }
 
     private void bindScreenT4IfPresent() {
-        if (this.attachedScreenT4 != null
-            || (this.framebuffer == null && this.virtioInput == null && this.virtioGpu == null)) {
+        if (this.attachedScreenT4 != null || (this.framebuffer == null && this.virtioInput == null
+            && this.virtioGpu == null
+            && this.gfxAccel == null)) {
             this.pendingScreenT4Bind = false;
             return;
         }
@@ -1252,22 +1631,33 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             if (this.virtioGpu != null && this.virtioGpu.hasActiveScanout()) {
                 this.virtioGpu.markAllDirty();
             }
+            if (this.gfxAccel != null) {
+                if (this.gfxAccel.hasPresentedFrame()) {
+                    this.gfxAccel.markFrontAllDirty();
+                }
+                GraphicsAcceleratorEnvironment env = this.attachedGfxAccelEnv;
+                if (env == null) {
+                    env = findGraphicsAcceleratorEnvironment();
+                    this.attachedGfxAccelEnv = env;
+                }
+                if (env != null) {
+                    env.bindRuntimeDevices(this.gfxAccel, this.virtioGfxChannel, screen);
+                } else {
+                    screen.setTurboStreamingEnabled(this.gfxAccel.isTurboMode());
+                }
+            }
         }
     }
 
     private void forwardScreenT4KeyToConsole(int lwjglKeyCode, char typedChar, int modifiers) {
         boolean appCursorKeys = (consoleBridge != null && consoleBridge.isApplicationCursorKeys());
-        VirtioConsoleDevice hvc = this.virtioConsole;
-        if (hvc != null && hvc.isDriverReady() && virtioConsoleLastTx) {
-            byte[] seq = encodeKeyForConsole(lwjglKeyCode, typedChar, modifiers, appCursorKeys);
-            if (seq != null && seq.length > 0) {
-                hvc.pushRxBytes(seq);
-                return;
-            }
+        OcConsoleBridge.ReplySink sink = getActiveConsoleSink();
+        if (sink == null) {
+            return;
         }
-        Uart16550Device u = this.uart;
-        if (u != null) {
-            TileEntityScreenT4.forwardKeyToUart(u, lwjglKeyCode, typedChar, modifiers, appCursorKeys);
+        byte[] seq = encodeKeyForConsole(lwjglKeyCode, typedChar, modifiers, appCursorKeys);
+        if (seq != null && seq.length > 0) {
+            sink.pushRxBytes(seq);
         }
     }
 
@@ -1330,7 +1720,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 break;
         }
         boolean ctrl = (modifiers & PacketScreenT4Input.MOD_CTRL) != 0;
-        if (ctrl && typedChar >= 1 && typedChar <= 26) {
+        if (ctrl && typedChar >= 1 && typedChar <= 31) {
             return new byte[] { (byte) typedChar };
         }
         if (typedChar >= 0x20 && typedChar <= 0x7E) {
@@ -1338,6 +1728,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 return new byte[] { 0x1B, (byte) typedChar };
             }
             return new byte[] { (byte) typedChar };
+        }
+        if (typedChar >= 0x80) {
+            return String.valueOf(typedChar)
+                .getBytes(StandardCharsets.UTF_8);
         }
         return null;
     }
@@ -1418,6 +1812,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         flushVirtioBlocks(true);
         closeNativeSession();
         detachScreenT4Display();
+        detachOcBridge();
         closeVirtioBlocks();
         disposeAllValues();
         resetTelemetry();
@@ -1451,12 +1846,24 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             tryRestorePendingExternalSnapshot(false);
         }
         // Bind Tier 4 TrueColor Screen listener if restored from snapshot before network connect.
-        if (pendingScreenT4Bind
-            || (attachedScreenT4 == null && (framebuffer != null || virtioInput != null || virtioGpu != null))) {
+        if (pendingScreenT4Bind || (attachedScreenT4 == null
+            && (framebuffer != null || virtioInput != null || virtioGpu != null || gfxAccel != null))) {
             bindScreenT4IfPresent();
         }
+        // Sync live GPU/T4 resolution and bound screen keyboards after world/snapshot reload.
+        if (pendingConsoleResolutionSync) {
+            syncLiveConsoleResolutionOnServerThread(resolveAttachedScreenT4());
+        }
+        this.boundScreenKeyboardsDirty = true;
         // Restore VirtIO-Net if load() ran before OpenComputers connected network components.
         tryRestorePendingVirtioNet(true);
+        if (this.virtioOcBridge != null && this.attachedOcBridgeEnv == null) {
+            OcBridgeEnvironment env = findOcBridgeEnvironment();
+            if (env != null) {
+                this.attachedOcBridgeEnv = env;
+                env.bindRuntimeDevice(this.virtioOcBridge);
+            }
+        }
     }
 
     @Override
@@ -1818,6 +2225,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (pendingVirtioNetState != null && virtioNet == null) {
             tryRestorePendingVirtioNet(false);
         }
+        if (syscon != null) {
+            int earlySyscon = syscon.getRequestedAction();
+            if (earlySyscon != SysconDevice.ACTION_NONE) {
+                syscon.clearRequestedAction();
+                return finishLinuxShutdown(earlySyscon == SysconDevice.ACTION_REBOOT);
+            }
+        }
         if (isAutosaveYieldActive()) {
             return new ExecutionResult.Sleep(0);
         }
@@ -2123,6 +2537,144 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     /**
+     * Synchronizes dirty Tier 4 TrueColor screen pixels/text on {@code ServerTickEvent.Phase.START}
+     * (right before {@link TileEntityScreenT4#updateEntity()} packs and broadcasts tiles),
+     * eliminating 50 ms pipeline lag.
+     */
+    public boolean syncT4DisplayOnServerThread() {
+        Machine m = this.machine;
+        OcConsoleBridge bridge = this.consoleBridge;
+        if (m == null || bridge == null || !this.linuxMode) {
+            return false;
+        }
+        if (safeMachineIsPaused(m)) {
+            return false;
+        }
+        String gpuAddr = findFirstComponentOfType("gpu");
+        String screenAddr = (gpuAddr != null) ? findFirstComponentOfType("screen") : null;
+        boolean hasClassicDisplay = (gpuAddr != null && screenAddr != null);
+        return syncT4DisplayInternal(bridge, hasClassicDisplay);
+    }
+
+    private boolean syncT4DisplayInternal(OcConsoleBridge bridge, boolean hasClassicDisplay) {
+        boolean flushedAny = false;
+        if (this.pendingScreenT4Bind && this.attachedScreenT4 == null
+            && (this.framebuffer != null || this.virtioInput != null
+                || this.virtioGpu != null
+                || this.gfxAccel != null)) {
+            bindScreenT4IfPresent();
+        }
+        TileEntityScreenT4 screenT4 = resolveAttachedScreenT4();
+        if (this.pendingConsoleResolutionSync) {
+            syncLiveConsoleResolutionOnServerThread(screenT4);
+        }
+        if (screenT4 != null) {
+            ScreenT4Buffer t4Buf = screenT4.getBuffer();
+            FramebufferDevice fb = this.framebuffer;
+            VirtioGpuDevice gpu = this.virtioGpu;
+            GfxAccelDevice gfx = this.gfxAccel;
+
+            // Keep Turbo T4 streaming flag live-synced with installed riscv_gpu card.
+            if (gfx != null) {
+                GraphicsAcceleratorEnvironment env = this.attachedGfxAccelEnv;
+                if (env == null) {
+                    env = findGraphicsAcceleratorEnvironment();
+                    if (env != null) {
+                        this.attachedGfxAccelEnv = env;
+                        env.bindRuntimeDevices(gfx, this.virtioGfxChannel, screenT4);
+                    }
+                }
+                boolean wantTurbo = (env != null) ? env.isTurboMode() : gfx.isTurboMode();
+                if (screenT4.isTurboStreamingEnabled() != wantTurbo) {
+                    screenT4.setTurboStreamingEnabled(wantTurbo);
+                }
+            } else if (screenT4.isTurboStreamingEnabled()) {
+                screenT4.setTurboStreamingEnabled(false);
+            }
+
+            // Detect live T4 screen resolution changes (multiblock expand/shrink, GUI Res button, OC setResolution,
+            // or snapshot/world reload).
+            int resGen = t4Buf.getResolutionGeneration();
+            boolean textDimMismatch = !hasClassicDisplay
+                && (bridge.getWidth() != t4Buf.getTextColumns() || bridge.getHeight() != t4Buf.getTextRows());
+            boolean resChanged = (resGen != this.lastScreenT4ResGen) || textDimMismatch;
+            if (resChanged) {
+                this.lastScreenT4ResGen = resGen;
+                if (!hasClassicDisplay) {
+                    bridge.resize(t4Buf.getTextColumns(), t4Buf.getTextRows());
+                    UefiFirmware fw = this.uefiFirmware;
+                    if (fw != null && !fw.isBootServicesExited()) {
+                        fw.setConsoleSize(bridge.getWidth(), bridge.getHeight());
+                    }
+                    VirtioConsoleDevice hvc = this.virtioConsole;
+                    if (hvc != null) {
+                        hvc.setSize(bridge.getWidth(), bridge.getHeight());
+                    }
+                }
+                if (gpu != null) {
+                    gpu.setDisplaySize(t4Buf.getWidth(), t4Buf.getHeight());
+                }
+                if (gfx != null) {
+                    gfx.resize(t4Buf.getWidth(), t4Buf.getHeight());
+                }
+                if (plic != null && cpu != null) {
+                    plic.updateCsrs(cpu.getCsrs());
+                }
+            }
+
+            int mode = t4Buf.getDisplayMode();
+            boolean gfxActive = (gfx != null && gfx.hasPresentedFrame());
+            boolean fbHasWrites = (fb != null && fb.hasPixelWrites());
+            boolean gpuActive = (gpu != null && gpu.hasActiveScanout()
+                && (gpu.hasVisibleScanoutContent() || (!fbHasWrites && !gfxActive)));
+            boolean usePixels = (mode == ScreenT4Buffer.MODE_PIXEL)
+                || (mode == ScreenT4Buffer.MODE_AUTO && (gfxActive || gpuActive || fbHasWrites));
+            if (usePixels && gfxActive) {
+                boolean switched = !this.screenT4WasPixelMode || !this.screenT4WasGfxAccel || resChanged;
+                this.screenT4WasPixelMode = true;
+                this.screenT4WasVirtioGpu = false;
+                this.screenT4WasGfxAccel = true;
+                if (switched || gfx.hasFrontDirtyTiles()) {
+                    if (gfx.syncDirtyTo(t4Buf, switched) > 0) {
+                        flushedAny = true;
+                    }
+                }
+            } else if (usePixels && gpuActive) {
+                boolean switched = !this.screenT4WasPixelMode || !this.screenT4WasVirtioGpu || resChanged;
+                this.screenT4WasPixelMode = true;
+                this.screenT4WasVirtioGpu = true;
+                this.screenT4WasGfxAccel = false;
+                if (switched || gpu.hasDirtyTiles()) {
+                    if (gpu.syncDirtyTo(t4Buf, switched) > 0) {
+                        flushedAny = true;
+                    }
+                }
+            } else if (usePixels && fb != null) {
+                boolean switched = !this.screenT4WasPixelMode || this.screenT4WasVirtioGpu
+                    || this.screenT4WasGfxAccel
+                    || resChanged;
+                this.screenT4WasPixelMode = true;
+                this.screenT4WasVirtioGpu = false;
+                this.screenT4WasGfxAccel = false;
+                if (switched || fb.hasDirtyTiles()) {
+                    if (fb.syncDirtyTilesTo(t4Buf, switched) > 0) {
+                        flushedAny = true;
+                    }
+                }
+            } else {
+                boolean switchedBack = this.screenT4WasPixelMode || resChanged;
+                this.screenT4WasPixelMode = false;
+                this.screenT4WasVirtioGpu = false;
+                this.screenT4WasGfxAccel = false;
+                if (bridge.flushToScreenT4(t4Buf, switchedBack, !hasClassicDisplay)) {
+                    flushedAny = true;
+                }
+            }
+        }
+        return flushedAny;
+    }
+
+    /**
      * Flushes any dirty terminal console rows to the attached OpenComputers GPU on the server
      * thread. Invoked once per tick from Forge {@code ServerTickEvent (Phase.END)} in live
      * Minecraft, and directly callable in standalone unit tests.
@@ -2141,76 +2693,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         String gpuAddr = findFirstComponentOfType("gpu");
         String screenAddr = (gpuAddr != null) ? findFirstComponentOfType("screen") : null;
         boolean hasClassicDisplay = (gpuAddr != null && screenAddr != null);
-        boolean flushedAny = false;
-
-        // 1. Flush attached Tier 4 TrueColor Screen (VirtIO-GPU / simple-framebuffer OR 24-bit TrueColor text).
-        if (this.pendingScreenT4Bind && this.attachedScreenT4 == null
-            && (this.framebuffer != null || this.virtioInput != null || this.virtioGpu != null)) {
-            bindScreenT4IfPresent();
-        }
+        boolean flushedAny = syncT4DisplayInternal(bridge, hasClassicDisplay);
         TileEntityScreenT4 screenT4 = resolveAttachedScreenT4();
-        if (screenT4 != null) {
-            ScreenT4Buffer t4Buf = screenT4.getBuffer();
-            FramebufferDevice fb = this.framebuffer;
-            VirtioGpuDevice gpu = this.virtioGpu;
-
-            // Detect live T4 screen resolution changes (multiblock expand/shrink, GUI Res button, OC setResolution).
-            int resGen = t4Buf.getResolutionGeneration();
-            boolean resChanged = (resGen != this.lastScreenT4ResGen);
-            if (resChanged) {
-                this.lastScreenT4ResGen = resGen;
-                if (!hasClassicDisplay) {
-                    bridge.resize(t4Buf.getTextColumns(), t4Buf.getTextRows());
-                    UefiFirmware fw = this.uefiFirmware;
-                    if (fw != null && !fw.isBootServicesExited()) {
-                        fw.setConsoleSize(bridge.getWidth(), bridge.getHeight());
-                    }
-                    VirtioConsoleDevice hvc = this.virtioConsole;
-                    if (hvc != null) {
-                        hvc.setSize(bridge.getWidth(), bridge.getHeight());
-                    }
-                }
-                if (gpu != null) {
-                    gpu.setDisplaySize(t4Buf.getWidth(), t4Buf.getHeight());
-                }
-                if (plic != null && cpu != null) {
-                    plic.updateCsrs(cpu.getCsrs());
-                }
-            }
-
-            int mode = t4Buf.getDisplayMode();
-            boolean fbHasWrites = (fb != null && fb.hasPixelWrites());
-            boolean gpuActive = (gpu != null && gpu.hasActiveScanout()
-                && (gpu.hasVisibleScanoutContent() || !fbHasWrites));
-            boolean usePixels = (mode == ScreenT4Buffer.MODE_PIXEL)
-                || (mode == ScreenT4Buffer.MODE_AUTO && (gpuActive || fbHasWrites));
-            if (usePixels && gpuActive) {
-                boolean switched = !this.screenT4WasPixelMode || !this.screenT4WasVirtioGpu || resChanged;
-                this.screenT4WasPixelMode = true;
-                this.screenT4WasVirtioGpu = true;
-                if (switched || gpu.hasDirtyTiles()) {
-                    if (gpu.syncDirtyTo(t4Buf, switched) > 0) {
-                        flushedAny = true;
-                    }
-                }
-            } else if (usePixels && fb != null) {
-                boolean switched = !this.screenT4WasPixelMode || this.screenT4WasVirtioGpu || resChanged;
-                this.screenT4WasPixelMode = true;
-                this.screenT4WasVirtioGpu = false;
-                if (switched || fb.hasDirtyTiles()) {
-                    if (fb.syncDirtyTilesTo(t4Buf, switched) > 0) {
-                        flushedAny = true;
-                    }
-                }
-            } else {
-                boolean switchedBack = this.screenT4WasPixelMode || resChanged;
-                this.screenT4WasPixelMode = false;
-                this.screenT4WasVirtioGpu = false;
-                if (bridge.flushToScreenT4(t4Buf, switchedBack, !hasClassicDisplay)) {
-                    flushedAny = true;
-                }
-            }
-        }
 
         // 2. Flush classic OpenComputers GPU/Screen if present (skip unbound GPU when only T4 Screen is attached).
         if ((hasClassicDisplay || (gpuAddr != null && screenT4 == null)) && bridge.shouldFlush(m.worldTime())) {
@@ -2224,6 +2708,18 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 hvc.setSize(bridge.getWidth(), bridge.getHeight());
             }
             flushedAny = true;
+        }
+        String activeBoundScreen = bridge.getBoundScreenAddress();
+        if (activeBoundScreen != null && !activeBoundScreen.isEmpty()) {
+            if (this.boundScreenKeyboardsDirty || !activeBoundScreen.equals(this.boundClassicScreenForKeyboards)) {
+                refreshBoundScreenKeyboards(activeBoundScreen);
+            }
+        } else if (this.boundClassicScreenForKeyboards != null) {
+            refreshBoundScreenKeyboards(null);
+        }
+        VirtioConsoleDevice hvc = this.virtioConsole;
+        if (hvc != null && (hvc.getCols() != bridge.getWidth() || hvc.getRows() != bridge.getHeight())) {
+            hvc.setSize(bridge.getWidth(), bridge.getHeight());
         }
         return flushedAny;
     }
@@ -2279,53 +2775,330 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
+    private Context createNoOpQueryContext() {
+        final Node machineNode = (machine != null) ? machine.node() : null;
+        return new Context() {
+
+            @Override
+            public Node node() {
+                return machineNode;
+            }
+
+            @Override
+            public boolean canInteract(String player) {
+                return true;
+            }
+
+            @Override
+            public boolean isRunning() {
+                return true;
+            }
+
+            @Override
+            public boolean isPaused() {
+                return false;
+            }
+
+            @Override
+            public boolean start() {
+                return false;
+            }
+
+            @Override
+            public boolean pause(double seconds) {
+                return false;
+            }
+
+            @Override
+            public boolean stop() {
+                return false;
+            }
+
+            @Override
+            public void consumeCallBudget(double callCost) {}
+
+            @Override
+            public boolean signal(String name, Object... args) {
+                return false;
+            }
+        };
+    }
+
+    private void refreshBoundScreenKeyboards(String screenAddr) {
+        if (screenAddr == null || screenAddr.isEmpty()) {
+            this.boundClassicScreenForKeyboards = null;
+            this.boundScreenKeyboards = Collections.emptySet();
+            this.boundScreenKeyboardsKnown = false;
+            this.boundScreenKeyboardsDirty = false;
+            return;
+        }
+        long nowWorldTime = (machine != null) ? machine.worldTime() : 0L;
+        Object[] res = null;
+        // Prefer invoking directly on the live OC Component with a no-op Context to avoid
+        // OC TextBuffer.getKeyboards()'s 0.25s context.pause() stall on the running VM.
+        Component comp = findVisibleComponent(screenAddr);
+        if (comp != null) {
+            try {
+                res = comp.invoke("getKeyboards", createNoOpQueryContext());
+            } catch (Throwable ignored) {}
+        }
+        if (res == null || res.length == 0 || res[0] == null) {
+            try {
+                res = machine.invoke(screenAddr, "getKeyboards", new Object[0]);
+            } catch (Throwable ignored) {}
+        }
+        this.boundClassicScreenForKeyboards = screenAddr;
+        this.lastKeyboardRefreshWorldTime = nowWorldTime;
+        this.boundScreenKeyboardsDirty = false;
+        if (res != null && res.length >= 1 && res[0] != null) {
+            Object raw = res[0];
+            Set<String> parsed = new HashSet<String>();
+            boolean recognizedType = false;
+            if (raw instanceof Object[]) {
+                recognizedType = true;
+                Object[] arr = (Object[]) raw;
+                for (int i = 0; i < arr.length; i++) {
+                    if (arr[i] != null) {
+                        String addr = String.valueOf(arr[i]);
+                        if (!addr.isEmpty()) {
+                            parsed.add(addr);
+                        }
+                    }
+                }
+            } else if (raw instanceof Collection<?>) {
+                recognizedType = true;
+                for (Object item : (Collection<?>) raw) {
+                    if (item != null) {
+                        String addr = String.valueOf(item);
+                        if (!addr.isEmpty()) {
+                            parsed.add(addr);
+                        }
+                    }
+                }
+            } else if (raw instanceof Map<?, ?>) {
+                recognizedType = true;
+                for (Object val : ((Map<?, ?>) raw).values()) {
+                    if (val != null) {
+                        String addr = String.valueOf(val);
+                        if (!addr.isEmpty()) {
+                            parsed.add(addr);
+                        }
+                    }
+                }
+            }
+            if (recognizedType) {
+                this.boundScreenKeyboards = Collections.unmodifiableSet(parsed);
+                this.boundScreenKeyboardsKnown = true;
+                return;
+            }
+        }
+        this.boundScreenKeyboards = Collections.emptySet();
+        this.boundScreenKeyboardsKnown = false;
+    }
+
+    private boolean isScreenT4Address(String sourceAddr) {
+        if (sourceAddr == null || sourceAddr.isEmpty()) {
+            return false;
+        }
+        TileEntityScreenT4 t4 = this.attachedScreenT4;
+        if (t4 != null) {
+            Node n = t4.node();
+            if (n != null && sourceAddr.equals(n.address())) {
+                return true;
+            }
+            TileEntityScreenT4 orig = t4.getOrigin();
+            if (orig != null && orig != t4) {
+                Node origNode = orig.node();
+                if (origNode != null && sourceAddr.equals(origNode.address())) {
+                    return true;
+                }
+            }
+        }
+        Map<String, String> components = (machine != null) ? machine.components() : null;
+        if (components != null) {
+            synchronized (components) {
+                if (TileEntityScreenT4.COMPONENT_NAME.equals(components.get(sourceAddr))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean isAllowedClassicKeyboardSignal(String sourceAddr, String boundScreen) {
+        if (isScreenT4Address(sourceAddr)) {
+            return false;
+        }
+        if (boundScreen != null && !boundScreen.isEmpty()) {
+            if (this.boundScreenKeyboardsDirty || !boundScreen.equals(this.boundClassicScreenForKeyboards)) {
+                refreshBoundScreenKeyboards(boundScreen);
+            }
+            if (this.boundScreenKeyboardsKnown) {
+                if (sourceAddr != null && this.boundScreenKeyboards.contains(sourceAddr)) {
+                    return true;
+                }
+                // Refresh once if an unrecognized keyboard fires (e.g. player just placed a keyboard on the screen).
+                long nowWorldTime = (machine != null) ? machine.worldTime() : 0L;
+                if (nowWorldTime != this.lastKeyboardRefreshWorldTime) {
+                    refreshBoundScreenKeyboards(boundScreen);
+                    if (sourceAddr != null && this.boundScreenKeyboards.contains(sourceAddr)) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            // Safe fallback when mock/headless test machine does not implement screen.getKeyboards().
+            return true;
+        }
+        // No classic OC screen is bound: if a T4 screen is attached, T4 input arrives exclusively via InputListener
+        // (block unrelated OC cable keyboards). Allow fallback only for headless VMs with no attached display.
+        return this.attachedScreenT4 == null;
+    }
+
+    private static int parseClassicMouseCoord(Object arg, int maxDim, int fallback) {
+        if (arg instanceof Integer || arg instanceof Long || arg instanceof Short || arg instanceof Byte) {
+            int v = ((Number) arg).intValue();
+            if (v <= 0) {
+                return fallback;
+            }
+            return clampInt(v, 1, Math.max(1, maxDim));
+        }
+        if (arg instanceof Double || arg instanceof Float) {
+            double d = ((Number) arg).doubleValue();
+            if (Double.isNaN(d) || Double.isInfinite(d) || d < 0.0D) {
+                return fallback;
+            }
+            int v = (int) Math.floor(d) + 1;
+            return clampInt(v, 1, Math.max(1, maxDim));
+        }
+        return fallback;
+    }
+
+    private void syncLiveConsoleResolutionOnServerThread(TileEntityScreenT4 probedScreenT4) {
+        OcConsoleBridge bridge = this.consoleBridge;
+        if (bridge == null || machine == null) {
+            return;
+        }
+        String gpuAddr = findFirstComponentOfType("gpu");
+        String screenAddr = (gpuAddr != null) ? findFirstComponentOfType("screen") : null;
+        boolean syncedFromClassicGpu = false;
+        if (gpuAddr != null && screenAddr != null) {
+            syncedFromClassicGpu = bridge.syncResolutionFromGpu(machine, gpuAddr, screenAddr);
+        } else if (gpuAddr != null && probedScreenT4 == null) {
+            syncedFromClassicGpu = bridge.syncResolutionFromGpu(machine, gpuAddr, null);
+        }
+        if (!syncedFromClassicGpu && probedScreenT4 != null) {
+            ScreenT4Buffer t4Buf = probedScreenT4.getOrigin()
+                .getBuffer();
+            bridge.resize(t4Buf.getTextColumns(), t4Buf.getTextRows());
+        }
+        String boundScreen = bridge.getBoundScreenAddress();
+        if (boundScreen != null && !boundScreen.isEmpty()) {
+            refreshBoundScreenKeyboards(boundScreen);
+        } else {
+            refreshBoundScreenKeyboards(null);
+        }
+        UefiFirmware fw = this.uefiFirmware;
+        if (fw != null && !fw.isBootServicesExited()) {
+            fw.setConsoleSize(bridge.getWidth(), bridge.getHeight());
+        }
+        VirtioConsoleDevice hvc = this.virtioConsole;
+        if (hvc != null) {
+            hvc.setSize(bridge.getWidth(), bridge.getHeight());
+        }
+        if (syncedFromClassicGpu || probedScreenT4 != null || gpuAddr == null) {
+            this.pendingConsoleResolutionSync = false;
+        }
+    }
+
     private void drainLinuxSignals() {
-        if (uart == null || consoleBridge == null) {
+        VirtioOcBridgeDevice ocBridge = this.virtioOcBridge;
+        OcConsoleBridge.ReplySink activeSink = (uart != null && consoleBridge != null) ? getActiveConsoleSink() : null;
+        if (activeSink == null && ocBridge == null) {
             return;
         }
         boolean pushedAny = false;
-        boolean routeToHvc = virtioConsole != null && virtioConsole.isDriverReady()
-            && virtioConsole.hasTxActivity()
-            && (virtioConsoleLastTx || !uart.isRxIrqEnabled());
-        OcConsoleBridge.ReplySink activeSink = routeToHvc ? new OcConsoleBridge.ReplySink() {
-
-            @Override
-            public void pushRxBytes(byte[] bytes) {
-                virtioConsole.pushRxBytes(bytes);
-            }
-        } : new OcConsoleBridge.ReplySink() {
-
-            @Override
-            public void pushRxBytes(byte[] bytes) {
-                uart.pushRxBytes(bytes);
-            }
-        };
         Signal sig;
         while ((sig = machine.popSignal()) != null) {
             String name = sig.name();
             Object[] args = sig.args();
-            if ("key_down".equals(name) && args != null && args.length >= 3) {
-                int charCode = toIntArg(args[1]);
-                int keyCode = toIntArg(args[2]);
-                consoleBridge.feedKeyDown(activeSink, charCode, keyCode);
-                pushedAny = true;
-            } else if ("clipboard".equals(name) && args != null && args.length >= 2 && args[1] != null) {
-                consoleBridge.feedClipboard(activeSink, String.valueOf(args[1]));
-                pushedAny = true;
-            } else if ("screen_resized".equals(name) && args != null && args.length >= 3) {
-                String resizedScreen = args[0] != null ? String.valueOf(args[0]) : null;
-                int newW = toIntArg(args[1]);
-                int newH = toIntArg(args[2]);
-                if (consoleBridge.handleScreenResized(resizedScreen, newW, newH)) {
-                    if (uefiFirmware != null && !uefiFirmware.isBootServicesExited()) {
-                        uefiFirmware.setConsoleSize(consoleBridge.getWidth(), consoleBridge.getHeight());
-                    }
-                    if (virtioConsole != null) {
-                        virtioConsole.setSize(consoleBridge.getWidth(), consoleBridge.getHeight());
-                        pushedAny = true;
-                    }
+            // Tee a copy of EVERY popped OC signal into VirtioOcBridgeDevice BEFORE console input
+            // filtering — strictly preserving Stage 1 multi-TTY input isolation!
+            if (ocBridge != null && name != null) {
+                if (ocBridge.offerOcSignal(name, args)) {
+                    pushedAny = true;
                 }
             }
+            if (activeSink == null) {
+                continue;
+            }
+            if (("component_added".equals(name) || "component_removed".equals(name)) && args != null
+                && args.length >= 2) {
+                String compType = args[1] != null ? String.valueOf(args[1]) : null;
+                if ("keyboard".equals(compType) || "screen".equals(compType) || "gpu".equals(compType)) {
+                    this.boundScreenKeyboardsDirty = true;
+                }
+            } else if ("key_down".equals(name) && args != null && args.length >= 3) {
+                String sourceAddr = args[0] != null ? String.valueOf(args[0]) : null;
+                String boundScreen = consoleBridge.getBoundScreenAddress();
+                if (isAllowedClassicKeyboardSignal(sourceAddr, boundScreen)) {
+                    int charCode = toIntArg(args[1]);
+                    int keyCode = toIntArg(args[2]);
+                    consoleBridge.feedKeyDown(activeSink, charCode, keyCode);
+                    pushedAny = true;
+                }
+            } else if ("clipboard".equals(name) && args != null && args.length >= 2 && args[1] != null) {
+                String sourceAddr = args[0] != null ? String.valueOf(args[0]) : null;
+                String boundScreen = consoleBridge.getBoundScreenAddress();
+                if (isAllowedClassicKeyboardSignal(sourceAddr, boundScreen)) {
+                    consoleBridge.feedClipboard(activeSink, String.valueOf(args[1]));
+                    pushedAny = true;
+                }
+            } else if (("touch".equals(name) || "drag".equals(name) || "drop".equals(name) || "scroll".equals(name))
+                && args != null
+                && args.length >= 4) {
+                    String sourceAddr = args[0] != null ? String.valueOf(args[0]) : null;
+                    String boundScreen = consoleBridge.getBoundScreenAddress();
+                    if (boundScreen != null && !boundScreen.isEmpty() && boundScreen.equals(sourceAddr)) {
+                        int col = parseClassicMouseCoord(args[1], consoleBridge.getWidth(), lastClassicMouseCol);
+                        int row = parseClassicMouseCoord(args[2], consoleBridge.getHeight(), lastClassicMouseRow);
+                        lastClassicMouseCol = col;
+                        lastClassicMouseRow = row;
+                        int btnOrDir = toIntArg(args[3]);
+                        boolean emitted;
+                        if ("touch".equals(name)) {
+                            emitted = consoleBridge.feedMousePress(activeSink, col, row, btnOrDir, 0);
+                        } else if ("drag".equals(name)) {
+                            emitted = consoleBridge.feedMouseDrag(activeSink, col, row, btnOrDir, 0);
+                        } else if ("drop".equals(name)) {
+                            emitted = consoleBridge.feedMouseRelease(activeSink, col, row, btnOrDir, 0);
+                        } else {
+                            emitted = consoleBridge.feedMouseWheel(activeSink, col, row, btnOrDir, 0);
+                        }
+                        if (emitted) {
+                            pushedAny = true;
+                        }
+                    }
+                } else if ("screen_resized".equals(name) && args != null && args.length >= 3) {
+                    String resizedScreen = args[0] != null ? String.valueOf(args[0]) : null;
+                    int newW = toIntArg(args[1]);
+                    int newH = toIntArg(args[2]);
+                    String boundScreen = consoleBridge.getBoundScreenAddress();
+                    boolean allowResize = !isScreenT4Address(resizedScreen) && (this.attachedScreenT4 == null
+                        || (boundScreen != null && !boundScreen.isEmpty() && boundScreen.equals(resizedScreen)));
+                    if (allowResize && consoleBridge.handleScreenResized(resizedScreen, newW, newH)) {
+                        if (uefiFirmware != null && !uefiFirmware.isBootServicesExited()) {
+                            uefiFirmware.setConsoleSize(consoleBridge.getWidth(), consoleBridge.getHeight());
+                        }
+                        if (virtioConsole != null) {
+                            virtioConsole.setSize(consoleBridge.getWidth(), consoleBridge.getHeight());
+                            pushedAny = true;
+                        }
+                    }
+                }
+        }
+        if (ocBridge != null && ocBridge.pollExpiredSignalWaits()) {
+            pushedAny = true;
         }
         if (pushedAny && plic != null && cpu != null) {
             plic.updateCsrs(cpu.getCsrs());
@@ -2491,22 +3264,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         // Synchronize live OC GPU/Screen (or T4 Screen 8x16 text grid) resolution before UEFI/Linux boots
         // so UEFI ConOut QueryMode and the initial console grid match the real display immediately.
-        if (consoleBridge != null) {
-            String gpuAddr = findFirstComponentOfType("gpu");
-            boolean syncedFromClassicGpu = false;
-            if (gpuAddr != null) {
-                String screenAddr = findFirstComponentOfType("screen");
-                syncedFromClassicGpu = consoleBridge.syncResolutionFromGpu(machine, gpuAddr, screenAddr);
-            }
-            if (!syncedFromClassicGpu && probedScreenT4 != null) {
-                ScreenT4Buffer t4Buf = probedScreenT4.getOrigin()
-                    .getBuffer();
-                consoleBridge.resize(t4Buf.getTextColumns(), t4Buf.getTextRows());
-            }
-            if (virtioConsole != null) {
-                virtioConsole.setSize(consoleBridge.getWidth(), consoleBridge.getHeight());
-            }
-        }
+        syncLiveConsoleResolutionOnServerThread(probedScreenT4);
 
         // Probe OpenComputers Internet Card on the synchronized server thread; networking is ONLY enabled
         // when an OC "internet" component is installed AND permitted by OC internet settings.
@@ -3707,9 +4465,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             out.add(tok);
         }
 
-        List<String> finalTokens = new ArrayList<String>(out.size() + 2);
+        List<String> finalTokens = new ArrayList<String>(out.size() + 3);
         if (!hasConsole) {
             finalTokens.add("console=ttyS0");
+            finalTokens.add("console=hvc0");
         }
         if (!hasEarlycon) {
             finalTokens.add("earlycon=sbi");
@@ -3730,6 +4489,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         mods.add("virtio_mmio");
         mods.add("virtio_blk");
+        mods.add("virtio_console");
         mods.add("isofs");
 
         StringBuilder sb = new StringBuilder("modules=");
@@ -3968,6 +4728,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 return null;
             } catch (IllegalArgumentException e) {
                 detachScreenT4Display();
+                detachOcBridge();
                 closeVirtioNet();
                 closeBackendsQuietly(scan.backends);
                 return new ExecutionResult.Error("UEFI boot error: " + e.getMessage());
@@ -3989,6 +4750,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return null;
         } catch (IllegalArgumentException e) {
             detachScreenT4Display();
+            detachOcBridge();
             closeVirtioNet();
             closeBackendsQuietly(scan.backends);
             return new ExecutionResult.Error("Linux boot error: " + e.getMessage());
@@ -4021,6 +4783,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         deleteExistingSnapshotForMachine();
         attachVirtioNetIfAllowed(netPolicy);
         attachScreenT4Display(screenT4);
+        attachGraphicsAcceleratorIfPresent(screenT4);
+        attachOcBridgeIfPresent();
         syscon.reset();
         clint.reset();
         plic.reset();
@@ -4036,6 +4800,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         boolean netEnabled = (this.virtioNet != null);
         byte[] netMac = netEnabled ? this.virtioNet.getMacAddress() : null;
         DeviceTreeBuilder.setThreadDefaultVirtioConsole(this.virtioConsole != null);
+        DeviceTreeBuilder.setThreadDefaultGfxAccel(this.gfxAccel != null);
+        DeviceTreeBuilder.setThreadDefaultOcBridge(this.virtioOcBridge != null);
         try {
             this.uefiFirmware = UefiFirmware.boot(
                 candidate,
@@ -4052,6 +4818,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 this.virtioInput != null,
                 this.virtioGpu != null);
         } finally {
+            DeviceTreeBuilder.setThreadDefaultOcBridge(false);
+            DeviceTreeBuilder.setThreadDefaultGfxAccel(false);
             DeviceTreeBuilder.setThreadDefaultVirtioConsole(false);
         }
         if (this.installedMemoryBytes > this.memoryBytes) {
@@ -4088,6 +4856,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         deleteExistingSnapshotForMachine();
         attachVirtioNetIfAllowed(netPolicy);
         attachScreenT4Display(screenT4);
+        attachGraphicsAcceleratorIfPresent(screenT4);
+        attachOcBridgeIfPresent();
         syscon.reset();
         clint.reset();
         plic.reset();
@@ -4101,6 +4871,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         wireConsoleAndUart();
 
         DeviceTreeBuilder.setThreadDefaultVirtioConsole(this.virtioConsole != null);
+        DeviceTreeBuilder.setThreadDefaultGfxAccel(this.gfxAccel != null);
+        DeviceTreeBuilder.setThreadDefaultOcBridge(this.virtioOcBridge != null);
         if (this.framebuffer != null || this.virtioInput != null || this.virtioGpu != null) {
             long fbBase = (this.framebuffer != null) ? this.framebuffer.getBaseAddress() : 0L;
             int fbW = (this.framebuffer != null) ? this.framebuffer.getWidth() : 0;
@@ -4112,6 +4884,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             LinuxBootLoader.loadLinux(cfg, cpu);
         } finally {
             DeviceTreeBuilder.clearThreadDefaultDisplay();
+            DeviceTreeBuilder.setThreadDefaultOcBridge(false);
+            DeviceTreeBuilder.setThreadDefaultGfxAccel(false);
             DeviceTreeBuilder.setThreadDefaultVirtioConsole(false);
         }
         if (this.framebuffer != null) {
@@ -5080,6 +5854,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             meta.setTag("virtioNet", pendingVirtioNetState.copy());
         }
         if (framebuffer != null) {
+            framebuffer.snapshotVramToJava();
             meta.setBoolean("hasFramebuffer", true);
         }
         if (virtioInput != null) {
@@ -5093,6 +5868,23 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             NBTTagCompound vgpuTag = new NBTTagCompound();
             virtioGpu.save(vgpuTag);
             meta.setTag("virtioGpu", vgpuTag);
+        }
+        if (gfxAccel != null) {
+            meta.setBoolean("hasGfxAccel", true);
+            NBTTagCompound gfxTag = new NBTTagCompound();
+            gfxAccel.save(gfxTag);
+            meta.setTag("gfxAccel", gfxTag);
+            if (virtioGfxChannel != null) {
+                NBTTagCompound chTag = new NBTTagCompound();
+                virtioGfxChannel.save(chTag);
+                meta.setTag("virtioGfxChannel", chTag);
+            }
+        }
+        if (virtioOcBridge != null) {
+            meta.setBoolean("hasOcBridge", true);
+            NBTTagCompound bridgeTag = new NBTTagCompound();
+            virtioOcBridge.save(bridgeTag);
+            meta.setTag("ocBridge", bridgeTag);
         }
         if (uefiFirmware != null && uefiFirmware.isBootServicesExited()) {
             NBTTagCompound uefiTag = new NBTTagCompound();
@@ -5199,6 +5991,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private void resetToColdBootState(NBTTagCompound optionalConsoleSource) {
         closeVirtioBlocks();
         detachScreenT4Display();
+        detachOcBridge();
         this.uefiFirmware = null;
         this.initialized = false;
         this.linuxMode = false;
@@ -5481,6 +6274,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             // Attach restored devices cleanly onto PhysicalBus.
             closeVirtioBlocks();
             detachScreenT4Display();
+            detachOcBridge();
             registerCoreDevices();
 
             for (int i = 0; i < openedBackends.size(); i++) {
@@ -5494,6 +6288,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
             if (restoredFb[0] != null) {
                 this.framebuffer = restoredFb[0];
+                if (this.nativeSession != null && this.nativeSession.isOpen()) {
+                    this.framebuffer.attachNativeSession(this.nativeSession);
+                }
                 physicalBus.registerDevice(this.framebuffer);
             }
             if (meta.getBoolean("hasVirtioInput")) {
@@ -5512,9 +6309,38 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 }
                 physicalBus.registerDevice(this.virtioGpu);
             }
-            if (this.framebuffer != null || this.virtioInput != null || this.virtioGpu != null) {
+            if (meta.getBoolean("hasGfxAccel") || meta.hasKey("gfxAccel")) {
+                int initW = (this.framebuffer != null) ? this.framebuffer.getWidth() : ScreenT4Buffer.DEFAULT_WIDTH;
+                int initH = (this.framebuffer != null) ? this.framebuffer.getHeight() : ScreenT4Buffer.DEFAULT_HEIGHT;
+                this.gfxAccel = new GfxAccelDevice(cpu.getRam(), plic, initW, initH);
+                if (meta.hasKey("gfxAccel")) {
+                    this.gfxAccel.load(meta.getCompoundTag("gfxAccel"));
+                }
+                this.virtioGfxChannel = new VirtioGfxChannelDevice(cpu.getRam(), plic, this.gfxAccel);
+                if (meta.hasKey("virtioGfxChannel")) {
+                    this.virtioGfxChannel.load(meta.getCompoundTag("virtioGfxChannel"));
+                }
+                physicalBus.registerDevice(this.gfxAccel);
+                physicalBus.registerDevice(this.virtioGfxChannel);
+            }
+            if (meta.getBoolean("hasOcBridge") || meta.hasKey("ocBridge")) {
+                this.virtioOcBridge = new VirtioOcBridgeDevice(cpu.getRam(), plic, createOcBridgeHost());
+                if (meta.hasKey("ocBridge")) {
+                    this.virtioOcBridge.load(meta.getCompoundTag("ocBridge"));
+                }
+                physicalBus.registerDevice(this.virtioOcBridge);
+                OcBridgeEnvironment env = findOcBridgeEnvironment();
+                this.attachedOcBridgeEnv = env;
+                if (env != null) {
+                    env.bindRuntimeDevice(this.virtioOcBridge);
+                }
+            }
+            if (this.framebuffer != null || this.virtioInput != null
+                || this.virtioGpu != null
+                || this.gfxAccel != null) {
                 this.screenT4WasPixelMode = false;
                 this.screenT4WasVirtioGpu = false;
+                this.screenT4WasGfxAccel = false;
                 this.pendingScreenT4Bind = true;
                 bindScreenT4IfPresent();
             }
@@ -5540,7 +6366,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 }
             }
             this.virtioConsoleLastTx = meta.getBoolean("virtioConsoleLastTx");
+            this.lastScreenT4ResGen = -1;
+            this.pendingConsoleResolutionSync = true;
+            this.boundScreenKeyboardsDirty = true;
+            this.lastClassicMouseCol = 1;
+            this.lastClassicMouseRow = 1;
             wireConsoleAndUart();
+            syncLiveConsoleResolutionOnServerThread(this.attachedScreenT4);
 
             if (meta.hasKey("virtioNet")) {
                 pendingVirtioNetState = (NBTTagCompound) meta.getCompoundTag("virtioNet")
@@ -5568,17 +6400,24 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
 
             if (meta.hasKey("uefiRuntime")) {
-                this.uefiFirmware = UefiFirmware.restoreRuntimeState(
-                    meta.getCompoundTag("uefiRuntime"),
-                    cpu.getRam(),
-                    clint,
-                    uart,
-                    this.installedMemoryBytes,
-                    this.framebuffer,
-                    this.virtioNet != null || this.pendingVirtioNetState != null,
-                    this.virtioNet != null ? this.virtioNet.getMacAddress() : null,
-                    this.virtioInput != null,
-                    this.virtioGpu != null);
+                DeviceTreeBuilder.setThreadDefaultGfxAccel(this.gfxAccel != null);
+                DeviceTreeBuilder.setThreadDefaultOcBridge(this.virtioOcBridge != null);
+                try {
+                    this.uefiFirmware = UefiFirmware.restoreRuntimeState(
+                        meta.getCompoundTag("uefiRuntime"),
+                        cpu.getRam(),
+                        clint,
+                        uart,
+                        this.installedMemoryBytes,
+                        this.framebuffer,
+                        this.virtioNet != null || this.pendingVirtioNetState != null,
+                        this.virtioNet != null ? this.virtioNet.getMacAddress() : null,
+                        this.virtioInput != null,
+                        this.virtioGpu != null);
+                } finally {
+                    DeviceTreeBuilder.setThreadDefaultOcBridge(false);
+                    DeviceTreeBuilder.setThreadDefaultGfxAccel(false);
+                }
             } else {
                 this.uefiFirmware = null;
             }
@@ -5663,7 +6502,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         boolean hasExternalDevices = !virtioBlocks.isEmpty() || uefiFirmware != null
             || framebuffer != null
             || virtioInput != null
-            || virtioGpu != null;
+            || virtioGpu != null
+            || gfxAccel != null
+            || virtioOcBridge != null;
         if (shutdownOrUnload && initialized
             && (linuxMode || allocatedRamBytes > (long) MAX_INLINE_NBT_RAM_BYTES)
             && (uefiFirmware == null || uefiFirmware.isBootServicesExited())) {
@@ -5856,7 +6697,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 virtioConsole.setSize(consoleBridge.getWidth(), consoleBridge.getHeight());
             }
         }
+        this.lastScreenT4ResGen = -1;
+        this.pendingConsoleResolutionSync = true;
+        this.boundScreenKeyboardsDirty = true;
+        this.lastClassicMouseCol = 1;
+        this.lastClassicMouseRow = 1;
         wireConsoleAndUart();
+        syncLiveConsoleResolutionOnServerThread(this.attachedScreenT4);
         if (tag.hasKey("virtioNet")) {
             pendingVirtioNetState = (NBTTagCompound) tag.getCompoundTag("virtioNet")
                 .copy();

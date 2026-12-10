@@ -32,6 +32,23 @@ public final class OcConsoleBridge {
     public static final int DEFAULT_FG = 0xFFFFFF;
     public static final int DEFAULT_BG = 0x000000;
 
+    // XTerm mouse tracking modes (DECSET/DECRST ?9/?1000/?1002/?1003)
+    public static final int MOUSE_MODE_NONE = 0;
+    public static final int MOUSE_MODE_X10 = 9;
+    public static final int MOUSE_MODE_VT200 = 1000;
+    public static final int MOUSE_MODE_BUTTON_EVENT = 1002;
+    public static final int MOUSE_MODE_ANY_EVENT = 1003;
+
+    // XTerm mouse coordinate encodings (default raw-byte X10/Normal, SGR ?1006, URXVT ?1015)
+    public static final int MOUSE_ENCODING_NORMAL = 0;
+    public static final int MOUSE_ENCODING_SGR = 1006;
+    public static final int MOUSE_ENCODING_URXVT = 1015;
+
+    // Host keyboard modifier bitmask (matches PacketScreenT4Input.MOD_*)
+    public static final int MOUSE_MOD_SHIFT = 1 << 0;
+    public static final int MOUSE_MOD_CTRL = 1 << 1;
+    public static final int MOUSE_MOD_ALT = 1 << 2;
+
     /** Standard 16-color ANSI palette (0..7 normal, 8..15 bright). */
     private static final int[] ANSI_PALETTE = new int[] {
         // Normal 30..37 / 40..47
@@ -195,6 +212,8 @@ public final class OcConsoleBridge {
     private boolean autoWrap = true;
     private boolean applicationCursorKeys;
     private boolean bracketedPaste;
+    private int mouseTrackingMode;
+    private int mouseEncodingMode;
     private boolean g0LineDrawing;
     private boolean g1LineDrawing;
     private boolean shiftOut;
@@ -315,6 +334,8 @@ public final class OcConsoleBridge {
         this.autoWrap = true;
         this.applicationCursorKeys = false;
         this.bracketedPaste = false;
+        this.mouseTrackingMode = MOUSE_MODE_NONE;
+        this.mouseEncodingMode = MOUSE_ENCODING_NORMAL;
         this.g0LineDrawing = false;
         this.g1LineDrawing = false;
         this.shiftOut = false;
@@ -337,6 +358,8 @@ public final class OcConsoleBridge {
         this.originMode = false;
         this.autoWrap = true;
         this.applicationCursorKeys = false;
+        this.mouseTrackingMode = MOUSE_MODE_NONE;
+        this.mouseEncodingMode = MOUSE_ENCODING_NORMAL;
         this.scrollTop = 0;
         this.scrollBottom = height - 1;
         this.pendingWrap = false;
@@ -453,6 +476,24 @@ public final class OcConsoleBridge {
     public boolean isApplicationCursorKeys() {
         synchronized (gridLock) {
             return applicationCursorKeys;
+        }
+    }
+
+    public int getMouseTrackingMode() {
+        synchronized (gridLock) {
+            return mouseTrackingMode;
+        }
+    }
+
+    public int getMouseEncodingMode() {
+        synchronized (gridLock) {
+            return mouseEncodingMode;
+        }
+    }
+
+    public boolean isMouseTrackingEnabled() {
+        synchronized (gridLock) {
+            return mouseTrackingMode != MOUSE_MODE_NONE;
         }
     }
 
@@ -1336,6 +1377,9 @@ public final class OcConsoleBridge {
                 if (op == 14) {
                     // Report text area size in pixels (standard 8x16 character cell): ESC[4;<heightPx>;<widthPx>t
                     emitTerminalReply("\033[4;" + (height * 16) + ";" + (width * 8) + "t");
+                } else if (op == 16) {
+                    // Report character cell size in pixels (standard 8x16 cell): ESC[6;<cellH>;<cellW>t
+                    emitTerminalReply("\033[6;16;8t");
                 } else if (op == 18) {
                     // Report text area size in characters: ESC[8;<rows>;<cols>t
                     emitTerminalReply("\033[8;" + height + ";" + width + "t");
@@ -1388,6 +1432,9 @@ public final class OcConsoleBridge {
                 case 7:
                     status = autoWrap ? 1 : 2;
                     break;
+                case 9:
+                    status = (mouseTrackingMode == MOUSE_MODE_X10) ? 1 : 2;
+                    break;
                 case 25:
                     status = cursorVisible ? 1 : 2;
                     break;
@@ -1395,6 +1442,21 @@ public final class OcConsoleBridge {
                 case 1047:
                 case 1049:
                     status = usingAltScreen ? 1 : 2;
+                    break;
+                case 1000:
+                    status = (mouseTrackingMode == MOUSE_MODE_VT200) ? 1 : 2;
+                    break;
+                case 1002:
+                    status = (mouseTrackingMode == MOUSE_MODE_BUTTON_EVENT) ? 1 : 2;
+                    break;
+                case 1003:
+                    status = (mouseTrackingMode == MOUSE_MODE_ANY_EVENT) ? 1 : 2;
+                    break;
+                case 1006:
+                    status = (mouseEncodingMode == MOUSE_ENCODING_SGR) ? 1 : 2;
+                    break;
+                case 1015:
+                    status = (mouseEncodingMode == MOUSE_ENCODING_URXVT) ? 1 : 2;
                     break;
                 case 2004:
                     status = bracketedPaste ? 1 : 2;
@@ -1444,6 +1506,24 @@ public final class OcConsoleBridge {
                     autoWrap = enable;
                     if (!enable) {
                         pendingWrap = false;
+                    }
+                    break;
+                case 9: // X10 mouse reporting (press only)
+                case 1000: // VT200 mouse reporting (press, release, wheel)
+                case 1002: // Button-event drag mouse reporting (tmux, nano)
+                case 1003: // Any-event motion mouse reporting
+                    if (enable) {
+                        mouseTrackingMode = mode;
+                    } else if (mouseTrackingMode == mode) {
+                        mouseTrackingMode = MOUSE_MODE_NONE;
+                    }
+                    break;
+                case 1006: // SGR extended mouse encoding
+                case 1015: // URXVT mouse encoding
+                    if (enable) {
+                        mouseEncodingMode = mode;
+                    } else if (mouseEncodingMode == mode) {
+                        mouseEncodingMode = MOUSE_ENCODING_NORMAL;
                     }
                     break;
                 case 25: // DECTCEM: show/hide cursor
@@ -2662,6 +2742,225 @@ public final class OcConsoleBridge {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // XTerm Mouse Tracking Input (X10 ?9, VT200 ?1000, Drag ?1002, Any ?1003;
+    // Normal raw-byte, SGR ?1006, and URXVT ?1015 encodings)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Maps Minecraft / LWJGL / OpenComputers mouse button indices ({@code 0=Left, 1=Right, 2=Middle})
+     * to XTerm {@code Cb} button codes ({@code 0=Left, 1=Middle, 2=Right}), or {@code -1} if invalid.
+     */
+    private static int mapMcButtonToXterm(int mcButton) {
+        if (mcButton == 0) {
+            return 0; // Left
+        }
+        if (mcButton == 1) {
+            return 2; // Right (swapped vs MC/LWJGL!)
+        }
+        if (mcButton == 2) {
+            return 1; // Middle (swapped vs MC/LWJGL!)
+        }
+        return -1;
+    }
+
+    private static int mapMouseModifiersToXterm(int modifiers) {
+        int bits = 0;
+        if ((modifiers & MOUSE_MOD_SHIFT) != 0) {
+            bits |= 4;
+        }
+        if ((modifiers & MOUSE_MOD_ALT) != 0) {
+            bits |= 8;
+        }
+        if ((modifiers & MOUSE_MOD_CTRL) != 0) {
+            bits |= 16;
+        }
+        return bits;
+    }
+
+    private static ReplySink wrapUartSink(final Uart16550Device uart) {
+        if (uart == null) {
+            return null;
+        }
+        return new ReplySink() {
+
+            @Override
+            public void pushRxBytes(byte[] bytes) {
+                uart.pushRxBytes(bytes);
+            }
+        };
+    }
+
+    private boolean emitMouseReport(ReplySink sink, int cb, int col, int row, boolean isRelease, int encoding,
+        int termW, int termH) {
+        if (sink == null) {
+            return false;
+        }
+        int cx = clamp(col, 1, Math.max(1, termW));
+        int cy = clamp(row, 1, Math.max(1, termH));
+        if (encoding == MOUSE_ENCODING_SGR) {
+            String seq = "\033[<" + cb + ";" + cx + ";" + cy + (isRelease ? 'm' : 'M');
+            sink.pushRxBytes(seq.getBytes(StandardCharsets.US_ASCII));
+            return true;
+        }
+        if (encoding == MOUSE_ENCODING_URXVT) {
+            String seq = "\033[" + (32 + cb) + ";" + cx + ";" + cy + "M";
+            sink.pushRxBytes(seq.getBytes(StandardCharsets.US_ASCII));
+            return true;
+        }
+        // Legacy X10/Normal encoding MUST emit raw single bytes (never UTF-8!), clamped to 223.
+        int clampedX = Math.min(cx, 223);
+        int clampedY = Math.min(cy, 223);
+        byte[] raw = new byte[] { 0x1B, '[', 'M', (byte) (32 + cb), (byte) (32 + clampedX), (byte) (32 + clampedY) };
+        sink.pushRxBytes(raw);
+        return true;
+    }
+
+    public boolean feedMousePress(Uart16550Device uart, int col, int row, int mcButton, int modifiers) {
+        return feedMousePress(wrapUartSink(uart), col, row, mcButton, modifiers);
+    }
+
+    public boolean feedMousePress(ReplySink sink, int col, int row, int mcButton, int modifiers) {
+        if (sink == null) {
+            return false;
+        }
+        int xtermBtn = mapMcButtonToXterm(mcButton);
+        if (xtermBtn < 0) {
+            return false;
+        }
+        final int mode;
+        final int encoding;
+        final int termW;
+        final int termH;
+        synchronized (gridLock) {
+            mode = this.mouseTrackingMode;
+            encoding = this.mouseEncodingMode;
+            termW = this.width;
+            termH = this.height;
+        }
+        if (mode == MOUSE_MODE_NONE) {
+            return false;
+        }
+        int modBits = (mode == MOUSE_MODE_X10) ? 0 : mapMouseModifiersToXterm(modifiers);
+        int cb = xtermBtn | modBits;
+        return emitMouseReport(sink, cb, col, row, false, encoding, termW, termH);
+    }
+
+    public boolean feedMouseRelease(Uart16550Device uart, int col, int row, int mcButton, int modifiers) {
+        return feedMouseRelease(wrapUartSink(uart), col, row, mcButton, modifiers);
+    }
+
+    public boolean feedMouseRelease(ReplySink sink, int col, int row, int mcButton, int modifiers) {
+        if (sink == null) {
+            return false;
+        }
+        final int mode;
+        final int encoding;
+        final int termW;
+        final int termH;
+        synchronized (gridLock) {
+            mode = this.mouseTrackingMode;
+            encoding = this.mouseEncodingMode;
+            termW = this.width;
+            termH = this.height;
+        }
+        if (mode != MOUSE_MODE_VT200 && mode != MOUSE_MODE_BUTTON_EVENT && mode != MOUSE_MODE_ANY_EVENT) {
+            return false;
+        }
+        int modBits = mapMouseModifiersToXterm(modifiers);
+        int cb;
+        if (encoding == MOUSE_ENCODING_SGR) {
+            int xtermBtn = mapMcButtonToXterm(mcButton);
+            if (xtermBtn < 0) {
+                xtermBtn = 0;
+            }
+            cb = xtermBtn | modBits;
+        } else {
+            cb = 3 | modBits;
+        }
+        return emitMouseReport(sink, cb, col, row, true, encoding, termW, termH);
+    }
+
+    public boolean feedMouseDrag(Uart16550Device uart, int col, int row, int mcButton, int modifiers) {
+        return feedMouseDrag(wrapUartSink(uart), col, row, mcButton, modifiers);
+    }
+
+    public boolean feedMouseDrag(ReplySink sink, int col, int row, int mcButton, int modifiers) {
+        if (sink == null) {
+            return false;
+        }
+        int xtermBtn = mapMcButtonToXterm(mcButton);
+        if (xtermBtn < 0) {
+            return false;
+        }
+        final int mode;
+        final int encoding;
+        final int termW;
+        final int termH;
+        synchronized (gridLock) {
+            mode = this.mouseTrackingMode;
+            encoding = this.mouseEncodingMode;
+            termW = this.width;
+            termH = this.height;
+        }
+        if (mode != MOUSE_MODE_BUTTON_EVENT && mode != MOUSE_MODE_ANY_EVENT) {
+            return false;
+        }
+        int cb = (32 + xtermBtn) | mapMouseModifiersToXterm(modifiers);
+        return emitMouseReport(sink, cb, col, row, false, encoding, termW, termH);
+    }
+
+    public boolean feedMouseMove(Uart16550Device uart, int col, int row, int modifiers) {
+        return feedMouseMove(wrapUartSink(uart), col, row, modifiers);
+    }
+
+    public boolean feedMouseMove(ReplySink sink, int col, int row, int modifiers) {
+        if (sink == null) {
+            return false;
+        }
+        final int mode;
+        final int encoding;
+        final int termW;
+        final int termH;
+        synchronized (gridLock) {
+            mode = this.mouseTrackingMode;
+            encoding = this.mouseEncodingMode;
+            termW = this.width;
+            termH = this.height;
+        }
+        if (mode != MOUSE_MODE_ANY_EVENT) {
+            return false;
+        }
+        int cb = 35 | mapMouseModifiersToXterm(modifiers);
+        return emitMouseReport(sink, cb, col, row, false, encoding, termW, termH);
+    }
+
+    public boolean feedMouseWheel(Uart16550Device uart, int col, int row, int delta, int modifiers) {
+        return feedMouseWheel(wrapUartSink(uart), col, row, delta, modifiers);
+    }
+
+    public boolean feedMouseWheel(ReplySink sink, int col, int row, int delta, int modifiers) {
+        if (sink == null || delta == 0) {
+            return false;
+        }
+        final int mode;
+        final int encoding;
+        final int termW;
+        final int termH;
+        synchronized (gridLock) {
+            mode = this.mouseTrackingMode;
+            encoding = this.mouseEncodingMode;
+            termW = this.width;
+            termH = this.height;
+        }
+        if (mode != MOUSE_MODE_VT200 && mode != MOUSE_MODE_BUTTON_EVENT && mode != MOUSE_MODE_ANY_EVENT) {
+            return false;
+        }
+        int base = (delta > 0) ? 64 : 65;
+        int cb = base | mapMouseModifiersToXterm(modifiers);
+        return emitMouseReport(sink, cb, col, row, false, encoding, termW, termH);
+    }
+
     /**
      * Saves terminal framebuffer, cursor, color attributes, and GPU binding addresses to NBT.
      */
@@ -2696,6 +2995,8 @@ public final class OcConsoleBridge {
                 nbt.setBoolean("reverse", reverse);
                 nbt.setBoolean("cursorVisible", cursorVisible);
                 nbt.setBoolean("bellPending", bellPending);
+                nbt.setInteger("mouseTrackingMode", mouseTrackingMode);
+                nbt.setInteger("mouseEncodingMode", mouseEncodingMode);
 
                 int total = width * height;
                 StringBuilder flatChars = new StringBuilder(total);
@@ -2770,6 +3071,8 @@ public final class OcConsoleBridge {
                 reverse = nbt.getBoolean("reverse");
                 cursorVisible = !nbt.hasKey("cursorVisible") || nbt.getBoolean("cursorVisible");
                 bellPending = nbt.getBoolean("bellPending");
+                mouseTrackingMode = nbt.getInteger("mouseTrackingMode");
+                mouseEncodingMode = nbt.getInteger("mouseEncodingMode");
 
                 prevRenderedCursorX = -1;
                 prevRenderedCursorY = -1;

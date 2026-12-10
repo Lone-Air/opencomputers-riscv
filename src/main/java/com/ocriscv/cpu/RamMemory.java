@@ -539,19 +539,37 @@ public final class RamMemory {
         if (length == 0) {
             return new byte[0];
         }
-        long off = translate(addr, length, TrapException.CAUSE_LOAD_ACCESS_FAULT);
         byte[] out = new byte[length];
+        readBytes(addr, out, 0, length);
+        return out;
+    }
+
+    /**
+     * Zero-allocation read of {@code length} bytes from physical address {@code addr} directly into
+     * {@code dst[dstOff .. dstOff + length - 1]}.
+     */
+    public void readBytes(long addr, byte[] dst, int dstOff, int length) throws TrapException {
+        if (length < 0) {
+            throw new TrapException(TrapException.CAUSE_LOAD_ACCESS_FAULT, addr, "Negative read length: " + length);
+        }
+        if (length == 0) {
+            return;
+        }
+        if (dst == null || dstOff < 0 || dstOff > dst.length - length) {
+            throw new TrapException(TrapException.CAUSE_LOAD_ACCESS_FAULT, addr, "Invalid destination buffer range");
+        }
+        long off = translate(addr, length, TrapException.CAUSE_LOAD_ACCESS_FAULT);
         if (nativeHandle != 0L) {
-            if (!NativeCpuBridge.readRamBytes(nativeHandle, addr, out, 0, length)) {
+            if (!NativeCpuBridge.readRamBytes(nativeHandle, addr, dst, dstOff, length)) {
                 throw new TrapException(
                     TrapException.CAUSE_LOAD_ACCESS_FAULT,
                     addr,
                     String.format("Native RAM read failed: addr=0x%016x length=%d", addr, length));
             }
-            return out;
+            return;
         }
         int remaining = length;
-        int dstOff = 0;
+        int outPos = dstOff;
         long cur = off;
         while (remaining > 0) {
             int pageIdx = (int) (cur >>> PAGE_SHIFT);
@@ -559,13 +577,14 @@ public final class RamMemory {
             int chunk = Math.min(remaining, PAGE_SIZE - pageOff);
             byte[] page = pages[pageIdx];
             if (page != null) {
-                System.arraycopy(page, pageOff, out, dstOff, chunk);
+                System.arraycopy(page, pageOff, dst, outPos, chunk);
+            } else {
+                Arrays.fill(dst, outPos, outPos + chunk, (byte) 0);
             }
             cur += chunk;
-            dstOff += chunk;
+            outPos += chunk;
             remaining -= chunk;
         }
-        return out;
     }
 
     public void writeBytes(long addr, byte[] src, int srcOff, int length) throws TrapException {

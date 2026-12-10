@@ -1,0 +1,205 @@
+package com.ocriscv.display;
+
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+import net.minecraft.nbt.NBTTagCompound;
+
+import com.ocriscv.platform.GfxAccelDevice;
+import com.ocriscv.platform.VirtioGfxChannelDevice;
+
+import li.cil.oc.api.Network;
+import li.cil.oc.api.detail.Builder;
+import li.cil.oc.api.driver.DeviceInfo;
+import li.cil.oc.api.machine.Arguments;
+import li.cil.oc.api.machine.Callback;
+import li.cil.oc.api.machine.Context;
+import li.cil.oc.api.network.EnvironmentHost;
+import li.cil.oc.api.network.Visibility;
+import li.cil.oc.api.prefab.ManagedEnvironment;
+
+/**
+ * OpenComputers managed environment for {@link ItemGraphicsAccelerator}, exposing component
+ * {@code "riscv_gpu"} with live hardware telemetry, capability inspection, and runtime Turbo
+ * streaming control.
+ *
+ * <p>
+ * Strictly dedicated-server safe (zero client or LWJGL imports).
+ */
+public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implements DeviceInfo {
+
+    public static final String COMPONENT_NAME = "riscv_gpu";
+
+    private static final String NBT_TURBO_MODE = "gfxTurboMode";
+
+    private static final Map<String, String> DEVICE_INFO = buildDeviceInfo();
+
+    private final EnvironmentHost host;
+    private volatile boolean turboMode = true;
+    private volatile GfxAccelDevice boundAccelerator;
+    private volatile VirtioGfxChannelDevice boundChannel;
+    private volatile TileEntityScreenT4 boundScreenT4;
+
+    public GraphicsAcceleratorEnvironment(EnvironmentHost host) {
+        this.host = host;
+        Builder.NodeBuilder builder = Network.newNode(this, Visibility.Network);
+        if (builder != null) {
+            setNode(
+                builder.withComponent(COMPONENT_NAME)
+                    .create());
+        }
+    }
+
+    private static Map<String, String> buildDeviceInfo() {
+        Map<String, String> info = new LinkedHashMap<String, String>();
+        info.put(DeviceAttribute.Class, DeviceClass.Display);
+        info.put(DeviceAttribute.Description, "RISC-V Tier 3 2D Graphics Accelerator");
+        info.put(DeviceAttribute.Vendor, "OpenComputers RISC-V");
+        info.put(DeviceAttribute.Product, "OC-RV GFX-3000");
+        info.put(DeviceAttribute.Version, "1.0");
+        info.put(DeviceAttribute.Capacity, Integer.toString(16 * 1024 * 1024));
+        info.put(DeviceAttribute.Width, Integer.toString(ScreenT4Buffer.MAX_WIDTH));
+        info.put(DeviceAttribute.Clock, "20");
+        return Collections.unmodifiableMap(info);
+    }
+
+    public EnvironmentHost getHost() {
+        return host;
+    }
+
+    public boolean isTurboMode() {
+        return turboMode;
+    }
+
+    public void setTurboModeInternal(boolean enabled) {
+        this.turboMode = enabled;
+        GfxAccelDevice accel = this.boundAccelerator;
+        if (accel != null) {
+            accel.setTurboMode(enabled);
+        }
+        TileEntityScreenT4 screen = this.boundScreenT4;
+        if (screen != null && !screen.isInvalid()) {
+            screen.setTurboStreamingEnabled(enabled);
+        }
+    }
+
+    public void bindRuntimeDevices(GfxAccelDevice accel, VirtioGfxChannelDevice channel, TileEntityScreenT4 screenT4) {
+        this.boundAccelerator = accel;
+        this.boundChannel = channel;
+        this.boundScreenT4 = screenT4;
+        if (accel != null) {
+            accel.setTurboMode(this.turboMode);
+        }
+        if (screenT4 != null && !screenT4.isInvalid()) {
+            screenT4.setTurboStreamingEnabled(this.turboMode);
+        }
+    }
+
+    public void unbindRuntimeDevices() {
+        TileEntityScreenT4 prevScreen = this.boundScreenT4;
+        this.boundAccelerator = null;
+        this.boundChannel = null;
+        this.boundScreenT4 = null;
+        if (prevScreen != null && !prevScreen.isInvalid()) {
+            prevScreen.setTurboStreamingEnabled(false);
+        }
+    }
+
+    @Override
+    public Map<String, String> getDeviceInfo() {
+        return DEVICE_INFO;
+    }
+
+    @Override
+    public void load(NBTTagCompound nbt) {
+        super.load(nbt);
+        if (nbt != null && nbt.hasKey(NBT_TURBO_MODE)) {
+            setTurboModeInternal(nbt.getBoolean(NBT_TURBO_MODE));
+        }
+    }
+
+    @Override
+    public void save(NBTTagCompound nbt) {
+        super.save(nbt);
+        if (nbt != null) {
+            nbt.setBoolean(NBT_TURBO_MODE, turboMode);
+        }
+    }
+
+    @Callback(
+        direct = true,
+        doc = "function():table -- Returns live graphics accelerator telemetry and frame statistics.")
+    public Object[] getStats(Context context, Arguments args) {
+        Map<String, Object> stats = new LinkedHashMap<String, Object>();
+        GfxAccelDevice accel = this.boundAccelerator;
+        VirtioGfxChannelDevice chan = this.boundChannel;
+        TileEntityScreenT4 screen = this.boundScreenT4;
+        stats.put("turboMode", Boolean.valueOf(this.turboMode));
+        stats.put("active", Boolean.valueOf(accel != null && accel.hasPresentedFrame()));
+        stats.put("framesPresented", Long.valueOf(accel != null ? accel.getFrameCount() : 0L));
+        stats.put("drawOps", Long.valueOf(accel != null ? accel.getTotalDrawOps() : 0L));
+        stats.put("tilesFlipped", Long.valueOf(accel != null ? accel.getTotalTilesFlipped() : 0L));
+        stats.put("tilesSkipped", Long.valueOf(accel != null ? accel.getTotalTilesSkipped() : 0L));
+        stats.put("cursorVisible", Boolean.valueOf(accel != null && accel.isCursorVisible()));
+        stats.put("channelConnected", Boolean.valueOf(chan != null && chan.isGuestPortOpen()));
+        stats.put("channelFrames", Long.valueOf(chan != null ? chan.getFramesReceived() : 0L));
+        int w = (accel != null) ? accel.getWidth()
+            : ((screen != null && !screen.isInvalid()) ? screen.getBuffer()
+                .getWidth() : ScreenT4Buffer.DEFAULT_WIDTH);
+        int h = (accel != null) ? accel.getHeight()
+            : ((screen != null && !screen.isInvalid()) ? screen.getBuffer()
+                .getHeight() : ScreenT4Buffer.DEFAULT_HEIGHT);
+        stats.put("width", Integer.valueOf(w));
+        stats.put("height", Integer.valueOf(h));
+        return new Object[] { stats };
+    }
+
+    @Callback(direct = true, doc = "function():table -- Returns hardware capabilities and protocol endpoints.")
+    public Object[] getCapabilities(Context context, Arguments args) {
+        Map<String, Object> caps = new LinkedHashMap<String, Object>();
+        caps.put("tier", Integer.valueOf(3));
+        caps.put("turboStreaming", Boolean.TRUE);
+        caps.put("hw2dAccel", Boolean.TRUE);
+        caps.put("doubleBuffered", Boolean.TRUE);
+        caps.put("alphaBlend", Boolean.TRUE);
+        caps.put("hwCursor", Boolean.TRUE);
+        caps.put("dmaBlit", Boolean.TRUE);
+        caps.put("protocol", "OCG1");
+        caps.put("mmioBase", Long.valueOf(GfxAccelDevice.BASE_ADDR));
+        caps.put("mmioIrq", Integer.valueOf(GfxAccelDevice.IRQ_NUM));
+        caps.put("channelBase", Long.valueOf(VirtioGfxChannelDevice.BASE_ADDR));
+        caps.put("channelIrq", Integer.valueOf(VirtioGfxChannelDevice.IRQ_NUM));
+        caps.put("channelPort", VirtioGfxChannelDevice.PORT_NAME);
+        caps.put("maxWidth", Integer.valueOf(ScreenT4Buffer.MAX_WIDTH));
+        caps.put("maxHeight", Integer.valueOf(ScreenT4Buffer.MAX_HEIGHT));
+        caps.put("turboMaxPacketsGui", Integer.valueOf(TileEntityScreenT4.TURBO_LIVE_PACKETS_PER_TICK_GUI));
+        caps.put("turboMaxPacketsIdle", Integer.valueOf(TileEntityScreenT4.TURBO_LIVE_PACKETS_PER_TICK_IDLE));
+        caps.put("turboBatchHint", Integer.valueOf(TileEntityScreenT4.TURBO_TILES_PER_BATCH_HINT));
+        return new Object[] { caps };
+    }
+
+    @Callback(direct = true, doc = "function(enabled:boolean):boolean -- Enables or disables Turbo T4 streaming mode.")
+    public Object[] setTurboMode(Context context, Arguments args) {
+        boolean enabled = args.checkBoolean(0);
+        setTurboModeInternal(enabled);
+        return new Object[] { Boolean.valueOf(this.turboMode) };
+    }
+
+    @Callback(
+        direct = true,
+        doc = "function():number, number -- Returns the current accelerated display resolution (width, height).")
+    public Object[] getResolution(Context context, Arguments args) {
+        GfxAccelDevice accel = this.boundAccelerator;
+        if (accel != null) {
+            return new Object[] { Integer.valueOf(accel.getWidth()), Integer.valueOf(accel.getHeight()) };
+        }
+        TileEntityScreenT4 screen = this.boundScreenT4;
+        if (screen != null && !screen.isInvalid()) {
+            ScreenT4Buffer buf = screen.getBuffer();
+            return new Object[] { Integer.valueOf(buf.getWidth()), Integer.valueOf(buf.getHeight()) };
+        }
+        return new Object[] { Integer.valueOf(ScreenT4Buffer.DEFAULT_WIDTH),
+            Integer.valueOf(ScreenT4Buffer.DEFAULT_HEIGHT) };
+    }
+}

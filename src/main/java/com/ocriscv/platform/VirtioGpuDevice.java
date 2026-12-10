@@ -2,6 +2,7 @@ package com.ocriscv.platform;
 
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -140,6 +141,8 @@ public final class VirtioGpuDevice implements MmioDevice {
     public static final long MAX_TOTAL_RESOURCE_PIXELS = 32L * 1024L * 1024L;
     private static final int MAX_BACKING_ENTRIES = 8192;
     private static final int MAX_NBT_SCANOUT_ZLIB = 256 * 1024;
+    public static final int MAX_CURSOR_SIZE = 64;
+    private static final int TILE_SIZE = ScreenT4Buffer.TILE_SIZE;
 
     private static final String NBT_STATUS = "vgpuStatus";
     private static final String NBT_DEV_FEAT_SEL = "vgpuDevFeatSel";
@@ -158,6 +161,12 @@ public final class VirtioGpuDevice implements MmioDevice {
     private static final String NBT_SCANOUT_H = "vgpuScanoutH";
     private static final String NBT_RESOURCES = "vgpuResources";
     private static final String NBT_SCANOUT_ZLIB = "vgpuScanoutZlib";
+    private static final String NBT_CUR_VIS = "vgpuCurVis";
+    private static final String NBT_CUR_RES = "vgpuCurRes";
+    private static final String NBT_CUR_X = "vgpuCurX";
+    private static final String NBT_CUR_Y = "vgpuCurY";
+    private static final String NBT_CUR_HOT_X = "vgpuCurHotX";
+    private static final String NBT_CUR_HOT_Y = "vgpuCurHotY";
 
     private static final class Descriptor {
 
@@ -232,8 +241,13 @@ public final class VirtioGpuDevice implements MmioDevice {
         final int format;
         final int width;
         final int height;
-        final int[] pixels; // canonical 0x00RRGGBB
+        final int[] pixels; // canonical 0xAARRGGBB (0xFF alpha for XRGB/BGRX/RGBX/XBGR)
         List<MemEntry> backing;
+        long[] backingAddrs;
+        int[] backingLens;
+        long[] backingCumOffsets;
+        boolean backingUniform4K;
+        long backingTotalBytes;
 
         Resource2D(int id, int format, int width, int height) {
             this.id = id;
@@ -241,6 +255,40 @@ public final class VirtioGpuDevice implements MmioDevice {
             this.width = width;
             this.height = height;
             this.pixels = new int[width * height];
+        }
+
+        void setBacking(List<MemEntry> entries) {
+            this.backing = entries;
+            if (entries == null || entries.isEmpty()) {
+                this.backingAddrs = null;
+                this.backingLens = null;
+                this.backingCumOffsets = null;
+                this.backingUniform4K = false;
+                this.backingTotalBytes = 0L;
+                return;
+            }
+            int n = entries.size();
+            long[] addrs = new long[n];
+            int[] lens = new int[n];
+            long[] cum = new long[n + 1];
+            boolean uniform4k = true;
+            long total = 0L;
+            for (int i = 0; i < n; i++) {
+                MemEntry e = entries.get(i);
+                addrs[i] = e.addr;
+                lens[i] = e.length;
+                cum[i] = total;
+                if (e.length != 4096) {
+                    uniform4k = false;
+                }
+                total += (long) e.length;
+            }
+            cum[n] = total;
+            this.backingAddrs = addrs;
+            this.backingLens = lens;
+            this.backingCumOffsets = cum;
+            this.backingUniform4K = uniform4k;
+            this.backingTotalBytes = total;
         }
     }
 
@@ -264,10 +312,25 @@ public final class VirtioGpuDevice implements MmioDevice {
     private boolean hasDirtyRegion;
     private boolean fullDirty;
     private boolean scanoutHasVisiblePixels;
-    private int dirtyMinX;
-    private int dirtyMinY;
-    private int dirtyMaxX;
-    private int dirtyMaxY;
+    private int dirtyTilesX;
+    private int dirtyTilesY;
+    private int dirtyTotalTiles;
+    private long[] dirtyTiles = new long[1];
+
+    // Hardware cursor plane state (QUEUE_CURSOR: up to 64x64 ARGB8888)
+    private boolean cursorVisible;
+    private int cursorResourceId;
+    private int cursorX;
+    private int cursorY;
+    private int cursorHotX;
+    private int cursorHotY;
+    private int cursorW;
+    private int cursorH;
+    private int[] cursorPixels;
+
+    // Reusable host scratch buffers (zero per-row/per-tile allocation)
+    private byte[] rowScratch = new byte[0];
+    private final int[] compositeTileScratch = new int[TILE_SIZE * TILE_SIZE];
 
     private int status;
     private int deviceFeaturesSel;
@@ -377,11 +440,99 @@ public final class VirtioGpuDevice implements MmioDevice {
         return hasDirtyRegion || fullDirty;
     }
 
+    public synchronized int getDirtyTileCount() {
+        if (fullDirty) {
+            return dirtyTotalTiles;
+        }
+        if (!hasDirtyRegion || dirtyTiles == null) {
+            return 0;
+        }
+        int count = 0;
+        for (int i = 0; i < dirtyTiles.length; i++) {
+            count += Long.bitCount(dirtyTiles[i]);
+        }
+        return count;
+    }
+
+    public synchronized boolean isCursorVisible() {
+        return cursorVisible;
+    }
+
+    public synchronized int getCursorX() {
+        return cursorX;
+    }
+
+    public synchronized int getCursorY() {
+        return cursorY;
+    }
+
+    public synchronized int getCursorHotX() {
+        return cursorHotX;
+    }
+
+    public synchronized int getCursorHotY() {
+        return cursorHotY;
+    }
+
+    public synchronized int getCursorResourceId() {
+        return cursorResourceId;
+    }
+
     public synchronized void markAllDirty() {
         if (hasActiveScanout()) {
             fullDirty = true;
             hasDirtyRegion = true;
         }
+    }
+
+    private void configureDirtyBitsetLocked(int w, int h) {
+        if (w <= 0 || h <= 0) {
+            this.dirtyTilesX = 0;
+            this.dirtyTilesY = 0;
+            this.dirtyTotalTiles = 0;
+            this.dirtyTiles = new long[1];
+            return;
+        }
+        int tx = (w + TILE_SIZE - 1) / TILE_SIZE;
+        int ty = (h + TILE_SIZE - 1) / TILE_SIZE;
+        int total = tx * ty;
+        int words = Math.max(1, (total + 63) >>> 6);
+        this.dirtyTilesX = tx;
+        this.dirtyTilesY = ty;
+        this.dirtyTotalTiles = total;
+        if (this.dirtyTiles == null || this.dirtyTiles.length < words) {
+            this.dirtyTiles = new long[words];
+        } else {
+            Arrays.fill(this.dirtyTiles, 0L);
+        }
+    }
+
+    private void markScanoutRectDirtyLocked(int x0, int y0, int x1, int y1) {
+        if (scanoutW <= 0 || scanoutH <= 0 || dirtyTilesX <= 0 || dirtyTilesY <= 0) {
+            return;
+        }
+        int cx0 = Math.max(0, x0);
+        int cy0 = Math.max(0, y0);
+        int cx1 = Math.min(scanoutW, x1);
+        int cy1 = Math.min(scanoutH, y1);
+        if (cx0 >= cx1 || cy0 >= cy1) {
+            return;
+        }
+        int tx0 = cx0 >>> 5;
+        int tx1 = (cx1 - 1) >>> 5;
+        int ty0 = cy0 >>> 5;
+        int ty1 = (cy1 - 1) >>> 5;
+        for (int ty = ty0; ty <= ty1; ty++) {
+            int rowBase = ty * dirtyTilesX;
+            for (int tx = tx0; tx <= tx1; tx++) {
+                int tileIdx = rowBase + tx;
+                int wordIdx = tileIdx >>> 6;
+                if (wordIdx >= 0 && wordIdx < dirtyTiles.length) {
+                    dirtyTiles[wordIdx] |= (1L << (tileIdx & 63));
+                }
+            }
+        }
+        hasDirtyRegion = true;
     }
 
     /**
@@ -448,46 +599,147 @@ public final class VirtioGpuDevice implements MmioDevice {
             && scanoutW == dstW
             && scanoutH == dstH);
 
-        int dMinX = dirtyMinX;
-        int dMinY = dirtyMinY;
-        int dMaxX = dirtyMaxX;
-        int dMaxY = dirtyMaxY;
-        hasDirtyRegion = false;
-        fullDirty = false;
-        dirtyMinX = Integer.MAX_VALUE;
-        dirtyMinY = Integer.MAX_VALUE;
-        dirtyMaxX = 0;
-        dirtyMaxY = 0;
+        boolean curVis = this.cursorVisible && this.cursorPixels != null && this.cursorW > 0 && this.cursorH > 0;
 
         if (!exactMatch) {
-            target.blitScaledXrgb32(res.pixels, res.width, res.height, scanoutX, scanoutY, scanoutW, scanoutH);
+            hasDirtyRegion = false;
+            fullDirty = false;
+            Arrays.fill(dirtyTiles, 0L);
+            if (!curVis) {
+                target.blitScaledXrgb32(res.pixels, res.width, res.height, scanoutX, scanoutY, scanoutW, scanoutH);
+            } else {
+                int[] blended = new int[scanoutW * scanoutH];
+                for (int r = 0; r < scanoutH; r++) {
+                    System
+                        .arraycopy(res.pixels, (scanoutY + r) * res.width + scanoutX, blended, r * scanoutW, scanoutW);
+                }
+                compositeCursorOntoBuffer(blended, scanoutW, scanoutH, 0, 0);
+                target.blitScaledXrgb32(blended, scanoutW, scanoutH, 0, 0, scanoutW, scanoutH);
+            }
             return target.getTotalTiles();
         }
 
         if (doFull) {
+            hasDirtyRegion = false;
+            fullDirty = false;
+            Arrays.fill(dirtyTiles, 0L);
             target.blitXrgb32(0, 0, dstW, dstH, res.pixels);
+            if (curVis) {
+                compositeCursorTilesToTarget(target, res);
+            }
             return target.getTotalTiles();
         }
 
-        int x0 = Math.max(0, dMinX);
-        int y0 = Math.max(0, dMinY);
-        int x1 = Math.min(dstW, dMaxX);
-        int y1 = Math.min(dstH, dMaxY);
-        if (x0 >= x1 || y0 >= y1) {
-            return 0;
-        }
-        int tx0 = x0 >>> 5;
-        int tx1 = (x1 - 1) >>> 5;
-        int ty0 = y0 >>> 5;
-        int ty1 = (y1 - 1) >>> 5;
         int copied = 0;
-        for (int ty = ty0; ty <= ty1; ty++) {
-            for (int tx = tx0; tx <= tx1; tx++) {
-                target.copyTileFromXrgb32(tx, ty, res.pixels, res.width, res.height);
+        int txCount = dirtyTilesX;
+        int total = dirtyTotalTiles;
+        int words = Math.min(dirtyTiles.length, (total + 63) >>> 6);
+        for (int wordIdx = 0; wordIdx < words; wordIdx++) {
+            long word = dirtyTiles[wordIdx];
+            if (word == 0L) {
+                continue;
+            }
+            dirtyTiles[wordIdx] = 0L;
+            while (word != 0L) {
+                int bit = Long.numberOfTrailingZeros(word);
+                word &= word - 1L;
+                int tileIdx = (wordIdx << 6) + bit;
+                if (tileIdx >= total) {
+                    break;
+                }
+                int ty = tileIdx / txCount;
+                int tx = tileIdx - ty * txCount;
+                if (curVis && tileIntersectsCursor(tx, ty)) {
+                    copyCompositedTileToTarget(target, res, tx, ty);
+                } else {
+                    target.copyTileFromXrgb32(tx, ty, res.pixels, res.width, res.height);
+                }
                 copied++;
             }
         }
+        hasDirtyRegion = false;
+        fullDirty = false;
         return copied;
+    }
+
+    private boolean tileIntersectsCursor(int tx, int ty) {
+        int px0 = tx << 5;
+        int py0 = ty << 5;
+        int px1 = px0 + TILE_SIZE;
+        int py1 = py0 + TILE_SIZE;
+        return px0 < cursorX + cursorW && px1 > cursorX && py0 < cursorY + cursorH && py1 > cursorY;
+    }
+
+    private void copyCompositedTileToTarget(ScreenT4Buffer target, Resource2D res, int tx, int ty) {
+        int px0 = tx << 5;
+        int py0 = ty << 5;
+        int tw = Math.min(TILE_SIZE, res.width - px0);
+        int th = Math.min(TILE_SIZE, res.height - py0);
+        if (tw <= 0 || th <= 0) {
+            return;
+        }
+        for (int r = 0; r < th; r++) {
+            System.arraycopy(res.pixels, (py0 + r) * res.width + px0, compositeTileScratch, r * tw, tw);
+        }
+        compositeCursorOntoBuffer(compositeTileScratch, tw, th, px0, py0);
+        target.blitXrgb32(px0, py0, tw, th, compositeTileScratch);
+    }
+
+    private void compositeCursorTilesToTarget(ScreenT4Buffer target, Resource2D res) {
+        int cx0 = Math.max(0, cursorX);
+        int cy0 = Math.max(0, cursorY);
+        int cx1 = Math.min(res.width, cursorX + cursorW);
+        int cy1 = Math.min(res.height, cursorY + cursorH);
+        if (cx0 >= cx1 || cy0 >= cy1) {
+            return;
+        }
+        int tx0 = cx0 >>> 5;
+        int tx1 = (cx1 - 1) >>> 5;
+        int ty0 = cy0 >>> 5;
+        int ty1 = (cy1 - 1) >>> 5;
+        for (int ty = ty0; ty <= ty1; ty++) {
+            for (int tx = tx0; tx <= tx1; tx++) {
+                copyCompositedTileToTarget(target, res, tx, ty);
+            }
+        }
+    }
+
+    private void compositeCursorOntoBuffer(int[] dst, int dstW, int dstH, int originX, int originY) {
+        int[] cur = this.cursorPixels;
+        if (cur == null || cursorW <= 0 || cursorH <= 0) {
+            return;
+        }
+        int x0 = Math.max(originX, cursorX);
+        int y0 = Math.max(originY, cursorY);
+        int x1 = Math.min(originX + dstW, cursorX + cursorW);
+        int y1 = Math.min(originY + dstH, cursorY + cursorH);
+        if (x0 >= x1 || y0 >= y1) {
+            return;
+        }
+        for (int sy = y0; sy < y1; sy++) {
+            int cy = sy - cursorY;
+            int dy = sy - originY;
+            int cRow = cy * cursorW;
+            int dRow = dy * dstW;
+            for (int sx = x0; sx < x1; sx++) {
+                int argb = cur[cRow + (sx - cursorX)];
+                int a = (argb >>> 24) & 0xFF;
+                if (a == 0) {
+                    continue;
+                }
+                int dIdx = dRow + (sx - originX);
+                if (a == 255) {
+                    dst[dIdx] = 0xFF00_0000 | (argb & 0x00FF_FFFF);
+                } else {
+                    int bg = dst[dIdx];
+                    int invA = 255 - a;
+                    int r = (((argb >>> 16) & 0xFF) * a + ((bg >>> 16) & 0xFF) * invA + 127) / 255;
+                    int g = (((argb >>> 8) & 0xFF) * a + ((bg >>> 8) & 0xFF) * invA + 127) / 255;
+                    int b = ((argb & 0xFF) * a + (bg & 0xFF) * invA + 127) / 255;
+                    dst[dIdx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                }
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -826,7 +1078,7 @@ public final class VirtioGpuDevice implements MmioDevice {
 
                 List<Descriptor> chain = readChain(q, headDesc);
                 byte[] req = readReadableBytes(chain);
-                byte[] resp = buildHeaderResponse(VIRTIO_GPU_RESP_OK_NODATA, req, CTRL_HDR_SIZE);
+                byte[] resp = handleCursorCommand(req);
                 int written = writeWritableBytes(chain, resp);
                 pushUsed(q, headDesc, written);
                 completedAny = true;
@@ -949,7 +1201,7 @@ public final class VirtioGpuDevice implements MmioDevice {
                 return cmdDetachBacking(req);
             case VIRTIO_GPU_CMD_UPDATE_CURSOR:
             case VIRTIO_GPU_CMD_MOVE_CURSOR:
-                return buildHeaderResponse(VIRTIO_GPU_RESP_OK_NODATA, req, CTRL_HDR_SIZE);
+                return handleCursorCommand(req);
             default:
                 return buildHeaderResponse(VIRTIO_GPU_RESP_ERR_UNSPEC, req, CTRL_HDR_SIZE);
         }
@@ -1011,6 +1263,17 @@ public final class VirtioGpuDevice implements MmioDevice {
             scanoutW = 0;
             scanoutH = 0;
             scanoutHasVisiblePixels = false;
+            configureDirtyBitsetLocked(0, 0);
+        }
+        if (cursorResourceId == resId) {
+            if (cursorVisible && cursorW > 0 && cursorH > 0) {
+                markScanoutRectDirtyLocked(cursorX, cursorY, cursorX + cursorW, cursorY + cursorH);
+            }
+            cursorVisible = false;
+            cursorResourceId = 0;
+            cursorW = 0;
+            cursorH = 0;
+            cursorPixels = null;
         }
         return buildHeaderResponse(VIRTIO_GPU_RESP_OK_NODATA, req, CTRL_HDR_SIZE);
     }
@@ -1035,6 +1298,7 @@ public final class VirtioGpuDevice implements MmioDevice {
             scanoutW = 0;
             scanoutH = 0;
             scanoutHasVisiblePixels = false;
+            configureDirtyBitsetLocked(0, 0);
             return buildHeaderResponse(VIRTIO_GPU_RESP_OK_NODATA, req, CTRL_HDR_SIZE);
         }
         Resource2D res = resources.get(Integer.valueOf(resId));
@@ -1053,6 +1317,7 @@ public final class VirtioGpuDevice implements MmioDevice {
         scanoutY = ry;
         scanoutW = rw;
         scanoutH = rh;
+        configureDirtyBitsetLocked(rw, rh);
         scanoutHasVisiblePixels = scanoutContainsNonZeroPixel(res, rx, ry, rw, rh);
         fullDirty = true;
         hasDirtyRegion = true;
@@ -1094,7 +1359,7 @@ public final class VirtioGpuDevice implements MmioDevice {
             }
             off += 16;
         }
-        res.backing = entries;
+        res.setBacking(entries);
         return buildHeaderResponse(VIRTIO_GPU_RESP_OK_NODATA, req, CTRL_HDR_SIZE);
     }
 
@@ -1107,8 +1372,75 @@ public final class VirtioGpuDevice implements MmioDevice {
         if (res == null) {
             return buildHeaderResponse(VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID, req, CTRL_HDR_SIZE);
         }
-        res.backing = null;
+        res.setBacking(null);
         return buildHeaderResponse(VIRTIO_GPU_RESP_OK_NODATA, req, CTRL_HDR_SIZE);
+    }
+
+    private byte[] handleCursorCommand(byte[] req) {
+        if (req == null || req.length < 56) {
+            return buildHeaderResponse(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, req, CTRL_HDR_SIZE);
+        }
+        int cmdType = getLe32(req, 0);
+        int scanoutId = getLe32(req, 24);
+        int cx = getLe32(req, 28);
+        int cy = getLe32(req, 32);
+        int resId = getLe32(req, 40);
+        int hotX = getLe32(req, 44);
+        int hotY = getLe32(req, 48);
+
+        if (scanoutId != 0) {
+            return buildHeaderResponse(VIRTIO_GPU_RESP_OK_NODATA, req, CTRL_HDR_SIZE);
+        }
+
+        if (cursorVisible && cursorW > 0 && cursorH > 0) {
+            markScanoutRectDirtyLocked(cursorX, cursorY, cursorX + cursorW, cursorY + cursorH);
+        }
+
+        if (cmdType == VIRTIO_GPU_CMD_UPDATE_CURSOR) {
+            cursorX = cx;
+            cursorY = cy;
+            cursorHotX = hotX;
+            cursorHotY = hotY;
+            cursorResourceId = resId;
+            if (resId == 0) {
+                cursorVisible = false;
+                cursorW = 0;
+                cursorH = 0;
+                cursorPixels = null;
+            } else {
+                Resource2D cres = resources.get(Integer.valueOf(resId));
+                if (cres == null) {
+                    cursorVisible = false;
+                    cursorW = 0;
+                    cursorH = 0;
+                    cursorPixels = null;
+                } else {
+                    snapshotCursorFromResourceLocked(cres);
+                    cursorVisible = true;
+                }
+            }
+        } else if (cmdType == VIRTIO_GPU_CMD_MOVE_CURSOR) {
+            cursorX = cx;
+            cursorY = cy;
+        }
+
+        if (cursorVisible && cursorW > 0 && cursorH > 0) {
+            markScanoutRectDirtyLocked(cursorX, cursorY, cursorX + cursorW, cursorY + cursorH);
+        }
+        return buildHeaderResponse(VIRTIO_GPU_RESP_OK_NODATA, req, CTRL_HDR_SIZE);
+    }
+
+    private void snapshotCursorFromResourceLocked(Resource2D cres) {
+        int cw = Math.min(MAX_CURSOR_SIZE, cres.width);
+        int ch = Math.min(MAX_CURSOR_SIZE, cres.height);
+        if (cursorPixels == null || cursorPixels.length != cw * ch) {
+            cursorPixels = new int[cw * ch];
+        }
+        for (int r = 0; r < ch; r++) {
+            System.arraycopy(cres.pixels, r * cres.width, cursorPixels, r * cw, cw);
+        }
+        cursorW = cw;
+        cursorH = ch;
     }
 
     private byte[] cmdTransferToHost2D(byte[] req) {
@@ -1137,16 +1469,23 @@ public final class VirtioGpuDevice implements MmioDevice {
             return buildHeaderResponse(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, req, CTRL_HDR_SIZE);
         }
         transferRectFromBacking(res, rx, ry, rw, rh, srcOffset);
+        if (cursorVisible && resId == cursorResourceId) {
+            snapshotCursorFromResourceLocked(res);
+            markScanoutRectDirtyLocked(cursorX, cursorY, cursorX + cursorW, cursorY + cursorH);
+        }
         return buildHeaderResponse(VIRTIO_GPU_RESP_OK_NODATA, req, CTRL_HDR_SIZE);
     }
 
     private void transferRectFromBacking(Resource2D res, int rx, int ry, int rw, int rh, long srcOffset) {
         long strideBytes = (long) res.width * 4L;
         int rowBytesLen = rw * 4;
-        byte[] rowBuf = new byte[rowBytesLen];
+        if (rowScratch.length < rowBytesLen) {
+            rowScratch = new byte[rowBytesLen];
+        }
+        byte[] rowBuf = rowScratch;
         for (int row = 0; row < rh; row++) {
             long backingOff = srcOffset + (long) row * strideBytes;
-            if (!readFromScatterGather(res.backing, backingOff, rowBuf, rowBytesLen)) {
+            if (!readFromScatterGather(res, backingOff, rowBuf, rowBytesLen)) {
                 continue;
             }
             int dstBase = (ry + row) * res.width + rx;
@@ -1154,26 +1493,63 @@ public final class VirtioGpuDevice implements MmioDevice {
         }
     }
 
-    private boolean readFromScatterGather(List<MemEntry> entries, long byteOffset, byte[] dst, int len) {
-        long cursor = 0L;
-        int dstPos = 0;
-        for (int i = 0; i < entries.size() && dstPos < len; i++) {
-            MemEntry e = entries.get(i);
-            long entryEnd = cursor + (long) e.length;
-            if (byteOffset + dstPos < entryEnd) {
-                long localOff = (byteOffset + dstPos) - cursor;
-                int avail = (int) Math.min((long) (len - dstPos), (long) e.length - localOff);
-                if (avail > 0) {
-                    try {
-                        byte[] chunk = ram.readBytes(e.addr + localOff, avail);
-                        System.arraycopy(chunk, 0, dst, dstPos, chunk.length);
-                    } catch (TrapException ex) {
-                        return false;
-                    }
-                    dstPos += avail;
+    private boolean readFromScatterGather(Resource2D res, long byteOffset, byte[] dst, int len) {
+        long[] addrs = res.backingAddrs;
+        int[] lens = res.backingLens;
+        long[] cum = res.backingCumOffsets;
+        if (addrs == null || addrs.length == 0 || byteOffset < 0L || byteOffset >= res.backingTotalBytes) {
+            return false;
+        }
+        int count = addrs.length;
+        int idx;
+        long entryStart;
+        if (res.backingUniform4K) {
+            // O(1) direct page lookup for standard 4 KiB scatter-gather lists (Linux virtio-gpu default)
+            idx = (int) (byteOffset >>> 12);
+            if (idx < 0 || idx >= count) {
+                return false;
+            }
+            entryStart = ((long) idx) << 12;
+        } else {
+            // O(log N) binary search on precomputed cumulative offsets
+            int lo = 0;
+            int hi = count - 1;
+            while (lo <= hi) {
+                int mid = (lo + hi) >>> 1;
+                if (cum[mid + 1] <= byteOffset) {
+                    lo = mid + 1;
+                } else if (cum[mid] > byteOffset) {
+                    hi = mid - 1;
+                } else {
+                    lo = mid;
+                    break;
                 }
             }
-            cursor = entryEnd;
+            idx = lo;
+            if (idx < 0 || idx >= count) {
+                return false;
+            }
+            entryStart = cum[idx];
+        }
+
+        int dstPos = 0;
+        while (dstPos < len && idx < count) {
+            long localOff = (byteOffset + (long) dstPos) - entryStart;
+            int eLen = lens[idx];
+            int avail = (int) Math.min((long) (len - dstPos), (long) eLen - localOff);
+            if (avail > 0) {
+                try {
+                    ram.readBytes(addrs[idx] + localOff, dst, dstPos, avail);
+                } catch (TrapException ex) {
+                    return false;
+                }
+                dstPos += avail;
+            }
+            entryStart += (long) eLen;
+            idx++;
+        }
+        if (dstPos > 0 && dstPos < len) {
+            Arrays.fill(dst, dstPos, len, (byte) 0);
         }
         return dstPos > 0;
     }
@@ -1182,27 +1558,34 @@ public final class VirtioGpuDevice implements MmioDevice {
         boolean isRgba = (format == VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM || format == VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM);
         boolean isArgb = (format == VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM || format == VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM);
         boolean isAbgr = (format == VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM || format == VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM);
+        boolean hasAlpha = (format == VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM || format == VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM
+            || format == VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM
+            || format == VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM);
         for (int i = 0; i < pixelCount; i++) {
             int o = i * 4;
             int b0 = srcBytes[o] & 0xFF;
             int b1 = srcBytes[o + 1] & 0xFF;
             int b2 = srcBytes[o + 2] & 0xFF;
             int b3 = srcBytes[o + 3] & 0xFF;
-            int rgb;
+            int argb;
             if (isRgba) {
                 // [R, G, B, A/X]
-                rgb = (b0 << 16) | (b1 << 8) | b2;
+                int a = hasAlpha ? b3 : 0xFF;
+                argb = (a << 24) | (b0 << 16) | (b1 << 8) | b2;
             } else if (isArgb) {
                 // [A/X, R, G, B]
-                rgb = (b1 << 16) | (b2 << 8) | b3;
+                int a = hasAlpha ? b0 : 0xFF;
+                argb = (a << 24) | (b1 << 16) | (b2 << 8) | b3;
             } else if (isAbgr) {
                 // [A/X, B, G, R]
-                rgb = (b3 << 16) | (b2 << 8) | b1;
+                int a = hasAlpha ? b0 : 0xFF;
+                argb = (a << 24) | (b3 << 16) | (b2 << 8) | b1;
             } else {
-                // Default BGRA/BGRX (formats 1 & 2, standard Linux virtio-gpu XRGB8888 little-endian): [B, G, R, X/A]
-                rgb = (b2 << 16) | (b1 << 8) | b0;
+                // Default BGRA/BGRX (formats 1 & 2, standard Linux virtio-gpu XRGB8888 little-endian): [B, G, R, A/X]
+                int a = hasAlpha ? b3 : 0xFF;
+                argb = (a << 24) | (b2 << 16) | (b1 << 8) | b0;
             }
-            dstPixels[dstBase + i] = rgb;
+            dstPixels[dstBase + i] = argb;
         }
     }
 
@@ -1245,18 +1628,7 @@ public final class VirtioGpuDevice implements MmioDevice {
                     && scanoutContainsNonZeroPixel(res, scanoutX + ix0, scanoutY + iy0, ix1 - ix0, iy1 - iy0)) {
                     scanoutHasVisiblePixels = true;
                 }
-                if (!hasDirtyRegion) {
-                    dirtyMinX = ix0;
-                    dirtyMinY = iy0;
-                    dirtyMaxX = ix1;
-                    dirtyMaxY = iy1;
-                    hasDirtyRegion = true;
-                } else {
-                    if (ix0 < dirtyMinX) dirtyMinX = ix0;
-                    if (iy0 < dirtyMinY) dirtyMinY = iy0;
-                    if (ix1 > dirtyMaxX) dirtyMaxX = ix1;
-                    if (iy1 > dirtyMaxY) dirtyMaxY = iy1;
-                }
+                markScanoutRectDirtyLocked(ix0, iy0, ix1, iy1);
             }
         }
         return buildHeaderResponse(VIRTIO_GPU_RESP_OK_NODATA, req, CTRL_HDR_SIZE);
@@ -1301,10 +1673,16 @@ public final class VirtioGpuDevice implements MmioDevice {
         scanoutH = 0;
         hasDirtyRegion = false;
         fullDirty = false;
-        dirtyMinX = Integer.MAX_VALUE;
-        dirtyMinY = Integer.MAX_VALUE;
-        dirtyMaxX = 0;
-        dirtyMaxY = 0;
+        configureDirtyBitsetLocked(0, 0);
+        cursorVisible = false;
+        cursorResourceId = 0;
+        cursorX = 0;
+        cursorY = 0;
+        cursorHotX = 0;
+        cursorHotY = 0;
+        cursorW = 0;
+        cursorH = 0;
+        cursorPixels = null;
         resources.clear();
         totalAllocatedPixels = 0L;
         for (int i = 0; i < NUM_QUEUES; i++) {
@@ -1334,6 +1712,12 @@ public final class VirtioGpuDevice implements MmioDevice {
         nbt.setInteger(NBT_SCANOUT_Y, scanoutY);
         nbt.setInteger(NBT_SCANOUT_W, scanoutW);
         nbt.setInteger(NBT_SCANOUT_H, scanoutH);
+        nbt.setBoolean(NBT_CUR_VIS, cursorVisible);
+        nbt.setInteger(NBT_CUR_RES, cursorResourceId);
+        nbt.setInteger(NBT_CUR_X, cursorX);
+        nbt.setInteger(NBT_CUR_Y, cursorY);
+        nbt.setInteger(NBT_CUR_HOT_X, cursorHotX);
+        nbt.setInteger(NBT_CUR_HOT_Y, cursorHotY);
         for (int i = 0; i < NUM_QUEUES; i++) {
             queues[i].save(nbt, i);
         }
@@ -1423,7 +1807,7 @@ public final class VirtioGpuDevice implements MmioDevice {
                             entries.add(new MemEntry(addr, len));
                         }
                     }
-                    res.backing = entries;
+                    res.setBacking(entries);
                     // Rehydrate from restored guest RAM backing so scanout displays immediately.
                     transferRectFromBacking(res, 0, 0, res.width, res.height, 0L);
                 }
@@ -1448,10 +1832,30 @@ public final class VirtioGpuDevice implements MmioDevice {
             scanoutW = 0;
             scanoutH = 0;
             scanoutHasVisiblePixels = false;
+            configureDirtyBitsetLocked(0, 0);
         } else {
+            configureDirtyBitsetLocked(scanoutW, scanoutH);
             scanoutHasVisiblePixels = scanoutContainsNonZeroPixel(active, scanoutX, scanoutY, scanoutW, scanoutH);
             fullDirty = true;
             hasDirtyRegion = true;
+        }
+        if (nbt.hasKey(NBT_CUR_RES)) {
+            cursorResourceId = nbt.getInteger(NBT_CUR_RES);
+            cursorX = nbt.getInteger(NBT_CUR_X);
+            cursorY = nbt.getInteger(NBT_CUR_Y);
+            cursorHotX = nbt.getInteger(NBT_CUR_HOT_X);
+            cursorHotY = nbt.getInteger(NBT_CUR_HOT_Y);
+            boolean wantVis = nbt.getBoolean(NBT_CUR_VIS);
+            Resource2D cres = (cursorResourceId != 0) ? resources.get(Integer.valueOf(cursorResourceId)) : null;
+            if (wantVis && cres != null) {
+                snapshotCursorFromResourceLocked(cres);
+                cursorVisible = true;
+            } else {
+                cursorVisible = false;
+                cursorW = 0;
+                cursorH = 0;
+                cursorPixels = null;
+            }
         }
         updateIrq();
     }

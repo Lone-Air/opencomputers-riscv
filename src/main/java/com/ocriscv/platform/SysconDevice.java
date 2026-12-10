@@ -24,7 +24,7 @@ public final class SysconDevice implements MmioDevice {
 
     private static final String NBT_ACTION = "sysconAction";
 
-    private int requestedAction = ACTION_NONE;
+    private volatile int requestedAction = ACTION_NONE;
 
     @Override
     public long getBaseAddress() {

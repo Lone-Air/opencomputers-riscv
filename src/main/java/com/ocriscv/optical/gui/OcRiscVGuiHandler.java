@@ -9,7 +9,9 @@ import com.ocriscv.OcRiscVMod;
 import com.ocriscv.display.ScreenT4Packets;
 import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.optical.TileEntityOpticalBurner;
+import com.ocriscv.optical.TileEntityOpticalDiscMaker;
 import com.ocriscv.optical.net.OcRiscVNetwork;
+import com.ocriscv.optical.net.PacketDiscMakerSync;
 import com.ocriscv.optical.net.PacketIsoListSync;
 
 import cpw.mods.fml.common.network.IGuiHandler;
@@ -21,6 +23,7 @@ public class OcRiscVGuiHandler implements IGuiHandler {
 
     public static final int GUI_OPTICAL_BURNER = 1;
     public static final int GUI_SCREEN_T4 = ScreenT4Packets.GUI_SCREEN_T4;
+    public static final int GUI_DISC_MAKER = 3;
 
     @Override
     public Object getServerGuiElement(int id, EntityPlayer player, World world, int x, int y, int z) {
@@ -33,6 +36,16 @@ public class OcRiscVGuiHandler implements IGuiHandler {
                         .sendTo(PacketIsoListSync.fromServer(x, y, z, burner.getLastStatus()), (EntityPlayerMP) player);
                 }
                 return new ContainerOpticalBurner(player.inventory, burner);
+            }
+        } else if (id == GUI_DISC_MAKER) {
+            TileEntity te = world.getTileEntity(x, y, z);
+            if (te instanceof TileEntityOpticalDiscMaker) {
+                TileEntityOpticalDiscMaker maker = (TileEntityOpticalDiscMaker) te;
+                if (player instanceof EntityPlayerMP) {
+                    OcRiscVNetwork.INSTANCE
+                        .sendTo(PacketDiscMakerSync.fromServer(maker, maker.getLastStatus()), (EntityPlayerMP) player);
+                }
+                return new ContainerOpticalDiscMaker(player.inventory, maker);
             }
         }
         return null;
@@ -55,6 +68,11 @@ public class OcRiscVGuiHandler implements IGuiHandler {
                 if (origin != null && !origin.isInvalid()) {
                     return OcRiscVMod.proxy.createScreenT4Gui(origin);
                 }
+            }
+        } else if (id == GUI_DISC_MAKER) {
+            TileEntity te = world.getTileEntity(x, y, z);
+            if (te instanceof TileEntityOpticalDiscMaker) {
+                return OcRiscVMod.proxy.createDiscMakerGui(player, (TileEntityOpticalDiscMaker) te);
             }
         }
         return null;

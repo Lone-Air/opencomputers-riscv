@@ -1,9 +1,12 @@
 package com.ocriscv.oc;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import li.cil.oc.api.machine.Value;
@@ -40,6 +43,18 @@ public final class OcValueCodec {
     public static final int TAG_USERDATA = 0x09;
 
     private static final int MAX_DEPTH = 16;
+
+    private static final Class<?> SCALA_OPTION_CLASS = findOptionalClass("scala.Option");
+    private static final Class<?> SCALA_MAP_CLASS = findOptionalClass("scala.collection.Map");
+    private static final Class<?> SCALA_ITERABLE_CLASS = findOptionalClass("scala.collection.Iterable");
+
+    private static Class<?> findOptionalClass(String name) {
+        try {
+            return Class.forName(name, false, OcValueCodec.class.getClassLoader());
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
 
     public interface ValueHandleRegistry {
 
@@ -119,6 +134,55 @@ public final class OcValueCodec {
             for (Object elem : col) {
                 encodeValue(out, elem, registry, depth + 1);
             }
+        } else if (obj instanceof int[]) {
+            int[] arr = (int[]) obj;
+            out.write(TAG_ARRAY);
+            writeU32(out, arr.length);
+            for (int i = 0; i < arr.length; i++) {
+                out.write(TAG_INT64);
+                writeI64(out, (long) arr[i]);
+            }
+        } else if (obj instanceof long[]) {
+            long[] arr = (long[]) obj;
+            out.write(TAG_ARRAY);
+            writeU32(out, arr.length);
+            for (int i = 0; i < arr.length; i++) {
+                out.write(TAG_INT64);
+                writeI64(out, arr[i]);
+            }
+        } else if (obj instanceof short[]) {
+            short[] arr = (short[]) obj;
+            out.write(TAG_ARRAY);
+            writeU32(out, arr.length);
+            for (int i = 0; i < arr.length; i++) {
+                out.write(TAG_INT64);
+                writeI64(out, (long) arr[i]);
+            }
+        } else if (obj instanceof double[]) {
+            double[] arr = (double[]) obj;
+            out.write(TAG_ARRAY);
+            writeU32(out, arr.length);
+            for (int i = 0; i < arr.length; i++) {
+                out.write(TAG_DOUBLE);
+                writeI64(out, Double.doubleToRawLongBits(arr[i]));
+            }
+        } else if (obj instanceof float[]) {
+            float[] arr = (float[]) obj;
+            out.write(TAG_ARRAY);
+            writeU32(out, arr.length);
+            for (int i = 0; i < arr.length; i++) {
+                out.write(TAG_DOUBLE);
+                writeI64(out, Double.doubleToRawLongBits((double) arr[i]));
+            }
+        } else if (obj instanceof boolean[]) {
+            boolean[] arr = (boolean[]) obj;
+            out.write(TAG_ARRAY);
+            writeU32(out, arr.length);
+            for (int i = 0; i < arr.length; i++) {
+                out.write(arr[i] ? TAG_TRUE : TAG_FALSE);
+            }
+        } else if (tryEncodeScalaObject(out, obj, registry, depth)) {
+            // Encoded Scala Option / Map / Iterable natively as NIL / MAP / ARRAY.
         } else {
             // Fallback: convert unknown objects to UTF-8 string representation.
             byte[] utf8 = obj.toString()
@@ -129,12 +193,99 @@ public final class OcValueCodec {
         }
     }
 
+    private static boolean tryEncodeScalaObject(ByteArrayOutputStream out, Object obj, ValueHandleRegistry registry,
+        int depth) {
+        if (SCALA_OPTION_CLASS != null && SCALA_OPTION_CLASS.isInstance(obj)) {
+            try {
+                Method isEmpty = SCALA_OPTION_CLASS.getMethod("isEmpty");
+                if (Boolean.TRUE.equals(isEmpty.invoke(obj))) {
+                    out.write(TAG_NIL);
+                    return true;
+                }
+                Method get = SCALA_OPTION_CLASS.getMethod("get");
+                encodeValue(out, get.invoke(obj), registry, depth + 1);
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        if (SCALA_MAP_CLASS != null && SCALA_MAP_CLASS.isInstance(obj)) {
+            try {
+                Method iteratorM = SCALA_MAP_CLASS.getMethod("iterator");
+                Object iter = iteratorM.invoke(obj);
+                Method hasNext = iter.getClass()
+                    .getMethod("hasNext");
+                Method next = iter.getClass()
+                    .getMethod("next");
+                List<Object> keys = new ArrayList<Object>();
+                List<Object> vals = new ArrayList<Object>();
+                while (Boolean.TRUE.equals(hasNext.invoke(iter))) {
+                    Object pair = next.invoke(iter);
+                    Method m1 = pair.getClass()
+                        .getMethod("_1");
+                    Method m2 = pair.getClass()
+                        .getMethod("_2");
+                    keys.add(m1.invoke(pair));
+                    vals.add(m2.invoke(pair));
+                }
+                out.write(TAG_MAP);
+                writeU32(out, keys.size());
+                for (int i = 0; i < keys.size(); i++) {
+                    encodeValue(out, keys.get(i), registry, depth + 1);
+                    encodeValue(out, vals.get(i), registry, depth + 1);
+                }
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        if (SCALA_ITERABLE_CLASS != null && SCALA_ITERABLE_CLASS.isInstance(obj)) {
+            try {
+                Method iteratorM = SCALA_ITERABLE_CLASS.getMethod("iterator");
+                Object iter = iteratorM.invoke(obj);
+                Method hasNext = iter.getClass()
+                    .getMethod("hasNext");
+                Method next = iter.getClass()
+                    .getMethod("next");
+                List<Object> items = new ArrayList<Object>();
+                while (Boolean.TRUE.equals(hasNext.invoke(iter))) {
+                    items.add(next.invoke(iter));
+                }
+                out.write(TAG_ARRAY);
+                writeU32(out, items.size());
+                for (int i = 0; i < items.size(); i++) {
+                    encodeValue(out, items.get(i), registry, depth + 1);
+                }
+                return true;
+            } catch (Throwable ignored) {
+                return false;
+            }
+        }
+        return false;
+    }
+
     public static Object[] decodeTuple(byte[] data, ValueHandleRegistry registry) {
         if (data == null || data.length == 0) {
             return new Object[0];
         }
-        Cursor cursor = new Cursor(data);
+        return decodeTuple(data, 0, data.length, registry);
+    }
+
+    public static Object[] decodeTuple(byte[] data, int offset, int length, ValueHandleRegistry registry) {
+        if (data == null) {
+            return new Object[0];
+        }
+        if (offset < 0 || length < 0 || offset > data.length - length) {
+            throw new IllegalArgumentException("Invalid OC value buffer slice");
+        }
+        if (length == 0) {
+            return new Object[0];
+        }
+        Cursor cursor = new Cursor(data, offset, offset + length);
         int count = cursor.readU16();
+        if (count > cursor.remaining()) {
+            throw new IllegalArgumentException("Truncated OC value tuple: count=" + count);
+        }
         Object[] result = new Object[count];
         for (int i = 0; i < count; i++) {
             result[i] = decodeValue(cursor, registry, 0);
@@ -166,16 +317,22 @@ public final class OcValueCodec {
                 return Double.valueOf(Double.longBitsToDouble(cursor.readI64()));
             case TAG_STRING: {
                 int len = cursor.readU32();
+                if (len < 0 || len > cursor.remaining()) {
+                    throw new IllegalArgumentException("Truncated OC string value: len=" + len);
+                }
                 byte[] bytes = cursor.readBytes(len);
                 return new String(bytes, StandardCharsets.UTF_8);
             }
             case TAG_BYTES: {
                 int len = cursor.readU32();
+                if (len < 0 || len > cursor.remaining()) {
+                    throw new IllegalArgumentException("Truncated OC bytes value: len=" + len);
+                }
                 return cursor.readBytes(len);
             }
             case TAG_MAP: {
                 int entries = cursor.readU32();
-                if (entries < 0 || entries > 65536) {
+                if (entries < 0 || entries > 65536 || entries > cursor.remaining() / 2) {
                     throw new IllegalArgumentException("Invalid map entry count: " + entries);
                 }
                 Map<Object, Object> map = new LinkedHashMap<Object, Object>(entries);
@@ -188,7 +345,7 @@ public final class OcValueCodec {
             }
             case TAG_ARRAY: {
                 int len = cursor.readU32();
-                if (len < 0 || len > 65536) {
+                if (len < 0 || len > 65536 || len > cursor.remaining()) {
                     throw new IllegalArgumentException("Invalid array length: " + len);
                 }
                 Object[] arr = new Object[len];
@@ -239,14 +396,21 @@ public final class OcValueCodec {
     private static final class Cursor {
 
         private final byte[] data;
+        private final int end;
         private int pos;
 
-        Cursor(byte[] data) {
+        Cursor(byte[] data, int start, int end) {
             this.data = data;
+            this.pos = start;
+            this.end = end;
+        }
+
+        int remaining() {
+            return end - pos;
         }
 
         private void ensure(int n) {
-            if (n < 0 || pos + n > data.length) {
+            if (n < 0 || n > end - pos) {
                 throw new IllegalArgumentException("Truncated OC value buffer");
             }
         }

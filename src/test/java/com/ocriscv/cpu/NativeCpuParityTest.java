@@ -16,9 +16,12 @@ import net.minecraft.nbt.NBTTagCompound;
 import org.junit.Test;
 
 import com.ocriscv.OcRiscVConfig;
+import com.ocriscv.display.ScreenT4Buffer;
 import com.ocriscv.oc.BiosAndRiscOsBootTest;
 import com.ocriscv.oc.RealLinuxBootTest;
 import com.ocriscv.oc.RiscVArchitecture;
+import com.ocriscv.platform.FramebufferDevice;
+import com.ocriscv.platform.PhysicalBus;
 
 import li.cil.oc.api.machine.Machine;
 import li.cil.oc.api.machine.MachineHost;
@@ -3369,5 +3372,302 @@ public class NativeCpuParityTest {
         cpu.setReg(6, 50L);
         writeWords(ram, BASE, loopProg);
         writeWords(ram, trapPc, timerHandler);
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 2 v0.13.0: Native Linear VRAM Aperture 3-Way Parity & Zero-VM-Exit
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testNativeVramApertureThreeWayParityZeroVmExit() throws Exception {
+        final int ramSize = 4 * 1024 * 1024;
+        final int fbW = 128;
+        final int fbH = 128;
+        final int totalSteps = 300;
+        final long rootPt = BASE + 0x0010_0000L;
+        final long l1Pt = BASE + 0x0010_1000L;
+        final long l0Pt = BASE + 0x0010_2000L;
+        final long vaVramPage0 = 0x0000_0000_0002_0000L;
+
+        final ProgramSetup vramProgram = new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                long pteS = Mmu.PTE_V | Mmu.PTE_R | Mmu.PTE_W | Mmu.PTE_X | Mmu.PTE_A | Mmu.PTE_D;
+                // Identity-map RAM 1 GiB leaf at 0x8000_0000
+                ram.write64(rootPt + 2L * 8L, ((0x8000_0000L >>> 12) << 10) | pteS);
+                // Map vaVramPage0 -> VRAM page 0 (0x5000_0000) and vaVramPage0 + 4K -> VRAM page 2 (0x5000_2000)
+                ram.write64(rootPt + 0L * 8L, ((l1Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l1Pt + 0L * 8L, ((l0Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l0Pt + 0x20L * 8L, ((FramebufferDevice.BASE_ADDR >>> 12) << 10) | pteS);
+                ram.write64(l0Pt + 0x21L * 8L, (((FramebufferDevice.BASE_ADDR + 0x2000L) >>> 12) << 10) | pteS);
+
+                long satpVal = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPt >>> 12);
+                cpu.reset(BASE);
+                cpu.getCsrs()
+                    .setMisa(CsrFile.MISA_RV64GC);
+                cpu.setReg(2, satpVal);
+                cpu.setReg(3, (1L << CsrFile.MSTATUS_MPP_SHIFT) | CsrFile.MSTATUS_MPRV); // MPRV=1, MPP=S
+                cpu.setReg(4, (3L << CsrFile.MSTATUS_MPP_SHIFT)); // MPRV=0, MPP=M
+                cpu.setReg(5, FramebufferDevice.BASE_ADDR); // t0: physical VRAM base
+                cpu.setReg(6, 0x0011_2233_00AA_BBCCL); // t1: 2 pixels
+                cpu.setReg(7, 0x0044_5566L); // t2: 1 pixel
+                cpu.setReg(8, 0x1234L); // s0: halfword
+                cpu.setReg(9, 0x5AL); // s1: byte
+                cpu.setReg(10, vaVramPage0 + 0xFFCL); // a0: straddles VRAM page 0 -> non-contiguous VRAM page 2!
+                cpu.setReg(28, FramebufferDevice.BASE_ADDR + 0x4100L); // t3: y=32, x=64 (tile (2,1))
+                cpu.setReg(29, 8L); // t4: 8 loop iterations = 16 pixels
+
+                writeWords(
+                    ram,
+                    BASE,
+                    // 1. M-mode bare 8/4/2/1-byte aligned & unaligned VRAM stores
+                    encS(0x23, 3, 5, 6, 0), // sd t1, 0(t0)
+                    encS(0x23, 2, 5, 7, 16), // sw t2, 16(t0)
+                    encS(0x23, 1, 5, 8, 22), // sh s0, 22(t0)
+                    encS(0x23, 0, 5, 9, 25), // sb s1, 25(t0)
+                    encS(0x23, 3, 5, 6, 3), // sd t1, 3(t0) -> unaligned 8B store!
+                    encS(0x23, 2, 5, 7, 133), // sw t2, 133(t0) -> unaligned 4B store in tile (1,0)!
+                    // 2. M-mode bare 8/4/2/1-byte aligned & unaligned VRAM loads
+                    encI(0x03, 11, 3, 5, 0), // ld a1, 0(t0)
+                    encI(0x03, 12, 3, 5, 3), // ld a2, 3(t0)
+                    encI(0x03, 13, 2, 5, 16), // lw a3, 16(t0)
+                    encI(0x03, 14, 6, 5, 133), // lwu a4, 133(t0)
+                    encI(0x03, 15, 5, 5, 22), // lhu a5, 22(t0)
+                    encI(0x03, 16, 4, 5, 25), // lbu a6, 25(t0)
+                    encI(0x03, 17, 0, 5, 25), // lb a7, 25(t0)
+                    // 3. Tight loop writing 16 pixels into tile (2,1)
+                    encS(0x23, 3, 28, 6, 0), // loop: sd t1, 0(t3)
+                    encI(0x13, 28, 0, 28, 8), // addi t3, t3, 8
+                    encI(0x13, 29, 0, 29, -1), // addi t4, t4, -1
+                    encB(1, 29, 0, -12), // bne t4, x0, loop
+                    // 4. Sv39 MPRV=1 cross-4KiB-page unaligned VRAM store + load
+                    encCsr(1, 0, 2, CsrFile.CSR_SATP),
+                    encR(0x73, 0, 0, 0, 0, 0x09), // sfence.vma
+                    encCsr(1, 0, 3, CsrFile.CSR_MSTATUS), // MPRV=1, MPP=S
+                    encS(0x23, 3, 10, 6, 0), // sd t1, 0(vaVramPage0 + 0xFFC)
+                    encI(0x03, 18, 3, 10, 0), // ld s2, 0(vaVramPage0 + 0xFFC)
+                    encCsr(1, 0, 4, CsrFile.CSR_MSTATUS), // MPRV=0
+                    // 5. Self-loop -> exits cleanly on EXIT_BUDGET with ZERO VM-exits!
+                    encJ(0, 0) // j .
+                );
+            }
+        };
+
+        // 1. Pure-Java reference run
+        RamMemory javaRam = new RamMemory(BASE, ramSize);
+        PhysicalBus javaBus = new PhysicalBus(javaRam);
+        FramebufferDevice javaFb = new FramebufferDevice(fbW, fbH);
+        javaBus.registerDevice(javaFb);
+        RiscVCpu javaCpu = new RiscVCpu(javaBus);
+        vramProgram.setup(javaRam, javaCpu);
+        for (int i = 0; i < totalSteps; i++) {
+            assertEquals(RiscVCpu.StepOutcome.CONTINUE, javaCpu.step());
+        }
+        ScreenT4Buffer javaScreen = new ScreenT4Buffer(fbW, fbH);
+        javaScreen.drainDirtyTileIndices(javaScreen.getTotalTiles());
+        int javaDirtyCount = javaFb.getDirtyTileCount();
+        assertTrue("Pure-Java VRAM writes must dirty multiple tiles", javaDirtyCount >= 4);
+        assertEquals(0x0011_2233_00AA_BBCCL, javaCpu.getReg(12));
+        assertEquals(0x0044_5566L, javaCpu.getReg(13));
+        assertEquals(0x0044_5566L, javaCpu.getReg(14));
+        assertEquals(0x1234L, javaCpu.getReg(15));
+        assertEquals(0x5AL, javaCpu.getReg(16));
+        assertEquals(0x0011_2233_00AA_BBCCL, javaCpu.getReg(18));
+        javaFb.syncDirtyTilesTo(javaScreen);
+
+        // 2. JNI C-Interpreter run with Native VRAM Aperture attached
+        NativeExecutionSession interpSession = new NativeExecutionSession(BASE, ramSize);
+        try {
+            interpSession.setJitEnabled(false);
+            RamMemory interpRam = new RamMemory(BASE, ramSize);
+            interpRam.attachNativeHandle(interpSession.getHandle());
+            PhysicalBus interpBus = new PhysicalBus(interpRam);
+            FramebufferDevice interpFb = new FramebufferDevice(fbW, fbH);
+            interpBus.registerDevice(interpFb);
+            interpFb.attachNativeSession(interpSession);
+            RiscVCpu interpCpu = new RiscVCpu(interpBus);
+            vramProgram.setup(interpRam, interpCpu);
+            interpSession.pushCpuStateToNative(interpCpu);
+
+            NativeExecutionSession.SliceResult res = interpSession
+                .runBatch(interpCpu, interpBus, null, null, totalSteps, 0L);
+            assertEquals(NativeCpuBridge.EXIT_BUDGET, res.exitCode);
+            assertCpuStateEquals("VRAM-Aperture [JNI-Interp]", javaCpu, interpCpu);
+            assertTrue(interpFb.hasPixelWrites());
+            assertEquals("VRAM-Aperture [JNI-Interp] dirty tile count", javaDirtyCount, interpFb.getDirtyTileCount());
+            ScreenT4Buffer interpScreen = new ScreenT4Buffer(fbW, fbH);
+            interpScreen.drainDirtyTileIndices(interpScreen.getTotalTiles());
+            interpFb.syncDirtyTilesTo(interpScreen);
+            assertScreensEqual("VRAM-Aperture [JNI-Interp] pixels", javaScreen, interpScreen);
+            interpFb.detachNativeSession();
+            interpRam.detachNativeHandle();
+        } finally {
+            interpSession.close();
+        }
+
+        // 3. JNI x86_64 TCG-JIT run with Native VRAM Aperture attached -> STRICT ZERO fallback & ZERO VM-exit!
+        NativeExecutionSession jitSession = new NativeExecutionSession(BASE, ramSize);
+        try {
+            jitSession.setJitEnabled(true);
+            assertTrue(jitSession.isJitActive());
+            RamMemory jitRam = new RamMemory(BASE, ramSize);
+            jitRam.attachNativeHandle(jitSession.getHandle());
+            PhysicalBus jitBus = new PhysicalBus(jitRam);
+            FramebufferDevice jitFb = new FramebufferDevice(fbW, fbH);
+            jitBus.registerDevice(jitFb);
+            jitFb.attachNativeSession(jitSession);
+            RiscVCpu jitCpu = new RiscVCpu(jitBus);
+            vramProgram.setup(jitRam, jitCpu);
+            jitSession.pushCpuStateToNative(jitCpu);
+
+            NativeExecutionSession.SliceResult res = jitSession.runBatch(jitCpu, jitBus, null, null, totalSteps, 0L);
+            assertEquals(NativeCpuBridge.EXIT_BUDGET, res.exitCode);
+            assertEquals("VRAM-Aperture [JNI-JIT] zero fallback steps", 0L, jitSession.getJitFallbackSteps());
+            assertEquals("VRAM-Aperture [JNI-JIT] zero VM-exit steps", 0L, jitSession.getJitVmExitSteps());
+            assertCpuStateEquals("VRAM-Aperture [JNI-JIT]", javaCpu, jitCpu);
+            assertTrue(jitFb.hasPixelWrites());
+            assertEquals("VRAM-Aperture [JNI-JIT] dirty tile count", javaDirtyCount, jitFb.getDirtyTileCount());
+            ScreenT4Buffer jitScreen = new ScreenT4Buffer(fbW, fbH);
+            jitScreen.drainDirtyTileIndices(jitScreen.getTotalTiles());
+            jitFb.syncDirtyTilesTo(jitScreen);
+            assertScreensEqual("VRAM-Aperture [JNI-JIT] pixels", javaScreen, jitScreen);
+
+            // Verify snapshotVramToJava(), writeSnapshotPixels/readSnapshotPixels, syncJavaToNativeVram(), and UEFI
+            // GOP configure() resize!
+            jitFb.snapshotVramToJava();
+            java.io.ByteArrayOutputStream snapBaos = new java.io.ByteArrayOutputStream();
+            java.io.DataOutputStream snapDos = new java.io.DataOutputStream(snapBaos);
+            jitFb.writeSnapshotPixels(snapDos);
+            snapDos.flush();
+            byte[] snapBytes = snapBaos.toByteArray();
+            assertEquals(9 + fbW * fbH * 3, snapBytes.length);
+
+            jitFb.configure(256, 128);
+            assertEquals(256, jitFb.getWidth());
+            assertEquals(128, jitFb.getHeight());
+            jitFb.fillRect(10, 10, 8, 8, 0x00F0E0D0);
+            jitFb.syncJavaToNativeVram();
+            assertEquals(0x00F0E0D0, jitFb.getPixelRgb24(12, 12));
+
+            // Restore snapshot back into attached native VRAM -> dimensions & pixels synced cleanly!
+            jitFb.readSnapshotPixels(new java.io.DataInputStream(new java.io.ByteArrayInputStream(snapBytes)));
+            assertEquals(fbW, jitFb.getWidth());
+            assertEquals(fbH, jitFb.getHeight());
+            assertEquals(javaScreen.getPixel(4, 0), jitFb.getPixelRgb24(4, 0));
+
+            jitFb.detachNativeSession();
+            assertFalse(jitFb.isNativeVramAttached());
+            jitRam.detachNativeHandle();
+        } finally {
+            jitSession.close();
+        }
+    }
+
+    private static void assertScreensEqual(String label, ScreenT4Buffer expected, ScreenT4Buffer actual) {
+        assertEquals(label + " width", expected.getWidth(), actual.getWidth());
+        assertEquals(label + " height", expected.getHeight(), actual.getHeight());
+        for (int y = 0; y < expected.getHeight(); y++) {
+            for (int x = 0; x < expected.getWidth(); x++) {
+                assertEquals(label + " px(" + x + "," + y + ")", expected.getPixel(x, y), actual.getPixel(x, y));
+            }
+        }
+    }
+
+    @Test
+    public void testNativeVramApertureThroughputBenchmark() throws Exception {
+        final int ramSize = 1024 * 1024;
+        final int fbW = 1280;
+        final int fbH = 960;
+        // Native VRAM fill: FULL 1280x960 frame (614,400 64-bit sd stores = 1,228,800 pixels = 4.915 MB!)
+        final int nativeStores = (fbW * fbH) / 2;
+        // Legacy MMIO VM-exit fill: 16,384 64-bit sd stores (= 32,768 pixels) scaled to full-frame rate
+        final int legacyStores = 16_384;
+
+        final int[] fillLoop = new int[] { encS(0x23, 3, 5, 6, 0), // sd t1, 0(t0)
+            encI(0x13, 5, 0, 5, 8), // addi t0, t0, 8
+            encI(0x13, 7, 0, 7, -1), // addi t2, t2, -1
+            encB(1, 7, 0, -12), // bne t2, x0, -12
+            encJ(0, 0) // j .
+        };
+
+        // 1. WITH Native VRAM Aperture (zero VM-exits!)
+        long nativeNs;
+        NativeExecutionSession fastSess = new NativeExecutionSession(BASE, ramSize);
+        try {
+            fastSess.setJitEnabled(true);
+            RamMemory ram = new RamMemory(BASE, ramSize);
+            ram.attachNativeHandle(fastSess.getHandle());
+            PhysicalBus bus = new PhysicalBus(ram);
+            FramebufferDevice fb = new FramebufferDevice(fbW, fbH);
+            bus.registerDevice(fb);
+            fb.attachNativeSession(fastSess);
+            RiscVCpu cpu = new RiscVCpu(bus);
+            cpu.reset(BASE);
+            cpu.getCsrs()
+                .setMisa(CsrFile.MISA_RV64GC);
+            cpu.setReg(5, FramebufferDevice.BASE_ADDR);
+            cpu.setReg(6, 0x0011_2233_0044_5566L);
+            cpu.setReg(7, nativeStores);
+            writeWords(ram, BASE, fillLoop);
+            fastSess.pushCpuStateToNative(cpu);
+
+            long t0 = System.nanoTime();
+            fastSess.runBatch(cpu, bus, null, null, nativeStores * 4 + 4, 0L);
+            fb.snapshotVramToJava();
+            nativeNs = System.nanoTime() - t0;
+
+            assertEquals(0L, fastSess.getJitFallbackSteps());
+            assertEquals(0L, fastSess.getJitVmExitSteps());
+            assertEquals(0x0044_5566, fb.getPixelRgb24(0, 0));
+            assertEquals(0x0011_2233, fb.getPixelRgb24(fbW - 1, fbH - 1));
+            fb.detachNativeSession();
+            ram.detachNativeHandle();
+        } finally {
+            fastSess.close();
+        }
+
+        // 2. WITHOUT Native VRAM Aperture (legacy MMIO VM-exit per sd store)
+        long legacyNs;
+        NativeExecutionSession slowSess = new NativeExecutionSession(BASE, ramSize);
+        try {
+            slowSess.setJitEnabled(true);
+            RamMemory ram = new RamMemory(BASE, ramSize);
+            ram.attachNativeHandle(slowSess.getHandle());
+            PhysicalBus bus = new PhysicalBus(ram);
+            FramebufferDevice fb = new FramebufferDevice(fbW, fbH);
+            bus.registerDevice(fb);
+            // Intentionally do NOT call fb.attachNativeSession(slowSess)
+            RiscVCpu cpu = new RiscVCpu(bus);
+            cpu.reset(BASE);
+            cpu.getCsrs()
+                .setMisa(CsrFile.MISA_RV64GC);
+            cpu.setReg(5, FramebufferDevice.BASE_ADDR);
+            cpu.setReg(6, 0x0011_2233_0044_5566L);
+            cpu.setReg(7, legacyStores);
+            writeWords(ram, BASE, fillLoop);
+            slowSess.pushCpuStateToNative(cpu);
+
+            long t0 = System.nanoTime();
+            slowSess.runBatch(cpu, bus, null, null, legacyStores * 4 + 4, 0L);
+            legacyNs = System.nanoTime() - t0;
+
+            assertEquals(0L, slowSess.getJitFallbackSteps());
+            assertTrue("Legacy MMIO path must incur VM-exits", slowSess.getJitVmExitSteps() >= legacyStores);
+            assertEquals(0x0044_5566, fb.getPixelRgb24(0, 0));
+            ram.detachNativeHandle();
+        } finally {
+            slowSess.close();
+        }
+
+        double nativeMsPerFrame = nativeNs / 1_000_000.0;
+        double legacyMsPerFrame = (legacyNs / 1_000_000.0) * ((double) nativeStores / (double) legacyStores);
+        double speedup = legacyMsPerFrame / Math.max(0.001, nativeMsPerFrame);
+        System.out.printf(
+            "[BENCHMARK][NativeVRAM] 1280x960 full-frame (1,228,800 px): native=%.2f ms/frame vs legacy-MMIO=%.2f ms/frame -> %.1fx speedup (0 VM-exits)%n",
+            nativeMsPerFrame,
+            legacyMsPerFrame,
+            speedup);
+        assertTrue("Native VRAM aperture must be dramatically faster than legacy MMIO VM-exit", speedup > 3.0);
     }
 }

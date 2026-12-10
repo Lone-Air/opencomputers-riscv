@@ -1,7 +1,9 @@
 package com.ocriscv.display;
 
-import java.io.ByteArrayOutputStream;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.zip.DataFormatException;
@@ -42,10 +44,52 @@ public final class ScreenT4Buffer {
     public static final int[][] PRESETS = new int[][] { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 },
         { 1280, 800 }, { 1280, 960 }, { 1600, 900 }, { 1920, 1080 } };
 
-    private static final byte DELTA_MAGIC = 0x54; // 'T'
-    private static final byte DELTA_VERSION_RGB24 = 0x01;
+    public static final byte DELTA_MAGIC = 0x54; // 'T'
+    public static final byte DELTA_VERSION_RGB24 = 0x01;
+    public static final byte DELTA_VERSION_V2 = 0x02;
+
+    /** Wire v2 per-tile compact encodings. */
+    public static final int TILE_ENC_SOLID_RGB24 = 0;
+    public static final int TILE_ENC_RLE_RGB24 = 1;
+    public static final int TILE_ENC_RAW_RGB24 = 2;
+    public static final int TILE_ENC_COPY_TILE = 3;
+    public static final int TILE_ENC_RGB565_FAST = 4;
+
     private static final int DELTA_HEADER_BYTES = 4;
-    private static final int TILE_HEADER_BYTES = 6;
+    private static final int TILE_HEADER_BYTES_V1 = 6;
+    private static final int TILE_HEADER_BYTES_V2 = 7;
+    private static final int STREAMING_TILE_COUNT_SENTINEL = 0xFFFF;
+    private static final int COPY_HASH_TABLE_SIZE = 4096;
+    private static final int COPY_HASH_TABLE_MASK = COPY_HASH_TABLE_SIZE - 1;
+    private static final int MAX_COALESCED_UPLOAD_RECTS = 8;
+    private static final int FULL_UPLOAD_AREA_THRESHOLD_PCT = 65;
+
+    /**
+     * Thread-local pooled zlib codecs and reusable scratch arrays eliminating per-packet
+     * {@link Deflater}/{@link Inflater} native init/end overhead and GC churn.
+     */
+    private static final class CodecScratch {
+
+        final Deflater deflater = new Deflater(Deflater.BEST_SPEED);
+        final Inflater inflater = new Inflater();
+        final byte[] hdrBuf = new byte[DELTA_HEADER_BYTES];
+        final byte[] tileBuf = new byte[TILE_HEADER_BYTES_V2 + TILE_SIZE * TILE_SIZE * 3 + 16];
+        final byte[] rleBuf = new byte[2 + TILE_SIZE * TILE_SIZE * 4];
+        final byte[] compOut = new byte[MAX_PACKET_PAYLOAD_BYTES + 8192];
+        final byte[] inflateOut = new byte[MAX_DECODED_BYTES];
+        final int[] hashToTile = new int[COPY_HASH_TABLE_SIZE];
+        final long[] hashKeys = new long[COPY_HASH_TABLE_SIZE];
+        final int[] filterScratch = new int[MAX_PIXELS / (TILE_SIZE * TILE_SIZE) + 128];
+        final boolean[] inBatchFlags = new boolean[4096];
+    }
+
+    private static final ThreadLocal<CodecScratch> CODEC_POOL = new ThreadLocal<CodecScratch>() {
+
+        @Override
+        protected CodecScratch initialValue() {
+            return new CodecScratch();
+        }
+    };
 
     /**
      * Immutable compressed delta packet batch produced by {@link #encodeTilesBatch} or
@@ -77,9 +121,20 @@ public final class ScreenT4Buffer {
     private int totalTiles;
     private int[] pixels;
     private long[] dirtyTiles;
+    private long[] refinedPendingTiles;
+    private long[] sentTileHashes;
+    private boolean[] sentTileHashValid;
     private int sequence;
     private int resolutionGeneration;
     private int displayMode = MODE_AUTO;
+
+    // Telemetry from most recent encoded batch
+    private int lastBatchSolidCount;
+    private int lastBatchRleCount;
+    private int lastBatchRawCount;
+    private int lastBatchCopyCount;
+    private int lastBatchRgb565Count;
+    private int lastBatchHashSkippedCount;
 
     public ScreenT4Buffer() {
         this(DEFAULT_WIDTH, DEFAULT_HEIGHT);
@@ -103,8 +158,11 @@ public final class ScreenT4Buffer {
         this.totalTiles = this.tilesX * this.tilesY;
         this.pixels = new int[w * h];
         Arrays.fill(this.pixels, 0xFF00_0000);
-        int words = (this.totalTiles + 63) >>> 6;
-        this.dirtyTiles = new long[Math.max(1, words)];
+        int words = Math.max(1, (this.totalTiles + 63) >>> 6);
+        this.dirtyTiles = new long[words];
+        this.refinedPendingTiles = new long[words];
+        this.sentTileHashes = new long[this.totalTiles];
+        this.sentTileHashValid = new boolean[this.totalTiles];
         this.resolutionGeneration++;
         markAllDirtyLocked();
     }
@@ -349,6 +407,72 @@ public final class ScreenT4Buffer {
         }
     }
 
+    public boolean hasRefinementTiles() {
+        synchronized (lock) {
+            for (int i = 0; i < refinedPendingTiles.length; i++) {
+                if (refinedPendingTiles[i] != 0L) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    public int getRefinementTileCount() {
+        synchronized (lock) {
+            int count = 0;
+            for (int i = 0; i < refinedPendingTiles.length; i++) {
+                count += Long.bitCount(refinedPendingTiles[i]);
+            }
+            return count;
+        }
+    }
+
+    /**
+     * Promotes any tiles previously sent with lossy {@link #TILE_ENC_RGB565_FAST} back into the
+     * dirty bitset so idle ticks refine them to 100% lossless 24-bit TrueColor.
+     *
+     * @return number of tiles promoted for lossless refinement
+     */
+    public int promoteLossyTilesForRefinement() {
+        synchronized (lock) {
+            int promoted = 0;
+            for (int i = 0; i < refinedPendingTiles.length; i++) {
+                long word = refinedPendingTiles[i];
+                if (word != 0L) {
+                    promoted += Long.bitCount(word);
+                    dirtyTiles[i] |= word;
+                    refinedPendingTiles[i] = 0L;
+                }
+            }
+            return promoted;
+        }
+    }
+
+    public int getLastBatchSolidCount() {
+        return lastBatchSolidCount;
+    }
+
+    public int getLastBatchRleCount() {
+        return lastBatchRleCount;
+    }
+
+    public int getLastBatchRawCount() {
+        return lastBatchRawCount;
+    }
+
+    public int getLastBatchCopyCount() {
+        return lastBatchCopyCount;
+    }
+
+    public int getLastBatchRgb565Count() {
+        return lastBatchRgb565Count;
+    }
+
+    public int getLastBatchHashSkippedCount() {
+        return lastBatchHashSkippedCount;
+    }
+
     /**
      * Drains up to {@code maxTiles} dirty tile indices (clearing their dirty bits).
      */
@@ -428,8 +552,8 @@ public final class ScreenT4Buffer {
         synchronized (lock) {
             int x0 = Math.max(0, x);
             int y0 = Math.max(0, y);
-            int x1 = Math.min(width, x + w);
-            int y1 = Math.min(height, y + h);
+            int x1 = (int) Math.min((long) width, (long) x + (long) w);
+            int y1 = (int) Math.min((long) height, (long) y + (long) h);
             if (x0 >= x1 || y0 >= y1) {
                 return;
             }
@@ -449,25 +573,27 @@ public final class ScreenT4Buffer {
      * Blits packed 24-bit RGB bytes ({@code R, G, B} per pixel, length &gt;= {@code w * h * 3}).
      */
     public void blitRgb24(int x, int y, int w, int h, byte[] rgb24Bytes) {
-        if (w <= 0 || h <= 0 || rgb24Bytes == null) {
+        if (w <= 0 || h <= 0 || rgb24Bytes == null || rgb24Bytes.length < 3) {
             return;
         }
+        long maxPixels = (long) (rgb24Bytes.length / 3);
         synchronized (lock) {
             int x0 = Math.max(0, x);
             int y0 = Math.max(0, y);
-            int x1 = Math.min(width, x + w);
-            int y1 = Math.min(height, y + h);
+            int x1 = (int) Math.min((long) width, (long) x + (long) w);
+            int y1 = (int) Math.min((long) height, (long) y + (long) h);
             if (x0 >= x1 || y0 >= y1) {
                 return;
             }
             for (int row = y0; row < y1; row++) {
-                int srcRow = row - y;
+                long srcRow = (long) row - (long) y;
                 int dstBase = row * width;
                 for (int col = x0; col < x1; col++) {
-                    int srcOff = (srcRow * w + (col - x)) * 3;
-                    if (srcOff + 2 >= rgb24Bytes.length) {
+                    long srcPixelIdx = srcRow * (long) w + ((long) col - (long) x);
+                    if (srcPixelIdx < 0L || srcPixelIdx >= maxPixels) {
                         break;
                     }
+                    int srcOff = (int) (srcPixelIdx * 3L);
                     int r = rgb24Bytes[srcOff] & 0xFF;
                     int g = rgb24Bytes[srcOff + 1] & 0xFF;
                     int b = rgb24Bytes[srcOff + 2] & 0xFF;
@@ -485,26 +611,26 @@ public final class ScreenT4Buffer {
      * Blits packed 32-bit {@code x8r8g8b8} / {@code 0xXXRRGGBB} pixels (length &gt;= {@code w * h}).
      */
     public void blitXrgb32(int x, int y, int w, int h, int[] xrgb32) {
-        if (w <= 0 || h <= 0 || xrgb32 == null) {
+        if (w <= 0 || h <= 0 || xrgb32 == null || xrgb32.length == 0) {
             return;
         }
         synchronized (lock) {
             int x0 = Math.max(0, x);
             int y0 = Math.max(0, y);
-            int x1 = Math.min(width, x + w);
-            int y1 = Math.min(height, y + h);
+            int x1 = (int) Math.min((long) width, (long) x + (long) w);
+            int y1 = (int) Math.min((long) height, (long) y + (long) h);
             if (x0 >= x1 || y0 >= y1) {
                 return;
             }
             for (int row = y0; row < y1; row++) {
-                int srcRow = row - y;
+                long srcRow = (long) row - (long) y;
                 int dstBase = row * width;
                 for (int col = x0; col < x1; col++) {
-                    int srcIdx = srcRow * w + (col - x);
-                    if (srcIdx >= xrgb32.length) {
+                    long srcIdxL = srcRow * (long) w + ((long) col - (long) x);
+                    if (srcIdxL < 0L || srcIdxL >= (long) xrgb32.length) {
                         break;
                     }
-                    int argb = 0xFF00_0000 | (xrgb32[srcIdx] & 0x00FF_FFFF);
+                    int argb = 0xFF00_0000 | (xrgb32[(int) srcIdxL] & 0x00FF_FFFF);
                     if (pixels[dstBase + col] != argb) {
                         pixels[dstBase + col] = argb;
                         markTileDirtyLocked(col >>> 5, row >>> 5);
@@ -662,63 +788,98 @@ public final class ScreenT4Buffer {
             return;
         }
         synchronized (lock) {
-            // Clip source and destination together so offsets stay aligned.
-            int adjSx = sx;
-            int adjSy = sy;
-            int adjDx = dx;
-            int adjDy = dy;
-            int copyW = w;
-            int copyH = h;
+            // Clip source and destination together in 64-bit arithmetic so offsets stay aligned without int overflow.
+            long adjSxL = sx;
+            long adjSyL = sy;
+            long adjDxL = dx;
+            long adjDyL = dy;
+            long copyWL = w;
+            long copyHL = h;
 
-            if (adjSx < 0) {
-                copyW += adjSx;
-                adjDx -= adjSx;
-                adjSx = 0;
+            if (adjSxL < 0L) {
+                copyWL += adjSxL;
+                adjDxL -= adjSxL;
+                adjSxL = 0L;
             }
-            if (adjSy < 0) {
-                copyH += adjSy;
-                adjDy -= adjSy;
-                adjSy = 0;
+            if (adjSyL < 0L) {
+                copyHL += adjSyL;
+                adjDyL -= adjSyL;
+                adjSyL = 0L;
             }
-            if (adjDx < 0) {
-                copyW += adjDx;
-                adjSx -= adjDx;
-                adjDx = 0;
+            if (adjDxL < 0L) {
+                copyWL += adjDxL;
+                adjSxL -= adjDxL;
+                adjDxL = 0L;
             }
-            if (adjDy < 0) {
-                copyH += adjDy;
-                adjSy -= adjDy;
-                adjDy = 0;
+            if (adjDyL < 0L) {
+                copyHL += adjDyL;
+                adjSyL -= adjDyL;
+                adjDyL = 0L;
             }
-            copyW = Math.min(copyW, Math.min(width - adjSx, width - adjDx));
-            copyH = Math.min(copyH, Math.min(height - adjSy, height - adjDy));
-            if (copyW <= 0 || copyH <= 0) {
+            if (adjSxL >= (long) width || adjSyL >= (long) height
+                || adjDxL >= (long) width
+                || adjDyL >= (long) height) {
                 return;
             }
+            copyWL = Math.min(copyWL, Math.min((long) width - adjSxL, (long) width - adjDxL));
+            copyHL = Math.min(copyHL, Math.min((long) height - adjSyL, (long) height - adjDyL));
+            if (copyWL <= 0L || copyHL <= 0L) {
+                return;
+            }
+            int adjSx = (int) adjSxL;
+            int adjSy = (int) adjSyL;
+            int adjDx = (int) adjDxL;
+            int adjDy = (int) adjDyL;
+            int copyW = (int) copyWL;
+            int copyH = (int) copyHL;
 
             if (adjDy > adjSy) {
                 for (int row = copyH - 1; row >= 0; row--) {
-                    System
-                        .arraycopy(pixels, (adjSy + row) * width + adjSx, pixels, (adjDy + row) * width + adjDx, copyW);
+                    int sBase = (adjSy + row) * width + adjSx;
+                    int dBase = (adjDy + row) * width + adjDx;
+                    int dRow = adjDy + row;
+                    for (int c = 0; c < copyW; c++) {
+                        int p = pixels[sBase + c];
+                        if (pixels[dBase + c] != p) {
+                            pixels[dBase + c] = p;
+                            markTileDirtyLocked((adjDx + c) >>> 5, dRow >>> 5);
+                        }
+                    }
                 }
-            } else if (adjDy < adjSy) {
+            } else if (adjDy < adjSy || adjDx <= adjSx) {
                 for (int row = 0; row < copyH; row++) {
-                    System
-                        .arraycopy(pixels, (adjSy + row) * width + adjSx, pixels, (adjDy + row) * width + adjDx, copyW);
+                    int sBase = (adjSy + row) * width + adjSx;
+                    int dBase = (adjDy + row) * width + adjDx;
+                    int dRow = adjDy + row;
+                    for (int c = 0; c < copyW; c++) {
+                        int p = pixels[sBase + c];
+                        if (pixels[dBase + c] != p) {
+                            pixels[dBase + c] = p;
+                            markTileDirtyLocked((adjDx + c) >>> 5, dRow >>> 5);
+                        }
+                    }
                 }
             } else {
-                // Same row: System.arraycopy handles intra-array overlap cleanly!
+                // Same row overlapping right shift (adjDy == adjSy && adjDx > adjSx): copy right-to-left.
                 for (int row = 0; row < copyH; row++) {
-                    System
-                        .arraycopy(pixels, (adjSy + row) * width + adjSx, pixels, (adjDy + row) * width + adjDx, copyW);
+                    int sBase = (adjSy + row) * width + adjSx;
+                    int dBase = (adjDy + row) * width + adjDx;
+                    int dRow = adjDy + row;
+                    for (int c = copyW - 1; c >= 0; c--) {
+                        int p = pixels[sBase + c];
+                        if (pixels[dBase + c] != p) {
+                            pixels[dBase + c] = p;
+                            markTileDirtyLocked((adjDx + c) >>> 5, dRow >>> 5);
+                        }
+                    }
                 }
             }
-            markRectDirtyLocked(adjDx, adjDy, adjDx + copyW, adjDy + copyH);
         }
     }
 
     /**
-     * Renders a single 8x16 TrueColor text cell at character grid coordinate {@code (col, row)}.
+     * Renders a single 8x16 TrueColor text cell at character grid coordinate {@code (col, row)},
+     * marking affected tiles dirty only if at least one pixel actually changed.
      */
     public void renderTextCell(int col, int row, char ch, int fgRgb24, int bgRgb24) {
         int px = col * BitmapFont8x16.GLYPH_WIDTH;
@@ -727,16 +888,17 @@ public final class ScreenT4Buffer {
             if (px < 0 || py < 0 || px >= width || py >= height) {
                 return;
             }
-            BitmapFont8x16.renderGlyph(pixels, width, width, height, px, py, ch, fgRgb24, bgRgb24);
-            int x1 = Math.min(width, px + BitmapFont8x16.GLYPH_WIDTH);
-            int y1 = Math.min(height, py + BitmapFont8x16.GLYPH_HEIGHT);
-            markRectDirtyLocked(px, py, x1, y1);
+            if (BitmapFont8x16.renderGlyphDiff(pixels, width, width, height, px, py, ch, fgRgb24, bgRgb24)) {
+                int x1 = Math.min(width, px + BitmapFont8x16.GLYPH_WIDTH);
+                int y1 = Math.min(height, py + BitmapFont8x16.GLYPH_HEIGHT);
+                markRectDirtyLocked(px, py, x1, y1);
+            }
         }
     }
 
     /**
      * Renders a horizontal TrueColor text string starting at character grid coordinate
-     * {@code (col, row)}, clipping at the right edge.
+     * {@code (col, row)}, clipping at the right edge and marking only tiles whose pixels changed.
      */
     public void renderTextString(int col, int row, String text, int fgRgb24, int bgRgb24) {
         if (text == null || text.isEmpty()) {
@@ -747,8 +909,7 @@ public final class ScreenT4Buffer {
             if (py < 0 || py >= height) {
                 return;
             }
-            int xStart = Integer.MAX_VALUE;
-            int xEnd = -1;
+            int yEnd = Math.min(height, py + BitmapFont8x16.GLYPH_HEIGHT);
             int len = text.length();
             for (int i = 0; i < len; i++) {
                 int px = (col + i) * BitmapFont8x16.GLYPH_WIDTH;
@@ -758,40 +919,44 @@ public final class ScreenT4Buffer {
                 if (px + BitmapFont8x16.GLYPH_WIDTH <= 0) {
                     continue;
                 }
-                BitmapFont8x16.renderGlyph(pixels, width, width, height, px, py, text.charAt(i), fgRgb24, bgRgb24);
-                if (px < xStart) {
-                    xStart = Math.max(0, px);
+                if (BitmapFont8x16
+                    .renderGlyphDiff(pixels, width, width, height, px, py, text.charAt(i), fgRgb24, bgRgb24)) {
+                    int xStart = Math.max(0, px);
+                    int xEnd = Math.min(width, px + BitmapFont8x16.GLYPH_WIDTH);
+                    if (xStart < xEnd) {
+                        markRectDirtyLocked(xStart, py, xEnd, yEnd);
+                    }
                 }
-                int cellEnd = Math.min(width, px + BitmapFont8x16.GLYPH_WIDTH);
-                if (cellEnd > xEnd) {
-                    xEnd = cellEnd;
-                }
-            }
-            if (xStart < xEnd) {
-                markRectDirtyLocked(xStart, py, xEnd, Math.min(height, py + BitmapFont8x16.GLYPH_HEIGHT));
             }
         }
     }
 
     // -------------------------------------------------------------------------
-    // Client OpenGL texture pixel copy helpers
+    // Client OpenGL texture pixel copy helpers (IntBuffer fast packing + rect coalescing)
     // -------------------------------------------------------------------------
 
     /**
      * Copies a full frame into a direct RGBA byte buffer ({@code R, G, B, A} per pixel) for
-     * {@code glTexImage2D}.
+     * {@code glTexImage2D} / {@code glTexSubImage2D} using 32-bit {@link IntBuffer} packing.
      */
     public void copyFullFrameRgba(ByteBuffer dst) {
         synchronized (lock) {
+            int count = pixels.length;
             dst.clear();
-            for (int i = 0; i < pixels.length; i++) {
-                int p = pixels[i];
-                dst.put((byte) ((p >>> 16) & 0xFF));
-                dst.put((byte) ((p >>> 8) & 0xFF));
-                dst.put((byte) (p & 0xFF));
-                dst.put((byte) 0xFF);
+            IntBuffer ib = dst.asIntBuffer();
+            if (dst.order() == ByteOrder.LITTLE_ENDIAN) {
+                for (int i = 0; i < count; i++) {
+                    int p = pixels[i];
+                    ib.put(0xFF00_0000 | ((p & 0xFF) << 16) | (p & 0x0000_FF00) | ((p >>> 16) & 0xFF));
+                }
+            } else {
+                for (int i = 0; i < count; i++) {
+                    int p = pixels[i];
+                    ib.put(((p & 0x00FF_FFFF) << 8) | 0xFF);
+                }
             }
-            dst.flip();
+            dst.position(0);
+            dst.limit(count * 4);
         }
     }
 
@@ -801,9 +966,18 @@ public final class ScreenT4Buffer {
      * if out of bounds.
      */
     public int[] copyTileRgba(int tileIndex, ByteBuffer dst) {
+        int[] rect = new int[4];
+        return copyTileRgba(tileIndex, dst, rect) ? rect : null;
+    }
+
+    /**
+     * Zero-allocation variant of {@link #copyTileRgba(int, ByteBuffer)} writing
+     * {@code [px, py, tileW, tileH]} into {@code outRect4}.
+     */
+    public boolean copyTileRgba(int tileIndex, ByteBuffer dst, int[] outRect4) {
         synchronized (lock) {
             if (tileIndex < 0 || tileIndex >= totalTiles) {
-                return null;
+                return false;
             }
             int tileY = tileIndex / tilesX;
             int tileX = tileIndex - tileY * tilesX;
@@ -811,216 +985,760 @@ public final class ScreenT4Buffer {
             int py = tileY * TILE_SIZE;
             int tw = Math.min(TILE_SIZE, width - px);
             int th = Math.min(TILE_SIZE, height - py);
-            dst.clear();
-            for (int r = 0; r < th; r++) {
-                int rowBase = (py + r) * width + px;
-                for (int c = 0; c < tw; c++) {
-                    int p = pixels[rowBase + c];
-                    dst.put((byte) ((p >>> 16) & 0xFF));
-                    dst.put((byte) ((p >>> 8) & 0xFF));
-                    dst.put((byte) (p & 0xFF));
-                    dst.put((byte) 0xFF);
-                }
+            packRectRgbaLocked(px, py, tw, th, dst);
+            if (outRect4 != null && outRect4.length >= 4) {
+                outRect4[0] = px;
+                outRect4[1] = py;
+                outRect4[2] = tw;
+                outRect4[3] = th;
             }
-            dst.flip();
-            return new int[] { px, py, tw, th };
+            return true;
         }
     }
 
+    /**
+     * Tightly packs arbitrary rectangle {@code [x, x + w) x [y, y + h)} into a direct RGBA
+     * {@link ByteBuffer} (4-byte aligned, {@code GL_UNPACK_ROW_LENGTH = 0}) via {@link IntBuffer}.
+     */
+    public boolean copyRectRgba(int x, int y, int w, int h, ByteBuffer dst) {
+        synchronized (lock) {
+            if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > width || y + h > height) {
+                return false;
+            }
+            packRectRgbaLocked(x, y, w, h, dst);
+            return true;
+        }
+    }
+
+    private void packRectRgbaLocked(int px, int py, int rw, int rh, ByteBuffer dst) {
+        int totalPixels = rw * rh;
+        dst.clear();
+        IntBuffer ib = dst.asIntBuffer();
+        if (dst.order() == ByteOrder.LITTLE_ENDIAN) {
+            for (int r = 0; r < rh; r++) {
+                int rowBase = (py + r) * width + px;
+                for (int c = 0; c < rw; c++) {
+                    int p = pixels[rowBase + c];
+                    ib.put(0xFF00_0000 | ((p & 0xFF) << 16) | (p & 0x0000_FF00) | ((p >>> 16) & 0xFF));
+                }
+            }
+        } else {
+            for (int r = 0; r < rh; r++) {
+                int rowBase = (py + r) * width + px;
+                for (int c = 0; c < rw; c++) {
+                    int p = pixels[rowBase + c];
+                    ib.put(((p & 0x00FF_FFFF) << 8) | 0xFF);
+                }
+            }
+        }
+        dst.position(0);
+        dst.limit(totalPixels * 4);
+    }
+
+    /**
+     * Coalesces dirty {@code 32x32} tile indices into an optimal list of tightly-packed upload
+     * rectangles {@code [x, y, w, h]} for {@code glTexSubImage2D}:
+     * <ul>
+     * <li>If dirty tile count &lt;= 8, emits individual clipped tiles.</li>
+     * <li>If dirty area exceeds 65% of the frame, collapses to a single full-frame rect.</li>
+     * <li>Otherwise merges contiguous horizontal tile runs and vertically adjacent same-span strips,
+     * greedily coalescing minimum-waste pairs until at most 8 upload rects remain (or collapsing to
+     * full frame if the coalesced upload area exceeds 65%).</li>
+     * </ul>
+     */
+    public static List<int[]> coalesceDirtyTiles(int[] dirtyIndices, int tilesX, int tilesY, int width, int height) {
+        List<int[]> rects = new ArrayList<int[]>(MAX_COALESCED_UPLOAD_RECTS);
+        if (dirtyIndices == null || dirtyIndices.length == 0
+            || tilesX <= 0
+            || tilesY <= 0
+            || width <= 0
+            || height <= 0) {
+            return rects;
+        }
+        int totalTiles = tilesX * tilesY;
+        if (dirtyIndices.length * 100 > totalTiles * FULL_UPLOAD_AREA_THRESHOLD_PCT) {
+            rects.add(new int[] { 0, 0, width, height });
+            return rects;
+        }
+        if (dirtyIndices.length <= MAX_COALESCED_UPLOAD_RECTS) {
+            for (int i = 0; i < dirtyIndices.length; i++) {
+                int idx = dirtyIndices[i];
+                if (idx < 0 || idx >= totalTiles) {
+                    continue;
+                }
+                int ty = idx / tilesX;
+                int tx = idx - ty * tilesX;
+                int px = tx * TILE_SIZE;
+                int py = ty * TILE_SIZE;
+                int tw = Math.min(TILE_SIZE, width - px);
+                int th = Math.min(TILE_SIZE, height - py);
+                if (tw > 0 && th > 0) {
+                    rects.add(new int[] { px, py, tw, th });
+                }
+            }
+            return rects;
+        }
+
+        // Build per-row dirty presence table and merge horizontal runs into strips.
+        boolean[] dirtyMap = new boolean[totalTiles];
+        for (int i = 0; i < dirtyIndices.length; i++) {
+            int idx = dirtyIndices[i];
+            if (idx >= 0 && idx < totalTiles) {
+                dirtyMap[idx] = true;
+            }
+        }
+        List<int[]> strips = new ArrayList<int[]>(32);
+        for (int ty = 0; ty < tilesY; ty++) {
+            int rowBase = ty * tilesX;
+            int py = ty * TILE_SIZE;
+            int th = Math.min(TILE_SIZE, height - py);
+            int tx = 0;
+            while (tx < tilesX) {
+                if (!dirtyMap[rowBase + tx]) {
+                    tx++;
+                    continue;
+                }
+                int startTx = tx;
+                while (tx < tilesX && dirtyMap[rowBase + tx]) {
+                    tx++;
+                }
+                int px = startTx * TILE_SIZE;
+                int rxEnd = Math.min(width, tx * TILE_SIZE);
+                int rw = rxEnd - px;
+                if (rw <= 0 || th <= 0) {
+                    continue;
+                }
+                // Try vertical merge with an existing strip ending exactly at py with identical [px, rw].
+                boolean merged = false;
+                for (int s = strips.size() - 1; s >= 0; s--) {
+                    int[] prev = strips.get(s);
+                    if (prev[1] + prev[3] < py) {
+                        break;
+                    }
+                    if (prev[0] == px && prev[2] == rw && prev[1] + prev[3] == py) {
+                        prev[3] += th;
+                        merged = true;
+                        break;
+                    }
+                }
+                if (!merged) {
+                    strips.add(new int[] { px, py, rw, th });
+                }
+            }
+        }
+
+        // Greedily merge minimum-waste pairs until <= MAX_COALESCED_UPLOAD_RECTS remain.
+        while (strips.size() > MAX_COALESCED_UPLOAD_RECTS) {
+            int bestA = 0;
+            int bestB = 1;
+            long bestWaste = Long.MAX_VALUE;
+            int bestUx = 0;
+            int bestUy = 0;
+            int bestUw = 0;
+            int bestUh = 0;
+            int n = strips.size();
+            for (int a = 0; a < n; a++) {
+                int[] ra = strips.get(a);
+                long areaA = (long) ra[2] * (long) ra[3];
+                for (int b = a + 1; b < n; b++) {
+                    int[] rb = strips.get(b);
+                    int ux0 = Math.min(ra[0], rb[0]);
+                    int uy0 = Math.min(ra[1], rb[1]);
+                    int ux1 = Math.max(ra[0] + ra[2], rb[0] + rb[2]);
+                    int uy1 = Math.max(ra[1] + ra[3], rb[1] + rb[3]);
+                    int uw = ux1 - ux0;
+                    int uh = uy1 - uy0;
+                    long unionArea = (long) uw * (long) uh;
+                    long waste = unionArea - areaA - (long) rb[2] * (long) rb[3];
+                    if (waste < bestWaste) {
+                        bestWaste = waste;
+                        bestA = a;
+                        bestB = b;
+                        bestUx = ux0;
+                        bestUy = uy0;
+                        bestUw = uw;
+                        bestUh = uh;
+                    }
+                }
+            }
+            int[] dst = strips.get(bestA);
+            dst[0] = bestUx;
+            dst[1] = bestUy;
+            dst[2] = bestUw;
+            dst[3] = bestUh;
+            strips.remove(bestB);
+        }
+
+        long coalescedArea = 0L;
+        for (int i = 0; i < strips.size(); i++) {
+            int[] r = strips.get(i);
+            coalescedArea += (long) r[2] * (long) r[3];
+        }
+        long frameArea = (long) width * (long) height;
+        if (coalescedArea * 100L > frameArea * (long) FULL_UPLOAD_AREA_THRESHOLD_PCT) {
+            rects.add(new int[] { 0, 0, width, height });
+            return rects;
+        }
+        rects.addAll(strips);
+        return rects;
+    }
+
     // -------------------------------------------------------------------------
-    // Fast Deflate (BEST_SPEED) dirty-tile delta encoder & decoder
+    // Zero-Alloc Single-Pass Wire v2 Deflate Dirty-Tile Encoder & v1/v2 Decoder
     // -------------------------------------------------------------------------
 
     /**
-     * Drains dirty tiles and encodes a single compressed packet batch strictly &lt;=
+     * Drains dirty tiles and encodes a single compressed v2 packet batch strictly &lt;=
      * {@code maxPayloadBytes} (clamped to {@link #MAX_PACKET_PAYLOAD_BYTES}). Any drained tiles
      * that do not fit in this batch are re-marked dirty so zero updates are lost.
      *
-     * @return an {@link EncodedBatch}, or {@code null} if no tiles were dirty.
+     * @return an {@link EncodedBatch}, or {@code null} if no tiles were dirty or changed.
      */
     public EncodedBatch encodeDirtyBatch(int maxTiles, int maxPayloadBytes) {
+        return encodeDirtyBatch(maxTiles, maxPayloadBytes, true, false);
+    }
+
+    /**
+     * Drains dirty tiles with configurable {@code COPY_TILE} clean-tile matching and optional
+     * Turbo fast-motion {@link #TILE_ENC_RGB565_FAST} encoding (auto-refined to lossless on idle).
+     */
+    public EncodedBatch encodeDirtyBatch(int maxTiles, int maxPayloadBytes, boolean allowCleanCopy,
+        boolean allowLossyRgb565) {
         int cap = Math.max(1, maxTiles);
         int limit = Math.max(4096, Math.min(maxPayloadBytes, MAX_PACKET_PAYLOAD_BYTES));
         int[] drained = drainDirtyTileIndices(cap);
         if (drained.length == 0) {
             return null;
         }
-        EncodedBatch batch = encodeTilesBatch(drained, 0, drained.length, limit);
-        if (batch == null) {
-            reMarkDirty(drained, 0);
-            return null;
-        }
-        if (batch.tileCount < drained.length) {
-            reMarkDirty(drained, batch.tileCount);
-        }
-        return batch;
+        return encodeBatchInternal(drained, 0, drained.length, limit, true, allowCleanCopy, allowLossyRgb565);
     }
 
-    private void reMarkDirty(int[] tileIndices, int startIdx) {
-        synchronized (lock) {
-            for (int i = startIdx; i < tileIndices.length; i++) {
-                int idx = tileIndices[i];
-                if (idx >= 0 && idx < totalTiles) {
-                    dirtyTiles[idx >>> 6] |= (1L << (idx & 63));
-                }
+    private void reMarkDirtyLocked(int[] tileIndices, int startIdx, int endIdx) {
+        for (int i = startIdx; i < endIdx; i++) {
+            int idx = tileIndices[i];
+            if (idx >= 0 && idx < totalTiles) {
+                dirtyTiles[idx >>> 6] |= (1L << (idx & 63));
             }
         }
     }
 
     /**
      * Encodes up to {@code maxCount} tiles starting at {@code startOffset} from
-     * {@code tileIndices} into a single Deflate-compressed packet guaranteed to be strictly
+     * {@code tileIndices} into a single Deflate-compressed v2 packet guaranteed to be strictly
      * {@code <= maxPayloadBytes} (capped at {@link #MAX_PACKET_PAYLOAD_BYTES}).
      */
     public EncodedBatch encodeTilesBatch(int[] tileIndices, int startOffset, int maxCount, int maxPayloadBytes) {
+        return encodeTilesBatch(tileIndices, startOffset, maxCount, maxPayloadBytes, false, false);
+    }
+
+    public EncodedBatch encodeTilesBatch(int[] tileIndices, int startOffset, int maxCount, int maxPayloadBytes,
+        boolean allowCleanCopy, boolean allowLossyRgb565) {
         if (tileIndices == null || startOffset < 0 || startOffset >= tileIndices.length || maxCount <= 0) {
             return null;
         }
         int limit = Math.max(4096, Math.min(maxPayloadBytes, MAX_PACKET_PAYLOAD_BYTES));
         int available = Math.min(maxCount, tileIndices.length - startOffset);
+        return encodeBatchInternal(tileIndices, startOffset, available, limit, false, allowCleanCopy, allowLossyRgb565);
+    }
 
-        int snapWidth;
-        int snapHeight;
-        int snapTilesX;
-        int snapTotalTiles;
-        int seq;
-        byte[][] tileRawPayloads;
-        int[] validTileX;
-        int[] validTileY;
-        int[] validTileW;
-        int[] validTileH;
-        int validCount = 0;
-
+    /**
+     * Legacy wire v1 ({@link #DELTA_VERSION_RGB24}) encoder retained package-private solely for
+     * backward-compatibility unit tests.
+     */
+    EncodedBatch encodeTilesBatchV1ForTest(int[] tileIndices, int startOffset, int maxCount, int maxPayloadBytes) {
+        if (tileIndices == null || startOffset < 0 || startOffset >= tileIndices.length || maxCount <= 0) {
+            return null;
+        }
+        CodecScratch scratch = CODEC_POOL.get();
+        int limit = Math.max(4096, Math.min(maxPayloadBytes, MAX_PACKET_PAYLOAD_BYTES));
+        int available = Math.min(maxCount, tileIndices.length - startOffset);
         synchronized (lock) {
-            snapWidth = this.width;
-            snapHeight = this.height;
-            snapTilesX = this.tilesX;
-            snapTotalTiles = this.totalTiles;
-            seq = ++this.sequence;
-
-            tileRawPayloads = new byte[available][];
-            validTileX = new int[available];
-            validTileY = new int[available];
-            validTileW = new int[available];
-            validTileH = new int[available];
-
+            int seq = ++this.sequence;
+            int valid = 0;
+            int rawEst = DELTA_HEADER_BYTES;
+            int[] validIdx = scratch.filterScratch;
             for (int i = 0; i < available; i++) {
                 int tileIdx = tileIndices[startOffset + i];
-                if (tileIdx < 0 || tileIdx >= snapTotalTiles) {
+                if (tileIdx < 0 || tileIdx >= totalTiles) {
                     continue;
                 }
+                int ty = tileIdx / tilesX;
+                int tx = tileIdx - ty * tilesX;
+                int tw = Math.min(TILE_SIZE, width - tx * TILE_SIZE);
+                int th = Math.min(TILE_SIZE, height - ty * TILE_SIZE);
+                int tileBytes = TILE_HEADER_BYTES_V1 + tw * th * 3;
+                if (valid > 0 && rawEst + tileBytes > limit - 64) {
+                    break;
+                }
+                validIdx[valid++] = tileIdx;
+                rawEst += tileBytes;
+            }
+            if (valid == 0) {
+                return null;
+            }
+            byte[] raw = new byte[rawEst];
+            raw[0] = DELTA_MAGIC;
+            raw[1] = DELTA_VERSION_RGB24;
+            raw[2] = (byte) ((valid >>> 8) & 0xFF);
+            raw[3] = (byte) (valid & 0xFF);
+            int pos = DELTA_HEADER_BYTES;
+            for (int i = 0; i < valid; i++) {
+                int tileIdx = validIdx[i];
+                int ty = tileIdx / tilesX;
+                int tx = tileIdx - ty * tilesX;
+                int px = tx * TILE_SIZE;
+                int py = ty * TILE_SIZE;
+                int tw = Math.min(TILE_SIZE, width - px);
+                int th = Math.min(TILE_SIZE, height - py);
+                raw[pos++] = (byte) ((tx >>> 8) & 0xFF);
+                raw[pos++] = (byte) (tx & 0xFF);
+                raw[pos++] = (byte) ((ty >>> 8) & 0xFF);
+                raw[pos++] = (byte) (ty & 0xFF);
+                raw[pos++] = (byte) (tw & 0xFF);
+                raw[pos++] = (byte) (th & 0xFF);
+                for (int r = 0; r < th; r++) {
+                    int rowBase = (py + r) * width + px;
+                    for (int c = 0; c < tw; c++) {
+                        int p = pixels[rowBase + c];
+                        raw[pos++] = (byte) ((p >>> 16) & 0xFF);
+                        raw[pos++] = (byte) ((p >>> 8) & 0xFF);
+                        raw[pos++] = (byte) (p & 0xFF);
+                    }
+                }
+            }
+            Deflater def = scratch.deflater;
+            def.reset();
+            def.setInput(raw, 0, pos);
+            def.finish();
+            int compPos = 0;
+            while (!def.finished()) {
+                int n = def.deflate(scratch.compOut, compPos, scratch.compOut.length - compPos);
+                if (n <= 0) {
+                    break;
+                }
+                compPos += n;
+            }
+            return new EncodedBatch(width, height, seq, valid, Arrays.copyOf(scratch.compOut, compPos));
+        }
+    }
+
+    private EncodedBatch encodeBatchInternal(int[] tileIndices, int startOffset, int count, int limit,
+        boolean dirtyMode, boolean allowCleanCopy, boolean allowLossyRgb565) {
+        CodecScratch scratch = CODEC_POOL.get();
+        int[] candidateIdx = scratch.filterScratch;
+        boolean[] inBatch = scratch.inBatchFlags;
+        int[] hashToTile = scratch.hashToTile;
+        long[] hashKeys = scratch.hashKeys;
+
+        synchronized (lock) {
+            int snapTotal = this.totalTiles;
+            int snapTilesX = this.tilesX;
+            int snapW = this.width;
+            int snapH = this.height;
+
+            // 1. Filter valid indices and (in live dirty mode) deduplicate unchanged 64-bit tile hashes.
+            int filteredCount = 0;
+            int hashSkipped = 0;
+            for (int i = 0; i < count; i++) {
+                int tileIdx = tileIndices[startOffset + i];
+                if (tileIdx < 0 || tileIdx >= snapTotal) {
+                    continue;
+                }
+                if (dirtyMode && sentTileHashValid[tileIdx] && !isRefinementPendingLocked(tileIdx)) {
+                    int ty = tileIdx / snapTilesX;
+                    int tx = tileIdx - ty * snapTilesX;
+                    long curHash = computeTileHashLocked(tx, ty);
+                    if (curHash == sentTileHashes[tileIdx]) {
+                        hashSkipped++;
+                        continue;
+                    }
+                }
+                candidateIdx[filteredCount++] = tileIdx;
+            }
+
+            if (filteredCount == 0) {
+                this.lastBatchSolidCount = 0;
+                this.lastBatchRleCount = 0;
+                this.lastBatchRawCount = 0;
+                this.lastBatchCopyCount = 0;
+                this.lastBatchRgb565Count = 0;
+                this.lastBatchHashSkippedCount = hashSkipped;
+                return null;
+            }
+
+            // 2. Prepare O(1) COPY_TILE hash lookup table using only safe tiles already known on client.
+            Arrays.fill(hashToTile, -1);
+            if (allowCleanCopy) {
+                int clearLimit = Math.min(snapTotal, inBatch.length);
+                Arrays.fill(inBatch, 0, clearLimit, false);
+                for (int i = 0; i < filteredCount; i++) {
+                    int tid = candidateIdx[i];
+                    if (tid < inBatch.length) {
+                        inBatch[tid] = true;
+                    }
+                }
+                for (int tid = 0; tid < snapTotal; tid++) {
+                    if (!sentTileHashValid[tid]) {
+                        continue;
+                    }
+                    if ((dirtyTiles[tid >>> 6] & (1L << (tid & 63))) != 0L) {
+                        continue;
+                    }
+                    if (tid < inBatch.length && inBatch[tid]) {
+                        continue;
+                    }
+                    long h = sentTileHashes[tid];
+                    int slot = hashSlot(h);
+                    hashToTile[slot] = tid;
+                    hashKeys[slot] = h;
+                }
+            }
+
+            // 3. Single-pass streaming Deflate packing (stops cleanly <= limit, zero binary search!).
+            Deflater def = scratch.deflater;
+            def.reset();
+            byte[] compOut = scratch.compOut;
+            int compPos = 0;
+
+            byte[] hdr = scratch.hdrBuf;
+            hdr[0] = DELTA_MAGIC;
+            hdr[1] = DELTA_VERSION_V2;
+            hdr[2] = (byte) ((STREAMING_TILE_COUNT_SENTINEL >>> 8) & 0xFF);
+            hdr[3] = (byte) (STREAMING_TILE_COUNT_SENTINEL & 0xFF);
+            def.setInput(hdr, 0, DELTA_HEADER_BYTES);
+            compPos = deflateAvailable(def, compOut, compPos);
+
+            int sinceSyncRaw = DELTA_HEADER_BYTES;
+            int packed = 0;
+            int solidCnt = 0;
+            int rleCnt = 0;
+            int rawCnt = 0;
+            int copyCnt = 0;
+            int rgb565Cnt = 0;
+
+            for (int i = 0; i < filteredCount; i++) {
+                int tileIdx = candidateIdx[i];
                 int ty = tileIdx / snapTilesX;
                 int tx = tileIdx - ty * snapTilesX;
                 int px = tx * TILE_SIZE;
                 int py = ty * TILE_SIZE;
-                int tw = Math.min(TILE_SIZE, snapWidth - px);
-                int th = Math.min(TILE_SIZE, snapHeight - py);
-                byte[] rgb = new byte[tw * th * 3];
-                int outPos = 0;
-                for (int r = 0; r < th; r++) {
-                    int rowBase = (py + r) * snapWidth + px;
-                    for (int c = 0; c < tw; c++) {
-                        int p = pixels[rowBase + c];
-                        rgb[outPos++] = (byte) ((p >>> 16) & 0xFF);
-                        rgb[outPos++] = (byte) ((p >>> 8) & 0xFF);
-                        rgb[outPos++] = (byte) (p & 0xFF);
+                int tw = Math.min(TILE_SIZE, snapW - px);
+                int th = Math.min(TILE_SIZE, snapH - py);
+
+                long tileHash = computeTileHashLocked(tx, ty);
+                int encKind = encodeSingleTileV2Locked(
+                    scratch,
+                    tx,
+                    ty,
+                    px,
+                    py,
+                    tw,
+                    th,
+                    tileIdx,
+                    tileHash,
+                    allowLossyRgb565,
+                    hashToTile,
+                    hashKeys);
+                int tileLen = encKind >>> 8;
+                int encType = encKind & 0xFF;
+
+                // Single-pass budget check: sync-flush only when raw budget nears limit!
+                if (packed > 0 && compPos + sinceSyncRaw + tileLen + 64 > limit) {
+                    compPos = deflateSyncFlush(def, compOut, compPos);
+                    sinceSyncRaw = 0;
+                    if (compPos + tileLen + 64 > limit) {
+                        break;
                     }
                 }
-                validTileX[validCount] = tx;
-                validTileY[validCount] = ty;
-                validTileW[validCount] = tw;
-                validTileH[validCount] = th;
-                tileRawPayloads[validCount] = rgb;
-                validCount++;
+
+                def.setInput(scratch.tileBuf, 0, tileLen);
+                compPos = deflateAvailable(def, compOut, compPos);
+                sinceSyncRaw += tileLen;
+                packed++;
+
+                switch (encType) {
+                    case TILE_ENC_SOLID_RGB24:
+                        solidCnt++;
+                        break;
+                    case TILE_ENC_RLE_RGB24:
+                        rleCnt++;
+                        break;
+                    case TILE_ENC_COPY_TILE:
+                        copyCnt++;
+                        break;
+                    case TILE_ENC_RGB565_FAST:
+                        rgb565Cnt++;
+                        break;
+                    default:
+                        rawCnt++;
+                        break;
+                }
+
+                if (encType == TILE_ENC_RGB565_FAST) {
+                    if (dirtyMode) {
+                        refinedPendingTiles[tileIdx >>> 6] |= (1L << (tileIdx & 63));
+                        sentTileHashValid[tileIdx] = false;
+                    }
+                } else {
+                    if (dirtyMode) {
+                        refinedPendingTiles[tileIdx >>> 6] &= ~(1L << (tileIdx & 63));
+                        sentTileHashes[tileIdx] = tileHash;
+                        sentTileHashValid[tileIdx] = true;
+                    }
+                    // Newly emitted lossless tile is now safe for subsequent tiles in this batch to COPY_TILE!
+                    int slot = hashSlot(tileHash);
+                    hashToTile[slot] = tileIdx;
+                    hashKeys[slot] = tileHash;
+                }
             }
-        }
 
-        if (validCount == 0) {
-            return null;
-        }
-
-        // First try compressing all validCount tiles together (fast path for typical text/UI tiles).
-        byte[] fullCompressed = compressTileSubset(
-            validCount,
-            validTileX,
-            validTileY,
-            validTileW,
-            validTileH,
-            tileRawPayloads);
-        if (fullCompressed.length <= limit) {
-            return new EncodedBatch(snapWidth, snapHeight, seq, validCount, fullCompressed);
-        }
-
-        // Binary-search largest prefix of tiles that fits strictly within limit.
-        int lo = 1;
-        int hi = validCount - 1;
-        int bestCount = 1;
-        byte[] bestPayload = null;
-
-        while (lo <= hi) {
-            int mid = (lo + hi) >>> 1;
-            byte[] candidate = compressTileSubset(mid, validTileX, validTileY, validTileW, validTileH, tileRawPayloads);
-            if (candidate.length <= limit) {
-                bestCount = mid;
-                bestPayload = candidate;
-                lo = mid + 1;
-            } else {
-                hi = mid - 1;
+            if (dirtyMode && packed < filteredCount) {
+                reMarkDirtyLocked(candidateIdx, packed, filteredCount);
             }
-        }
 
-        if (bestPayload == null) {
-            bestCount = 1;
-            bestPayload = compressTileSubset(1, validTileX, validTileY, validTileW, validTileH, tileRawPayloads);
-        }
-        return new EncodedBatch(snapWidth, snapHeight, seq, bestCount, bestPayload);
-    }
+            if (packed == 0) {
+                return null;
+            }
 
-    private static byte[] compressTileSubset(int count, int[] tx, int[] ty, int[] tw, int[] th, byte[][] rgb) {
-        int rawSize = DELTA_HEADER_BYTES;
-        for (int i = 0; i < count; i++) {
-            rawSize += TILE_HEADER_BYTES + rgb[i].length;
-        }
-        byte[] raw = new byte[rawSize];
-        raw[0] = DELTA_MAGIC;
-        raw[1] = DELTA_VERSION_RGB24;
-        raw[2] = (byte) ((count >>> 8) & 0xFF);
-        raw[3] = (byte) (count & 0xFF);
-        int pos = DELTA_HEADER_BYTES;
-        for (int i = 0; i < count; i++) {
-            raw[pos++] = (byte) ((tx[i] >>> 8) & 0xFF);
-            raw[pos++] = (byte) (tx[i] & 0xFF);
-            raw[pos++] = (byte) ((ty[i] >>> 8) & 0xFF);
-            raw[pos++] = (byte) (ty[i] & 0xFF);
-            raw[pos++] = (byte) (tw[i] & 0xFF);
-            raw[pos++] = (byte) (th[i] & 0xFF);
-            System.arraycopy(rgb[i], 0, raw, pos, rgb[i].length);
-            pos += rgb[i].length;
-        }
-
-        Deflater deflater = new Deflater(Deflater.BEST_SPEED);
-        try {
-            deflater.setInput(raw);
-            deflater.finish();
-            ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(rawSize, 4096));
-            byte[] buf = new byte[2048];
-            while (!deflater.finished()) {
-                int n = deflater.deflate(buf);
+            def.finish();
+            while (!def.finished()) {
+                int avail = compOut.length - compPos;
+                if (avail <= 0) {
+                    break;
+                }
+                int n = def.deflate(compOut, compPos, avail);
                 if (n <= 0) {
                     break;
                 }
-                baos.write(buf, 0, n);
+                compPos += n;
             }
-            return baos.toByteArray();
-        } finally {
-            deflater.end();
+
+            int seq = ++this.sequence;
+            this.lastBatchSolidCount = solidCnt;
+            this.lastBatchRleCount = rleCnt;
+            this.lastBatchRawCount = rawCnt;
+            this.lastBatchCopyCount = copyCnt;
+            this.lastBatchRgb565Count = rgb565Cnt;
+            this.lastBatchHashSkippedCount = hashSkipped;
+
+            return new EncodedBatch(snapW, snapH, seq, packed, Arrays.copyOf(compOut, compPos));
         }
     }
 
     /**
-     * Decodes a Deflate-compressed tile delta packet and applies it into this buffer, resizing
-     * first if {@code frameWidth x frameHeight} changed. Marks all updated tiles dirty so the
-     * client OpenGL texture uploads only modified tiles.
+     * Encodes a single tile into {@code scratch.tileBuf} and returns {@code (encodedLen << 8) | encType}.
+     */
+    private int encodeSingleTileV2Locked(CodecScratch scratch, int tx, int ty, int px, int py, int tw, int th,
+        int tileIdx, long tileHash, boolean allowLossyRgb565, int[] hashToTile, long[] hashKeys) {
+        byte[] out = scratch.tileBuf;
+        out[0] = (byte) ((tx >>> 8) & 0xFF);
+        out[1] = (byte) (tx & 0xFF);
+        out[2] = (byte) ((ty >>> 8) & 0xFF);
+        out[3] = (byte) (ty & 0xFF);
+        out[4] = (byte) (tw & 0xFF);
+        out[5] = (byte) (th & 0xFF);
+
+        // 1. Check SOLID_RGB24 (3 bytes payload!)
+        int firstPixel = pixels[py * width + px] & 0x00FF_FFFF;
+        boolean isSolid = true;
+        for (int r = 0; r < th && isSolid; r++) {
+            int rowBase = (py + r) * width + px;
+            for (int c = 0; c < tw; c++) {
+                if ((pixels[rowBase + c] & 0x00FF_FFFF) != firstPixel) {
+                    isSolid = false;
+                    break;
+                }
+            }
+        }
+        if (isSolid) {
+            out[6] = (byte) TILE_ENC_SOLID_RGB24;
+            out[7] = (byte) ((firstPixel >>> 16) & 0xFF);
+            out[8] = (byte) ((firstPixel >>> 8) & 0xFF);
+            out[9] = (byte) (firstPixel & 0xFF);
+            return ((TILE_HEADER_BYTES_V2 + 3) << 8) | TILE_ENC_SOLID_RGB24;
+        }
+
+        // 2. Check COPY_TILE(srcTx, srcTy) (2 bytes payload!) via O(1) hash probe + exact pixel verify
+        int slot = hashSlot(tileHash);
+        int candIdx = hashToTile[slot];
+        if (candIdx >= 0 && candIdx != tileIdx && hashKeys[slot] == tileHash) {
+            int srcTy = candIdx / tilesX;
+            int srcTx = candIdx - srcTy * tilesX;
+            if (srcTx <= 255 && srcTy <= 255) {
+                int srcPx = srcTx * TILE_SIZE;
+                int srcPy = srcTy * TILE_SIZE;
+                int srcTw = Math.min(TILE_SIZE, width - srcPx);
+                int srcTh = Math.min(TILE_SIZE, height - srcPy);
+                if (srcTw == tw && srcTh == th && tilesPixelsEqualLocked(px, py, srcPx, srcPy, tw, th)) {
+                    out[6] = (byte) TILE_ENC_COPY_TILE;
+                    out[7] = (byte) (srcTx & 0xFF);
+                    out[8] = (byte) (srcTy & 0xFF);
+                    return ((TILE_HEADER_BYTES_V2 + 2) << 8) | TILE_ENC_COPY_TILE;
+                }
+            }
+        }
+
+        // 3. Check RLE_RGB24 (great for text, UI, vector/2D art — always lossless & often < 200 bytes!)
+        int rawRgbBytes = tw * th * 3;
+        int maxRleRuns = (rawRgbBytes - 2) / 4;
+        byte[] rle = scratch.rleBuf;
+        int runCount = 0;
+        int rlePos = 2;
+        int curRgb = firstPixel;
+        int runLen = 0;
+        boolean rleFits = true;
+        for (int r = 0; r < th && rleFits; r++) {
+            int rowBase = (py + r) * width + px;
+            for (int c = 0; c < tw; c++) {
+                int rgb = pixels[rowBase + c] & 0x00FF_FFFF;
+                if (rgb == curRgb && runLen < 256) {
+                    runLen++;
+                } else {
+                    if (runCount >= maxRleRuns) {
+                        rleFits = false;
+                        break;
+                    }
+                    rle[rlePos++] = (byte) ((runLen - 1) & 0xFF);
+                    rle[rlePos++] = (byte) ((curRgb >>> 16) & 0xFF);
+                    rle[rlePos++] = (byte) ((curRgb >>> 8) & 0xFF);
+                    rle[rlePos++] = (byte) (curRgb & 0xFF);
+                    runCount++;
+                    curRgb = rgb;
+                    runLen = 1;
+                }
+            }
+        }
+        if (rleFits && runLen > 0) {
+            if (runCount < maxRleRuns) {
+                rle[rlePos++] = (byte) ((runLen - 1) & 0xFF);
+                rle[rlePos++] = (byte) ((curRgb >>> 16) & 0xFF);
+                rle[rlePos++] = (byte) ((curRgb >>> 8) & 0xFF);
+                rle[rlePos++] = (byte) (curRgb & 0xFF);
+                runCount++;
+            } else {
+                rleFits = false;
+            }
+        }
+        // In Turbo fast-motion mode, prefer RLE if it is even smaller than RGB565 (e.g. text/UI);
+        // otherwise use RGB565_FAST for high-entropy photographic/video motion tiles!
+        int rgb565Bytes = tw * th * 2;
+        if (rleFits && (!allowLossyRgb565 || rlePos <= rgb565Bytes)) {
+            rle[0] = (byte) ((runCount >>> 8) & 0xFF);
+            rle[1] = (byte) (runCount & 0xFF);
+            out[6] = (byte) TILE_ENC_RLE_RGB24;
+            System.arraycopy(rle, 0, out, TILE_HEADER_BYTES_V2, rlePos);
+            return ((TILE_HEADER_BYTES_V2 + rlePos) << 8) | TILE_ENC_RLE_RGB24;
+        }
+
+        // 4. Turbo high-motion RGB565_FAST (2 bytes/pixel, auto-refined to lossless on idle!)
+        if (allowLossyRgb565) {
+            out[6] = (byte) TILE_ENC_RGB565_FAST;
+            int pos = TILE_HEADER_BYTES_V2;
+            for (int r = 0; r < th; r++) {
+                int rowBase = (py + r) * width + px;
+                for (int c = 0; c < tw; c++) {
+                    int p = pixels[rowBase + c];
+                    int r5 = (p >>> 19) & 0x1F;
+                    int g6 = (p >>> 10) & 0x3F;
+                    int b5 = (p >>> 3) & 0x1F;
+                    int v = (r5 << 11) | (g6 << 5) | b5;
+                    out[pos++] = (byte) (v & 0xFF);
+                    out[pos++] = (byte) ((v >>> 8) & 0xFF);
+                }
+            }
+            return (pos << 8) | TILE_ENC_RGB565_FAST;
+        }
+
+        // 5. Fallback RAW_RGB24 (lossless 3 bytes/pixel)
+        out[6] = (byte) TILE_ENC_RAW_RGB24;
+        int pos = TILE_HEADER_BYTES_V2;
+        for (int r = 0; r < th; r++) {
+            int rowBase = (py + r) * width + px;
+            for (int c = 0; c < tw; c++) {
+                int p = pixels[rowBase + c];
+                out[pos++] = (byte) ((p >>> 16) & 0xFF);
+                out[pos++] = (byte) ((p >>> 8) & 0xFF);
+                out[pos++] = (byte) (p & 0xFF);
+            }
+        }
+        return (pos << 8) | TILE_ENC_RAW_RGB24;
+    }
+
+    private boolean isRefinementPendingLocked(int tileIdx) {
+        return (refinedPendingTiles[tileIdx >>> 6] & (1L << (tileIdx & 63))) != 0L;
+    }
+
+    private long computeTileHashLocked(int tileX, int tileY) {
+        int px = tileX * TILE_SIZE;
+        int py = tileY * TILE_SIZE;
+        int tw = Math.min(TILE_SIZE, width - px);
+        int th = Math.min(TILE_SIZE, height - py);
+        long h = 0xCBF2_9CE4_8422_2325L ^ ((long) tw << 32) ^ (long) th;
+        for (int r = 0; r < th; r++) {
+            int rowBase = (py + r) * width + px;
+            for (int c = 0; c < tw; c++) {
+                h ^= (pixels[rowBase + c] & 0x00FF_FFFFL);
+                h *= 0x100_0000_01B3L;
+            }
+        }
+        return h;
+    }
+
+    private boolean tilesPixelsEqualLocked(int pxA, int pyA, int pxB, int pyB, int tw, int th) {
+        for (int r = 0; r < th; r++) {
+            int rowA = (pyA + r) * width + pxA;
+            int rowB = (pyB + r) * width + pxB;
+            for (int c = 0; c < tw; c++) {
+                if ((pixels[rowA + c] & 0x00FF_FFFF) != (pixels[rowB + c] & 0x00FF_FFFF)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static int hashSlot(long h) {
+        return (int) ((h ^ (h >>> 32) ^ (h >>> 16)) & COPY_HASH_TABLE_MASK);
+    }
+
+    private static int deflateAvailable(Deflater def, byte[] out, int pos) {
+        while (!def.needsInput()) {
+            int avail = out.length - pos;
+            if (avail <= 0) {
+                break;
+            }
+            int n = def.deflate(out, pos, avail, Deflater.NO_FLUSH);
+            if (n <= 0) {
+                break;
+            }
+            pos += n;
+        }
+        return pos;
+    }
+
+    private static int deflateSyncFlush(Deflater def, byte[] out, int pos) {
+        while (true) {
+            int avail = out.length - pos;
+            if (avail <= 0) {
+                break;
+            }
+            int n = def.deflate(out, pos, avail, Deflater.SYNC_FLUSH);
+            if (n <= 0) {
+                break;
+            }
+            pos += n;
+            if (n < avail) {
+                break;
+            }
+        }
+        return pos;
+    }
+
+    /**
+     * Decodes a Deflate-compressed tile delta packet (supporting BOTH wire v2
+     * {@link #DELTA_VERSION_V2} and legacy v1 {@link #DELTA_VERSION_RGB24}) and applies it into
+     * this buffer, resizing first if {@code frameWidth x frameHeight} changed. Marks all updated
+     * tiles dirty so the client OpenGL texture uploads only modified tiles.
      *
      * @param outUpdatedTiles optional list receiving updated tile indices (may be {@code null})
      * @return number of tiles successfully applied, or {@code -1} if the packet is malformed.
@@ -1035,15 +1753,21 @@ public final class ScreenT4Buffer {
             return -1;
         }
 
-        byte[] raw = inflateBounded(compressedPayload, MAX_DECODED_BYTES);
-        if (raw == null || raw.length < DELTA_HEADER_BYTES) {
+        CodecScratch scratch = CODEC_POOL.get();
+        int rawLen = inflateBoundedPooled(scratch, compressedPayload, MAX_DECODED_BYTES);
+        if (rawLen < DELTA_HEADER_BYTES) {
             return -1;
         }
-        if (raw[0] != DELTA_MAGIC || raw[1] != DELTA_VERSION_RGB24) {
+        byte[] raw = scratch.inflateOut;
+        if (raw[0] != DELTA_MAGIC) {
+            return -1;
+        }
+        byte version = raw[1];
+        if (version != DELTA_VERSION_RGB24 && version != DELTA_VERSION_V2) {
             return -1;
         }
         int tileCount = ((raw[2] & 0xFF) << 8) | (raw[3] & 0xFF);
-        if (tileCount <= 0) {
+        if (tileCount == 0) {
             return 0;
         }
 
@@ -1051,79 +1775,233 @@ public final class ScreenT4Buffer {
             if (this.width != frameWidth || this.height != frameHeight) {
                 allocateInternal(frameWidth, frameHeight);
             }
-            int pos = DELTA_HEADER_BYTES;
-            int applied = 0;
-            for (int i = 0; i < tileCount; i++) {
-                if (pos + TILE_HEADER_BYTES > raw.length) {
-                    return -1;
-                }
-                int tx = ((raw[pos] & 0xFF) << 8) | (raw[pos + 1] & 0xFF);
-                int ty = ((raw[pos + 2] & 0xFF) << 8) | (raw[pos + 3] & 0xFF);
-                int tw = raw[pos + 4] & 0xFF;
-                int th = raw[pos + 5] & 0xFF;
-                pos += TILE_HEADER_BYTES;
-
-                if (tx < 0 || tx >= tilesX || ty < 0 || ty >= tilesY) {
-                    return -1;
-                }
-                if (tw <= 0 || tw > TILE_SIZE || th <= 0 || th > TILE_SIZE) {
-                    return -1;
-                }
-                int px = tx * TILE_SIZE;
-                int py = ty * TILE_SIZE;
-                if (px + tw > width || py + th > height) {
-                    return -1;
-                }
-                int rgbBytes = tw * th * 3;
-                if (pos + rgbBytes > raw.length) {
-                    return -1;
-                }
-
-                for (int r = 0; r < th; r++) {
-                    int dstRow = (py + r) * width + px;
-                    for (int c = 0; c < tw; c++) {
-                        int red = raw[pos++] & 0xFF;
-                        int green = raw[pos++] & 0xFF;
-                        int blue = raw[pos++] & 0xFF;
-                        pixels[dstRow + c] = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
-                    }
-                }
-                markTileDirtyLocked(tx, ty);
-                if (outUpdatedTiles != null) {
-                    outUpdatedTiles.add(Integer.valueOf(ty * tilesX + tx));
-                }
-                applied++;
+            if (version == DELTA_VERSION_RGB24) {
+                return decodeV1Locked(raw, rawLen, tileCount, outUpdatedTiles);
             }
-            return applied;
+            return decodeV2Locked(raw, rawLen, tileCount, outUpdatedTiles);
         }
     }
 
-    private static byte[] inflateBounded(byte[] compressed, int maxBytes) {
-        Inflater inflater = new Inflater();
+    private int decodeV1Locked(byte[] raw, int rawLen, int tileCount, List<Integer> outUpdatedTiles) {
+        int pos = DELTA_HEADER_BYTES;
+        int applied = 0;
+        for (int i = 0; i < tileCount; i++) {
+            if (pos + TILE_HEADER_BYTES_V1 > rawLen) {
+                return -1;
+            }
+            int tx = ((raw[pos] & 0xFF) << 8) | (raw[pos + 1] & 0xFF);
+            int ty = ((raw[pos + 2] & 0xFF) << 8) | (raw[pos + 3] & 0xFF);
+            int tw = raw[pos + 4] & 0xFF;
+            int th = raw[pos + 5] & 0xFF;
+            pos += TILE_HEADER_BYTES_V1;
+
+            if (tx < 0 || tx >= tilesX || ty < 0 || ty >= tilesY) {
+                return -1;
+            }
+            if (tw <= 0 || tw > TILE_SIZE || th <= 0 || th > TILE_SIZE) {
+                return -1;
+            }
+            int px = tx * TILE_SIZE;
+            int py = ty * TILE_SIZE;
+            if (px + tw > width || py + th > height) {
+                return -1;
+            }
+            int rgbBytes = tw * th * 3;
+            if (pos + rgbBytes > rawLen) {
+                return -1;
+            }
+
+            for (int r = 0; r < th; r++) {
+                int dstRow = (py + r) * width + px;
+                for (int c = 0; c < tw; c++) {
+                    int red = raw[pos++] & 0xFF;
+                    int green = raw[pos++] & 0xFF;
+                    int blue = raw[pos++] & 0xFF;
+                    pixels[dstRow + c] = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
+                }
+            }
+            markTileDirtyLocked(tx, ty);
+            if (outUpdatedTiles != null) {
+                outUpdatedTiles.add(Integer.valueOf(ty * tilesX + tx));
+            }
+            applied++;
+        }
+        return applied;
+    }
+
+    private int decodeV2Locked(byte[] raw, int rawLen, int declaredCount, List<Integer> outUpdatedTiles) {
+        boolean streaming = (declaredCount == STREAMING_TILE_COUNT_SENTINEL);
+        int pos = DELTA_HEADER_BYTES;
+        int applied = 0;
+        while (streaming ? (pos < rawLen) : (applied < declaredCount)) {
+            if (pos + TILE_HEADER_BYTES_V2 > rawLen) {
+                return -1;
+            }
+            int tx = ((raw[pos] & 0xFF) << 8) | (raw[pos + 1] & 0xFF);
+            int ty = ((raw[pos + 2] & 0xFF) << 8) | (raw[pos + 3] & 0xFF);
+            int tw = raw[pos + 4] & 0xFF;
+            int th = raw[pos + 5] & 0xFF;
+            int enc = raw[pos + 6] & 0xFF;
+            pos += TILE_HEADER_BYTES_V2;
+
+            if (tx < 0 || tx >= tilesX || ty < 0 || ty >= tilesY) {
+                return -1;
+            }
+            if (tw <= 0 || tw > TILE_SIZE || th <= 0 || th > TILE_SIZE) {
+                return -1;
+            }
+            int px = tx * TILE_SIZE;
+            int py = ty * TILE_SIZE;
+            if (px + tw > width || py + th > height) {
+                return -1;
+            }
+
+            switch (enc) {
+                case TILE_ENC_SOLID_RGB24: {
+                    if (pos + 3 > rawLen) {
+                        return -1;
+                    }
+                    int red = raw[pos++] & 0xFF;
+                    int green = raw[pos++] & 0xFF;
+                    int blue = raw[pos++] & 0xFF;
+                    int argb = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
+                    for (int r = 0; r < th; r++) {
+                        int dstRow = (py + r) * width + px;
+                        Arrays.fill(pixels, dstRow, dstRow + tw, argb);
+                    }
+                    break;
+                }
+                case TILE_ENC_RLE_RGB24: {
+                    if (pos + 2 > rawLen) {
+                        return -1;
+                    }
+                    int runCount = ((raw[pos] & 0xFF) << 8) | (raw[pos + 1] & 0xFF);
+                    pos += 2;
+                    if (pos + runCount * 4 > rawLen) {
+                        return -1;
+                    }
+                    int totalPx = tw * th;
+                    int written = 0;
+                    for (int ri = 0; ri < runCount; ri++) {
+                        int runLen = (raw[pos++] & 0xFF) + 1;
+                        int red = raw[pos++] & 0xFF;
+                        int green = raw[pos++] & 0xFF;
+                        int blue = raw[pos++] & 0xFF;
+                        if (written + runLen > totalPx) {
+                            return -1;
+                        }
+                        int argb = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
+                        for (int k = 0; k < runLen; k++) {
+                            int r = written / tw;
+                            int c = written - r * tw;
+                            pixels[(py + r) * width + px + c] = argb;
+                            written++;
+                        }
+                    }
+                    if (written != totalPx) {
+                        return -1;
+                    }
+                    break;
+                }
+                case TILE_ENC_RAW_RGB24: {
+                    int rgbBytes = tw * th * 3;
+                    if (pos + rgbBytes > rawLen) {
+                        return -1;
+                    }
+                    for (int r = 0; r < th; r++) {
+                        int dstRow = (py + r) * width + px;
+                        for (int c = 0; c < tw; c++) {
+                            int red = raw[pos++] & 0xFF;
+                            int green = raw[pos++] & 0xFF;
+                            int blue = raw[pos++] & 0xFF;
+                            pixels[dstRow + c] = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
+                        }
+                    }
+                    break;
+                }
+                case TILE_ENC_COPY_TILE: {
+                    if (pos + 2 > rawLen) {
+                        return -1;
+                    }
+                    int srcTx = raw[pos++] & 0xFF;
+                    int srcTy = raw[pos++] & 0xFF;
+                    if (srcTx < 0 || srcTx >= tilesX || srcTy < 0 || srcTy >= tilesY) {
+                        return -1;
+                    }
+                    int srcPx = srcTx * TILE_SIZE;
+                    int srcPy = srcTy * TILE_SIZE;
+                    if (srcPx + tw > width || srcPy + th > height) {
+                        return -1;
+                    }
+                    for (int r = 0; r < th; r++) {
+                        System.arraycopy(pixels, (srcPy + r) * width + srcPx, pixels, (py + r) * width + px, tw);
+                    }
+                    break;
+                }
+                case TILE_ENC_RGB565_FAST: {
+                    int bytes565 = tw * th * 2;
+                    if (pos + bytes565 > rawLen) {
+                        return -1;
+                    }
+                    for (int r = 0; r < th; r++) {
+                        int dstRow = (py + r) * width + px;
+                        for (int c = 0; c < tw; c++) {
+                            int v = (raw[pos++] & 0xFF) | ((raw[pos++] & 0xFF) << 8);
+                            int r5 = (v >>> 11) & 0x1F;
+                            int g6 = (v >>> 5) & 0x3F;
+                            int b5 = v & 0x1F;
+                            int red = (r5 << 3) | (r5 >>> 2);
+                            int green = (g6 << 2) | (g6 >>> 4);
+                            int blue = (b5 << 3) | (b5 >>> 2);
+                            pixels[dstRow + c] = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
+                        }
+                    }
+                    break;
+                }
+                default:
+                    return -1;
+            }
+
+            markTileDirtyLocked(tx, ty);
+            if (outUpdatedTiles != null) {
+                outUpdatedTiles.add(Integer.valueOf(ty * tilesX + tx));
+            }
+            applied++;
+        }
+        return applied;
+    }
+
+    private static int inflateBoundedPooled(CodecScratch scratch, byte[] compressed, int maxBytes) {
+        Inflater inflater = scratch.inflater;
+        inflater.reset();
+        inflater.setInput(compressed);
+        byte[] out = scratch.inflateOut;
+        int cap = Math.min(maxBytes, out.length);
+        int total = 0;
         try {
-            inflater.setInput(compressed);
-            ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(maxBytes, 8192));
-            byte[] buf = new byte[2048];
-            int total = 0;
             while (!inflater.finished()) {
-                int n = inflater.inflate(buf);
+                int avail = cap - total;
+                if (avail <= 0) {
+                    // Check if inflater still has output exceeding maxBytes
+                    byte[] probe = scratch.hdrBuf;
+                    int extra = inflater.inflate(probe, 0, 1);
+                    if (extra > 0) {
+                        return -1;
+                    }
+                    break;
+                }
+                int n = inflater.inflate(out, total, avail);
                 if (n > 0) {
                     total += n;
-                    if (total > maxBytes) {
-                        return null;
-                    }
-                    baos.write(buf, 0, n);
                 } else {
                     if (inflater.needsInput() || inflater.needsDictionary()) {
                         break;
                     }
                 }
             }
-            return baos.toByteArray();
+            return total;
         } catch (DataFormatException e) {
-            return null;
-        } finally {
-            inflater.end();
+            return -1;
         }
     }
 }

@@ -147,8 +147,16 @@ public class ItemOpticalDisc extends Item {
             if (finalized) {
                 stateText = EnumChatFormatting.GOLD + "Finalized (Read-Only)";
             } else if (isoName != null) {
-                stateText = mediaType.isErasable() ? EnumChatFormatting.GOLD + "ISO Image (Erasable RW)"
-                    : EnumChatFormatting.GOLD + "Read-Only (ISO)";
+                if (mediaType.isAlwaysReadOnly()) {
+                    String stampedKey = "tooltip.ocriscv.disc.stamped_rom";
+                    String stampedLabel = StatCollector.canTranslate(stampedKey)
+                        ? StatCollector.translateToLocal(stampedKey)
+                        : "Stamped ROM (Read-Only ISO)";
+                    stateText = EnumChatFormatting.GOLD + stampedLabel;
+                } else {
+                    stateText = mediaType.isErasable() ? EnumChatFormatting.GOLD + "ISO Image (Erasable RW)"
+                        : EnumChatFormatting.GOLD + "Read-Only (ISO)";
+                }
             } else if (readOnly) {
                 stateText = EnumChatFormatting.GOLD + "Read-Only";
             } else if (mediaType.isErasable()) {
@@ -164,6 +172,11 @@ public class ItemOpticalDisc extends Item {
             tooltip.add(
                 EnumChatFormatting.GRAY + "Usage: " + EnumChatFormatting.WHITE + formatBytes(used) + " / " + capStr);
         }
+
+        String makerKey = "tooltip.ocriscv.disc.made_in_maker";
+        String makerHint = StatCollector.canTranslate(makerKey) ? StatCollector.translateToLocal(makerKey)
+            : "Manufactured in: Optical Disc Maker (OC Power)";
+        tooltip.add(EnumChatFormatting.DARK_GRAY + makerHint);
     }
 
     public static boolean isDisc(ItemStack stack) {
