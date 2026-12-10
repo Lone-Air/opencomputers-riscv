@@ -4,11 +4,13 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.renderer.Tessellator;
+import net.minecraft.client.resources.I18n;
 
 import org.lwjgl.input.Keyboard;
 import org.lwjgl.input.Mouse;
 import org.lwjgl.opengl.GL11;
 
+import com.ocriscv.display.PacketScreenT4Control;
 import com.ocriscv.display.PacketScreenT4Input;
 import com.ocriscv.display.PacketScreenT4SyncRequest;
 import com.ocriscv.display.ScreenT4Buffer;
@@ -22,10 +24,11 @@ import cpw.mods.fml.relauncher.SideOnly;
  * Interactive full-screen GUI for {@link TileEntityScreenT4}.
  *
  * <p>
- * Displays the live 24-bit TrueColor framebuffer centered with preserved aspect ratio, captures
- * full keyboard press/release events (including optional ESC passthrough for Linux/vim/tmux, with
- * {@code Ctrl+Shift+Esc} or the top-right {@code Close} button always exiting cleanly), and maps
- * mouse pointer movement, clicks, drags, and scroll wheel pixel-accurately to
+ * Displays the live 24-bit TrueColor framebuffer centered with exact preserved aspect ratio,
+ * exposes compact toolbar controls for {@code Mode} ({@code Auto / Text / Pixel}),
+ * {@code Resolution} ({@code Auto} or presets up to {@code 1920x1080}), texture filtering, and
+ * optional ESC passthrough, validates reach against the full multiblock AABB, and maps mouse
+ * movement, clicks, drags, and scroll wheel pixel-accurately to
  * {@code [0, fbWidth-1] x [0, fbHeight-1]}.
  */
 @SideOnly(Side.CLIENT)
@@ -34,11 +37,13 @@ public class GuiScreenT4 extends GuiScreen {
     private static final int BTN_ESC_MODE = 1;
     private static final int BTN_FILTER = 2;
     private static final int BTN_CLOSE = 3;
+    private static final int BTN_DISPLAY_MODE = 4;
+    private static final int BTN_RESOLUTION = 5;
 
     private static final int TOP_BAR_H = 18;
     private static final int MARGIN = 8;
 
-    private final TileEntityScreenT4 screen;
+    private TileEntityScreenT4 screen;
     private final AngelicaRenderCompat.SavedRenderState savedState = new AngelicaRenderCompat.SavedRenderState();
     private ScreenT4ClientTexture clientTexture;
 
@@ -52,12 +57,14 @@ public class GuiScreenT4 extends GuiScreen {
     private int activeMouseButton = -1;
     private boolean captureEscape;
 
+    private GuiButton btnDisplayMode;
+    private GuiButton btnResolution;
     private GuiButton btnEscMode;
     private GuiButton btnFilter;
     private GuiButton btnClose;
 
     public GuiScreenT4(TileEntityScreenT4 screen) {
-        this.screen = screen;
+        this.screen = (screen != null) ? screen.getOrigin() : null;
     }
 
     @Override
@@ -65,75 +72,143 @@ public class GuiScreenT4 extends GuiScreen {
         return false;
     }
 
+    private TileEntityScreenT4 resolveOrigin() {
+        if (this.screen == null) {
+            return null;
+        }
+        TileEntityScreenT4 orig = this.screen.getOrigin();
+        if (orig != null && !orig.isInvalid() && orig != this.screen) {
+            this.screen = orig;
+            this.clientTexture = ScreenT4ClientHandler.getOrCreateTexture(orig);
+        }
+        return this.screen;
+    }
+
     @Override
     public void initGui() {
         super.initGui();
         Keyboard.enableRepeatEvents(true);
-        clientTexture = ScreenT4ClientHandler.getOrCreateTexture(screen);
+        TileEntityScreenT4 orig = resolveOrigin();
+        if (orig == null) {
+            return;
+        }
+        clientTexture = ScreenT4ClientHandler.getOrCreateTexture(orig);
         recomputeViewport();
 
         this.buttonList.clear();
-        int closeW = 42;
-        int filterW = 72;
-        int escW = 86;
-        int right = this.width - 4;
+        int closeW = 38;
+        int filterW = 64;
+        int escW = 74;
+        int resW = 78;
+        int modeW = 64;
+        int gap = 3;
+        int x = this.width - 4;
 
-        btnClose = new CompactButton(BTN_CLOSE, right - closeW, 2, closeW, 14, "Close");
-        btnFilter = new CompactButton(BTN_FILTER, right - closeW - 4 - filterW, 2, filterW, 14, filterLabel());
-        btnEscMode = new CompactButton(
-            BTN_ESC_MODE,
-            right - closeW - 4 - filterW - 4 - escW,
-            2,
-            escW,
-            14,
-            escModeLabel());
+        x -= closeW;
+        btnClose = new CompactButton(BTN_CLOSE, x, 2, closeW, 14, tr("gui.ocriscv.screen_t4.close", "Close"));
+        x -= (gap + filterW);
+        btnFilter = new CompactButton(BTN_FILTER, x, 2, filterW, 14, filterLabel());
+        x -= (gap + escW);
+        btnEscMode = new CompactButton(BTN_ESC_MODE, x, 2, escW, 14, escModeLabel());
+        x -= (gap + resW);
+        btnResolution = new CompactButton(BTN_RESOLUTION, x, 2, resW, 14, resolutionLabel());
+        x -= (gap + modeW);
+        btnDisplayMode = new CompactButton(BTN_DISPLAY_MODE, x, 2, modeW, 14, displayModeLabel());
 
+        this.buttonList.add(btnDisplayMode);
+        this.buttonList.add(btnResolution);
         this.buttonList.add(btnEscMode);
         this.buttonList.add(btnFilter);
         this.buttonList.add(btnClose);
 
         ScreenT4Packets.getChannel()
-            .sendToServer(PacketScreenT4Input.guiState(screen.xCoord, screen.yCoord, screen.zCoord, true));
+            .sendToServer(PacketScreenT4Input.guiState(orig.xCoord, orig.yCoord, orig.zCoord, true));
         ScreenT4Packets.getChannel()
-            .sendToServer(new PacketScreenT4SyncRequest(screen.xCoord, screen.yCoord, screen.zCoord, true));
+            .sendToServer(new PacketScreenT4SyncRequest(orig.xCoord, orig.yCoord, orig.zCoord, true));
     }
 
     @Override
     public void onGuiClosed() {
         Keyboard.enableRepeatEvents(false);
-        ScreenT4Packets.getChannel()
-            .sendToServer(PacketScreenT4Input.guiState(screen.xCoord, screen.yCoord, screen.zCoord, false));
+        TileEntityScreenT4 orig = resolveOrigin();
+        if (orig != null) {
+            ScreenT4Packets.getChannel()
+                .sendToServer(PacketScreenT4Input.guiState(orig.xCoord, orig.yCoord, orig.zCoord, false));
+        }
         super.onGuiClosed();
     }
 
     @Override
     public void updateScreen() {
         super.updateScreen();
-        if (screen == null || screen.isInvalid() || mc == null || mc.thePlayer == null) {
+        TileEntityScreenT4 orig = resolveOrigin();
+        if (orig == null || orig.isInvalid() || mc == null || mc.thePlayer == null) {
             if (mc != null) {
                 mc.displayGuiScreen(null);
             }
             return;
         }
-        double distSq = mc.thePlayer.getDistanceSq(screen.xCoord + 0.5D, screen.yCoord + 0.5D, screen.zCoord + 0.5D);
+        double distSq = orig.getDistanceSqToMultiBlock(mc.thePlayer.posX, mc.thePlayer.posY, mc.thePlayer.posZ);
         if (distSq > PacketScreenT4Input.MAX_INPUT_DIST_SQ) {
             mc.displayGuiScreen(null);
             return;
         }
         recomputeViewport();
+        if (btnDisplayMode != null) {
+            btnDisplayMode.displayString = displayModeLabel();
+        }
+        if (btnResolution != null) {
+            btnResolution.displayString = resolutionLabel();
+        }
+    }
+
+    private static String tr(String key, String fallback) {
+        String formatted = I18n.format(key);
+        return (formatted == null || formatted.equals(key)) ? fallback : formatted;
     }
 
     private String escModeLabel() {
-        return captureEscape ? "ESC -> Guest" : "ESC: Close";
+        return captureEscape ? tr("gui.ocriscv.screen_t4.esc_guest", "ESC -> Guest")
+            : tr("gui.ocriscv.screen_t4.esc_close", "ESC: Close");
     }
 
     private String filterLabel() {
         boolean smooth = clientTexture != null && clientTexture.isSmoothFilter();
-        return smooth ? "Filter: Smooth" : "Filter: Crisp";
+        return smooth ? tr("gui.ocriscv.screen_t4.filter_smooth", "Filter: Smooth")
+            : tr("gui.ocriscv.screen_t4.filter_crisp", "Filter: Crisp");
+    }
+
+    private String displayModeLabel() {
+        TileEntityScreenT4 orig = resolveOrigin();
+        int mode = (orig != null && orig.getBuffer() != null) ? orig.getBuffer()
+            .getDisplayMode() : ScreenT4Buffer.MODE_AUTO;
+        if (mode == ScreenT4Buffer.MODE_TEXT) {
+            return tr("gui.ocriscv.screen_t4.mode_text", "Mode: Text");
+        }
+        if (mode == ScreenT4Buffer.MODE_PIXEL) {
+            return tr("gui.ocriscv.screen_t4.mode_pixel", "Mode: Pixel");
+        }
+        return tr("gui.ocriscv.screen_t4.mode_auto", "Mode: Auto");
+    }
+
+    private String resolutionLabel() {
+        TileEntityScreenT4 orig = resolveOrigin();
+        if (orig == null) {
+            return tr("gui.ocriscv.screen_t4.res_auto", "Res: Auto");
+        }
+        if (orig.isAutoResolution()) {
+            return tr("gui.ocriscv.screen_t4.res_auto", "Res: Auto");
+        }
+        ScreenT4Buffer buf = orig.getBuffer();
+        return buf.getWidth() + "x" + buf.getHeight();
     }
 
     private void recomputeViewport() {
-        ScreenT4Buffer buf = screen.getBuffer();
+        TileEntityScreenT4 orig = resolveOrigin();
+        if (orig == null) {
+            return;
+        }
+        ScreenT4Buffer buf = orig.getBuffer();
         int fbW = Math.max(1, buf.getWidth());
         int fbH = Math.max(1, buf.getHeight());
 
@@ -158,6 +233,7 @@ public class GuiScreenT4 extends GuiScreen {
         if (button == null || !button.enabled) {
             return;
         }
+        TileEntityScreenT4 orig = resolveOrigin();
         if (button.id == BTN_CLOSE) {
             this.mc.displayGuiScreen(null);
         } else if (button.id == BTN_ESC_MODE) {
@@ -168,6 +244,53 @@ public class GuiScreenT4 extends GuiScreen {
                 clientTexture.setSmoothFilter(!clientTexture.isSmoothFilter());
                 btnFilter.displayString = filterLabel();
             }
+        } else if (button.id == BTN_DISPLAY_MODE && orig != null) {
+            ScreenT4Buffer buf = orig.getBuffer();
+            int curMode = buf.getDisplayMode();
+            int nextMode;
+            if (curMode == ScreenT4Buffer.MODE_AUTO) {
+                nextMode = ScreenT4Buffer.MODE_TEXT;
+            } else if (curMode == ScreenT4Buffer.MODE_TEXT) {
+                nextMode = ScreenT4Buffer.MODE_PIXEL;
+            } else {
+                nextMode = ScreenT4Buffer.MODE_AUTO;
+            }
+            buf.setDisplayMode(nextMode);
+            btnDisplayMode.displayString = displayModeLabel();
+            ScreenT4Packets.getChannel()
+                .sendToServer(PacketScreenT4Control.setMode(orig.xCoord, orig.yCoord, orig.zCoord, nextMode));
+        } else if (button.id == BTN_RESOLUTION && orig != null) {
+            cycleResolution(orig);
+        }
+    }
+
+    private void cycleResolution(TileEntityScreenT4 orig) {
+        int[][] presets = ScreenT4Buffer.PRESETS;
+        if (orig.isAutoResolution()) {
+            int[] first = presets[0];
+            ScreenT4Packets.getChannel()
+                .sendToServer(
+                    PacketScreenT4Control.setResolution(orig.xCoord, orig.yCoord, orig.zCoord, first[0], first[1]));
+            return;
+        }
+        ScreenT4Buffer buf = orig.getBuffer();
+        int curW = buf.getWidth();
+        int curH = buf.getHeight();
+        int matched = -1;
+        for (int i = 0; i < presets.length; i++) {
+            if (presets[i][0] == curW && presets[i][1] == curH) {
+                matched = i;
+                break;
+            }
+        }
+        if (matched < 0 || matched + 1 >= presets.length) {
+            ScreenT4Packets.getChannel()
+                .sendToServer(PacketScreenT4Control.setAutoResolution(orig.xCoord, orig.yCoord, orig.zCoord));
+        } else {
+            int[] next = presets[matched + 1];
+            ScreenT4Packets.getChannel()
+                .sendToServer(
+                    PacketScreenT4Control.setResolution(orig.xCoord, orig.yCoord, orig.zCoord, next[0], next[1]));
         }
     }
 
@@ -191,11 +314,11 @@ public class GuiScreenT4 extends GuiScreen {
             }
         }
 
-        if (key > 0 || (pressed && typed != '\0')) {
+        TileEntityScreenT4 orig = resolveOrigin();
+        if (orig != null && (key > 0 || (pressed && typed != '\0'))) {
             ScreenT4Packets.getChannel()
                 .sendToServer(
-                    PacketScreenT4Input
-                        .keyEvent(screen.xCoord, screen.yCoord, screen.zCoord, pressed, key, typed, mods));
+                    PacketScreenT4Input.keyEvent(orig.xCoord, orig.yCoord, orig.zCoord, pressed, key, typed, mods));
         }
 
         if (this.mc != null) {
@@ -226,10 +349,12 @@ public class GuiScreenT4 extends GuiScreen {
     }
 
     private int mapMouseXToPixel(int mouseX) {
-        int fbW = Math.max(
+        TileEntityScreenT4 orig = resolveOrigin();
+        int fbW = (orig != null) ? Math.max(
             1,
-            screen.getBuffer()
-                .getWidth());
+            orig.getBuffer()
+                .getWidth())
+            : 1;
         if (viewW <= 1) {
             return 0;
         }
@@ -239,10 +364,12 @@ public class GuiScreenT4 extends GuiScreen {
     }
 
     private int mapMouseYToPixel(int mouseY) {
-        int fbH = Math.max(
+        TileEntityScreenT4 orig = resolveOrigin();
+        int fbH = (orig != null) ? Math.max(
             1,
-            screen.getBuffer()
-                .getHeight());
+            orig.getBuffer()
+                .getHeight())
+            : 1;
         if (viewH <= 1) {
             return 0;
         }
@@ -254,8 +381,9 @@ public class GuiScreenT4 extends GuiScreen {
     @Override
     public void handleMouseInput() {
         super.handleMouseInput();
+        TileEntityScreenT4 orig = resolveOrigin();
         int dWheel = Mouse.getEventDWheel();
-        if (dWheel != 0) {
+        if (orig != null && dWheel != 0) {
             int mouseX = Mouse.getEventX() * this.width / Math.max(1, this.mc.displayWidth);
             int mouseY = this.height - Mouse.getEventY() * this.height / Math.max(1, this.mc.displayHeight) - 1;
             if (isInsideViewport(mouseX, mouseY)) {
@@ -264,7 +392,7 @@ public class GuiScreenT4 extends GuiScreen {
                 int delta = dWheel > 0 ? 1 : -1;
                 ScreenT4Packets.getChannel()
                     .sendToServer(
-                        PacketScreenT4Input.mouseScroll(screen.xCoord, screen.yCoord, screen.zCoord, px, py, delta));
+                        PacketScreenT4Input.mouseScroll(orig.xCoord, orig.yCoord, orig.zCoord, px, py, delta));
             }
         }
     }
@@ -275,7 +403,8 @@ public class GuiScreenT4 extends GuiScreen {
         if (mouseY < TOP_BAR_H) {
             return;
         }
-        if (isInsideViewport(mouseX, mouseY) && mouseButton >= 0 && mouseButton <= 2) {
+        TileEntityScreenT4 orig = resolveOrigin();
+        if (orig != null && isInsideViewport(mouseX, mouseY) && mouseButton >= 0 && mouseButton <= 2) {
             activeMouseButton = mouseButton;
             int px = mapMouseXToPixel(mouseX);
             int py = mapMouseYToPixel(mouseY);
@@ -283,26 +412,27 @@ public class GuiScreenT4 extends GuiScreen {
             lastSentPy = py;
             ScreenT4Packets.getChannel()
                 .sendToServer(
-                    PacketScreenT4Input
-                        .mouseButton(screen.xCoord, screen.yCoord, screen.zCoord, true, px, py, mouseButton));
+                    PacketScreenT4Input.mouseButton(orig.xCoord, orig.yCoord, orig.zCoord, true, px, py, mouseButton));
         }
     }
 
     @Override
     protected void mouseMovedOrUp(int mouseX, int mouseY, int state) {
         super.mouseMovedOrUp(mouseX, mouseY, state);
-        if (state >= 0 && state <= 2 && activeMouseButton == state) {
+        TileEntityScreenT4 orig = resolveOrigin();
+        if (orig != null && state >= 0 && state <= 2 && activeMouseButton == state) {
             int px = mapMouseXToPixel(mouseX);
             int py = mapMouseYToPixel(mouseY);
             activeMouseButton = -1;
             ScreenT4Packets.getChannel()
                 .sendToServer(
-                    PacketScreenT4Input.mouseButton(screen.xCoord, screen.yCoord, screen.zCoord, false, px, py, state));
+                    PacketScreenT4Input.mouseButton(orig.xCoord, orig.yCoord, orig.zCoord, false, px, py, state));
         }
     }
 
     private void trackPointerMotion(int mouseX, int mouseY) {
-        if (!isInsideViewport(mouseX, mouseY)) {
+        TileEntityScreenT4 orig = resolveOrigin();
+        if (orig == null || !isInsideViewport(mouseX, mouseY)) {
             return;
         }
         int px = mapMouseXToPixel(mouseX);
@@ -313,7 +443,7 @@ public class GuiScreenT4 extends GuiScreen {
             int heldBtnPlusOne = activeMouseButton >= 0 ? (activeMouseButton + 1) : 0;
             ScreenT4Packets.getChannel()
                 .sendToServer(
-                    PacketScreenT4Input.mouseMove(screen.xCoord, screen.yCoord, screen.zCoord, px, py, heldBtnPlusOne));
+                    PacketScreenT4Input.mouseMove(orig.xCoord, orig.yCoord, orig.zCoord, px, py, heldBtnPlusOne));
         }
     }
 
@@ -323,11 +453,15 @@ public class GuiScreenT4 extends GuiScreen {
 
     @Override
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
+        TileEntityScreenT4 orig = resolveOrigin();
+        if (orig == null) {
+            return;
+        }
         trackPointerMotion(mouseX, mouseY);
 
-        ScreenT4Buffer buf = screen.getBuffer();
+        ScreenT4Buffer buf = orig.getBuffer();
         if (clientTexture == null) {
-            clientTexture = ScreenT4ClientHandler.getOrCreateTexture(screen);
+            clientTexture = ScreenT4ClientHandler.getOrCreateTexture(orig);
         }
         // Upload dirty framebuffer tiles BEFORE GUI draw calls so Vulkan keeps all GUI quads in a
         // single contiguous render pass without mid-pass copy splits.
@@ -344,14 +478,26 @@ public class GuiScreenT4 extends GuiScreen {
 
         int fbW = buf != null ? buf.getWidth() : 0;
         int fbH = buf != null ? buf.getHeight() : 0;
-        String header = "T4 TrueColor  " + fbW + "x" + fbH + " 24bpp";
+        StringBuilder header = new StringBuilder();
+        header.append("T4 ")
+            .append(fbW)
+            .append('x')
+            .append(fbH);
+        if (orig.getMbWidth() > 1 || orig.getMbHeight() > 1) {
+            header.append(" (")
+                .append(orig.getMbWidth())
+                .append('x')
+                .append(orig.getMbHeight())
+                .append(')');
+        }
         if (isInsideViewport(mouseX, mouseY)) {
-            header = header + "  [" + mapMouseXToPixel(mouseX) + ", " + mapMouseYToPixel(mouseY) + "]";
+            header.append(" [")
+                .append(mapMouseXToPixel(mouseX))
+                .append(',')
+                .append(mapMouseYToPixel(mouseY))
+                .append(']');
         }
-        if (captureEscape) {
-            header = header + "  (Ctrl+Shift+Esc to exit)";
-        }
-        fontRendererObj.drawStringWithShadow(header, 6, 5, 0xFFDCE6F4);
+        fontRendererObj.drawStringWithShadow(header.toString(), 6, 5, 0xFFDCE6F4);
 
         // Monitor bezel around viewport
         drawRect(viewX - 3, viewY - 3, viewX + viewW + 3, viewY + viewH + 3, 0xFF0A0D12);

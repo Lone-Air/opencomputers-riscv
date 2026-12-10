@@ -2258,6 +2258,18 @@ public final class OcConsoleBridge {
 
             int maxCols = Math.min(w, target.getTextColumns());
             int maxRows = Math.min(h, target.getTextRows());
+            if (forceFull || (t4LastTarget != target) || (t4LastWidth != w) || (t4LastHeight != h)) {
+                int usedW = maxCols * 8;
+                int usedH = maxRows * 16;
+                int bufW = target.getWidth();
+                int bufH = target.getHeight();
+                if (usedW < bufW) {
+                    target.fillRect(usedW, 0, bufW - usedW, bufH, DEFAULT_BG);
+                }
+                if (usedH < bufH) {
+                    target.fillRect(0, usedH, bufW, bufH - usedH, DEFAULT_BG);
+                }
+            }
             for (int y = 0; y < maxRows; y++) {
                 if (!snapDirtyRows[y]) {
                     continue;

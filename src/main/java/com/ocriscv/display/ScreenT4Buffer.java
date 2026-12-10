@@ -20,12 +20,12 @@ import java.util.zip.Inflater;
 public final class ScreenT4Buffer {
 
     public static final int TILE_SIZE = 32;
-    public static final int DEFAULT_WIDTH = 640;
-    public static final int DEFAULT_HEIGHT = 480;
+    public static final int DEFAULT_WIDTH = 1280;
+    public static final int DEFAULT_HEIGHT = 960;
     public static final int MIN_WIDTH = 64;
     public static final int MIN_HEIGHT = 64;
-    public static final int MAX_WIDTH = 1280;
-    public static final int MAX_HEIGHT = 768;
+    public static final int MAX_WIDTH = 1920;
+    public static final int MAX_HEIGHT = 1200;
     public static final int MAX_PIXELS = MAX_WIDTH * MAX_HEIGHT;
 
     /** Maximum compressed payload size per network packet (strictly &lt;= 24 KiB). */
@@ -38,8 +38,9 @@ public final class ScreenT4Buffer {
     public static final int MODE_TEXT = 1;
     public static final int MODE_PIXEL = 2;
 
-    /** Standard resolution presets supported by the Tier 4 screen. */
-    public static final int[][] PRESETS = new int[][] { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 } };
+    /** Standard resolution presets supported by the Tier 4 screen and UEFI GOP. */
+    public static final int[][] PRESETS = new int[][] { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 },
+        { 1280, 800 }, { 1280, 960 }, { 1600, 900 }, { 1920, 1080 } };
 
     private static final byte DELTA_MAGIC = 0x54; // 'T'
     private static final byte DELTA_VERSION_RGB24 = 0x01;
@@ -123,6 +124,60 @@ public final class ScreenT4Buffer {
             && height >= MIN_HEIGHT
             && height <= MAX_HEIGHT
             && (long) width * (long) height <= MAX_PIXELS;
+    }
+
+    /**
+     * Computes a crisp 16-pixel-aligned resolution matching the {@code (mbWidth, mbHeight)}
+     * multiblock aspect ratio, clamped to {@code [MIN_WIDTH..MAX_WIDTH] x [MIN_HEIGHT..MAX_HEIGHT]}.
+     *
+     * <p>
+     * For a single {@code 1x1} block at the default {@code pixelsPerBlock = 512}, returns
+     * {@code 1280x960} (4:3, providing {@code 80x30} columns/rows even in Alpine Linux's 16x32
+     * {@code TER16x32} framebuffer font and {@code 160x60} in 8x16 TrueColor text mode).
+     * Multi-block screens ({@code mbWidth > 1 || mbHeight > 1}) match the exact {@code W:H}
+     * aspect ratio up to {@code 1920x1200} with zero in-world letterboxing.
+     */
+    public static int[] computeAutoResolution(int mbWidth, int mbHeight, int pixelsPerBlock) {
+        int bw = Math.max(1, mbWidth);
+        int bh = Math.max(1, mbHeight);
+        int ppb = clamp(pixelsPerBlock, 128, MAX_WIDTH);
+
+        if (bw == 1 && bh == 1) {
+            double scale = (double) ppb / 512.0D;
+            int w = snap16(clamp((int) Math.round(1280.0D * scale), MIN_WIDTH, MAX_WIDTH));
+            int h = snap16(clamp((int) Math.round(960.0D * scale), MIN_HEIGHT, MAX_HEIGHT));
+            return new int[] { w, h };
+        }
+
+        double maxScale = Math.min((double) MAX_WIDTH / (double) bw, (double) MAX_HEIGHT / (double) bh);
+        double desiredScale = (double) ppb;
+        // Boost 2-block-wide/tall screens so 2x1 reaches 1600x800 (100x25 in TER16x32) at default ppb=512.
+        if (Math.max(bw, bh) <= 2) {
+            desiredScale = Math.max(desiredScale, ((double) ppb) * (800.0D / 512.0D));
+        }
+        double effectiveScale = Math.min(desiredScale, maxScale);
+        int rawW = (int) Math.round(bw * effectiveScale);
+        int rawH = (int) Math.round(bh * effectiveScale);
+        int w = snap16(clamp(rawW, MIN_WIDTH, MAX_WIDTH));
+        int h = snap16(clamp(rawH, MIN_HEIGHT, MAX_HEIGHT));
+        while ((long) w * (long) h > MAX_PIXELS && (w > MIN_WIDTH || h > MIN_HEIGHT)) {
+            if (w >= h && w > MIN_WIDTH) {
+                w -= 16;
+            } else if (h > MIN_HEIGHT) {
+                h -= 16;
+            } else {
+                break;
+            }
+        }
+        return new int[] { w, h };
+    }
+
+    private static int snap16(int val) {
+        int snapped = (val / 16) * 16;
+        if (snapped < MIN_WIDTH) {
+            snapped = MIN_WIDTH;
+        }
+        return snapped;
     }
 
     public boolean setResolution(int newWidth, int newHeight) {
@@ -489,6 +544,111 @@ public final class ScreenT4Buffer {
             }
             if (changed) {
                 markTileDirtyLocked(tileX, tileY);
+            }
+        }
+    }
+
+    /**
+     * Scales and centers a rectangular source region {@code (srcX, srcY, subW, subH)} from an
+     * {@code x8r8g8b8} buffer ({@code srcWidth x srcHeight}) into this framebuffer while preserving
+     * exact aspect ratio (black letterbox/pillarbox bars) WITHOUT mutating this buffer's
+     * resolution. Marks only changed {@code 32x32} tiles dirty.
+     */
+    public void blitScaledXrgb32(int[] srcPixels, int srcWidth, int srcHeight, int srcX, int srcY, int subW, int subH) {
+        if (srcPixels == null || srcWidth <= 0 || srcHeight <= 0 || subW <= 0 || subH <= 0) {
+            return;
+        }
+        int sx0 = Math.max(0, Math.min(srcWidth - 1, srcX));
+        int sy0 = Math.max(0, Math.min(srcHeight - 1, srcY));
+        int sw = Math.max(1, Math.min(subW, srcWidth - sx0));
+        int sh = Math.max(1, Math.min(subH, srcHeight - sy0));
+
+        synchronized (lock) {
+            int dstW = this.width;
+            int dstH = this.height;
+            if (dstW <= 0 || dstH <= 0) {
+                return;
+            }
+            if (sx0 == 0 && sy0 == 0 && sw == dstW && sh == dstH && srcWidth == dstW) {
+                // Fast exact 1:1 path
+                for (int y = 0; y < dstH; y++) {
+                    int rowBase = y * dstW;
+                    for (int x = 0; x < dstW; x++) {
+                        int idx = rowBase + x;
+                        if (idx >= srcPixels.length) {
+                            break;
+                        }
+                        int argb = 0xFF00_0000 | (srcPixels[idx] & 0x00FF_FFFF);
+                        if (pixels[idx] != argb) {
+                            pixels[idx] = argb;
+                            markTileDirtyLocked(x >>> 5, y >>> 5);
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Compute aspect-preserving centered destination viewport inside dstW x dstH.
+            int outW;
+            int outH;
+            if ((long) dstW * (long) sh <= (long) dstH * (long) sw) {
+                outW = dstW;
+                outH = Math.max(1, (int) Math.round((double) dstW * (double) sh / (double) sw));
+            } else {
+                outH = dstH;
+                outW = Math.max(1, (int) Math.round((double) dstH * (double) sw / (double) sh));
+            }
+            if (outW > dstW) {
+                outW = dstW;
+            }
+            if (outH > dstH) {
+                outH = dstH;
+            }
+            int offX = (dstW - outW) / 2;
+            int offY = (dstH - outH) / 2;
+
+            // Precompute nearest-neighbor X lookup table for fast inner scanline blit.
+            int[] xMap = new int[outW];
+            for (int dx = 0; dx < outW; dx++) {
+                xMap[dx] = sx0 + (int) (((long) dx * (long) sw) / (long) outW);
+            }
+
+            final int black = 0xFF00_0000;
+            for (int dy = 0; dy < dstH; dy++) {
+                int dstRow = dy * dstW;
+                if (dy < offY || dy >= offY + outH) {
+                    for (int dx = 0; dx < dstW; dx++) {
+                        if (pixels[dstRow + dx] != black) {
+                            pixels[dstRow + dx] = black;
+                            markTileDirtyLocked(dx >>> 5, dy >>> 5);
+                        }
+                    }
+                    continue;
+                }
+                int sy = sy0 + (int) (((long) (dy - offY) * (long) sh) / (long) outH);
+                int srcRow = sy * srcWidth;
+                for (int dx = 0; dx < offX; dx++) {
+                    if (pixels[dstRow + dx] != black) {
+                        pixels[dstRow + dx] = black;
+                        markTileDirtyLocked(dx >>> 5, dy >>> 5);
+                    }
+                }
+                for (int dx = 0; dx < outW; dx++) {
+                    int sIdx = srcRow + xMap[dx];
+                    int argb = (sIdx >= 0 && sIdx < srcPixels.length) ? (0xFF00_0000 | (srcPixels[sIdx] & 0x00FF_FFFF))
+                        : black;
+                    int pxIdx = dstRow + offX + dx;
+                    if (pixels[pxIdx] != argb) {
+                        pixels[pxIdx] = argb;
+                        markTileDirtyLocked((offX + dx) >>> 5, dy >>> 5);
+                    }
+                }
+                for (int dx = offX + outW; dx < dstW; dx++) {
+                    if (pixels[dstRow + dx] != black) {
+                        pixels[dstRow + dx] = black;
+                        markTileDirtyLocked(dx >>> 5, dy >>> 5);
+                    }
+                }
             }
         }
     }

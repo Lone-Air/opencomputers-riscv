@@ -1,6 +1,8 @@
 package com.ocriscv.display;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -17,13 +19,17 @@ import net.minecraft.network.NetworkManager;
 import net.minecraft.network.Packet;
 import net.minecraft.network.play.server.S35PacketUpdateTileEntity;
 import net.minecraft.tileentity.TileEntity;
+import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.world.World;
 import net.minecraftforge.common.util.ForgeDirection;
 
+import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioInputDevice;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
 import li.cil.oc.api.Network;
 import li.cil.oc.api.detail.Builder;
 import li.cil.oc.api.machine.Arguments;
@@ -38,15 +44,15 @@ import li.cil.oc.api.network.Visibility;
 
 /**
  * TileEntity for {@link BlockScreenT4}, providing a 24-bit TrueColor pixel framebuffer display
- * connected to OpenComputers networks as component {@code "screen_t4"}.
+ * connected to OpenComputers networks as component {@code "screen_t4"} with OpenComputers-style
+ * rectangular multiblock merging/splitting (up to {@code 8x6} configurable) across all 12
+ * orientations.
  *
  * <p>
- * Supports direct pixel/text rendering from OpenComputers programs, zero-copy host framebuffer
- * attachment from {@link com.ocriscv.oc.RiscVArchitecture} (for Linux {@code /dev/fb0} /
- * {@code simpledrm}, UEFI GOP, and TrueColor console), rate-limited dirty-tile network delta
- * streaming (&lt;= 24 KiB/packet, max 2-4 packets/tick), progressive per-player full-frame sync,
- * and interactive keyboard + pixel-accurate mouse input forwarding to {@link VirtioInputDevice},
- * {@link Uart16550Device}, and OpenComputers signals.
+ * Only the bottom-left {@code origin} block of a multiblock allocates a {@link ScreenT4Buffer} and
+ * exposes {@link Visibility#Network} on its OpenComputers {@link Component}; slave blocks keep
+ * their {@link Node} in the network graph (so cables attach anywhere) with {@link Visibility#None}
+ * and hold zero pixel arrays.
  */
 public class TileEntityScreenT4 extends TileEntity implements Environment, SidedEnvironment {
 
@@ -56,15 +62,23 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private static final String NBT_WIDTH = "t4Width";
     private static final String NBT_HEIGHT = "t4Height";
     private static final String NBT_MODE = "t4Mode";
+    private static final String NBT_AUTO_RES = "t4AutoRes";
+    private static final String NBT_PITCH = "t4Pitch";
+    private static final String NBT_YAW = "t4Yaw";
+    private static final String NBT_MB_WIDTH = "t4MbW";
+    private static final String NBT_MB_HEIGHT = "t4MbH";
+    private static final String NBT_IS_ORIGIN = "t4IsOrigin";
 
     /** In-world live view radius squared (48 blocks). */
     private static final double VIEW_RANGE_SQ = 48.0D * 48.0D;
-    /** Maximum dirty-tile delta packets broadcast per server tick. */
-    private static final int MAX_LIVE_PACKETS_PER_TICK = 2;
-    /** Maximum progressive full-sync packets sent per server tick across all syncing players. */
-    private static final int MAX_SYNC_PACKETS_PER_TICK = 2;
+    /** Maximum dirty-tile delta packets broadcast per server tick (idle / GUI open). */
+    private static final int MAX_LIVE_PACKETS_PER_TICK_IDLE = 2;
+    private static final int MAX_LIVE_PACKETS_PER_TICK_GUI = 4;
+    /** Maximum progressive full-sync packets sent per server tick (idle / GUI open). */
+    private static final int MAX_SYNC_PACKETS_PER_TICK_IDLE = 2;
+    private static final int MAX_SYNC_PACKETS_PER_TICK_GUI = 4;
     /** Maximum tiles attempted per packet before adaptive binary search enforces &lt;= 24 KiB. */
-    private static final int TILES_PER_BATCH_HINT = 24;
+    private static final int TILES_PER_BATCH_HINT = 64;
     /** Minimum ticks between consecutive full-sync restarts per player (same resolution). */
     private static final long FULL_SYNC_COOLDOWN_TICKS = 20L;
 
@@ -100,9 +114,23 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     }
 
     private final Component screenNode;
-    private final ScreenT4Buffer buffer = new ScreenT4Buffer(
-        ScreenT4Buffer.DEFAULT_WIDTH,
-        ScreenT4Buffer.DEFAULT_HEIGHT);
+    private Visibility effectiveVisibility = Visibility.Network;
+
+    // Allocated ONLY on origin; null on slave blocks (zero wasted slave VRAM).
+    private ScreenT4Buffer buffer;
+
+    // Multiblock topology state (origin = bottom-left (0, 0) in (right, up) screen plane).
+    private TileEntityScreenT4 origin = this;
+    private int mbWidth = 1;
+    private int mbHeight = 1;
+    private int localX = 0;
+    private int localY = 0;
+    private final Set<TileEntityScreenT4> screens = new HashSet<TileEntityScreenT4>();
+    private int orientationMeta = BlockScreenT4.DEFAULT_FACING;
+    private boolean orientationLoadedFromNbt;
+    private boolean shouldCheckMultiBlock = true;
+    private boolean autoResolution = true;
+    private transient boolean breaking;
 
     private boolean addedToNetwork;
     private final Set<UUID> guiOpenPlayers = new HashSet<UUID>();
@@ -110,16 +138,19 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private final Map<UUID, Long> lastFullSyncTick = new HashMap<UUID, Long>();
     private final Map<UUID, Integer> lastFullSyncResGen = new HashMap<UUID, Integer>();
 
-    // Optional host attachments (used by RiscVArchitecture in Phase 2)
+    // Optional host attachments (used by RiscVArchitecture)
     private volatile InputListener inputListener;
     private volatile VirtioInputDevice attachedVirtioInput;
     private volatile Uart16550Device attachedUart;
 
-    // Client-side tracking (plain primitive; no client-only class fields!)
+    // Client-side tracking (plain primitives; zero client-only class fields!)
     private int clientLastSeq;
     private boolean clientSyncRequested;
 
     public TileEntityScreenT4() {
+        this.screens.add(this);
+        int[] initRes = ScreenT4Buffer.computeAutoResolution(1, 1, OcRiscVConfig.t4PixelsPerBlock);
+        this.buffer = new ScreenT4Buffer(initRes[0], initRes[1]);
         Builder.NodeBuilder builder = Network.newNode(this, Visibility.Network);
         if (builder != null) {
             screenNode = builder.withComponent(COMPONENT_NAME)
@@ -135,44 +166,621 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         return oldBlock != newBlock;
     }
 
-    public ScreenT4Buffer getBuffer() {
-        return buffer;
+    // -------------------------------------------------------------------------
+    // Orientation & Multiblock accessors
+    // -------------------------------------------------------------------------
+
+    public int getOrientationMeta() {
+        if (!orientationLoadedFromNbt && worldObj != null && worldObj.blockExists(xCoord, yCoord, zCoord)) {
+            int meta = worldObj.getBlockMetadata(xCoord, yCoord, zCoord);
+            if (BlockScreenT4.isValidOrientationMeta(meta)) {
+                orientationMeta = meta;
+            }
+        }
+        return BlockScreenT4.normalizeOrientationMeta(orientationMeta);
     }
 
-    public void setInputListener(InputListener listener) {
-        this.inputListener = listener;
+    public void setOrientationMeta(int meta) {
+        this.orientationMeta = BlockScreenT4.normalizeOrientationMeta(meta);
+        this.orientationLoadedFromNbt = true;
     }
 
-    public InputListener getInputListener() {
-        return inputListener;
+    public ForgeDirection getPitchDirection() {
+        return BlockScreenT4.getPitchDirection(getOrientationMeta());
     }
 
-    public void attachVirtioInput(VirtioInputDevice virtioInput) {
-        this.attachedVirtioInput = virtioInput;
-    }
-
-    public void attachUart(Uart16550Device uart) {
-        this.attachedUart = uart;
+    public ForgeDirection getYawDirection() {
+        return BlockScreenT4.getYawDirection(getOrientationMeta());
     }
 
     public ForgeDirection getFrontDirection() {
-        if (worldObj == null) {
-            return ForgeDirection.SOUTH;
+        return BlockScreenT4.getFrontDirection(getOrientationMeta());
+    }
+
+    public ForgeDirection getUpDirection() {
+        return BlockScreenT4.getUpDirection(getOrientationMeta());
+    }
+
+    public ForgeDirection getRightDirection() {
+        return BlockScreenT4.getRightDirection(getOrientationMeta());
+    }
+
+    public boolean isOrigin() {
+        return this.origin == this;
+    }
+
+    public TileEntityScreenT4 getOrigin() {
+        TileEntityScreenT4 cur = this.origin;
+        if (cur == null || cur.isInvalid()) {
+            this.origin = this;
+            ensureBufferAllocated();
+            return this;
         }
-        int facing = worldObj.getBlockMetadata(xCoord, yCoord, zCoord) & BlockScreenT4.FACING_MASK;
-        if (facing == 2) {
-            return ForgeDirection.NORTH;
+        if (cur != this && cur.origin != cur && cur.origin != null && !cur.origin.isInvalid()) {
+            cur = cur.origin;
+            this.origin = cur;
         }
-        if (facing == 3) {
-            return ForgeDirection.SOUTH;
+        return cur;
+    }
+
+    public int getMbWidth() {
+        return getOrigin().mbWidth;
+    }
+
+    public int getMbHeight() {
+        return getOrigin().mbHeight;
+    }
+
+    public int getLocalX() {
+        return localX;
+    }
+
+    public int getLocalY() {
+        return localY;
+    }
+
+    public int getScreenCount() {
+        return getOrigin().screens.size();
+    }
+
+    public Visibility getEffectiveVisibility() {
+        return effectiveVisibility;
+    }
+
+    public boolean hasAllocatedBuffer() {
+        return this.buffer != null;
+    }
+
+    public boolean isAutoResolution() {
+        return getOrigin().autoResolution;
+    }
+
+    public void setAutoResolution(boolean auto) {
+        TileEntityScreenT4 orig = getOrigin();
+        orig.autoResolution = auto;
+        if (auto) {
+            orig.applyAutoResolutionIfEnabled();
         }
-        if (facing == 4) {
-            return ForgeDirection.WEST;
+        orig.markDirty();
+        orig.notifyMultiBlockUpdate();
+    }
+
+    private ScreenT4Buffer ensureBufferAllocated() {
+        if (this.buffer == null) {
+            int[] res = ScreenT4Buffer
+                .computeAutoResolution(this.mbWidth, this.mbHeight, OcRiscVConfig.t4PixelsPerBlock);
+            this.buffer = new ScreenT4Buffer(res[0], res[1]);
         }
-        if (facing == 5) {
-            return ForgeDirection.EAST;
+        return this.buffer;
+    }
+
+    public ScreenT4Buffer getBuffer() {
+        TileEntityScreenT4 orig = getOrigin();
+        return orig.ensureBufferAllocated();
+    }
+
+    public void setInputListener(InputListener listener) {
+        getOrigin().inputListener = listener;
+    }
+
+    public InputListener getInputListener() {
+        return getOrigin().inputListener;
+    }
+
+    public void attachVirtioInput(VirtioInputDevice virtioInput) {
+        getOrigin().attachedVirtioInput = virtioInput;
+    }
+
+    public void attachUart(Uart16550Device uart) {
+        getOrigin().attachedUart = uart;
+    }
+
+    public void scheduleMultiBlockCheck() {
+        this.shouldCheckMultiBlock = true;
+    }
+
+    // -------------------------------------------------------------------------
+    // Multiblock AABB, reach distance & client render bounding box
+    // -------------------------------------------------------------------------
+
+    /**
+     * Computes the exact world-space bounding box covering the entire {@code mbWidth x mbHeight}
+     * multiblock screen. Dedicated-server safe ({@link AxisAlignedBB} is common).
+     */
+    public AxisAlignedBB getMultiBlockBounds() {
+        TileEntityScreenT4 orig = getOrigin();
+        int w = Math.max(1, orig.mbWidth);
+        int h = Math.max(1, orig.mbHeight);
+        ForgeDirection right = orig.getRightDirection();
+        ForgeDirection up = orig.getUpDirection();
+        int ax = orig.xCoord;
+        int ay = orig.yCoord;
+        int az = orig.zCoord;
+        int bx = ax + (w - 1) * right.offsetX + (h - 1) * up.offsetX;
+        int by = ay + (w - 1) * right.offsetY + (h - 1) * up.offsetY;
+        int bz = az + (w - 1) * right.offsetZ + (h - 1) * up.offsetZ;
+        double minX = Math.min(ax, bx);
+        double minY = Math.min(ay, by);
+        double minZ = Math.min(az, bz);
+        double maxX = Math.max(ax, bx) + 1.0D;
+        double maxY = Math.max(ay, by) + 1.0D;
+        double maxZ = Math.max(az, bz) + 1.0D;
+        return AxisAlignedBB.getBoundingBox(minX, minY, minZ, maxX, maxY, maxZ);
+    }
+
+    /**
+     * Returns the squared Euclidean distance from world point {@code (px, py, pz)} to the nearest
+     * point on the full multiblock AABB.
+     */
+    public double getDistanceSqToMultiBlock(double px, double py, double pz) {
+        AxisAlignedBB box = getMultiBlockBounds();
+        double dx = (px < box.minX) ? (box.minX - px) : (px > box.maxX ? (px - box.maxX) : 0.0D);
+        double dy = (py < box.minY) ? (box.minY - py) : (py > box.maxY ? (py - box.maxY) : 0.0D);
+        double dz = (pz < box.minZ) ? (box.minZ - pz) : (pz > box.maxZ ? (pz - box.maxZ) : 0.0D);
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    @Override
+    @SideOnly(Side.CLIENT)
+    public AxisAlignedBB getRenderBoundingBox() {
+        if (isOrigin() && (mbWidth > 1 || mbHeight > 1)) {
+            return getMultiBlockBounds();
         }
-        return ForgeDirection.SOUTH;
+        return super.getRenderBoundingBox();
+    }
+
+    // -------------------------------------------------------------------------
+    // OC-Style Rectangular Multiblock Merge / Split Algorithm
+    // -------------------------------------------------------------------------
+
+    /**
+     * Looks up a neighboring {@link TileEntityScreenT4} at {@code (x, y, z)}. Protected so unit
+     * tests can provide an in-memory coordinate grid without bootstrapping a full Minecraft world.
+     */
+    protected TileEntityScreenT4 getScreenAt(int x, int y, int z) {
+        if (worldObj == null || !worldObj.blockExists(x, y, z)) {
+            return null;
+        }
+        TileEntity te = worldObj.getTileEntity(x, y, z);
+        if (te instanceof TileEntityScreenT4 && !te.isInvalid()) {
+            return (TileEntityScreenT4) te;
+        }
+        return null;
+    }
+
+    private TileEntityScreenT4 getCompatibleOriginAt(TileEntityScreenT4 baseOrigin, int offsetR, int offsetU) {
+        ForgeDirection right = baseOrigin.getRightDirection();
+        ForgeDirection up = baseOrigin.getUpDirection();
+        int nx = baseOrigin.xCoord + offsetR * right.offsetX + offsetU * up.offsetX;
+        int ny = baseOrigin.yCoord + offsetR * right.offsetY + offsetU * up.offsetY;
+        int nz = baseOrigin.zCoord + offsetR * right.offsetZ + offsetU * up.offsetZ;
+        TileEntityScreenT4 neighbor = getScreenAt(nx, ny, nz);
+        if (neighbor == null || neighbor.isInvalid() || neighbor.breaking) {
+            return null;
+        }
+        if (neighbor.getOrientationMeta() != baseOrigin.getOrientationMeta()) {
+            return null;
+        }
+        TileEntityScreenT4 other = neighbor.getOrigin();
+        if (other == null || other.isInvalid() || other.breaking || other == baseOrigin) {
+            return null;
+        }
+        if (other.getOrientationMeta() != baseOrigin.getOrientationMeta()) {
+            return null;
+        }
+        return other;
+    }
+
+    private static boolean isAtPlaneOffset(TileEntityScreenT4 from, TileEntityScreenT4 target, int expectedR,
+        int expectedU) {
+        ForgeDirection right = from.getRightDirection();
+        ForgeDirection up = from.getUpDirection();
+        int ex = from.xCoord + expectedR * right.offsetX + expectedU * up.offsetX;
+        int ey = from.yCoord + expectedR * right.offsetY + expectedU * up.offsetY;
+        int ez = from.zCoord + expectedR * right.offsetZ + expectedU * up.offsetZ;
+        return target.xCoord == ex && target.yCoord == ey && target.zCoord == ez;
+    }
+
+    /**
+     * Greedily merges this multiblock with any aligned, same-orientation rectangular neighbors in
+     * its display plane up to {@code OcRiscVConfig.t4ScreenMaxWidth x t4ScreenMaxHeight}.
+     */
+    public void checkMultiBlock() {
+        this.shouldCheckMultiBlock = false;
+        if (isInvalid()) {
+            return;
+        }
+        boolean mergedAny = false;
+        int safety = 0;
+        while (safety++ < 128 && tryMerge()) {
+            mergedAny = true;
+        }
+        TileEntityScreenT4 orig = getOrigin();
+        orig.updateMultiBlockVisibilityAndBuffers();
+        if (mergedAny) {
+            orig.applyAutoResolutionIfEnabled();
+            orig.markDirty();
+            orig.notifyMultiBlockUpdate();
+        }
+    }
+
+    private boolean tryMerge() {
+        TileEntityScreenT4 orig = getOrigin();
+        int maxW = Math.max(
+            OcRiscVConfig.MIN_T4_SCREEN_MAX_DIM,
+            Math.min(OcRiscVConfig.MAX_T4_SCREEN_MAX_DIM, OcRiscVConfig.t4ScreenMaxWidth));
+        int maxH = Math.max(
+            OcRiscVConfig.MIN_T4_SCREEN_MAX_DIM,
+            Math.min(OcRiscVConfig.MAX_T4_SCREEN_MAX_DIM, OcRiscVConfig.t4ScreenMaxHeight));
+
+        // 1. Try merge Right (+right)
+        if (orig.mbWidth < maxW) {
+            TileEntityScreenT4 rightOrig = getCompatibleOriginAt(orig, orig.mbWidth, 0);
+            if (rightOrig != null && rightOrig.mbHeight == orig.mbHeight
+                && orig.mbWidth + rightOrig.mbWidth <= maxW
+                && isAtPlaneOffset(orig, rightOrig, orig.mbWidth, 0)) {
+                mergeRectangles(orig, rightOrig, orig.mbWidth, 0, orig.mbWidth + rightOrig.mbWidth, orig.mbHeight);
+                return true;
+            }
+        }
+
+        // 2. Try merge Left (-right): shifts origin to leftOrig!
+        if (orig.mbWidth < maxW) {
+            TileEntityScreenT4 leftOrig = getCompatibleOriginAt(orig, -1, 0);
+            if (leftOrig != null && leftOrig.mbHeight == orig.mbHeight
+                && leftOrig.mbWidth + orig.mbWidth <= maxW
+                && isAtPlaneOffset(leftOrig, orig, leftOrig.mbWidth, 0)) {
+                mergeRectangles(leftOrig, orig, leftOrig.mbWidth, 0, leftOrig.mbWidth + orig.mbWidth, orig.mbHeight);
+                return true;
+            }
+        }
+
+        // 3. Try merge Up (+up)
+        if (orig.mbHeight < maxH) {
+            TileEntityScreenT4 upOrig = getCompatibleOriginAt(orig, 0, orig.mbHeight);
+            if (upOrig != null && upOrig.mbWidth == orig.mbWidth
+                && orig.mbHeight + upOrig.mbHeight <= maxH
+                && isAtPlaneOffset(orig, upOrig, 0, orig.mbHeight)) {
+                mergeRectangles(orig, upOrig, 0, orig.mbHeight, orig.mbWidth, orig.mbHeight + upOrig.mbHeight);
+                return true;
+            }
+        }
+
+        // 4. Try merge Down (-up): shifts origin to downOrig!
+        if (orig.mbHeight < maxH) {
+            TileEntityScreenT4 downOrig = getCompatibleOriginAt(orig, 0, -1);
+            if (downOrig != null && downOrig.mbWidth == orig.mbWidth
+                && downOrig.mbHeight + orig.mbHeight <= maxH
+                && isAtPlaneOffset(downOrig, orig, 0, downOrig.mbHeight)) {
+                mergeRectangles(downOrig, orig, 0, downOrig.mbHeight, orig.mbWidth, downOrig.mbHeight + orig.mbHeight);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Merges {@code absorbed} into {@code keeper} at local offset {@code (shiftX, shiftY)} inside
+     * the new {@code newW x newH} rectangle. Seamlessly transfers VM listeners/buffer/settings when
+     * {@code absorbed} held an active VM or custom state.
+     */
+    private static void mergeRectangles(TileEntityScreenT4 keeper, TileEntityScreenT4 absorbed, int shiftX, int shiftY,
+        int newW, int newH) {
+        keeper.adoptStateFrom(absorbed);
+
+        List<TileEntityScreenT4> absorbedMembers = new ArrayList<TileEntityScreenT4>(absorbed.screens);
+        for (int i = 0; i < absorbedMembers.size(); i++) {
+            TileEntityScreenT4 member = absorbedMembers.get(i);
+            if (member == null || member.isInvalid()) {
+                continue;
+            }
+            member.origin = keeper;
+            member.localX += shiftX;
+            member.localY += shiftY;
+            member.mbWidth = 1;
+            member.mbHeight = 1;
+            member.screens.clear();
+            member.buffer = null; // Zero wasted slave VRAM!
+            member.setEffectiveVisibility(Visibility.None);
+            member.shouldCheckMultiBlock = false;
+            keeper.screens.add(member);
+        }
+
+        keeper.origin = keeper;
+        keeper.localX = 0;
+        keeper.localY = 0;
+        keeper.mbWidth = newW;
+        keeper.mbHeight = newH;
+        keeper.screens.add(keeper);
+        keeper.ensureBufferAllocated();
+        keeper.setEffectiveVisibility(Visibility.Network);
+        keeper.shouldCheckMultiBlock = false;
+    }
+
+    /**
+     * Transfers active VM listeners, GUI sessions, display mode, and auto-resolution preference
+     * from {@code donor} onto {@code this} (the surviving origin) during an origin shift.
+     */
+    private void adoptStateFrom(TileEntityScreenT4 donor) {
+        if (donor == null || donor == this) {
+            return;
+        }
+        boolean donorHasVm = (donor.inputListener != null) || (donor.attachedVirtioInput != null)
+            || (donor.attachedUart != null);
+        boolean keeperHasVm = (this.inputListener != null) || (this.attachedVirtioInput != null)
+            || (this.attachedUart != null);
+
+        if (donorHasVm && !keeperHasVm) {
+            this.inputListener = donor.inputListener;
+            this.attachedVirtioInput = donor.attachedVirtioInput;
+            this.attachedUart = donor.attachedUart;
+            if (donor.buffer != null) {
+                this.buffer = donor.buffer;
+            }
+            this.autoResolution = donor.autoResolution;
+        } else if (this.buffer == null && donor.buffer != null) {
+            this.buffer = donor.buffer;
+            this.autoResolution = donor.autoResolution;
+        } else if (!keeperHasVm && donor.buffer != null && !donor.autoResolution && this.autoResolution) {
+            this.buffer = donor.buffer;
+            this.autoResolution = false;
+        }
+
+        if (!donor.guiOpenPlayers.isEmpty()) {
+            this.guiOpenPlayers.addAll(donor.guiOpenPlayers);
+            donor.guiOpenPlayers.clear();
+        }
+        donor.fullSyncQueues.clear();
+        donor.lastFullSyncTick.clear();
+        donor.lastFullSyncResGen.clear();
+        donor.inputListener = null;
+        donor.attachedVirtioInput = null;
+        donor.attachedUart = null;
+        donor.buffer = null;
+    }
+
+    private void setEffectiveVisibility(Visibility vis) {
+        this.effectiveVisibility = vis;
+        if (screenNode != null) {
+            screenNode.setVisibility(vis);
+        }
+    }
+
+    private void updateMultiBlockVisibilityAndBuffers() {
+        if (!isOrigin()) {
+            this.buffer = null;
+            setEffectiveVisibility(Visibility.None);
+            return;
+        }
+        ensureBufferAllocated();
+        setEffectiveVisibility(Visibility.Network);
+        for (TileEntityScreenT4 member : screens) {
+            if (member != null && member != this) {
+                member.origin = this;
+                member.buffer = null;
+                member.setEffectiveVisibility(Visibility.None);
+            }
+        }
+    }
+
+    /**
+     * Called from {@link BlockScreenT4#breakBlock} when this block is removed from the world.
+     * Splits the multiblock and deterministically re-merges all remaining plane neighbors while
+     * preserving active VM attachments on the surviving screen.
+     */
+    public void onBlockBroken() {
+        splitAndRebuildExcluding(this, -1);
+    }
+
+    /**
+     * Called from {@link BlockScreenT4#rotateBlock} when this block is rotated with a wrench.
+     * Splits from any previous multiblock, updates orientation, and re-merges with new neighbors.
+     */
+    public void onRotated(int newOrientationMeta) {
+        splitAndRebuildExcluding(this, newOrientationMeta);
+    }
+
+    private void splitAndRebuildExcluding(TileEntityScreenT4 excluded, int rotatedNewMeta) {
+        TileEntityScreenT4 oldOrig = getOrigin();
+        final ForgeDirection oldRight = oldOrig.getRightDirection();
+        final ForgeDirection oldUp = oldOrig.getUpDirection();
+
+        // Snapshot VM attachments & display preferences from old origin before resetting.
+        InputListener savedListener = oldOrig.inputListener;
+        VirtioInputDevice savedVinp = oldOrig.attachedVirtioInput;
+        Uart16550Device savedUart = oldOrig.attachedUart;
+        boolean savedAutoRes = oldOrig.autoResolution;
+        int savedMode = (oldOrig.buffer != null) ? oldOrig.buffer.getDisplayMode() : ScreenT4Buffer.MODE_AUTO;
+        int savedW = (oldOrig.buffer != null) ? oldOrig.buffer.getWidth() : ScreenT4Buffer.DEFAULT_WIDTH;
+        int savedH = (oldOrig.buffer != null) ? oldOrig.buffer.getHeight() : ScreenT4Buffer.DEFAULT_HEIGHT;
+        Set<UUID> savedGuiPlayers = new HashSet<UUID>(oldOrig.guiOpenPlayers);
+
+        List<TileEntityScreenT4> survivors = new ArrayList<TileEntityScreenT4>();
+        for (TileEntityScreenT4 member : new ArrayList<TileEntityScreenT4>(oldOrig.screens)) {
+            if (member != null && member != excluded && !member.isInvalid()) {
+                survivors.add(member);
+            }
+        }
+
+        // Reset excluded block cleanly and mark breaking so survivors never re-merge into it while
+        // Block.breakBlock is still running before TileEntity removal.
+        excluded.breaking = true;
+        excluded.origin = excluded;
+        excluded.mbWidth = 1;
+        excluded.mbHeight = 1;
+        excluded.localX = 0;
+        excluded.localY = 0;
+        excluded.screens.clear();
+        excluded.screens.add(excluded);
+        excluded.inputListener = null;
+        excluded.attachedVirtioInput = null;
+        excluded.attachedUart = null;
+        excluded.guiOpenPlayers.clear();
+        excluded.fullSyncQueues.clear();
+
+        // Reset all survivors to standalone 1x1 origins first
+        for (int i = 0; i < survivors.size(); i++) {
+            TileEntityScreenT4 s = survivors.get(i);
+            s.origin = s;
+            s.mbWidth = 1;
+            s.mbHeight = 1;
+            s.localX = 0;
+            s.localY = 0;
+            s.screens.clear();
+            s.screens.add(s);
+            s.inputListener = null;
+            s.attachedVirtioInput = null;
+            s.attachedUart = null;
+            s.guiOpenPlayers.clear();
+            s.fullSyncQueues.clear();
+            s.autoResolution = savedAutoRes;
+            s.ensureBufferAllocated();
+            s.buffer.setDisplayMode(savedMode);
+            if (!savedAutoRes) {
+                s.buffer.setResolution(savedW, savedH);
+            }
+            s.setEffectiveVisibility(Visibility.Network);
+        }
+
+        // Deterministic row-major sort along (up, right) guarantees maximal rectangular rebuilds!
+        Collections.sort(survivors, new Comparator<TileEntityScreenT4>() {
+
+            @Override
+            public int compare(TileEntityScreenT4 a, TileEntityScreenT4 b) {
+                int au = a.xCoord * oldUp.offsetX + a.yCoord * oldUp.offsetY + a.zCoord * oldUp.offsetZ;
+                int bu = b.xCoord * oldUp.offsetX + b.yCoord * oldUp.offsetY + b.zCoord * oldUp.offsetZ;
+                if (au != bu) {
+                    return Integer.compare(au, bu);
+                }
+                int ar = a.xCoord * oldRight.offsetX + a.yCoord * oldRight.offsetY + a.zCoord * oldRight.offsetZ;
+                int br = b.xCoord * oldRight.offsetX + b.yCoord * oldRight.offsetY + b.zCoord * oldRight.offsetZ;
+                return Integer.compare(ar, br);
+            }
+        });
+
+        for (int i = 0; i < survivors.size(); i++) {
+            survivors.get(i)
+                .checkMultiBlock();
+        }
+
+        // Re-apply auto-resolution and re-attach VM state to the primary surviving origin
+        // (preferring oldOrig if it survived, otherwise the largest surviving multiblock).
+        TileEntityScreenT4 primarySurvivor = null;
+        if (!survivors.isEmpty()) {
+            if (oldOrig != excluded && !oldOrig.isInvalid()) {
+                primarySurvivor = oldOrig.getOrigin();
+            } else {
+                int bestArea = -1;
+                for (int i = 0; i < survivors.size(); i++) {
+                    TileEntityScreenT4 cand = survivors.get(i)
+                        .getOrigin();
+                    int area = cand.mbWidth * cand.mbHeight;
+                    if (area > bestArea) {
+                        bestArea = area;
+                        primarySurvivor = cand;
+                    }
+                }
+            }
+        }
+
+        if (primarySurvivor != null) {
+            primarySurvivor.inputListener = savedListener;
+            primarySurvivor.attachedVirtioInput = savedVinp;
+            primarySurvivor.attachedUart = savedUart;
+            primarySurvivor.guiOpenPlayers.addAll(savedGuiPlayers);
+        }
+
+        // Ensure every surviving origin updates its auto-res and notifies clients
+        Set<TileEntityScreenT4> updatedOrigins = new HashSet<TileEntityScreenT4>();
+        for (int i = 0; i < survivors.size(); i++) {
+            TileEntityScreenT4 o = survivors.get(i)
+                .getOrigin();
+            if (updatedOrigins.add(o)) {
+                o.applyAutoResolutionIfEnabled();
+                o.markDirty();
+                o.notifyMultiBlockUpdate();
+            }
+        }
+
+        // If this was a wrench rotation rather than block break, update orientation and merge into new plane
+        if (rotatedNewMeta >= 0) {
+            excluded.breaking = false;
+            excluded.setOrientationMeta(rotatedNewMeta);
+            excluded.autoResolution = savedAutoRes;
+            excluded.ensureBufferAllocated();
+            excluded.buffer.setDisplayMode(savedMode);
+            excluded.setEffectiveVisibility(Visibility.Network);
+            if (primarySurvivor == null) {
+                excluded.inputListener = savedListener;
+                excluded.attachedVirtioInput = savedVinp;
+                excluded.attachedUart = savedUart;
+                excluded.guiOpenPlayers.addAll(savedGuiPlayers);
+            }
+            excluded.checkMultiBlock();
+            TileEntityScreenT4 newOrig = excluded.getOrigin();
+            newOrig.applyAutoResolutionIfEnabled();
+            newOrig.markDirty();
+            newOrig.notifyMultiBlockUpdate();
+        }
+    }
+
+    private void applyAutoResolutionIfEnabled() {
+        if (!isOrigin() || !autoResolution) {
+            return;
+        }
+        int[] target = ScreenT4Buffer
+            .computeAutoResolution(this.mbWidth, this.mbHeight, OcRiscVConfig.t4PixelsPerBlock);
+        ScreenT4Buffer buf = ensureBufferAllocated();
+        if (buf.getWidth() != target[0] || buf.getHeight() != target[1]) {
+            buf.setResolution(target[0], target[1]);
+            onResolutionChanged(target[0], target[1]);
+        }
+    }
+
+    private void onResolutionChanged(int newWidth, int newHeight) {
+        fullSyncQueues.clear();
+        lastFullSyncTick.clear();
+        lastFullSyncResGen.clear();
+        if (worldObj != null && !worldObj.isRemote && screenNode != null && screenNode.network() != null) {
+            screenNode.sendToReachable(
+                "computer.signal",
+                "screen_resized",
+                screenNode.address(),
+                Integer.valueOf(newWidth),
+                Integer.valueOf(newHeight));
+        }
+    }
+
+    private void notifyMultiBlockUpdate() {
+        if (worldObj == null || worldObj.isRemote) {
+            return;
+        }
+        for (TileEntityScreenT4 member : screens) {
+            if (member != null && !member.isInvalid()) {
+                worldObj.markBlockForUpdate(member.xCoord, member.yCoord, member.zCoord);
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -180,37 +788,49 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     // -------------------------------------------------------------------------
 
     public int getClientLastSeq() {
-        return clientLastSeq;
+        return getOrigin().clientLastSeq;
     }
 
     public boolean isClientSyncRequested() {
-        return clientSyncRequested;
+        return getOrigin().clientSyncRequested;
     }
 
     public void markClientSyncRequested() {
-        this.clientSyncRequested = true;
+        getOrigin().clientSyncRequested = true;
     }
 
     /**
-     * Applies a received server delta packet to the local client buffer.
+     * Applies a received server delta packet to the local client buffer on the origin.
      */
     public void applyClientTilePacket(int width, int height, int seq, byte[] payload) {
-        this.clientLastSeq = seq;
-        this.buffer.decodeAndApplyPacket(width, height, payload, null);
+        TileEntityScreenT4 orig = getOrigin();
+        orig.clientLastSeq = seq;
+        orig.ensureBufferAllocated()
+            .decodeAndApplyPacket(width, height, payload, null);
     }
 
     // -------------------------------------------------------------------------
-    // Server tick: rate-limited dirty-tile broadcast & progressive full sync
+    // Server & Client tick
     // -------------------------------------------------------------------------
 
     @Override
     public void updateEntity() {
-        if (worldObj == null || worldObj.isRemote) {
+        if (worldObj == null) {
+            return;
+        }
+        if (shouldCheckMultiBlock) {
+            checkMultiBlock();
+        }
+        if (worldObj.isRemote) {
             return;
         }
         if (!addedToNetwork) {
             addedToNetwork = true;
             Network.joinOrCreateNetwork(this);
+            setEffectiveVisibility(isOrigin() ? Visibility.Network : Visibility.None);
+        }
+        if (!isOrigin()) {
+            return;
         }
 
         List<EntityPlayerMP> recipients = collectNearbyRecipients();
@@ -226,15 +846,17 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             return;
         }
 
+        ScreenT4Buffer buf = ensureBufferAllocated();
+        boolean guiOpen = !guiOpenPlayers.isEmpty();
+        int maxLive = guiOpen ? MAX_LIVE_PACKETS_PER_TICK_GUI : MAX_LIVE_PACKETS_PER_TICK_IDLE;
+        int maxSync = guiOpen ? MAX_SYNC_PACKETS_PER_TICK_GUI : MAX_SYNC_PACKETS_PER_TICK_IDLE;
+        int maxPacketsThisTick = maxLive + maxSync;
         int totalPacketsSent = 0;
-        int maxPacketsThisTick = guiOpenPlayers.isEmpty() ? MAX_LIVE_PACKETS_PER_TICK
-            : (MAX_LIVE_PACKETS_PER_TICK + MAX_SYNC_PACKETS_PER_TICK);
 
-        // 1. Broadcast live dirty-tile deltas (max 2 packets/tick, <= 24 KiB each).
+        // 1. Broadcast live dirty-tile deltas (<= 24 KiB each).
         int liveSent = 0;
-        while (liveSent < MAX_LIVE_PACKETS_PER_TICK && totalPacketsSent < maxPacketsThisTick
-            && buffer.hasDirtyTiles()) {
-            ScreenT4Buffer.EncodedBatch batch = buffer
+        while (liveSent < maxLive && totalPacketsSent < maxPacketsThisTick && buf.hasDirtyTiles()) {
+            ScreenT4Buffer.EncodedBatch batch = buf
                 .encodeDirtyBatch(TILES_PER_BATCH_HINT, ScreenT4Buffer.MAX_PACKET_PAYLOAD_BYTES);
             if (batch == null) {
                 break;
@@ -258,7 +880,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         // 2. Drain progressive per-player full-sync queues without bandwidth spikes.
         if (!fullSyncQueues.isEmpty() && totalPacketsSent < maxPacketsThisTick) {
             int syncSent = 0;
-            int currentResGen = buffer.getResolutionGeneration();
+            int currentResGen = buf.getResolutionGeneration();
             Map<UUID, EntityPlayerMP> byUuid = new HashMap<UUID, EntityPlayerMP>(recipients.size());
             for (int i = 0; i < recipients.size(); i++) {
                 EntityPlayerMP p = recipients.get(i);
@@ -267,7 +889,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
             Iterator<Map.Entry<UUID, PlayerSyncCursor>> it = fullSyncQueues.entrySet()
                 .iterator();
-            while (it.hasNext() && syncSent < MAX_SYNC_PACKETS_PER_TICK && totalPacketsSent < maxPacketsThisTick) {
+            while (it.hasNext() && syncSent < maxSync && totalPacketsSent < maxPacketsThisTick) {
                 Map.Entry<UUID, PlayerSyncCursor> entry = it.next();
                 EntityPlayerMP player = byUuid.get(entry.getKey());
                 if (player == null) {
@@ -276,14 +898,14 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 }
                 PlayerSyncCursor cursor = entry.getValue();
                 if (cursor.resolutionGen != currentResGen) {
-                    cursor = new PlayerSyncCursor(buffer.getTotalTiles(), currentResGen);
+                    cursor = new PlayerSyncCursor(buf.getTotalTiles(), currentResGen);
                     entry.setValue(cursor);
                 }
                 if (cursor.nextIndex >= cursor.tileOrder.length) {
                     it.remove();
                     continue;
                 }
-                ScreenT4Buffer.EncodedBatch batch = buffer.encodeTilesBatch(
+                ScreenT4Buffer.EncodedBatch batch = buf.encodeTilesBatch(
                     cursor.tileOrder,
                     cursor.nextIndex,
                     TILES_PER_BATCH_HINT,
@@ -319,9 +941,6 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         }
         Set<UUID> seenGui = guiOpenPlayers.isEmpty() ? null : new HashSet<UUID>();
         List<EntityPlayer> players = worldObj.playerEntities;
-        double cx = xCoord + 0.5D;
-        double cy = yCoord + 0.5D;
-        double cz = zCoord + 0.5D;
         for (int i = 0; i < players.size(); i++) {
             EntityPlayer obj = players.get(i);
             if (!(obj instanceof EntityPlayerMP)) {
@@ -329,7 +948,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             }
             EntityPlayerMP mp = (EntityPlayerMP) obj;
             UUID id = mp.getUniqueID();
-            double distSq = mp.getDistanceSq(cx, cy, cz);
+            double distSq = getDistanceSqToMultiBlock(mp.posX, mp.posY, mp.posZ);
             boolean hasGuiOpen = guiOpenPlayers.contains(id);
             if (hasGuiOpen && distSq <= PacketScreenT4Input.MAX_INPUT_DIST_SQ) {
                 if (seenGui != null) {
@@ -354,8 +973,14 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         if (player == null || worldObj == null || worldObj.isRemote) {
             return;
         }
+        TileEntityScreenT4 orig = getOrigin();
+        if (orig != this) {
+            orig.requestPlayerFullSync(player);
+            return;
+        }
+        ScreenT4Buffer buf = ensureBufferAllocated();
         UUID id = player.getUniqueID();
-        int resGen = buffer.getResolutionGeneration();
+        int resGen = buf.getResolutionGeneration();
         PlayerSyncCursor existing = fullSyncQueues.get(id);
         if (existing != null && existing.resolutionGen == resGen && existing.nextIndex < existing.tileOrder.length) {
             return;
@@ -371,7 +996,53 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         }
         lastFullSyncTick.put(id, Long.valueOf(nowTick));
         lastFullSyncResGen.put(id, Integer.valueOf(resGen));
-        fullSyncQueues.put(id, new PlayerSyncCursor(buffer.getTotalTiles(), resGen));
+        fullSyncQueues.put(id, new PlayerSyncCursor(buf.getTotalTiles(), resGen));
+    }
+
+    // -------------------------------------------------------------------------
+    // Server-side control dispatch (Mode / Resolution / Auto-Res from GuiScreenT4)
+    // -------------------------------------------------------------------------
+
+    public void handlePlayerControl(EntityPlayerMP player, byte action, int arg0, int arg1) {
+        if (worldObj == null || worldObj.isRemote) {
+            return;
+        }
+        TileEntityScreenT4 orig = getOrigin();
+        if (orig != this) {
+            orig.handlePlayerControl(player, action, arg0, arg1);
+            return;
+        }
+        ScreenT4Buffer buf = ensureBufferAllocated();
+        if (action == PacketScreenT4Control.ACTION_SET_MODE) {
+            if (arg0 == ScreenT4Buffer.MODE_AUTO || arg0 == ScreenT4Buffer.MODE_TEXT
+                || arg0 == ScreenT4Buffer.MODE_PIXEL) {
+                buf.setDisplayMode(arg0);
+                markDirty();
+                notifyMultiBlockUpdate();
+            }
+        } else if (action == PacketScreenT4Control.ACTION_SET_RESOLUTION) {
+            if (ScreenT4Buffer.isValidResolution(arg0, arg1)) {
+                this.autoResolution = false;
+                boolean changed = (buf.getWidth() != arg0 || buf.getHeight() != arg1);
+                buf.setResolution(arg0, arg1);
+                if (changed) {
+                    onResolutionChanged(arg0, arg1);
+                }
+                markDirty();
+                notifyMultiBlockUpdate();
+                if (player != null) {
+                    requestPlayerFullSync(player);
+                }
+            }
+        } else if (action == PacketScreenT4Control.ACTION_SET_AUTO_RES) {
+            this.autoResolution = true;
+            applyAutoResolutionIfEnabled();
+            markDirty();
+            notifyMultiBlockUpdate();
+            if (player != null) {
+                requestPlayerFullSync(player);
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -383,9 +1054,15 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         if (worldObj == null || worldObj.isRemote || player == null) {
             return;
         }
+        TileEntityScreenT4 orig = getOrigin();
+        if (orig != this) {
+            orig.handlePlayerInput(player, eventType, arg0, arg1, typedChar, modifiers);
+            return;
+        }
+        ScreenT4Buffer buf = ensureBufferAllocated();
         UUID playerId = player.getUniqueID();
-        int fbWidth = buffer.getWidth();
-        int fbHeight = buffer.getHeight();
+        int fbWidth = buf.getWidth();
+        int fbHeight = buf.getHeight();
         String playerName = player.getCommandSenderName();
 
         if (eventType == PacketScreenT4Input.TYPE_GUI_OPEN) {
@@ -620,6 +1297,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     @Override
     public void onChunkUnload() {
         super.onChunkUnload();
+        // Do NOT destructively split multiblock on chunk unload; deferred checkMultiBlock
+        // re-links cleanly after chunks reload.
         teardown();
     }
 
@@ -686,12 +1365,26 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     @Override
     public void readFromNBT(NBTTagCompound nbt) {
         super.readFromNBT(nbt);
-        int w = nbt.hasKey(NBT_WIDTH) ? nbt.getInteger(NBT_WIDTH) : ScreenT4Buffer.DEFAULT_WIDTH;
-        int h = nbt.hasKey(NBT_HEIGHT) ? nbt.getInteger(NBT_HEIGHT) : ScreenT4Buffer.DEFAULT_HEIGHT;
-        buffer.setResolution(w, h);
-        if (nbt.hasKey(NBT_MODE)) {
-            buffer.setDisplayMode(nbt.getInteger(NBT_MODE));
+        if (nbt.hasKey(NBT_PITCH) && nbt.hasKey(NBT_YAW)) {
+            ForgeDirection pitch = ForgeDirection.getOrientation(nbt.getByte(NBT_PITCH) & 0xFF);
+            ForgeDirection yaw = ForgeDirection.getOrientation(nbt.getByte(NBT_YAW) & 0xFF);
+            this.orientationMeta = BlockScreenT4.encodeOrientationMeta(pitch, yaw);
+            this.orientationLoadedFromNbt = true;
         }
+        this.autoResolution = !nbt.hasKey(NBT_AUTO_RES) || nbt.getBoolean(NBT_AUTO_RES);
+        boolean wasOrigin = !nbt.hasKey(NBT_IS_ORIGIN) || nbt.getBoolean(NBT_IS_ORIGIN);
+        if (wasOrigin) {
+            ScreenT4Buffer buf = ensureBufferAllocated();
+            int w = nbt.hasKey(NBT_WIDTH) ? nbt.getInteger(NBT_WIDTH) : ScreenT4Buffer.DEFAULT_WIDTH;
+            int h = nbt.hasKey(NBT_HEIGHT) ? nbt.getInteger(NBT_HEIGHT) : ScreenT4Buffer.DEFAULT_HEIGHT;
+            if (ScreenT4Buffer.isValidResolution(w, h)) {
+                buf.setResolution(w, h);
+            }
+            if (nbt.hasKey(NBT_MODE)) {
+                buf.setDisplayMode(nbt.getInteger(NBT_MODE));
+            }
+        }
+        this.shouldCheckMultiBlock = true;
         if (screenNode != null && screenNode.host() == this && nbt.hasKey(NBT_NODE, 10)) {
             screenNode.load(nbt.getCompoundTag(NBT_NODE));
         }
@@ -700,9 +1393,16 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     @Override
     public void writeToNBT(NBTTagCompound nbt) {
         super.writeToNBT(nbt);
-        nbt.setInteger(NBT_WIDTH, buffer.getWidth());
-        nbt.setInteger(NBT_HEIGHT, buffer.getHeight());
-        nbt.setInteger(NBT_MODE, buffer.getDisplayMode());
+        nbt.setByte(NBT_PITCH, (byte) getPitchDirection().ordinal());
+        nbt.setByte(NBT_YAW, (byte) getYawDirection().ordinal());
+        nbt.setBoolean(NBT_IS_ORIGIN, isOrigin());
+        if (isOrigin()) {
+            ScreenT4Buffer buf = ensureBufferAllocated();
+            nbt.setInteger(NBT_WIDTH, buf.getWidth());
+            nbt.setInteger(NBT_HEIGHT, buf.getHeight());
+            nbt.setInteger(NBT_MODE, buf.getDisplayMode());
+            nbt.setBoolean(NBT_AUTO_RES, this.autoResolution);
+        }
         if (screenNode != null && screenNode.host() == this) {
             NBTTagCompound nodeTag = new NBTTagCompound();
             screenNode.save(nodeTag);
@@ -713,21 +1413,111 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     @Override
     public Packet getDescriptionPacket() {
         NBTTagCompound tag = new NBTTagCompound();
-        tag.setInteger(NBT_WIDTH, buffer.getWidth());
-        tag.setInteger(NBT_HEIGHT, buffer.getHeight());
-        tag.setInteger(NBT_MODE, buffer.getDisplayMode());
+        tag.setByte(NBT_PITCH, (byte) getPitchDirection().ordinal());
+        tag.setByte(NBT_YAW, (byte) getYawDirection().ordinal());
+        tag.setBoolean(NBT_IS_ORIGIN, isOrigin());
+        if (isOrigin()) {
+            ScreenT4Buffer buf = ensureBufferAllocated();
+            tag.setInteger(NBT_WIDTH, buf.getWidth());
+            tag.setInteger(NBT_HEIGHT, buf.getHeight());
+            tag.setInteger(NBT_MODE, buf.getDisplayMode());
+            tag.setBoolean(NBT_AUTO_RES, this.autoResolution);
+            tag.setInteger(NBT_MB_WIDTH, this.mbWidth);
+            tag.setInteger(NBT_MB_HEIGHT, this.mbHeight);
+        }
         return new S35PacketUpdateTileEntity(xCoord, yCoord, zCoord, 1, tag);
     }
 
     @Override
     public void onDataPacket(NetworkManager net, S35PacketUpdateTileEntity pkt) {
         NBTTagCompound tag = pkt.func_148857_g();
-        int w = tag.getInteger(NBT_WIDTH);
-        int h = tag.getInteger(NBT_HEIGHT);
-        if (ScreenT4Buffer.isValidResolution(w, h)) {
-            buffer.setResolution(w, h);
+        int prevMeta = getOrientationMeta();
+        int nextMeta = prevMeta;
+        if (tag.hasKey(NBT_PITCH) && tag.hasKey(NBT_YAW)) {
+            ForgeDirection pitch = ForgeDirection.getOrientation(tag.getByte(NBT_PITCH) & 0xFF);
+            ForgeDirection yaw = ForgeDirection.getOrientation(tag.getByte(NBT_YAW) & 0xFF);
+            nextMeta = BlockScreenT4.encodeOrientationMeta(pitch, yaw);
         }
-        buffer.setDisplayMode(tag.getInteger(NBT_MODE));
+        boolean serverIsOrigin = !tag.hasKey(NBT_IS_ORIGIN) || tag.getBoolean(NBT_IS_ORIGIN);
+        int serverMbW = tag.hasKey(NBT_MB_WIDTH) ? Math.max(1, tag.getInteger(NBT_MB_WIDTH)) : -1;
+        int serverMbH = tag.hasKey(NBT_MB_HEIGHT) ? Math.max(1, tag.getInteger(NBT_MB_HEIGHT)) : -1;
+
+        TileEntityScreenT4 rawOldOrig = this.origin;
+        boolean prevIsOrigin = (rawOldOrig == this);
+        int prevMbW = (rawOldOrig != null) ? rawOldOrig.mbWidth : 1;
+        int prevMbH = (rawOldOrig != null) ? rawOldOrig.mbHeight : 1;
+
+        boolean orientationChanged = (nextMeta != prevMeta);
+        boolean originRoleChanged = (serverIsOrigin != prevIsOrigin);
+        boolean sizeChanged = serverIsOrigin
+            && ((serverMbW > 0 && serverMbW != prevMbW) || (serverMbH > 0 && serverMbH != prevMbH));
+        boolean oldOriginInvalid = (rawOldOrig == null || rawOldOrig.isInvalid());
+        boolean topologyChanged = orientationChanged || originRoleChanged || sizeChanged || oldOriginInvalid;
+
+        AxisAlignedBB staleRenderBounds = null;
+        if (topologyChanged) {
+            TileEntityScreenT4 boundsAnchor = (rawOldOrig != null) ? rawOldOrig : this;
+            staleRenderBounds = boundsAnchor.getMultiBlockBounds();
+            detachClientMultiBlock(rawOldOrig);
+        }
+
+        if (tag.hasKey(NBT_PITCH) && tag.hasKey(NBT_YAW)) {
+            this.orientationMeta = nextMeta;
+            this.orientationLoadedFromNbt = true;
+        }
+        if (serverIsOrigin) {
+            this.autoResolution = !tag.hasKey(NBT_AUTO_RES) || tag.getBoolean(NBT_AUTO_RES);
+            ScreenT4Buffer buf = ensureBufferAllocated();
+            int w = tag.getInteger(NBT_WIDTH);
+            int h = tag.getInteger(NBT_HEIGHT);
+            if (ScreenT4Buffer.isValidResolution(w, h)) {
+                buf.setResolution(w, h);
+            }
+            buf.setDisplayMode(tag.getInteger(NBT_MODE));
+        }
+        this.shouldCheckMultiBlock = true;
+        if (worldObj != null && worldObj.isRemote) {
+            if (staleRenderBounds != null) {
+                worldObj.markBlockRangeForRenderUpdate(
+                    (int) Math.floor(staleRenderBounds.minX),
+                    (int) Math.floor(staleRenderBounds.minY),
+                    (int) Math.floor(staleRenderBounds.minZ),
+                    (int) Math.ceil(staleRenderBounds.maxX) - 1,
+                    (int) Math.ceil(staleRenderBounds.maxY) - 1,
+                    (int) Math.ceil(staleRenderBounds.maxZ) - 1);
+            } else {
+                worldObj.markBlockRangeForRenderUpdate(xCoord, yCoord, zCoord, xCoord, yCoord, zCoord);
+            }
+        }
+    }
+
+    /**
+     * Resets all members of a stale client-side multiblock back to standalone {@code 1x1} tiles
+     * with {@code shouldCheckMultiBlock = true} so the client cleanly re-merges only the surviving
+     * blocks on the next tick after a break, split, or wrench rotation.
+     */
+    private void detachClientMultiBlock(TileEntityScreenT4 oldOrig) {
+        List<TileEntityScreenT4> toReset = new ArrayList<TileEntityScreenT4>();
+        if (oldOrig != null) {
+            toReset.addAll(oldOrig.screens);
+            toReset.add(oldOrig);
+        }
+        toReset.addAll(this.screens);
+        toReset.add(this);
+        for (int i = 0; i < toReset.size(); i++) {
+            TileEntityScreenT4 member = toReset.get(i);
+            if (member == null) {
+                continue;
+            }
+            member.origin = member;
+            member.mbWidth = 1;
+            member.mbHeight = 1;
+            member.localX = 0;
+            member.localY = 0;
+            member.screens.clear();
+            member.screens.add(member);
+            member.shouldCheckMultiBlock = true;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -736,23 +1526,53 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
     @Callback(direct = true, doc = "function():number, number -- Returns the pixel resolution (width, height).")
     public Object[] getResolution(Context context, Arguments args) {
-        return new Object[] { Integer.valueOf(buffer.getWidth()), Integer.valueOf(buffer.getHeight()) };
+        ScreenT4Buffer buf = getBuffer();
+        return new Object[] { Integer.valueOf(buf.getWidth()), Integer.valueOf(buf.getHeight()) };
     }
 
     @Callback(
         direct = false,
-        doc = "function(width:number, height:number):boolean[, string] -- Sets pixel resolution (64..1280 x 64..768).")
+        doc = "function(width:number, height:number):boolean[, string] -- Sets pixel resolution (64..1920 x 64..1200) and disables auto-resolution.")
     public Object[] setResolution(Context context, Arguments args) {
         int w = args.checkInteger(0);
         int h = args.checkInteger(1);
         if (!ScreenT4Buffer.isValidResolution(w, h)) {
-            return new Object[] { Boolean.FALSE, "resolution out of bounds (64..1280 x 64..768)" };
+            return new Object[] { Boolean.FALSE, "resolution out of bounds (64..1920 x 64..1200)" };
         }
-        buffer.setResolution(w, h);
-        markDirty();
-        if (worldObj != null && !worldObj.isRemote) {
-            worldObj.markBlockForUpdate(xCoord, yCoord, zCoord);
+        TileEntityScreenT4 orig = getOrigin();
+        ScreenT4Buffer buf = orig.ensureBufferAllocated();
+        orig.autoResolution = false;
+        boolean changed = (buf.getWidth() != w || buf.getHeight() != h);
+        buf.setResolution(w, h);
+        if (changed) {
+            orig.onResolutionChanged(w, h);
         }
+        orig.markDirty();
+        orig.notifyMultiBlockUpdate();
+        return new Object[] { Boolean.TRUE };
+    }
+
+    @Callback(
+        direct = true,
+        doc = "function():number, number -- Returns the multiblock screen dimensions in blocks (width, height).")
+    public Object[] getBlockSize(Context context, Arguments args) {
+        TileEntityScreenT4 orig = getOrigin();
+        return new Object[] { Integer.valueOf(orig.mbWidth), Integer.valueOf(orig.mbHeight) };
+    }
+
+    @Callback(
+        direct = true,
+        doc = "function():boolean -- Returns whether multiblock auto-resolution scaling is enabled.")
+    public Object[] isAutoResolution(Context context, Arguments args) {
+        return new Object[] { Boolean.valueOf(isAutoResolution()) };
+    }
+
+    @Callback(
+        direct = false,
+        doc = "function(enabled:boolean):boolean -- Enables or disables automatic multiblock resolution scaling.")
+    public Object[] setAutoResolution(Context context, Arguments args) {
+        boolean enabled = args.checkBoolean(0);
+        setAutoResolution(enabled);
         return new Object[] { Boolean.TRUE };
     }
 
@@ -763,7 +1583,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
     @Callback(direct = true, doc = "function():string -- Returns current display mode ('auto', 'text', or 'pixel').")
     public Object[] getMode(Context context, Arguments args) {
-        return new Object[] { ScreenT4Buffer.modeToString(buffer.getDisplayMode()) };
+        return new Object[] { ScreenT4Buffer.modeToString(getBuffer().getDisplayMode()) };
     }
 
     @Callback(
@@ -775,8 +1595,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         if (parsed < 0) {
             return new Object[] { Boolean.FALSE, "invalid mode (expected 'auto', 'text', or 'pixel')" };
         }
-        buffer.setDisplayMode(parsed);
-        markDirty();
+        TileEntityScreenT4 orig = getOrigin();
+        orig.ensureBufferAllocated()
+            .setDisplayMode(parsed);
+        orig.markDirty();
+        orig.notifyMultiBlockUpdate();
         return new Object[] { Boolean.TRUE };
     }
 
@@ -788,7 +1611,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int x = args.checkInteger(0);
         int y = args.checkInteger(1);
         int rgb24 = args.checkInteger(2);
-        buffer.setPixel(x, y, rgb24);
+        getBuffer().setPixel(x, y, rgb24);
         return new Object[] { Boolean.TRUE };
     }
 
@@ -799,7 +1622,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     public Object[] getPixel(Context context, Arguments args) {
         int x = args.checkInteger(0);
         int y = args.checkInteger(1);
-        return new Object[] { Integer.valueOf(buffer.getPixel(x, y)) };
+        return new Object[] { Integer.valueOf(getBuffer().getPixel(x, y)) };
     }
 
     @Callback(
@@ -812,7 +1635,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int w = args.checkInteger(2);
         int h = args.checkInteger(3);
         int rgb24 = args.checkInteger(4);
-        buffer.fillRect(x, y, w, h, rgb24);
+        getBuffer().fillRect(x, y, w, h, rgb24);
         return new Object[] { Boolean.TRUE };
     }
 
@@ -833,7 +1656,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         if (data == null || data.length < expected) {
             return new Object[] { Boolean.FALSE, "rgb24 data shorter than w*h*3 bytes" };
         }
-        buffer.blitRgb24(x, y, w, h, data);
+        getBuffer().blitRgb24(x, y, w, h, data);
         return new Object[] { Boolean.TRUE };
     }
 
@@ -848,7 +1671,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int h = args.checkInteger(3);
         int dx = args.checkInteger(4);
         int dy = args.checkInteger(5);
-        buffer.copyRect(sx, sy, w, h, dx, dy);
+        getBuffer().copyRect(sx, sy, w, h, dx, dy);
         return new Object[] { Boolean.TRUE };
     }
 
@@ -858,7 +1681,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         doc = "function([rgb24:number]):boolean -- Clears the entire screen to the specified 24-bit RGB color (default black).")
     public Object[] clear(Context context, Arguments args) {
         int rgb24 = args.optInteger(0, 0x000000);
-        buffer.clear(rgb24);
+        getBuffer().clear(rgb24);
         return new Object[] { Boolean.TRUE };
     }
 
@@ -872,7 +1695,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         String text = args.checkString(2);
         int fg = args.optInteger(3, 0xFFFFFF);
         int bg = args.optInteger(4, 0x000000);
-        buffer.renderTextString(col, row, text, fg, bg);
+        getBuffer().renderTextString(col, row, text, fg, bg);
         return new Object[] { Boolean.TRUE };
     }
 
@@ -880,6 +1703,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         direct = true,
         doc = "function():number, number -- Returns the 8x16 character grid resolution (columns, rows).")
     public Object[] getTextResolution(Context context, Arguments args) {
-        return new Object[] { Integer.valueOf(buffer.getTextColumns()), Integer.valueOf(buffer.getTextRows()) };
+        ScreenT4Buffer buf = getBuffer();
+        return new Object[] { Integer.valueOf(buf.getTextColumns()), Integer.valueOf(buf.getTextRows()) };
     }
 }

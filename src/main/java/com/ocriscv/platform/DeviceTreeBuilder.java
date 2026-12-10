@@ -40,13 +40,20 @@ public final class DeviceTreeBuilder {
         public final int framebufferWidth;
         public final int framebufferHeight;
         public final boolean virtioInputEnabled;
+        public final boolean virtioGpuEnabled;
 
         public DisplayConfig(long framebufferBase, int framebufferWidth, int framebufferHeight,
             boolean virtioInputEnabled) {
+            this(framebufferBase, framebufferWidth, framebufferHeight, virtioInputEnabled, false);
+        }
+
+        public DisplayConfig(long framebufferBase, int framebufferWidth, int framebufferHeight,
+            boolean virtioInputEnabled, boolean virtioGpuEnabled) {
             this.framebufferBase = framebufferBase;
             this.framebufferWidth = framebufferWidth;
             this.framebufferHeight = framebufferHeight;
             this.virtioInputEnabled = virtioInputEnabled;
+            this.virtioGpuEnabled = virtioGpuEnabled;
         }
     }
 
@@ -86,8 +93,14 @@ public final class DeviceTreeBuilder {
      * {@code finally} block.
      */
     public static void setThreadDefaultDisplay(long fbBase, int fbWidth, int fbHeight, boolean virtioInputEnabled) {
-        if (fbWidth > 0 && fbHeight > 0 || virtioInputEnabled) {
-            THREAD_DEFAULT_DISPLAY.set(new DisplayConfig(fbBase, fbWidth, fbHeight, virtioInputEnabled));
+        setThreadDefaultDisplay(fbBase, fbWidth, fbHeight, virtioInputEnabled, false);
+    }
+
+    public static void setThreadDefaultDisplay(long fbBase, int fbWidth, int fbHeight, boolean virtioInputEnabled,
+        boolean virtioGpuEnabled) {
+        if ((fbWidth > 0 && fbHeight > 0) || virtioInputEnabled || virtioGpuEnabled) {
+            THREAD_DEFAULT_DISPLAY
+                .set(new DisplayConfig(fbBase, fbWidth, fbHeight, virtioInputEnabled, virtioGpuEnabled));
         } else {
             THREAD_DEFAULT_DISPLAY.remove();
         }
@@ -129,7 +142,8 @@ public final class DeviceTreeBuilder {
                 disp.framebufferBase,
                 disp.framebufferWidth,
                 disp.framebufferHeight,
-                disp.virtioInputEnabled);
+                disp.virtioInputEnabled,
+                disp.virtioGpuEnabled);
         }
         return build(
             ramBase,
@@ -143,6 +157,7 @@ public final class DeviceTreeBuilder {
             0L,
             0,
             0,
+            false,
             false);
     }
 
@@ -154,6 +169,30 @@ public final class DeviceTreeBuilder {
     public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
         int virtioBlkCount, boolean virtioNetEnabled, boolean virtioConsoleEnabled, long framebufferBase,
         int framebufferWidth, int framebufferHeight, boolean virtioInputEnabled) {
+        return build(
+            ramBase,
+            ramSize,
+            initrdStart,
+            initrdEnd,
+            bootargs,
+            virtioBlkCount,
+            virtioNetEnabled,
+            virtioConsoleEnabled,
+            framebufferBase,
+            framebufferWidth,
+            framebufferHeight,
+            virtioInputEnabled,
+            false);
+    }
+
+    /**
+     * Builds a complete FDT v17 binary {@code .dtb} blob for a QEMU-{@code virt}-compatible
+     * single-hart RV64GC Linux machine with optional {@code simple-framebuffer},
+     * {@link VirtioInputDevice} (PLIC IRQ 11), and {@link VirtioGpuDevice} (PLIC IRQ 13).
+     */
+    public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
+        int virtioBlkCount, boolean virtioNetEnabled, boolean virtioConsoleEnabled, long framebufferBase,
+        int framebufferWidth, int framebufferHeight, boolean virtioInputEnabled, boolean virtioGpuEnabled) {
         if (ramSize < 0L) {
             throw new IllegalArgumentException("ramSize must be non-negative: " + ramSize);
         }
@@ -318,6 +357,16 @@ public final class DeviceTreeBuilder {
             w.propU64Array("reg", VirtioConsoleDevice.BASE_ADDR, VirtioConsoleDevice.SIZE);
             w.propU32("interrupt-parent", PHANDLE_PLIC);
             w.propU32("interrupts", VirtioConsoleDevice.IRQ_NUM);
+            w.endNode();
+        }
+
+        // /soc/virtio_mmio@1000c000 (VirtIO-GPU 2D display with live hot-resize, PLIC IRQ 13)
+        if (virtioGpuEnabled) {
+            w.beginNode("virtio_mmio@" + Long.toHexString(VirtioGpuDevice.BASE_ADDR));
+            w.propString("compatible", "virtio,mmio");
+            w.propU64Array("reg", VirtioGpuDevice.BASE_ADDR, VirtioGpuDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", VirtioGpuDevice.IRQ_NUM);
             w.endNode();
         }
 

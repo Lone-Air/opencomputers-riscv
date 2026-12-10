@@ -18,6 +18,7 @@ public final class ScreenT4Packets {
     public static final int PACKET_ID_TILE = 2;
     public static final int PACKET_ID_INPUT = 3;
     public static final int PACKET_ID_SYNC_REQ = 4;
+    public static final int PACKET_ID_CONTROL = 5;
 
     private static boolean registered;
     private static SimpleNetworkWrapper activeChannel;
@@ -47,6 +48,11 @@ public final class ScreenT4Packets {
             PacketScreenT4SyncRequest.Handler.class,
             PacketScreenT4SyncRequest.class,
             PACKET_ID_SYNC_REQ,
+            Side.SERVER);
+        channel.registerMessage(
+            PacketScreenT4Control.Handler.class,
+            PacketScreenT4Control.class,
+            PACKET_ID_CONTROL,
             Side.SERVER);
     }
 

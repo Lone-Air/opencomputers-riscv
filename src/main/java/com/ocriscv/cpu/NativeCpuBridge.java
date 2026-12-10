@@ -143,4 +143,6 @@ public final class NativeCpuBridge {
     public static native long getJitExecSteps(long handle);
 
     public static native long getJitFallbackSteps(long handle);
+
+    public static native long getJitVmExitSteps(long handle);
 }

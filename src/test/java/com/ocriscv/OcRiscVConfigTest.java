@@ -43,6 +43,9 @@ public class OcRiscVConfigTest {
     private boolean savedDebugLogging;
     private boolean savedNativeAccelerator;
     private boolean savedNativeJit;
+    private int savedT4MaxWidth;
+    private int savedT4MaxHeight;
+    private int savedT4PixelsPerBlock;
 
     @Before
     public void setUp() throws Exception {
@@ -65,6 +68,9 @@ public class OcRiscVConfigTest {
         savedDebugLogging = OcRiscVConfig.enableDebugLogging;
         savedNativeAccelerator = OcRiscVConfig.enableNativeAccelerator;
         savedNativeJit = OcRiscVConfig.enableNativeJit;
+        savedT4MaxWidth = OcRiscVConfig.t4ScreenMaxWidth;
+        savedT4MaxHeight = OcRiscVConfig.t4ScreenMaxHeight;
+        savedT4PixelsPerBlock = OcRiscVConfig.t4PixelsPerBlock;
     }
 
     @After
@@ -82,6 +88,9 @@ public class OcRiscVConfigTest {
         OcRiscVConfig.enableDebugLogging = savedDebugLogging;
         OcRiscVConfig.enableNativeAccelerator = savedNativeAccelerator;
         OcRiscVConfig.enableNativeJit = savedNativeJit;
+        OcRiscVConfig.t4ScreenMaxWidth = savedT4MaxWidth;
+        OcRiscVConfig.t4ScreenMaxHeight = savedT4MaxHeight;
+        OcRiscVConfig.t4PixelsPerBlock = savedT4PixelsPerBlock;
         Field homeField = FMLInjectionData.class.getDeclaredField("minecraftHome");
         homeField.setAccessible(true);
         homeField.set(null, savedMinecraftHome);
@@ -262,6 +271,12 @@ public class OcRiscVConfigTest {
         assertTrue(saved.contains("B:unlimitedExecutionSpeed=true"));
         assertTrue(saved.contains("I:maxSliceMillis=40"));
         assertTrue(saved.contains("S:diskFlushMode=COALESCED"));
+        assertTrue(saved.contains("I:t4ScreenMaxWidth=8"));
+        assertTrue(saved.contains("I:t4ScreenMaxHeight=6"));
+        assertTrue(saved.contains("I:t4PixelsPerBlock=512"));
+        assertEquals(8, OcRiscVConfig.t4ScreenMaxWidth);
+        assertEquals(6, OcRiscVConfig.t4ScreenMaxHeight);
+        assertEquals(512, OcRiscVConfig.t4PixelsPerBlock);
 
         // Verify > 2 GiB (2048 MiB and 4096 MiB) 64-bit long config values with zero 32-bit int overflow!
         File cfg2g = new File(tempDir, "ram_2g.cfg");

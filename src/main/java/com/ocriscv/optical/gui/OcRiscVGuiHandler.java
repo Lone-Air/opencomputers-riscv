@@ -51,7 +51,10 @@ public class OcRiscVGuiHandler implements IGuiHandler {
         } else if (id == GUI_SCREEN_T4) {
             TileEntity te = world.getTileEntity(x, y, z);
             if (te instanceof TileEntityScreenT4) {
-                return OcRiscVMod.proxy.createScreenT4Gui((TileEntityScreenT4) te);
+                TileEntityScreenT4 origin = ((TileEntityScreenT4) te).getOrigin();
+                if (origin != null && !origin.isInvalid()) {
+                    return OcRiscVMod.proxy.createScreenT4Gui(origin);
+                }
             }
         }
         return null;

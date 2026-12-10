@@ -19,9 +19,9 @@ import com.ocriscv.display.ScreenT4Buffer;
  * {@code simple-framebuffer} / {@code simpledrm} and UEFI Graphics Output Protocol (GOP).
  *
  * <p>
- * Mapped at physical address {@code 0x50000000} (size 8 MiB, covering resolutions up to
- * {@code 1280x720x4} / {@code 1280x768x4}) with zero conflict against CLINT, PLIC, UART,
- * VirtIO-MMIO slots, or guest RAM ({@code 0x80000000+}).
+ * Mapped at physical address {@code 0x50000000} (size 16 MiB, covering resolutions up to
+ * {@code 1920x1200x4}) with zero conflict against CLINT, PLIC, UART, VirtIO-MMIO slots, or guest
+ * RAM ({@code 0x80000000+}).
  *
  * <p>
  * Guest pixel writes mark {@code 32x32} dirty tiles lock-free via {@link AtomicLongArray},
@@ -31,14 +31,14 @@ public final class FramebufferDevice implements MmioDevice {
 
     public static final long BASE_ADDR = 0x5000_0000L;
     public static final long MMIO_BASE = BASE_ADDR;
-    public static final long MAX_SIZE = 0x0080_0000L; // 8 MiB
+    public static final long MAX_SIZE = 0x0100_0000L; // 16 MiB (fits up to 1920x1200x4 = 9.2 MiB)
 
-    public static final int DEFAULT_WIDTH = 640;
-    public static final int DEFAULT_HEIGHT = 480;
-    public static final int MIN_WIDTH = 64;
-    public static final int MIN_HEIGHT = 64;
-    public static final int MAX_WIDTH = 1280;
-    public static final int MAX_HEIGHT = 768;
+    public static final int DEFAULT_WIDTH = ScreenT4Buffer.DEFAULT_WIDTH;
+    public static final int DEFAULT_HEIGHT = ScreenT4Buffer.DEFAULT_HEIGHT;
+    public static final int MIN_WIDTH = ScreenT4Buffer.MIN_WIDTH;
+    public static final int MIN_HEIGHT = ScreenT4Buffer.MIN_HEIGHT;
+    public static final int MAX_WIDTH = ScreenT4Buffer.MAX_WIDTH;
+    public static final int MAX_HEIGHT = ScreenT4Buffer.MAX_HEIGHT;
     public static final int BYTES_PER_PIXEL = 4;
     public static final int TILE_SIZE = ScreenT4Buffer.TILE_SIZE;
     public static final String FORMAT_NAME = "x8r8g8b8";
@@ -74,7 +74,7 @@ public final class FramebufferDevice implements MmioDevice {
         int h = clampDimension(requestedHeight, MIN_HEIGHT, MAX_HEIGHT);
         long byteSize = (long) w * (long) h * BYTES_PER_PIXEL;
         if (byteSize > MAX_SIZE) {
-            throw new IllegalArgumentException("Framebuffer dimensions exceed 8 MiB MMIO window: " + w + "x" + h);
+            throw new IllegalArgumentException("Framebuffer dimensions exceed 16 MiB MMIO window: " + w + "x" + h);
         }
         int tx = (w + TILE_SIZE - 1) / TILE_SIZE;
         int ty = (h + TILE_SIZE - 1) / TILE_SIZE;
@@ -456,8 +456,9 @@ public final class FramebufferDevice implements MmioDevice {
     // -------------------------------------------------------------------------
 
     /**
-     * Drains dirty {@code 32x32} tiles from this MMIO framebuffer into {@code target}, resizing
-     * {@code target} if resolutions differ. Returns the number of tiles copied.
+     * Drains dirty {@code 32x32} tiles from this MMIO framebuffer into {@code target}, scaling
+     * cleanly without mutating {@code target}'s resolution if dimensions differ. Returns the number
+     * of tiles copied.
      */
     public int syncDirtyTilesTo(ScreenT4Buffer target) {
         return syncDirtyTilesTo(target, false);
@@ -465,7 +466,10 @@ public final class FramebufferDevice implements MmioDevice {
 
     /**
      * Synchronizes modified {@code 32x32} tiles (or all tiles when {@code forceFull} is {@code true})
-     * into {@code target}. Returns the number of tiles copied.
+     * into {@code target}. When {@code target}'s resolution differs from this boot-time framebuffer
+     * (for example after a T4 multiblock expansion or user resize), scales/letterboxes cleanly into
+     * {@code target} without overwriting {@code target}'s dimensions. Returns the number of tiles
+     * copied.
      */
     public int syncDirtyTilesTo(ScreenT4Buffer target, boolean forceFull) {
         if (target == null) {
@@ -486,12 +490,23 @@ public final class FramebufferDevice implements MmioDevice {
             bits = this.dirtyTileBits;
         }
 
-        boolean resized = (target.getWidth() != w || target.getHeight() != h);
-        if (resized) {
-            target.setResolution(w, h);
+        boolean sizeDiffers = (target.getWidth() != w || target.getHeight() != h);
+        if (sizeDiffers) {
+            boolean anyDirty = forceFull;
+            int wordCount = bits.length();
+            for (int i = 0; i < wordCount; i++) {
+                if (bits.getAndSet(i, 0L) != 0L) {
+                    anyDirty = true;
+                }
+            }
+            if (!anyDirty) {
+                return 0;
+            }
+            target.blitScaledXrgb32(src, w, h, 0, 0, w, h);
+            return total;
         }
 
-        if (forceFull || resized) {
+        if (forceFull) {
             // Clear pending dirty bits since we are copying the entire surface.
             for (int i = 0; i < bits.length(); i++) {
                 bits.set(i, 0L);

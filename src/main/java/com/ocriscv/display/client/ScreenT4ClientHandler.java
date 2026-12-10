@@ -87,15 +87,16 @@ public final class ScreenT4ClientHandler {
         drainPendingDisposals();
         pruneInvalidatedTextures();
 
-        ScreenT4ClientTexture tex = TEXTURES.get(screen);
+        TileEntityScreenT4 orig = screen.getOrigin();
+        ScreenT4ClientTexture tex = TEXTURES.get(orig);
         if (tex == null) {
             tex = new ScreenT4ClientTexture();
-            TEXTURES.put(screen, tex);
+            TEXTURES.put(orig, tex);
         }
-        if (!screen.isClientSyncRequested()) {
-            screen.markClientSyncRequested();
+        if (!orig.isClientSyncRequested()) {
+            orig.markClientSyncRequested();
             ScreenT4Packets.getChannel()
-                .sendToServer(new PacketScreenT4SyncRequest(screen.xCoord, screen.yCoord, screen.zCoord, true));
+                .sendToServer(new PacketScreenT4SyncRequest(orig.xCoord, orig.yCoord, orig.zCoord, true));
         }
         return tex;
     }
@@ -176,6 +177,7 @@ public final class ScreenT4ClientHandler {
             TileEntityScreenT4 te = entry.getKey();
             if (te == null || te.isInvalid()
                 || te.getWorldObj() == null
+                || !te.isOrigin()
                 || (activeWorld != null && te.getWorldObj() != activeWorld)) {
                 ScreenT4ClientTexture tex = entry.getValue();
                 it.remove();

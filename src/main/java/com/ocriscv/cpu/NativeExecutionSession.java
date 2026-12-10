@@ -147,6 +147,10 @@ public final class NativeExecutionSession implements AutoCloseable {
         return NativeCpuBridge.getJitFallbackSteps(requireOpenHandle());
     }
 
+    public long getJitVmExitSteps() {
+        return NativeCpuBridge.getJitVmExitSteps(requireOpenHandle());
+    }
+
     private void packCpuState(RiscVCpu cpu) {
         regsBuf[0] = 0L;
         for (int i = 1; i < 32; i++) {
@@ -421,7 +425,7 @@ public final class NativeExecutionSession implements AutoCloseable {
                 // Check wall-clock deadline and cooperative yield periodically on MMIO bursts
                 // (every 16 MMIO ops, or on every VirtIO queue notify) so heavy disk/console I/O
                 // cannot overrun maxSliceMillis or stall server autosave/pause.
-                if ((mmioExitCount & 15) == 0 || (mmioAddr >= 0x1000_1000L && mmioAddr < 0x1000_C000L)) {
+                if ((mmioExitCount & 15) == 0 || (mmioAddr >= 0x1000_1000L && mmioAddr < 0x1000_D000L)) {
                     if ((deadlineNanos != 0L && System.nanoTime() - deadlineNanos >= 0L)
                         || (yieldCheck != null && yieldCheck.shouldYield())) {
                         finalExitCode = NativeCpuBridge.EXIT_BUDGET;

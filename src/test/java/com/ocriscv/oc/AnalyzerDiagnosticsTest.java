@@ -243,16 +243,19 @@ public class AnalyzerDiagnosticsTest {
 
             long jitStepsA = jitSessionA.getJitExecSteps();
             long fbStepsA = jitSessionA.getJitFallbackSteps();
-            // 2 init + 1000 * 3 = 3002 JIT steps, only the final WFI falls back (1 step)!
-            assertEquals("Pure ALU loop must execute 3002 steps in JIT", 3002L, jitStepsA);
-            assertEquals("Only final WFI should fall back to C interpreter", 1L, fbStepsA);
+            long vmExitsA = jitSessionA.getJitVmExitSteps();
+            // 2 init + 1000 * 3 + 1 WFI = 3003 JIT steps, 0 fallbacks, 1 VM-exit (WFI)!
+            assertEquals("Pure ALU loop + WFI must execute 3003 steps in JIT", 3003L, jitStepsA);
+            assertEquals("Zero-fallback TCG must have 0 interpreter fallback steps", 0L, fbStepsA);
+            assertEquals("WFI must be accounted as 1 host VM-exit", 1L, vmExitsA);
             double pctA = (jitStepsA * 100.0) / (jitStepsA + fbStepsA);
-            assertTrue("Expected ~99.97% JIT on pure ALU loop, got " + pctA, pctA > 99.9);
+            assertEquals("Expected 100.0% JIT on pure ALU loop", 100.0, pctA, 0.0001);
 
-            // Reset must zero both counters cleanly.
+            // Reset must zero all counters cleanly.
             jitSessionA.reset(base);
             assertEquals(0L, jitSessionA.getJitExecSteps());
             assertEquals(0L, jitSessionA.getJitFallbackSteps());
+            assertEquals(0L, jitSessionA.getJitVmExitSteps());
             jitRamA.detachNativeHandle();
         } finally {
             jitSessionA.close();
@@ -306,9 +309,11 @@ public class AnalyzerDiagnosticsTest {
 
             long jitStepsB = jitSessionB.getJitExecSteps();
             long fbStepsB = jitSessionB.getJitFallbackSteps();
-            // 2 init + 200 * 3 = 602 JIT steps; 200 CSRR misa + 1 WFI = 201 fallback steps!
-            assertEquals("Expected 602 JIT steps in mixed loop", 602L, jitStepsB);
-            assertEquals("Expected 201 fallback steps (200 CSRR + 1 WFI)", 201L, fbStepsB);
+            long vmExitsB = jitSessionB.getJitVmExitSteps();
+            // 2 init + 200 * 4 (CSRR misa + 3 ALU/BR) + 1 WFI = 803 JIT steps, 0 fallbacks, 1 VM-exit!
+            assertEquals("Expected 803 JIT steps in mixed loop", 803L, jitStepsB);
+            assertEquals("Expected 0 fallback steps (CSRR misa + WFI via TCG helpers)", 0L, fbStepsB);
+            assertEquals("Expected 1 VM-exit step (WFI)", 1L, vmExitsB);
             jitRamB.detachNativeHandle();
         } finally {
             jitSessionB.close();
@@ -385,8 +390,8 @@ public class AnalyzerDiagnosticsTest {
                 "chat.ocriscv.analyzer.guest.bios",
                 ((ChatComponentTranslation) line2.getFormatArgs()[0]).getKey());
             assertEquals(
-                "Expected 8 format args for runtime_jit (including duty cycle)",
-                8,
+                "Expected 9 format args for runtime_jit (including duty cycle and VM-exit count)",
+                9,
                 line2.getFormatArgs().length);
         } finally {
             arch.close();

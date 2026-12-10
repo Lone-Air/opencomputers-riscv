@@ -29,6 +29,14 @@ public final class OcRiscVConfig {
     public static final String DISK_FLUSH_MODE_STRICT = "STRICT";
     public static final String DEFAULT_DISK_FLUSH_MODE = DISK_FLUSH_MODE_COALESCED;
 
+    public static final int DEFAULT_T4_SCREEN_MAX_WIDTH = 8;
+    public static final int DEFAULT_T4_SCREEN_MAX_HEIGHT = 6;
+    public static final int MIN_T4_SCREEN_MAX_DIM = 1;
+    public static final int MAX_T4_SCREEN_MAX_DIM = 16;
+    public static final int DEFAULT_T4_PIXELS_PER_BLOCK = 512;
+    public static final int MIN_T4_PIXELS_PER_BLOCK = 128;
+    public static final int MAX_T4_PIXELS_PER_BLOCK = 1920;
+
     private static final int DEFAULT_INSTRUCTIONS_PER_TICK_SLICE = 50000;
     private static final int DEFAULT_MIN_RAM_BYTES = 64 * 1024;
     private static final int DEFAULT_MAX_VALUE_HANDLES = 256;
@@ -51,6 +59,9 @@ public final class OcRiscVConfig {
     public static boolean enableDebugLogging = false;
     public static boolean enableNativeAccelerator = true;
     public static boolean enableNativeJit = true;
+    public static int t4ScreenMaxWidth = DEFAULT_T4_SCREEN_MAX_WIDTH;
+    public static int t4ScreenMaxHeight = DEFAULT_T4_SCREEN_MAX_HEIGHT;
+    public static int t4PixelsPerBlock = DEFAULT_T4_PIXELS_PER_BLOCK;
 
     private OcRiscVConfig() {}
 
@@ -181,6 +192,30 @@ public final class OcRiscVConfig {
             Configuration.CATEGORY_GENERAL,
             true,
             "Enable QEMU TCG-style x86_64 dynamic binary translation (JIT) inside the JNI native accelerator (requires enableNativeAccelerator=true).");
+
+        t4ScreenMaxWidth = cfg.getInt(
+            "t4ScreenMaxWidth",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_T4_SCREEN_MAX_WIDTH,
+            MIN_T4_SCREEN_MAX_DIM,
+            MAX_T4_SCREEN_MAX_DIM,
+            "Maximum horizontal block width of a Tier 4 TrueColor Screen multiblock (default: 8).");
+
+        t4ScreenMaxHeight = cfg.getInt(
+            "t4ScreenMaxHeight",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_T4_SCREEN_MAX_HEIGHT,
+            MIN_T4_SCREEN_MAX_DIM,
+            MAX_T4_SCREEN_MAX_DIM,
+            "Maximum vertical block height of a Tier 4 TrueColor Screen multiblock (default: 6).");
+
+        t4PixelsPerBlock = cfg.getInt(
+            "t4PixelsPerBlock",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_T4_PIXELS_PER_BLOCK,
+            MIN_T4_PIXELS_PER_BLOCK,
+            MAX_T4_PIXELS_PER_BLOCK,
+            "Target base pixels per block for Tier 4 Screen multiblock auto-resolution scaling (clamped to <= 1920x1200, default: 512).");
 
         boolean migrated = false;
         if (readConfigVersion < CURRENT_CONFIG_VERSION) {

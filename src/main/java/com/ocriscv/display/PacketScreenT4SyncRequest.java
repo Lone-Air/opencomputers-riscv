@@ -59,16 +59,19 @@ public class PacketScreenT4SyncRequest implements IMessage {
             if (!player.worldObj.blockExists(message.x, message.y, message.z)) {
                 return null;
             }
-            if (player.getDistanceSq(message.x + 0.5D, message.y + 0.5D, message.z + 0.5D) > MAX_SYNC_DIST_SQ) {
-                return null;
-            }
             TileEntity te = player.worldObj.getTileEntity(message.x, message.y, message.z);
             if (!(te instanceof TileEntityScreenT4)) {
                 return null;
             }
-            TileEntityScreenT4 screen = (TileEntityScreenT4) te;
+            TileEntityScreenT4 origin = ((TileEntityScreenT4) te).getOrigin();
+            if (origin == null || origin.isInvalid()) {
+                return null;
+            }
+            if (origin.getDistanceSqToMultiBlock(player.posX, player.posY, player.posZ) > MAX_SYNC_DIST_SQ) {
+                return null;
+            }
             if (message.fullSync) {
-                screen.requestPlayerFullSync(player);
+                origin.requestPlayerFullSync(player);
             }
             return null;
         }

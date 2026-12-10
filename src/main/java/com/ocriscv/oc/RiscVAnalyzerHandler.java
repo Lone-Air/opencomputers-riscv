@@ -218,6 +218,7 @@ public final class RiscVAnalyzerHandler {
             String jitPct = formatPercent(diag.getJitRatioPercent());
             String jitSteps = formatStepCount(diag.getJitExecSteps());
             String fbSteps = formatStepCount(diag.getJitFallbackSteps());
+            String vmExitSteps = formatStepCount(diag.getJitVmExitSteps());
             String tbCount = Integer.toString(diag.getJitTbCount());
             String flushes = Long.toString(diag.getJitFlushCount());
             if (rackSlot > 0) {
@@ -230,6 +231,7 @@ public final class RiscVAnalyzerHandler {
                     jitPct,
                     jitSteps,
                     fbSteps,
+                    vmExitSteps,
                     tbCount,
                     flushes);
             } else {
@@ -241,6 +243,7 @@ public final class RiscVAnalyzerHandler {
                     jitPct,
                     jitSteps,
                     fbSteps,
+                    vmExitSteps,
                     tbCount,
                     flushes);
             }
