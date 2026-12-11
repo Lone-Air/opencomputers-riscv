@@ -409,6 +409,7 @@ public final class UefiFirmware {
     private final boolean virtioNetEnabled;
     private final byte[] virtioNetMac;
     private final FramebufferDevice framebuffer;
+    private final boolean exposeGop;
     private final boolean virtioInputEnabled;
     private final boolean virtioGpuEnabled;
     private final boolean fdtGfxAccelEnabled;
@@ -443,7 +444,7 @@ public final class UefiFirmware {
     private long gopModeAddr;
     private long gopModeInfoAddr;
 
-    private boolean bootServicesExited;
+    private volatile boolean bootServicesExited;
     private boolean virtualAddressMapSet;
     private long runtimeVirtualOffset;
     private long currentTpl = 4L; // TPL_APPLICATION
@@ -479,7 +480,7 @@ public final class UefiFirmware {
 
     private UefiFirmware(RamMemory ram, ClintDevice clint, Uart16550Device uart, long installedRamBytes,
         int consoleCols, int consoleRows, boolean virtioNetEnabled, byte[] virtioNetMac, FramebufferDevice framebuffer,
-        boolean virtioInputEnabled, boolean virtioGpuEnabled) {
+        boolean virtioInputEnabled, boolean virtioGpuEnabled, boolean exposeGop) {
         this.ram = ram;
         this.clint = clint;
         this.uart = uart;
@@ -490,6 +491,7 @@ public final class UefiFirmware {
         this.virtioNetEnabled = virtioNetEnabled;
         this.virtioNetMac = (virtioNetMac != null && virtioNetMac.length == 6) ? Arrays.copyOf(virtioNetMac, 6) : null;
         this.framebuffer = framebuffer;
+        this.exposeGop = (framebuffer != null && exposeGop);
         this.virtioInputEnabled = virtioInputEnabled;
         this.virtioGpuEnabled = virtioGpuEnabled;
         this.fdtGfxAccelEnabled = DeviceTreeBuilder.isThreadDefaultGfxAccel();
@@ -650,6 +652,34 @@ public final class UefiFirmware {
         ClintDevice clint, Uart16550Device uart, long installedRamBytes, int consoleCols, int consoleRows,
         boolean virtioNetEnabled, byte[] virtioNetMac, FramebufferDevice framebuffer, boolean virtioInputEnabled,
         boolean virtioGpuEnabled) {
+        return boot(
+            bootCandidate,
+            allDrives,
+            cpu,
+            clint,
+            uart,
+            installedRamBytes,
+            consoleCols,
+            consoleRows,
+            virtioNetEnabled,
+            virtioNetMac,
+            framebuffer,
+            virtioInputEnabled,
+            virtioGpuEnabled,
+            framebuffer != null);
+    }
+
+    /**
+     * Initializes the UEFI firmware environment in guest RAM with explicit control over whether
+     * {@code EFI_GRAPHICS_OUTPUT_PROTOCOL} (GOP) is exposed to UEFI bootloaders. When
+     * {@code framebuffer != null} and {@code exposeGop == false}, DTB {@code simple-framebuffer}
+     * remains advertised for Linux {@code /dev/fb0} while bootloaders such as GRUB fall back
+     * cleanly to {@code EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL} ({@code ConOut}).
+     */
+    public static UefiFirmware boot(BootCandidate bootCandidate, List<DriveDescriptor> allDrives, RiscVCpu cpu,
+        ClintDevice clint, Uart16550Device uart, long installedRamBytes, int consoleCols, int consoleRows,
+        boolean virtioNetEnabled, byte[] virtioNetMac, FramebufferDevice framebuffer, boolean virtioInputEnabled,
+        boolean virtioGpuEnabled, boolean exposeGop) {
         if (bootCandidate == null || cpu == null || cpu.getRam() == null) {
             throw new IllegalArgumentException("BootCandidate and initialized RiscVCpu are required");
         }
@@ -673,7 +703,8 @@ public final class UefiFirmware {
             virtioNetMac,
             framebuffer,
             virtioInputEnabled,
-            virtioGpuEnabled);
+            virtioGpuEnabled,
+            exposeGop);
         try {
             fw.initializeAndLoad(bootCandidate, allDrives, cpu);
         } catch (TrapException e) {
@@ -797,7 +828,8 @@ public final class UefiFirmware {
             virtioNetMac,
             framebuffer,
             virtioInputEnabled,
-            virtioGpuEnabled);
+            virtioGpuEnabled,
+            false);
         fw.bootServicesExited = true;
         fw.virtualAddressMapSet = nbt.getBoolean("virtualAddressMapSet");
         fw.runtimeVirtualOffset = nbt.getLong("runtimeVirtualOffset");
@@ -1306,7 +1338,16 @@ public final class UefiFirmware {
         long conOutHandle = allocHandle();
         installProtocolInternal(conOutHandle, UefiConstants.GUID_SIMPLE_TEXT_OUTPUT, conOutAddr);
         if (framebuffer != null) {
-            installGraphicsOutputProtocol(conOutHandle);
+            if (exposeGop) {
+                installGraphicsOutputProtocol(conOutHandle);
+            } else {
+                // Still reserve framebuffer MMIO window in the UEFI memory map for DTB simple-framebuffer.
+                memRegions.add(
+                    new MemRegion(
+                        framebuffer.getBaseAddress(),
+                        FramebufferDevice.MAX_SIZE / UefiConstants.PAGE_SIZE,
+                        UefiConstants.EFI_MEMORY_MAPPED_IO));
+            }
         }
 
         // Configuration table array
@@ -1493,7 +1534,8 @@ public final class UefiFirmware {
                 .append(framebuffer.getWidth())
                 .append('x')
                 .append(framebuffer.getHeight())
-                .append(" 24-bit TrueColor (simplefb / UEFI GOP");
+                .append(" 24-bit TrueColor (simplefb / ")
+                .append(exposeGop ? "UEFI GOP" : "UEFI ConOut");
             if (virtioInputEnabled) {
                 sb.append(" + VirtIO-Input");
             }
@@ -2350,7 +2392,7 @@ public final class UefiFirmware {
                 sb.append((char) ch);
             }
             String original = sb.toString();
-            String patched = patchLiveIsoLoadOptions(original);
+            String patched = patchLiveIsoLoadOptions(original, this.fdtVirtioConsoleEnabled);
             if (patched == null || patched.equals(original)) {
                 return;
             }
@@ -2376,11 +2418,24 @@ public final class UefiFirmware {
      * Patches UEFI {@code LoadedImage.LoadOptions} for Live ISO Linux kernel boots (where GRUB2
      * passes Linux kernel args like {@code modules=} or {@code console=ttyS0} without
      * {@code root=}): ensures {@code virtio_console,virtio_scsi,sr_mod} are present in
-     * {@code modules=} and appends {@code console=hvc0} (keeping {@code console=ttyS0} as
-     * fallback if no {@code console=} was set yet). Leaves installed HDD command lines specifying
-     * {@code root=} and non-Linux EFI options completely untouched.
+     * {@code modules=} and configures {@code console=hvc0}. When {@code modules=} is present
+     * (Alpine Live ISO, where {@code virtio_console} is injected), emits {@code console=hvc0}
+     * without any preceding {@code console=ttyS0} so both Linux {@code /dev/console} and Alpine
+     * {@code setup-disk}'s left-to-right {@code find_serial_console()} select {@code hvc0}
+     * (DTB {@code /chosen/stdout-path} still covers early boot output). Leaves installed HDD
+     * command lines specifying {@code root=} and non-Linux EFI options completely untouched.
      */
     public static String patchLiveIsoLoadOptions(String rawOptions) {
+        return patchLiveIsoLoadOptions(rawOptions, true);
+    }
+
+    /**
+     * Variant of {@link #patchLiveIsoLoadOptions(String)} gated on whether a VirtIO-Console
+     * ({@code /dev/hvc0}) device is exposed in the guest DTB. When {@code virtioConsoleEnabled}
+     * is {@code false}, {@code console=hvc0} is not injected so Linux continues using DTB
+     * {@code /chosen/stdout-path} ({@code ttyS0}).
+     */
+    public static String patchLiveIsoLoadOptions(String rawOptions, boolean virtioConsoleEnabled) {
         if (rawOptions == null || rawOptions.isEmpty()) {
             return rawOptions;
         }
@@ -2392,7 +2447,6 @@ public final class UefiFirmware {
         boolean hasRoot = false;
         boolean hasModules = false;
         boolean hasConsoleTtyS0 = false;
-        boolean hasAnyConsole = false;
         boolean hasConsoleHvc0 = false;
 
         for (int i = 0; i < tokens.size(); i++) {
@@ -2405,7 +2459,6 @@ public final class UefiFirmware {
                 hasModules = true;
             }
             if (tok.startsWith("console=")) {
-                hasAnyConsole = true;
                 if ("console=ttyS0".equals(tok) || tok.startsWith("console=ttyS0,")) {
                     hasConsoleTtyS0 = true;
                 } else if ("console=hvc0".equals(tok) || tok.startsWith("console=hvc0,")) {
@@ -2415,6 +2468,9 @@ public final class UefiFirmware {
         }
 
         if (hasRoot || (!hasModules && !hasConsoleTtyS0)) {
+            return rawOptions;
+        }
+        if (!virtioConsoleEnabled && !hasModules) {
             return rawOptions;
         }
 
@@ -2428,14 +2484,16 @@ public final class UefiFirmware {
                     changed = true;
                 }
                 out.add(updated);
-            } else {
-                out.add(tok);
-            }
+            } else if (virtioConsoleEnabled && hasModules
+                && ("console=ttyS0".equals(tok) || tok.startsWith("console=ttyS0,"))) {
+                    // Drop preceding console=ttyS0 on Alpine Live ISOs where virtio_console is injected,
+                    // so Alpine setup-disk picks hvc0 as the first console= token.
+                    changed = true;
+                } else {
+                    out.add(tok);
+                }
         }
-        if (!hasConsoleHvc0) {
-            if (!hasAnyConsole) {
-                out.add("console=ttyS0");
-            }
+        if (virtioConsoleEnabled && !hasConsoleHvc0) {
             out.add("console=hvc0");
             changed = true;
         }
@@ -3184,6 +3242,10 @@ public final class UefiFirmware {
         return fdtBase;
     }
 
+    public boolean isGopExposed() {
+        return exposeGop;
+    }
+
     public int getGopModeCount() {
         return gopModes.size();
     }
@@ -3255,7 +3317,7 @@ public final class UefiFirmware {
     }
 
     private Action handleGopQueryMode(RiscVCpu cpu) throws TrapException {
-        if (framebuffer == null) {
+        if (!exposeGop || framebuffer == null) {
             return retVal(cpu, UefiConstants.EFI_UNSUPPORTED);
         }
         int modeNumber = (int) cpu.getReg(RiscVCpu.REG_A1);
@@ -3278,7 +3340,7 @@ public final class UefiFirmware {
     }
 
     private Action handleGopSetMode(RiscVCpu cpu) throws TrapException {
-        if (framebuffer == null) {
+        if (!exposeGop || framebuffer == null) {
             return retVal(cpu, UefiConstants.EFI_UNSUPPORTED);
         }
         int modeNumber = (int) cpu.getReg(RiscVCpu.REG_A1);
@@ -3304,7 +3366,7 @@ public final class UefiFirmware {
     }
 
     private Action handleGopBlt(RiscVCpu cpu) throws TrapException {
-        if (framebuffer == null) {
+        if (!exposeGop || framebuffer == null) {
             return retVal(cpu, UefiConstants.EFI_UNSUPPORTED);
         }
         long bltBuffer = cpu.getReg(RiscVCpu.REG_A1);

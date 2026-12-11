@@ -1483,6 +1483,9 @@ public final class OcConsoleBridge {
                 emitTerminalReply("\033[?" + reportRow + ";" + (cursorX + 1) + "R");
             } else if (mode == 5) {
                 emitTerminalReply("\033[?0n");
+            } else if (mode == 996) {
+                // Color Scheme Preference DSR (sent by tmux 3.6+ tty_start_tty): report dark theme (1).
+                emitTerminalReply("\033[?997;1n");
             }
             return;
         }

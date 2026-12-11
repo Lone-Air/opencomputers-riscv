@@ -37,6 +37,8 @@ import com.ocriscv.cpu.NativeExecutionSession;
 import com.ocriscv.cpu.NativeLoader;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.RiscVCpu;
+import com.ocriscv.display.ScreenT4Buffer;
+import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.firmware.ElToritoGptScanner;
 import com.ocriscv.firmware.FatEspReader;
 import com.ocriscv.firmware.Pe32PlusLoader;
@@ -47,12 +49,14 @@ import com.ocriscv.net.UserModeNetStack;
 import com.ocriscv.optical.Iso9660FileSystem;
 import com.ocriscv.optical.ReadOnlyFileSystem;
 import com.ocriscv.platform.ClintDevice;
+import com.ocriscv.platform.DeviceTreeBuilder;
 import com.ocriscv.platform.PhysicalBus;
 import com.ocriscv.platform.PlicDevice;
 import com.ocriscv.platform.SbiHandler;
 import com.ocriscv.platform.SysconDevice;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
+import com.ocriscv.platform.VirtioConsoleDevice;
 import com.ocriscv.platform.VirtioNetDevice;
 import com.ocriscv.platform.VirtioScsiDevice;
 
@@ -1012,27 +1016,47 @@ public class UefiVmIsoBootTest {
 
     @Test
     public void testUefiLiveIsoLoadOptionsPatchingAndStartImageIntegration() throws Exception {
-        // 1. Live ISO (no root=, has modules= without console=) -> adds virtio_console,virtio_scsi,sr_mod +
-        // console=ttyS0 console=hvc0
+        // 1. Alpine Live ISO (no root=, has modules= without console=) -> adds virtio_console,virtio_scsi,sr_mod
+        // + console=hvc0 WITHOUT preceding console=ttyS0 (so Alpine setup-disk picks hvc0!).
         String isoNoConsole = UefiFirmware
             .patchLiveIsoLoadOptions("vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage quiet");
         assertEquals(
-            "vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,virtio_console,virtio_scsi,sr_mod quiet console=ttyS0 console=hvc0",
+            "vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,virtio_console,virtio_scsi,sr_mod quiet console=hvc0",
             isoNoConsole);
+        assertFalse("Alpine Live ISO must NOT emit preceding console=ttyS0", isoNoConsole.contains("console=ttyS0"));
 
-        // 2. Live ISO (no root=, has modules= AND console=ttyS0,115200) -> adds modules + appends console=hvc0
+        // 2. Alpine Live ISO (no root=, has modules= AND console=ttyS0,115200) -> drops console=ttyS0,* and emits
+        // console=hvc0 so BOTH Linux /dev/console and setup-disk find_serial_console() pick hvc0!
         String isoWithTtyS0 = UefiFirmware
             .patchLiveIsoLoadOptions("vmlinuz-lts modules=loop,squashfs quiet console=ttyS0,115200");
         assertEquals(
-            "vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod quiet console=ttyS0,115200 console=hvc0",
+            "vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod quiet console=hvc0",
             isoWithTtyS0);
+        assertFalse("Alpine Live ISO must strip preceding console=ttyS0", isoWithTtyS0.contains("console=ttyS0"));
 
-        // 3. Live ISO (no root=, has console=ttyS0 without modules=) -> appends console=hvc0
+        // 2b. Alpine Live ISO that already had both console=ttyS0 and console=hvc0 -> drops preceding console=ttyS0
+        String isoBothConsoles = UefiFirmware
+            .patchLiveIsoLoadOptions("vmlinuz-lts modules=loop,squashfs console=ttyS0 console=hvc0");
+        assertEquals(
+            "vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod console=hvc0",
+            isoBothConsoles);
+
+        // 3. Non-Alpine Live ISO (no root=, has console=ttyS0 without modules=) -> keeps console=ttyS0 + appends
+        // console=hvc0 (since virtio_console was not injected into modules=).
         String isoConsoleOnly = UefiFirmware.patchLiveIsoLoadOptions("vmlinuz-lts console=ttyS0");
         assertEquals("vmlinuz-lts console=ttyS0 console=hvc0", isoConsoleOnly);
 
         // 4. Already has virtio_console,virtio_scsi,sr_mod and console=hvc0 -> idempotent
+        assertEquals(isoNoConsole, UefiFirmware.patchLiveIsoLoadOptions(isoNoConsole));
         assertEquals(isoWithTtyS0, UefiFirmware.patchLiveIsoLoadOptions(isoWithTtyS0));
+
+        // 4b. RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS also emits console=hvc0 WITHOUT preceding console=ttyS0!
+        assertTrue(
+            "ALPINE_DEFAULT_BOOTARGS must include console=hvc0",
+            RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS.contains("console=hvc0"));
+        assertFalse(
+            "ALPINE_DEFAULT_BOOTARGS must NOT emit preceding console=ttyS0",
+            RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS.contains("console=ttyS0"));
 
         // 5. Installed HDD cmdlines specifying root= MUST remain 100% untouched!
         String hddUuid = "vmlinuz-lts root=UUID=abcd-1234 modules=sd-mod,usb-storage,ext4 quiet rootfstype=ext4 console=ttyS0,9600";
@@ -1049,16 +1073,213 @@ public class UefiVmIsoBootTest {
         // 7. End-to-end BS->LoadImage + BS->StartImage integration test in UefiFirmware:
         // Parent PE32+ loads child PE32+, writes LoadOptions into child's EFI_LOADED_IMAGE_PROTOCOL,
         // calls BS->StartImage; child reads its own LoadOptions back and records pointer/size in RAM.
-        String liveObserved = runStartImageLoadOptionsCase("vmlinuz-lts modules=loop,squashfs console=ttyS0");
-        assertEquals(
-            "vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod console=ttyS0 console=hvc0",
-            liveObserved);
+        String liveObserved = runStartImageLoadOptionsCase("vmlinuz-lts modules=loop,squashfs console=ttyS0", true);
+        assertEquals("vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod console=hvc0", liveObserved);
 
-        String hddObserved = runStartImageLoadOptionsCase(hddUuid);
+        // Without VirtIO-Console in DTB, console=ttyS0 must NOT be stripped or replaced with console=hvc0!
+        String liveNoHvc = runStartImageLoadOptionsCase("vmlinuz-lts modules=loop,squashfs quiet", false);
+        assertEquals("vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod quiet", liveNoHvc);
+
+        String hddObserved = runStartImageLoadOptionsCase(hddUuid, true);
         assertEquals(hddUuid, hddObserved);
     }
 
-    private static String runStartImageLoadOptionsCase(String initialLoadOptions) throws Exception {
+    @Test
+    public void testLiveRealAlpineIsoWithVirtioConsoleReceivesHvc0OnlyCmdline() throws Exception {
+        Assume.assumeTrue("Real Alpine ISO not present on host", REAL_ALPINE_ISO.isFile());
+        Assume.assumeTrue("Native TCG-JIT v2 not available on host", NativeLoader.isAvailable());
+
+        final int ramSize = 256 * 1024 * 1024;
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, ramSize);
+        NativeExecutionSession nativeSession = new NativeExecutionSession(RamMemory.RAM_BASE, ramSize);
+        VirtioBlockDevice.FileBlockBackend isoBackend = new VirtioBlockDevice.FileBlockBackend(REAL_ALPINE_ISO, true);
+        try {
+            nativeSession.setJitEnabled(true);
+            ram.attachNativeHandle(nativeSession.getHandle());
+
+            PhysicalBus bus = new PhysicalBus(ram);
+            SysconDevice syscon = new SysconDevice();
+            ClintDevice clint = new ClintDevice();
+            PlicDevice plic = new PlicDevice();
+            Uart16550Device uart = new Uart16550Device(plic);
+            VirtioConsoleDevice vcon = new VirtioConsoleDevice(ram, plic);
+            vcon.setSize(200, 75);
+            SbiHandler sbi = new SbiHandler(clint, uart);
+            VirtioBlockDevice vblk = new VirtioBlockDevice(0, ram, plic, isoBackend);
+
+            bus.registerDevice(syscon);
+            bus.registerDevice(clint);
+            bus.registerDevice(plic);
+            bus.registerDevice(uart);
+            bus.registerDevice(vcon);
+            bus.registerDevice(vblk);
+
+            RiscVCpu cpu = new RiscVCpu(bus);
+            clint.attachCsrs(cpu.getCsrs());
+
+            List<UefiFirmware.DriveDescriptor> drives = Collections
+                .singletonList(new UefiFirmware.DriveDescriptor(0, isoBackend, true, REAL_ALPINE_ISO.getName()));
+            UefiFirmware.BootCandidate cand = UefiFirmware.findBootableEfi(drives);
+            assertNotNull(cand);
+
+            UefiFirmware uefi;
+            DeviceTreeBuilder.setThreadDefaultVirtioConsole(true);
+            try {
+                uefi = UefiFirmware.boot(cand, drives, cpu, clint, uart);
+            } finally {
+                DeviceTreeBuilder.setThreadDefaultVirtioConsole(false);
+            }
+            clint.attachCsrs(cpu.getCsrs());
+            plic.updateCsrs(cpu.getCsrs());
+            nativeSession.pushCpuStateToNative(cpu);
+
+            long deadline = System.currentTimeMillis() + 20_000L;
+            long postEbsSteps = 0L;
+            while (System.currentTimeMillis() < deadline && postEbsSteps < 300_000_000L) {
+                NativeExecutionSession.SliceResult res = nativeSession
+                    .runBatch(cpu, bus, clint, plic, syscon, 5_000_000, 16L);
+                if (uefi.isBootServicesExited()) {
+                    postEbsSteps += res.stepsExecuted;
+                }
+                if (res.exitCode == NativeCpuBridge.EXIT_BUDGET) {
+                    clint.tick(5_000L, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    nativeSession.pushCpuRegsToNative(cpu);
+                } else if (res.exitCode == NativeCpuBridge.EXIT_SBI_ECALL) {
+                    boolean wasEbs = uefi.isBootServicesExited();
+                    if (uefi.isStubPc(cpu.getPc())) {
+                        UefiFirmware.Action act = uefi.handleEcall(cpu);
+                        if (act == UefiFirmware.Action.YIELD_WFI) {
+                            clint.tick(500_000L, cpu.getCsrs());
+                            plic.updateCsrs(cpu.getCsrs());
+                        } else if (act != UefiFirmware.Action.CONTINUE) {
+                            break;
+                        }
+                    } else {
+                        SbiHandler.Action act = sbi.handle(cpu);
+                        if (act != SbiHandler.Action.CONTINUE) {
+                            break;
+                        }
+                    }
+                    if (!wasEbs && uefi.isBootServicesExited()) {
+                        nativeSession.pushCpuStateToNative(cpu);
+                    } else {
+                        nativeSession.pushCpuRegsToNative(cpu);
+                    }
+                } else if (res.exitCode == NativeCpuBridge.EXIT_WFI) {
+                    clint.tick(500_000L, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    nativeSession.pushCpuRegsToNative(cpu);
+                } else {
+                    fail("Unexpected trap during Alpine+VirtioConsole UEFI boot: exitCode=" + res.exitCode);
+                }
+            }
+            assertTrue("Alpine EFI stub must complete ExitBootServices()", uefi.isBootServicesExited());
+            String dmesg = extractDmesgFromRam(ram, ramSize);
+            assertTrue("Expected Linux kernel cmdline with console=hvc0 in dmesg", dmesg.contains("console=hvc0"));
+            assertFalse(
+                "Alpine Live ISO cmdline must NOT contain preceding console=ttyS0 so setup-disk picks hvc0",
+                dmesg.contains("console=ttyS0"));
+        } finally {
+            ram.detachNativeHandle();
+            nativeSession.close();
+            isoBackend.close();
+        }
+    }
+
+    @Test
+    public void testRiscVArchitectureActivateUefiBootGatesGopByT4DisplayMode() throws Exception {
+        byte[] efiApp = buildSyntheticUefiTestAppPe();
+        byte[] fat12Esp = buildMinimalFat12Esp("bootriscv64.efi", efiApp);
+        byte[] isoBytes = buildHybridElToritoGptIso(fat12Esp);
+
+        File isoFile = new File(this.tempDir, "t4_mode_gop_gate.iso");
+        try (FileOutputStream fos = new FileOutputStream(isoFile)) {
+            fos.write(isoBytes);
+        }
+
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        Iso9660FileSystem isoFs = new Iso9660FileSystem(isoFile);
+        try {
+            ReadOnlyFileSystem roFs = new ReadOnlyFileSystem(isoFs);
+
+            // 1. MODE_TEXT: activateUefiBoot() MUST pass exposeGop == false (while keeping framebuffer for DTB)!
+            TileEntityScreenT4 t4Text = new TileEntityScreenT4();
+            t4Text.getBuffer()
+                .setResolution(640, 480);
+            t4Text.getBuffer()
+                .setDisplayMode(ScreenT4Buffer.MODE_TEXT);
+            UefiArchSimEnv envText = new UefiArchSimEnv(roFs, t4Text);
+            RiscVArchitecture archText = envText.createArch(32 * 1024 * 1024);
+            assertTrue(archText.initialize());
+            try {
+                ExecutionResult res = runUntilStop(archText, 60);
+                assertTrue(
+                    "Expected clean shutdown in MODE_TEXT, got: " + describe(res),
+                    res instanceof ExecutionResult.Shutdown);
+                assertNotNull(
+                    "FramebufferDevice must still be attached for DTB simple-framebuffer",
+                    archText.getFramebuffer());
+                assertNotNull(archText.getUefiFirmware());
+                assertFalse(
+                    "MODE_TEXT must hide UEFI GOP so GRUB falls back to ConOut",
+                    archText.getUefiFirmware()
+                        .isGopExposed());
+                assertEquals(
+                    0,
+                    archText.getUefiFirmware()
+                        .getGopModeCount());
+                String bannerText = archText.getConsoleBridge()
+                    .getScreenText();
+                assertTrue(
+                    "MODE_TEXT POST banner must advertise UEFI ConOut:\n" + bannerText,
+                    bannerText.contains("simplefb / UEFI ConOut"));
+            } finally {
+                archText.close();
+            }
+
+            // 2. MODE_AUTO & MODE_PIXEL: activateUefiBoot() MUST expose UEFI GOP!
+            int[] gopModes = new int[] { ScreenT4Buffer.MODE_AUTO, ScreenT4Buffer.MODE_PIXEL };
+            for (int i = 0; i < gopModes.length; i++) {
+                TileEntityScreenT4 t4 = new TileEntityScreenT4();
+                t4.getBuffer()
+                    .setResolution(640, 480);
+                t4.getBuffer()
+                    .setDisplayMode(gopModes[i]);
+                UefiArchSimEnv env = new UefiArchSimEnv(roFs, t4);
+                RiscVArchitecture arch = env.createArch(32 * 1024 * 1024);
+                assertTrue(arch.initialize());
+                try {
+                    ExecutionResult res = runUntilStop(arch, 60);
+                    assertTrue(
+                        "Expected clean shutdown for T4 mode=" + gopModes[i] + ", got: " + describe(res),
+                        res instanceof ExecutionResult.Shutdown);
+                    assertNotNull(arch.getUefiFirmware());
+                    assertTrue(
+                        "T4 mode=" + gopModes[i] + " must expose UEFI GOP",
+                        arch.getUefiFirmware()
+                            .isGopExposed());
+                    assertTrue(
+                        arch.getUefiFirmware()
+                            .getGopModeCount() >= 8);
+                    String banner = arch.getConsoleBridge()
+                        .getScreenText();
+                    assertTrue(
+                        "POST banner must advertise UEFI GOP:\n" + banner,
+                        banner.contains("simplefb / UEFI GOP"));
+                } finally {
+                    arch.close();
+                }
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+            isoFs.close();
+        }
+    }
+
+    private static String runStartImageLoadOptionsCase(String initialLoadOptions, boolean virtioConsoleEnabled)
+        throws Exception {
         // Child PE32+: calls BS->HandleProtocol(ImageHandle, &GUID_LOADED_IMAGE, &liPtr),
         // loads li->LoadOptionsSize into s6 (x22) and li->LoadOptions into s7 (x23), then calls RS->ResetSystem!
         byte[] childData = new byte[256];
@@ -1175,8 +1396,13 @@ public class UefiVmIsoBootTest {
         clint.attachCsrs(cpu.getCsrs());
 
         UefiFirmware.BootCandidate cand = UefiFirmware.createStandaloneBootCandidate(parentPe, "/EFI/BOOT/GRUBSIM.EFI");
-        UefiFirmware fw = UefiFirmware
-            .boot(cand, Collections.<UefiFirmware.DriveDescriptor>emptyList(), cpu, clint, uart);
+        UefiFirmware fw;
+        DeviceTreeBuilder.setThreadDefaultVirtioConsole(virtioConsoleEnabled);
+        try {
+            fw = UefiFirmware.boot(cand, Collections.<UefiFirmware.DriveDescriptor>emptyList(), cpu, clint, uart);
+        } finally {
+            DeviceTreeBuilder.setThreadDefaultVirtioConsole(false);
+        }
 
         boolean shutdown = false;
         for (int step = 0; step < 50_000; step++) {
@@ -1888,23 +2114,38 @@ public class UefiVmIsoBootTest {
     private static final class UefiArchSimEnv {
 
         final FileSystem directFs;
+        final TileEntityScreenT4 screenT4;
         final Map<String, String> components = new LinkedHashMap<String, String>();
         final boolean internetTcpEnabled;
         final boolean internetHttpEnabled;
 
         UefiArchSimEnv(FileSystem directFs) {
-            this(directFs, false, false, false);
+            this(directFs, false, false, false, null);
+        }
+
+        UefiArchSimEnv(FileSystem directFs, TileEntityScreenT4 screenT4) {
+            this(directFs, false, false, false, screenT4);
         }
 
         UefiArchSimEnv(FileSystem directFs, boolean withInternetCard, boolean internetTcpEnabled,
             boolean internetHttpEnabled) {
+            this(directFs, withInternetCard, internetTcpEnabled, internetHttpEnabled, null);
+        }
+
+        UefiArchSimEnv(FileSystem directFs, boolean withInternetCard, boolean internetTcpEnabled,
+            boolean internetHttpEnabled, TileEntityScreenT4 screenT4) {
             this.directFs = directFs;
+            this.screenT4 = screenT4;
             this.internetTcpEnabled = internetTcpEnabled;
             this.internetHttpEnabled = internetHttpEnabled;
             this.components.put("eeprom-1", "eeprom");
             this.components.put("fs-iso", "filesystem");
             if (withInternetCard) {
                 this.components.put("inet-1", "internet");
+            }
+            if (screenT4 != null) {
+                this.components.put("gpu-1", "gpu");
+                this.components.put("screen-t4-1", TileEntityScreenT4.COMPONENT_NAME);
             }
         }
 
@@ -1929,6 +2170,22 @@ public class UefiVmIsoBootTest {
                         return null;
                     }
                 });
+            final Component t4Comp = (screenT4 == null) ? null
+                : (Component) Proxy.newProxyInstance(
+                    Component.class.getClassLoader(),
+                    new Class<?>[] { Component.class },
+                    new InvocationHandler() {
+
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) {
+                            String n = method.getName();
+                            if ("address".equals(n)) return "screen-t4-1";
+                            if ("host".equals(n)) return screenT4;
+                            if ("canBeSeenFrom".equals(n)) return Boolean.TRUE;
+                            if ("name".equals(n)) return TileEntityScreenT4.COMPONENT_NAME;
+                            return null;
+                        }
+                    });
             final Network net = (Network) Proxy.newProxyInstance(
                 Network.class.getClassLoader(),
                 new Class<?>[] { Network.class },
@@ -1936,10 +2193,13 @@ public class UefiVmIsoBootTest {
 
                     @Override
                     public Object invoke(Object proxy, Method method, Object[] args) {
-                        if ("node".equals(method.getName()) && args != null
-                            && args.length == 1
-                            && "fs-iso".equals(args[0])) {
-                            return fsComp;
+                        if ("node".equals(method.getName()) && args != null && args.length == 1) {
+                            if ("fs-iso".equals(args[0])) {
+                                return fsComp;
+                            }
+                            if ("screen-t4-1".equals(args[0])) {
+                                return t4Comp;
+                            }
                         }
                         return null;
                     }

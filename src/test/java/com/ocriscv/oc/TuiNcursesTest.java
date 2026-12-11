@@ -412,7 +412,7 @@ public class TuiNcursesTest {
 
         String[][] queries = new String[][] { { "\033[18t", "\033[8;50;160t" }, { "\033[c", "\033[?62;22c" },
             { "\033[>c", "\033[>0;95;0c" }, { "\033[>q", "\033P>|xterm(370)\033\\" },
-            { "\033[?2026$p", "\033[?2026;2$y" }, { "\033[6n", "\033[1;1R" },
+            { "\033[?2026$p", "\033[?2026;2$y" }, { "\033[6n", "\033[1;1R" }, { "\033[?996n", "\033[?997;1n" },
             { "\033]10;?\007", "\033]10;rgb:ffff/ffff/ffff\033\\" },
             { "\033]11;?\033\\", "\033]11;rgb:0000/0000/0000\033\\" }, { "\033P+q544e\033\\", "\033P0+r\033\\" } };
 
@@ -704,6 +704,58 @@ public class TuiNcursesTest {
         } finally {
             DeviceTreeBuilder.setThreadDefaultVirtioConsole(false);
         }
+    }
+
+    @Test
+    public void testVirtioConsoleDriverOkRaisesInitialConfigIrqWhenFSizeNegotiated() {
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, 1024 * 1024);
+        PlicDevice plic = new PlicDevice();
+        VirtioConsoleDevice vcon = new VirtioConsoleDevice(ram, plic);
+        vcon.setSize(200, 75);
+
+        // 1. Without VIRTIO_CONSOLE_F_SIZE negotiated, 0 -> DRIVER_OK must NOT raise INT_CONFIG.
+        vcon.write32(VirtioConsoleDevice.REG_DRIVER_FEATURES_SEL, 0);
+        vcon.write32(VirtioConsoleDevice.REG_DRIVER_FEATURES, 0);
+        vcon.write32(
+            VirtioConsoleDevice.REG_STATUS,
+            0x01 | 0x02 | 0x08 | VirtioConsoleDevice.VIRTIO_CONFIG_S_DRIVER_OK);
+        assertEquals(0, vcon.getInterruptStatus() & VirtioConsoleDevice.VIRTIO_MMIO_INT_CONFIG);
+        assertFalse(plic.isIrqPending(VirtioConsoleDevice.IRQ_NUM));
+
+        // 2. Reset, negotiate VIRTIO_CONSOLE_F_SIZE, then 0 -> DRIVER_OK MUST raise INT_CONFIG once!
+        vcon.write32(VirtioConsoleDevice.REG_STATUS, 0);
+        vcon.write32(VirtioConsoleDevice.REG_DRIVER_FEATURES_SEL, 0);
+        vcon.write32(VirtioConsoleDevice.REG_DRIVER_FEATURES, (int) VirtioConsoleDevice.VIRTIO_CONSOLE_F_SIZE);
+        vcon.write32(VirtioConsoleDevice.REG_DRIVER_FEATURES_SEL, 1);
+        vcon.write32(VirtioConsoleDevice.REG_DRIVER_FEATURES, 1); // VIRTIO_F_VERSION_1
+        // Pre-DRIVER_OK writes (ACKNOWLEDGE | DRIVER | FEATURES_OK) must not raise INT_CONFIG yet.
+        vcon.write32(VirtioConsoleDevice.REG_STATUS, 0x01 | 0x02 | 0x08);
+        assertEquals(0, vcon.getInterruptStatus() & VirtioConsoleDevice.VIRTIO_MMIO_INT_CONFIG);
+
+        // Transition 0 -> DRIVER_OK raises VIRTIO_MMIO_INT_CONFIG + PLIC IRQ 12 immediately!
+        vcon.write32(
+            VirtioConsoleDevice.REG_STATUS,
+            0x01 | 0x02 | 0x08 | VirtioConsoleDevice.VIRTIO_CONFIG_S_DRIVER_OK);
+        assertTrue(
+            "0 -> DRIVER_OK with VIRTIO_CONSOLE_F_SIZE must raise VIRTIO_MMIO_INT_CONFIG",
+            (vcon.getInterruptStatus() & VirtioConsoleDevice.VIRTIO_MMIO_INT_CONFIG) != 0);
+        assertTrue(
+            "0 -> DRIVER_OK initial size IRQ must assert PLIC IRQ 12",
+            plic.isIrqPending(VirtioConsoleDevice.IRQ_NUM));
+
+        // Ack IRQ, then re-writing DRIVER_OK (already DRIVER_OK) must NOT re-raise INT_CONFIG!
+        vcon.write32(VirtioConsoleDevice.REG_INTERRUPT_ACK, VirtioConsoleDevice.VIRTIO_MMIO_INT_CONFIG);
+        assertEquals(0, vcon.getInterruptStatus());
+        assertFalse(plic.isIrqPending(VirtioConsoleDevice.IRQ_NUM));
+
+        vcon.write32(
+            VirtioConsoleDevice.REG_STATUS,
+            0x01 | 0x02 | 0x08 | VirtioConsoleDevice.VIRTIO_CONFIG_S_DRIVER_OK);
+        assertEquals(
+            "Subsequent DRIVER_OK write must be idempotent (no duplicate INT_CONFIG)",
+            0,
+            vcon.getInterruptStatus() & VirtioConsoleDevice.VIRTIO_MMIO_INT_CONFIG);
+        assertFalse(plic.isIrqPending(VirtioConsoleDevice.IRQ_NUM));
     }
 
     private static void setupQueue(VirtioConsoleDevice dev, int queueIdx, int num, long desc, long avail, long used) {

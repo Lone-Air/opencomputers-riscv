@@ -92,6 +92,8 @@ out/
 !gradlew
 !sdk/liboc/install.sh
 !src/main/resources/assets/ocriscv/loot/liboc_sdk/install.sh
+!sdk/liboc/setup-console.sh
+!src/main/resources/assets/ocriscv/loot/liboc_sdk/setup-console.sh
 
 ### Local Build Script Addons ###
 addon.local.gradle

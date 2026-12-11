@@ -1,4 +1,4 @@
-# liboc — OpenComputers RISC-V C11 & Python 3 SDK (v0.14.0)
+# liboc — OpenComputers RISC-V C11 & Python 3 SDK (v0.14.1)
 
 Zero-dependency **pure C11** (`liboc.so.1` / `liboc.a`) and **pure Python 3 stdlib** (`oc` / `oc_gfx`) SDK for unprivileged RISC-V Linux programs running on **OpenComputers RISC-V**:
 
@@ -58,6 +58,21 @@ gcc -O2 my_app.c -loc -o my_app
 # or via pkg-config:
 gcc -O2 my_app.c $(pkg-config --cflags --libs liboc) -o my_app
 ```
+
+## Migrating Existing Alpine `/dev/ttyS0` Disks to `/dev/hvc0` (`setup-console.sh`)
+
+Fresh Alpine Linux installs booted from the UEFI Live ISO (v0.14.1+) automatically boot on VirtIO-Console `/dev/hvc0` with exact hardware `TIOCGWINSZ` (e.g. `200×75` / `160×50`) and live `SIGWINCH` resize support before `tmux`/`ncurses` starts.
+
+If you have an **existing `.svhd` disk** installed on `/dev/ttyS0` (where `tmux` starts with an `80×23` pane inside a full-width status bar), run the included idempotent helper from the mounted SDK floppy as root and reboot:
+
+```sh
+sh /mnt/sdk/setup-console.sh
+reboot
+```
+
+It updates `/etc/inittab` (`hvc0` getty with `xterm-256color`), adds `hvc0` to `/etc/securetty`, replaces `console=ttyS0*` with `console=hvc0` in `/etc/default/grub`, runs `grub-mkconfig -o /boot/grub/grub.cfg` when present, and installs `/etc/profile.d/oc-resize.sh` as a safe `/dev/ttyS0` fallback.
+
+- **T4 Mouse Mode Note**: Use **T4 `Auto` or `Text` mode** for terminal mouse (`tmux` with `set -g mouse on`, `nano -m`, `htop`). **T4 `Pixel` mode** routes pointer events directly to Linux `evdev` `/dev/input/event1` (for Xorg `xf86-input-libinput` + `eudev`, Wayland, SDL2, or `gpm -t evdev -m /dev/input/event1`), which kernel `fbcon` (`tty1`) does not consume.
 
 ## Included C Examples (`examples/`)
 

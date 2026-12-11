@@ -47,7 +47,7 @@ public final class RamMemory {
     private final long baseAddress;
     private long sizeBytes;
     private byte[][] pages;
-    private long nativeHandle;
+    private volatile long nativeHandle;
 
     public RamMemory(int sizeBytes) {
         this(RAM_BASE, (long) sizeBytes);

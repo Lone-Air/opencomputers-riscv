@@ -1,5 +1,7 @@
 package com.ocriscv.cpu;
 
+import java.util.concurrent.atomic.AtomicLongFieldUpdater;
+
 import net.minecraft.nbt.NBTTagCompound;
 
 /**
@@ -161,6 +163,9 @@ public final class CsrFile {
         | (1L << TrapException.CAUSE_LOAD_PAGE_FAULT)
         | (1L << TrapException.CAUSE_STORE_PAGE_FAULT);
 
+    private static final AtomicLongFieldUpdater<CsrFile> MIP_UPDATER = AtomicLongFieldUpdater
+        .newUpdater(CsrFile.class, "mip");
+
     private long misa = MISA_RV64IMAC;
     private long mstatus = DEFAULT_MSTATUS;
     private long medeleg;
@@ -172,7 +177,7 @@ public final class CsrFile {
     private long mepc;
     private long mcause;
     private long mtval;
-    private long mip;
+    private volatile long mip;
     private long mcycle;
     private long minstret;
 
@@ -304,11 +309,31 @@ public final class CsrFile {
     }
 
     public void setMipBits(long mask) {
-        mip |= (mask & MIP_ALL_MASK);
+        long bits = mask & MIP_ALL_MASK;
+        if (bits == 0L) {
+            return;
+        }
+        while (true) {
+            long cur = this.mip;
+            long next = cur | bits;
+            if (next == cur || MIP_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
     }
 
     public void clearMipBits(long mask) {
-        mip &= ~mask;
+        long bits = mask & MIP_ALL_MASK;
+        if (bits == 0L) {
+            return;
+        }
+        while (true) {
+            long cur = this.mip;
+            long next = cur & ~bits;
+            if (next == cur || MIP_UPDATER.compareAndSet(this, cur, next)) {
+                return;
+            }
+        }
     }
 
     public long getMtvec() {
@@ -652,7 +677,16 @@ public final class CsrFile {
                 break;
             case CSR_SIP: {
                 long writableMask = mideleg & MIP_SSIP;
-                mip = (mip & ~writableMask) | (value & writableMask);
+                if (writableMask != 0L) {
+                    long maskedVal = value & writableMask;
+                    while (true) {
+                        long cur = this.mip;
+                        long next = (cur & ~writableMask) | maskedVal;
+                        if (next == cur || MIP_UPDATER.compareAndSet(this, cur, next)) {
+                            break;
+                        }
+                    }
+                }
                 break;
             }
             case CSR_SATP:

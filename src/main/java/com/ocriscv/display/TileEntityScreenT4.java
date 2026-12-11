@@ -151,6 +151,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private volatile VirtioInputDevice attachedVirtioInput;
     private volatile Uart16550Device attachedUart;
     private volatile boolean turboStreamingEnabled;
+    private volatile String lastWriterNodeAddress;
 
     // Client-side tracking (plain primitives; zero client-only class fields!)
     private int clientLastSeq;
@@ -289,7 +290,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     }
 
     public void setInputListener(InputListener listener) {
-        getOrigin().inputListener = listener;
+        TileEntityScreenT4 orig = getOrigin();
+        orig.inputListener = listener;
+        if (listener != null) {
+            orig.lastWriterNodeAddress = null;
+        }
     }
 
     public InputListener getInputListener() {
@@ -698,9 +703,13 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 this.guiOpenPlayers.addAll(donorGuiPlayers);
             }
         }
+        if (this.lastWriterNodeAddress == null && donor.lastWriterNodeAddress != null) {
+            this.lastWriterNodeAddress = donor.lastWriterNodeAddress;
+        }
         donor.inputListener = null;
         donor.attachedVirtioInput = null;
         donor.attachedUart = null;
+        donor.lastWriterNodeAddress = null;
         donor.buffer = null;
     }
 
@@ -755,6 +764,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         VirtioInputDevice savedVinp = oldOrig.attachedVirtioInput;
         Uart16550Device savedUart = oldOrig.attachedUart;
         boolean savedTurbo = oldOrig.turboStreamingEnabled;
+        String savedLastWriter = oldOrig.lastWriterNodeAddress;
         boolean savedAutoRes = oldOrig.autoResolution;
         int savedMode = (oldOrig.buffer != null) ? oldOrig.buffer.getDisplayMode() : ScreenT4Buffer.MODE_AUTO;
         int savedW = (oldOrig.buffer != null) ? oldOrig.buffer.getWidth() : ScreenT4Buffer.DEFAULT_WIDTH;
@@ -785,6 +795,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         excluded.attachedVirtioInput = null;
         excluded.attachedUart = null;
         excluded.turboStreamingEnabled = false;
+        excluded.lastWriterNodeAddress = null;
         synchronized (excluded.syncStateLock) {
             excluded.guiOpenPlayers.clear();
             excluded.fullSyncQueues.clear();
@@ -806,6 +817,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             s.attachedVirtioInput = null;
             s.attachedUart = null;
             s.turboStreamingEnabled = false;
+            s.lastWriterNodeAddress = null;
             synchronized (s.syncStateLock) {
                 s.guiOpenPlayers.clear();
                 s.fullSyncQueues.clear();
@@ -867,6 +879,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             primarySurvivor.attachedVirtioInput = savedVinp;
             primarySurvivor.attachedUart = savedUart;
             primarySurvivor.turboStreamingEnabled = savedTurbo;
+            primarySurvivor.lastWriterNodeAddress = savedLastWriter;
             if (!savedGuiPlayers.isEmpty()) {
                 synchronized (primarySurvivor.syncStateLock) {
                     primarySurvivor.guiOpenPlayers.addAll(savedGuiPlayers);
@@ -899,6 +912,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 excluded.attachedVirtioInput = savedVinp;
                 excluded.attachedUart = savedUart;
                 excluded.turboStreamingEnabled = savedTurbo;
+                excluded.lastWriterNodeAddress = savedLastWriter;
                 if (!savedGuiPlayers.isEmpty()) {
                     synchronized (excluded.syncStateLock) {
                         excluded.guiOpenPlayers.addAll(savedGuiPlayers);
@@ -1039,12 +1053,17 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
         // 1. Broadcast live dirty-tile deltas (<= 24 KiB each).
         int liveSent = 0;
+        int emptyAttempts = 0;
+        final int maxEmptyAttempts = 8;
         while (liveSent < maxLive && totalPacketsSent < maxPacketsThisTick && buf.hasDirtyTiles()) {
             boolean useFastRgb565 = turbo && buf.getDirtyTileCount() > TURBO_FAST_MOTION_DIRTY_THRESHOLD;
             ScreenT4Buffer.EncodedBatch batch = buf
                 .encodeDirtyBatch(batchHint, ScreenT4Buffer.MAX_PACKET_PAYLOAD_BYTES, allowCleanCopy, useFastRgb565);
             if (batch == null) {
-                break;
+                if (!buf.hasDirtyTiles() || ++emptyAttempts >= maxEmptyAttempts) {
+                    break;
+                }
+                continue;
             }
             PacketScreenT4Tile pkt = new PacketScreenT4Tile(
                 xCoord,
@@ -1573,6 +1592,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         inputListener = null;
         attachedVirtioInput = null;
         attachedUart = null;
+        lastWriterNodeAddress = null;
     }
 
     @Override
@@ -1616,7 +1636,34 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
     @Override
     public void onMessage(Message message) {
-        // No custom messages handled.
+        if (message == null || !"computer.stopped".equals(message.name())) {
+            return;
+        }
+        TileEntityScreenT4 orig = getOrigin();
+        if (orig != this || orig.inputListener != null) {
+            return;
+        }
+        Node sender = message.source();
+        String senderAddr = (sender != null) ? sender.address() : null;
+        String writerAddr = orig.lastWriterNodeAddress;
+        if (senderAddr != null && senderAddr.equals(writerAddr)) {
+            orig.lastWriterNodeAddress = null;
+            orig.ensureBufferAllocated()
+                .clear(0x000000);
+        }
+    }
+
+    private void recordWriter(Context context) {
+        if (context == null) {
+            return;
+        }
+        Node callerNode = context.node();
+        if (callerNode != null) {
+            String addr = callerNode.address();
+            if (addr != null && !addr.isEmpty()) {
+                getOrigin().lastWriterNodeAddress = addr;
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1872,6 +1919,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int x = args.checkInteger(0);
         int y = args.checkInteger(1);
         int rgb24 = args.checkInteger(2);
+        recordWriter(context);
         getBuffer().setPixel(x, y, rgb24);
         return new Object[] { Boolean.TRUE };
     }
@@ -1896,6 +1944,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int w = args.checkInteger(2);
         int h = args.checkInteger(3);
         int rgb24 = args.checkInteger(4);
+        recordWriter(context);
         getBuffer().fillRect(x, y, w, h, rgb24);
         return new Object[] { Boolean.TRUE };
     }
@@ -1917,6 +1966,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         if (data == null || data.length < expected) {
             return new Object[] { Boolean.FALSE, "rgb24 data shorter than w*h*3 bytes" };
         }
+        recordWriter(context);
         getBuffer().blitRgb24(x, y, w, h, data);
         return new Object[] { Boolean.TRUE };
     }
@@ -1932,6 +1982,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int h = args.checkInteger(3);
         int dx = args.checkInteger(4);
         int dy = args.checkInteger(5);
+        recordWriter(context);
         getBuffer().copyRect(sx, sy, w, h, dx, dy);
         return new Object[] { Boolean.TRUE };
     }
@@ -1942,6 +1993,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         doc = "function([rgb24:number]):boolean -- Clears the entire screen to the specified 24-bit RGB color (default black).")
     public Object[] clear(Context context, Arguments args) {
         int rgb24 = args.optInteger(0, 0x000000);
+        recordWriter(context);
         getBuffer().clear(rgb24);
         return new Object[] { Boolean.TRUE };
     }
@@ -1956,6 +2008,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         String text = args.checkString(2);
         int fg = args.optInteger(3, 0xFFFFFF);
         int bg = args.optInteger(4, 0x000000);
+        recordWriter(context);
         getBuffer().renderTextString(col, row, text, fg, bg);
         return new Object[] { Boolean.TRUE };
     }

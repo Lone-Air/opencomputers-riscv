@@ -11,8 +11,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -47,6 +49,7 @@ import org.junit.Test;
 
 import com.mojang.authlib.GameProfile;
 import com.ocriscv.OcRiscVConfig;
+import com.ocriscv.OcRiscVMod;
 import com.ocriscv.cpu.CsrFile;
 import com.ocriscv.cpu.NativeCpuBridge;
 import com.ocriscv.cpu.NativeExecutionSession;
@@ -71,11 +74,14 @@ import com.ocriscv.platform.VirtioConsoleDevice;
 import com.ocriscv.platform.VirtioGpuDevice;
 import com.ocriscv.platform.VirtioInputDevice;
 
+import li.cil.oc.api.machine.Arguments;
+import li.cil.oc.api.machine.Context;
 import li.cil.oc.api.machine.ExecutionResult;
 import li.cil.oc.api.machine.Machine;
 import li.cil.oc.api.machine.MachineHost;
 import li.cil.oc.api.machine.Signal;
 import li.cil.oc.api.network.Component;
+import li.cil.oc.api.network.Message;
 import li.cil.oc.api.network.Network;
 import li.cil.oc.api.network.Node;
 import li.cil.oc.api.network.Visibility;
@@ -2750,6 +2756,26 @@ public class ScreenT4Test {
             emit(((imm & 0xFFF) << 20) | (rs1 << 15) | (0 << 12) | (rd << 7) | 0x67);
         }
 
+        void bne(int rs1, int rs2, int offsetBytes) {
+            int b12 = (offsetBytes >>> 12) & 1;
+            int b10_5 = (offsetBytes >>> 5) & 0x3F;
+            int b4_1 = (offsetBytes >>> 1) & 0xF;
+            int b11 = (offsetBytes >>> 11) & 1;
+            emit((b12 << 31) | (b10_5 << 25) | (rs2 << 20) | (rs1 << 15) | (1 << 12) | (b4_1 << 8) | (b11 << 7) | 0x63);
+        }
+
+        void jal(int rd, int offsetBytes) {
+            int b20 = (offsetBytes >>> 20) & 1;
+            int b10_1 = (offsetBytes >>> 1) & 0x3FF;
+            int b11 = (offsetBytes >>> 11) & 1;
+            int b19_12 = (offsetBytes >>> 12) & 0xFF;
+            emit((b20 << 31) | (b10_1 << 21) | (b11 << 20) | (b19_12 << 12) | (rd << 7) | 0x6F);
+        }
+
+        void appendBytes(byte[] raw) {
+            out.write(raw, 0, raw.length);
+        }
+
         byte[] toBytes() {
             return out.toByteArray();
         }
@@ -4562,6 +4588,788 @@ public class ScreenT4Test {
         ram.write16(availAddr + 2L, availCursor[0]);
         gpu.write32(VirtioGpuDevice.REG_QUEUE_NOTIFY, VirtioGpuDevice.QUEUE_CURSOR);
         return ram.readBytes(respAddr, respLen);
+    }
+
+    // -------------------------------------------------------------------------
+    // v0.14.1: T4 GRUB All-Mode Display, Shutdown Blanking, & VirtIO-Input Thread Safety
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testUefiExposeGopFalseFallsBackToConOutWhilePreservingSimpleFbDtb() throws Exception {
+        byte[] grubProbePe = buildSyntheticGrubGopOrConOutPe32Plus();
+
+        // 1. exposeGop == false (T4 MODE_TEXT): LocateProtocol(GOP) fails -> app falls back to ConOut menu,
+        // framebuffer stays untouched, POST banner reports UEFI ConOut, AND DTB still exposes simple-framebuffer!
+        RamMemory ramText = new RamMemory(RamMemory.RAM_BASE, 32 * 1024 * 1024);
+        PhysicalBus busText = new PhysicalBus(ramText);
+        ClintDevice clintText = new ClintDevice();
+        PlicDevice plicText = new PlicDevice();
+        Uart16550Device uartText = new Uart16550Device(plicText);
+        FramebufferDevice fbText = new FramebufferDevice(640, 480);
+        busText.registerDevice(new SysconDevice());
+        busText.registerDevice(clintText);
+        busText.registerDevice(plicText);
+        busText.registerDevice(uartText);
+        busText.registerDevice(fbText);
+
+        RiscVCpu cpuText = new RiscVCpu(busText);
+        clintText.attachCsrs(cpuText.getCsrs());
+        UefiFirmware.BootCandidate candText = UefiFirmware
+            .createStandaloneBootCandidate(grubProbePe, "/EFI/BOOT/GRUBPROBE.EFI");
+        UefiFirmware fwText = UefiFirmware.boot(
+            candText,
+            Collections.<UefiFirmware.DriveDescriptor>emptyList(),
+            cpuText,
+            clintText,
+            uartText,
+            ramText.getSize(),
+            80,
+            30,
+            false,
+            null,
+            fbText,
+            true,
+            true,
+            false);
+
+        assertFalse("exposeGop=false must hide GOP protocol", fwText.isGopExposed());
+        assertEquals("exposeGop=false must register zero GOP modes", 0, fwText.getGopModeCount());
+        runSyntheticEfiUntilExit(cpuText, fwText);
+
+        String uartOutText = uartText.drainTxString();
+        assertTrue(
+            "POST banner must report UEFI ConOut when exposeGop=false:\n" + uartOutText,
+            uartOutText.contains("simplefb / UEFI ConOut"));
+        assertFalse("POST banner must NOT advertise UEFI GOP when exposeGop=false", uartOutText.contains("UEFI GOP"));
+        assertTrue(
+            "GRUB-like EFI app must fall back to ConOut text menu when GOP is hidden:\n" + uartOutText,
+            uartOutText.contains("GNU GRUB MENU"));
+        assertFalse("Framebuffer must have zero GOP writes when exposeGop=false", fbText.hasPixelWrites());
+        String dtbAsciiText = new String(ramText.readBytes(fwText.getFdtBase(), 4096), StandardCharsets.ISO_8859_1);
+        assertTrue(
+            "DTB must STILL advertise simple-framebuffer when exposeGop=false so Linux /dev/fb0 works",
+            dtbAsciiText.contains("simple-framebuffer"));
+
+        // 2. exposeGop == true (T4 MODE_AUTO / MODE_PIXEL): LocateProtocol(GOP) succeeds -> draws gfxterm pixels!
+        RamMemory ramGop = new RamMemory(RamMemory.RAM_BASE, 32 * 1024 * 1024);
+        PhysicalBus busGop = new PhysicalBus(ramGop);
+        ClintDevice clintGop = new ClintDevice();
+        PlicDevice plicGop = new PlicDevice();
+        Uart16550Device uartGop = new Uart16550Device(plicGop);
+        FramebufferDevice fbGop = new FramebufferDevice(640, 480);
+        busGop.registerDevice(new SysconDevice());
+        busGop.registerDevice(clintGop);
+        busGop.registerDevice(plicGop);
+        busGop.registerDevice(uartGop);
+        busGop.registerDevice(fbGop);
+
+        RiscVCpu cpuGop = new RiscVCpu(busGop);
+        clintGop.attachCsrs(cpuGop.getCsrs());
+        UefiFirmware.BootCandidate candGop = UefiFirmware
+            .createStandaloneBootCandidate(grubProbePe, "/EFI/BOOT/GRUBPROBE.EFI");
+        UefiFirmware fwGop = UefiFirmware.boot(
+            candGop,
+            Collections.<UefiFirmware.DriveDescriptor>emptyList(),
+            cpuGop,
+            clintGop,
+            uartGop,
+            ramGop.getSize(),
+            80,
+            30,
+            false,
+            null,
+            fbGop,
+            true,
+            true,
+            true);
+
+        assertTrue("exposeGop=true must expose GOP protocol", fwGop.isGopExposed());
+        assertTrue("exposeGop=true must register multi-mode GOP", fwGop.getGopModeCount() >= 8);
+        runSyntheticEfiUntilExit(cpuGop, fwGop);
+
+        String uartOutGop = uartGop.drainTxString();
+        assertTrue(
+            "POST banner must report UEFI GOP when exposeGop=true:\n" + uartOutGop,
+            uartOutGop.contains("simplefb / UEFI GOP"));
+        assertFalse("GRUB-like EFI app using GOP gfxterm suppresses ConOut menu", uartOutGop.contains("GNU GRUB MENU"));
+        assertTrue("GOP Blt must mark framebuffer as having pixel writes", fbGop.hasPixelWrites());
+        assertEquals(0x0022_AAFF, fbGop.read32((10L * 640L + 10L) * 4L) & 0x00FF_FFFF);
+    }
+
+    @Test
+    public void testT4DisplayModesDuringUefiAndAfterExitBootServices() throws Exception {
+        final TileEntityScreenT4 screenT4 = new TileEntityScreenT4();
+        screenT4.getBuffer()
+            .setResolution(640, 480);
+        final byte[] minimalLinuxKernel = buildMinimalWfiLinuxImage();
+
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            MutableT4MachineEnv env = new MutableT4MachineEnv(screenT4, minimalLinuxKernel, true, false);
+            RiscVArchitecture arch = env.createArch(32 * 1024 * 1024);
+            try {
+                assertTrue(arch.initialize());
+                bootT4ArchToLinux(arch);
+
+                // Attach an active UEFI firmware (bootServicesExited == false) to simulate live UEFI GRUB phase.
+                byte[] grubProbePe = buildSyntheticGrubGopOrConOutPe32Plus();
+                UefiFirmware.BootCandidate cand = UefiFirmware
+                    .createStandaloneBootCandidate(grubProbePe, "/EFI/BOOT/BOOTRISCV64.EFI");
+                RiscVCpu dummyCpu = new RiscVCpu(new PhysicalBus(new RamMemory(RamMemory.RAM_BASE, 32 * 1024 * 1024)));
+                UefiFirmware activeFw = UefiFirmware.boot(
+                    cand,
+                    Collections.<UefiFirmware.DriveDescriptor>emptyList(),
+                    dummyCpu,
+                    new ClintDevice(),
+                    new Uart16550Device(),
+                    32L * 1024L * 1024L,
+                    80,
+                    30,
+                    false,
+                    null,
+                    arch.getFramebuffer(),
+                    true,
+                    true,
+                    true);
+                Field fwField = RiscVArchitecture.class.getDeclaredField("uefiFirmware");
+                fwField.setAccessible(true);
+                fwField.set(arch, activeFw);
+                assertTrue("VM must report UEFI active before ExitBootServices", arch.isUefiActive());
+
+                // Make VirtIO Keyboard ready so we can verify UEFI ConIn keeps keyboard even during GOP display!
+                VirtioInputDevice kbd = arch.getVirtioInput();
+                kbd.write32(VirtioInputDevice.REG_STATUS, 0x0F);
+                kbd.write32(VirtioInputDevice.REG_QUEUE_SEL, VirtioInputDevice.QUEUE_EVENT);
+                kbd.write32(VirtioInputDevice.REG_QUEUE_NUM, 16);
+                kbd.write32(VirtioInputDevice.REG_QUEUE_READY, 1);
+
+                // Render distinctive ConOut text (orange block at top-left cell (0,0) = 0xF0781E).
+                arch.getConsoleBridge()
+                    .feedOutput("\u001B[2J\u001B[H\u001B[38;2;240;120;30m\u2588");
+
+                // 1. MODE_PIXEL with console-only GRUB (uefiActive && !fbHasWrites): MUST show ConOut, NOT black FB!
+                screenT4.getBuffer()
+                    .setDisplayMode(ScreenT4Buffer.MODE_PIXEL);
+                assertFalse(
+                    arch.getFramebuffer()
+                        .hasPixelWrites());
+                arch.syncT4DisplayOnServerThread();
+                assertEquals(
+                    "MODE_PIXEL during UEFI with untouched FB must keep ConOut visible instead of black screen",
+                    0xF0781E,
+                    screenT4.getBuffer()
+                        .getPixel(0, 0));
+
+                // 2. MODE_AUTO before GOP writes: shows ConOut text.
+                screenT4.getBuffer()
+                    .setDisplayMode(ScreenT4Buffer.MODE_AUTO);
+                arch.syncT4DisplayOnServerThread();
+                assertEquals(
+                    0xF0781E,
+                    screenT4.getBuffer()
+                        .getPixel(0, 0));
+
+                // 3. GRUB gfxterm writes GOP pixels (0x0033CC66) during active UEFI:
+                // MODE_AUTO MUST switch to display GRUB gfxterm pixels!
+                arch.getFramebuffer()
+                    .fillRect(0, 0, 64, 64, 0x0033_CC66);
+                assertTrue(
+                    arch.getFramebuffer()
+                        .hasPixelWrites());
+                arch.syncT4DisplayOnServerThread();
+                assertEquals(
+                    "MODE_AUTO must display UEFI GOP graphical GRUB while boot services are active",
+                    0x33CC66,
+                    screenT4.getBuffer()
+                        .getPixel(0, 0));
+
+                // Keyboard during UEFI GOP display MUST still route to UEFI ConIn (UART), NEVER VirtIO Keyboard!
+                int uartRxBefore = arch.getUart()
+                    .getRxCount();
+                screenT4.getInputListener()
+                    .onKeyEvent(28, 28, '\r', true, 0);
+                assertEquals("VirtIO Keyboard must receive 0 events during UEFI", 0, kbd.getPendingEventCount());
+                assertTrue(
+                    "UEFI ConIn (UART) must receive Enter key during graphical GRUB",
+                    arch.getUart()
+                        .getRxCount() > uartRxBefore);
+
+                // 4. MODE_TEXT always renders ConOut even if framebuffer had writes.
+                screenT4.getBuffer()
+                    .setDisplayMode(ScreenT4Buffer.MODE_TEXT);
+                arch.syncT4DisplayOnServerThread();
+                assertEquals(
+                    "MODE_TEXT must always render OcConsoleBridge text",
+                    0xF0781E,
+                    screenT4.getBuffer()
+                        .getPixel(0, 0));
+
+                // 5. Switch back to MODE_AUTO (shows GOP again while UEFI active), then simulate ExitBootServices()!
+                screenT4.getBuffer()
+                    .setDisplayMode(ScreenT4Buffer.MODE_AUTO);
+                arch.syncT4DisplayOnServerThread();
+                assertEquals(
+                    0x33CC66,
+                    screenT4.getBuffer()
+                        .getPixel(0, 0));
+
+                Field ebsField = UefiFirmware.class.getDeclaredField("bootServicesExited");
+                ebsField.setAccessible(true);
+                ebsField.setBoolean(activeFw, true);
+                assertFalse("isUefiActive must immediately flip false on ExitBootServices", arch.isUefiActive());
+
+                // Linux simpledrm/fbcon writes to FramebufferDevice after ExitBootServices:
+                arch.getFramebuffer()
+                    .fillRect(0, 0, 64, 64, 0x0011_99EE);
+                arch.syncT4DisplayOnServerThread();
+                assertEquals(
+                    "MODE_AUTO must snap immediately back to OcConsoleBridge after ExitBootServices (zero simpledrm hijack!)",
+                    0xF0781E,
+                    screenT4.getBuffer()
+                        .getPixel(0, 0));
+
+                // 6. Explicit MODE_PIXEL after ExitBootServices displays /dev/fb0 pixels!
+                screenT4.getBuffer()
+                    .setDisplayMode(ScreenT4Buffer.MODE_PIXEL);
+                arch.syncT4DisplayOnServerThread();
+                assertEquals(
+                    "MODE_PIXEL after ExitBootServices must display /dev/fb0 pixels",
+                    0x1199EE,
+                    screenT4.getBuffer()
+                        .getPixel(0, 0));
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    @Test
+    public void testT4ShutdownClearsToBlackPreservesSnapshotAndHandlesLuaComputerStopped() throws Exception {
+        final byte[] minimalLinuxKernel = buildMinimalWfiLinuxImage();
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            // 1. Real shutdown (RiscVArchitecture.close()) clears T4 ScreenT4Buffer to pure black (0x000000)!
+            TileEntityScreenT4 screenReal = new TileEntityScreenT4();
+            screenReal.getBuffer()
+                .setResolution(256, 256);
+            MutableT4MachineEnv envReal = new MutableT4MachineEnv(screenReal, minimalLinuxKernel, true, false);
+            RiscVArchitecture archReal = envReal.createArch(32 * 1024 * 1024);
+            assertTrue(archReal.initialize());
+            bootT4ArchToLinux(archReal);
+            screenReal.getBuffer()
+                .fillRect(0, 0, 256, 256, 0x0044_AAFF);
+            assertEquals(
+                0x44AAFF,
+                screenReal.getBuffer()
+                    .getPixel(10, 10));
+
+            archReal.close();
+            assertNull("Listener must be detached on close()", screenReal.getInputListener());
+            assertEquals(
+                "Real shutdown close() must clear T4 screen to pure black",
+                0x000000,
+                screenReal.getBuffer()
+                    .getPixel(10, 10));
+            assertTrue(
+                "Cleared T4 buffer must mark dirty tiles for client flush",
+                screenReal.getBuffer()
+                    .hasDirtyTiles());
+
+            // 2. TileEntityScreenT4.updateEntity() must retry past leading hash-matched already-black tiles
+            // so trailing non-black tiles clear in a SINGLE tick instead of stalling!
+            final List<PacketScreenT4Tile> sentPackets = new ArrayList<PacketScreenT4Tile>();
+            TileEntityScreenT4 clearScreen = new TileEntityScreenT4() {
+
+                @Override
+                public void markDirty() {}
+
+                @Override
+                protected void sendTilePacketToPlayer(PacketScreenT4Tile pkt, EntityPlayerMP player) {
+                    sentPackets.add(pkt);
+                }
+            };
+            clearScreen.xCoord = 0;
+            clearScreen.yCoord = 64;
+            clearScreen.zCoord = 0;
+            clearScreen.setOrientationMeta(BlockScreenT4.META_WALL_SOUTH);
+            // 512x512 = 16x16 = 256 tiles; first 192 tiles are already black, last 64 tiles are lit.
+            clearScreen.getBuffer()
+                .setResolution(512, 512);
+            clearScreen.getBuffer()
+                .fillRect(0, 384, 512, 128, 0x00FF_5500);
+            // Drain all initial dirty tiles so sentTileHashes records the top 192 tiles as known-black!
+            while (clearScreen.getBuffer()
+                .hasDirtyTiles()) {
+                clearScreen.getBuffer()
+                    .encodeDirtyBatch(64, ScreenT4Buffer.MAX_PACKET_PAYLOAD_BYTES, true, false);
+            }
+
+            World fakeWorld = allocateUninitializedForTest(DummyStressServerWorld.class);
+            fakeWorld.isRemote = false;
+            DummyStressPlayerMP viewer = allocateUninitializedForTest(DummyStressPlayerMP.class);
+            viewer.posX = 0.5D;
+            viewer.posY = 64.5D;
+            viewer.posZ = 2.0D;
+            viewer.worldObj = fakeWorld;
+            viewer.id = UUID.nameUUIDFromBytes("ClearFlushPlayer".getBytes(StandardCharsets.UTF_8));
+            viewer.name = "ClearFlushPlayer";
+            List<EntityPlayer> players = new ArrayList<EntityPlayer>();
+            players.add(viewer);
+            fakeWorld.playerEntities = players;
+            clearScreen.setWorldObj(fakeWorld);
+            Field addedField = TileEntityScreenT4.class.getDeclaredField("addedToNetwork");
+            addedField.setAccessible(true);
+            addedField.setBoolean(clearScreen, true);
+            Field mbField = TileEntityScreenT4.class.getDeclaredField("shouldCheckMultiBlock");
+            mbField.setAccessible(true);
+            mbField.setBoolean(clearScreen, false);
+
+            // Now clear(0x000000): marks all 256 tiles dirty; first 3 batches (192 tiles) hash-match black -> null,
+            // 4th batch (tiles 192..255) carries the actual black clear! Single updateEntity() MUST flush it!
+            clearScreen.getBuffer()
+                .clear(0x000000);
+            clearScreen.updateEntity();
+            assertEquals(
+                "updateEntity() must skip leading already-black null batches and flush clear packet in 1 tick",
+                1,
+                sentPackets.size());
+            assertFalse(
+                "All dirty tiles must be drained after clearing",
+                clearScreen.getBuffer()
+                    .hasDirtyTiles());
+
+            // 3. Chunk-unload snapshot (pendingUnloadSnapshot), snapshotWrittenThisLifecycle, and server-stop close()
+            // MUST preserve T4 pixels (do NOT clear to black!).
+            for (int mode = 0; mode < 3; mode++) {
+                TileEntityScreenT4 snapScreen = new TileEntityScreenT4();
+                snapScreen.getBuffer()
+                    .setResolution(256, 256);
+                MutableT4MachineEnv snapEnv = new MutableT4MachineEnv(snapScreen, minimalLinuxKernel, true, false);
+                RiscVArchitecture snapArch = snapEnv.createArch(32 * 1024 * 1024);
+                assertTrue(snapArch.initialize());
+                bootT4ArchToLinux(snapArch);
+                snapScreen.getBuffer()
+                    .fillRect(0, 0, 64, 64, 0x0088_CC22);
+
+                if (mode == 0) {
+                    snapArch.markPendingUnloadSnapshot();
+                } else if (mode == 1) {
+                    Field f = RiscVArchitecture.class.getDeclaredField("snapshotWrittenThisLifecycle");
+                    f.setAccessible(true);
+                    f.setBoolean(snapArch, true);
+                } else {
+                    OcRiscVMod.setServerStoppingForTest(true);
+                }
+                try {
+                    snapArch.close();
+                } finally {
+                    OcRiscVMod.setServerStoppingForTest(false);
+                }
+                assertEquals(
+                    "Snapshot/server-stop close() mode=" + mode + " must preserve T4 pixels",
+                    0x88CC22,
+                    snapScreen.getBuffer()
+                        .getPixel(8, 8));
+            }
+
+            // 4. TileEntityScreenT4.onMessage("computer.stopped") for Lua / M-mode screen_t4 users:
+            TileEntityScreenT4 luaScreen = new TileEntityScreenT4();
+            luaScreen.getBuffer()
+                .setResolution(256, 256);
+            Context ctxCompA = makeMockOcContext("comp-lua-A");
+            Arguments setPixArgs = makeMockOcArgs(Integer.valueOf(4), Integer.valueOf(5), Integer.valueOf(0x00EE_3344));
+            luaScreen.setPixel(ctxCompA, setPixArgs);
+            assertEquals(
+                0xEE3344,
+                luaScreen.getBuffer()
+                    .getPixel(4, 5));
+
+            // Unrelated computer B stopping MUST NOT blank computer A's screen!
+            luaScreen.onMessage(makeMockOcMessage("computer.stopped", "comp-lua-B"));
+            assertEquals(
+                "Unrelated computer.stopped must NOT blank another computer's screen",
+                0xEE3344,
+                luaScreen.getBuffer()
+                    .getPixel(4, 5));
+
+            // Matching computer A stopping with inputListener == null MUST clear to black!
+            luaScreen.onMessage(makeMockOcMessage("computer.stopped", "comp-lua-A"));
+            assertEquals(
+                "Matching writer computer.stopped must clear T4 screen to pure black",
+                0x000000,
+                luaScreen.getBuffer()
+                    .getPixel(4, 5));
+
+            // When a Linux VM owns the screen (inputListener != null), computer.stopped MUST be ignored!
+            luaScreen.setPixel(ctxCompA, setPixArgs);
+            luaScreen.setInputListener(new TileEntityScreenT4.InputListener() {
+
+                @Override
+                public void onKeyEvent(int l, int k, char c, boolean p, int m) {}
+
+                @Override
+                public void onMouseMove(int px, int py, int w, int h, int b, int m) {}
+
+                @Override
+                public void onMouseButton(int b, boolean p, int px, int py, int w, int h, int m) {}
+
+                @Override
+                public void onMouseScroll(int d, int px, int py, int w, int h, int m) {}
+            });
+            luaScreen.onMessage(makeMockOcMessage("computer.stopped", "comp-lua-A"));
+            assertEquals(
+                "Active Linux VM (inputListener != null) must ignore computer.stopped",
+                0xEE3344,
+                luaScreen.getBuffer()
+                    .getPixel(4, 5));
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    @Test
+    public void testVirtioInputThreadSafetyVolatileAndNativeDeferral() throws Exception {
+        // 1. Reflection audit: cross-thread state fields MUST be volatile!
+        Field ebsField = UefiFirmware.class.getDeclaredField("bootServicesExited");
+        assertTrue("UefiFirmware.bootServicesExited must be volatile", Modifier.isVolatile(ebsField.getModifiers()));
+        Field mipField = CsrFile.class.getDeclaredField("mip");
+        assertTrue("CsrFile.mip must be volatile", Modifier.isVolatile(mipField.getModifiers()));
+        Field nativeHandleField = RamMemory.class.getDeclaredField("nativeHandle");
+        assertTrue("RamMemory.nativeHandle must be volatile", Modifier.isVolatile(nativeHandleField.getModifiers()));
+
+        // 2. Concurrent CsrFile.setMipBits / clearMipBits stress: orthogonal bits must never be lost!
+        final CsrFile csrs = new CsrFile();
+        final CountDownLatch csrGate = new CountDownLatch(1);
+        final AtomicReference<Throwable> csrErr = new AtomicReference<Throwable>();
+        Thread tTimer = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                try {
+                    csrGate.await();
+                    for (int i = 0; i < 20000; i++) {
+                        csrs.setMipBits(CsrFile.MIP_STIP);
+                        csrs.clearMipBits(CsrFile.MIP_STIP);
+                    }
+                } catch (Throwable t) {
+                    csrErr.compareAndSet(null, t);
+                }
+            }
+        }, "csr-mip-timer");
+        Thread tExt = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                try {
+                    csrGate.await();
+                    for (int i = 0; i < 20000; i++) {
+                        csrs.setMipBits(CsrFile.MIP_SEIP);
+                        if ((csrs.getMip() & CsrFile.MIP_SEIP) == 0L) {
+                            throw new AssertionError("MIP_SEIP lost during concurrent MIP_STIP toggle!");
+                        }
+                        csrs.clearMipBits(CsrFile.MIP_SEIP);
+                    }
+                } catch (Throwable t) {
+                    csrErr.compareAndSet(null, t);
+                }
+            }
+        }, "csr-mip-ext");
+        tTimer.start();
+        tExt.start();
+        csrGate.countDown();
+        tTimer.join(10000L);
+        tExt.join(10000L);
+        assertNull("Concurrent CsrFile.mip CAS failed: " + csrErr.get(), csrErr.get());
+        assertEquals(0L, csrs.getMip());
+
+        // 3. When nativeSession != null (NativeLoader available), Netty callbacks MUST defer VirtQueue RAM writes
+        // to the OC Worker Thread (zero Netty -> NativeCpuBridge.writeRam* race!), then runThreaded() delivers them!
+        if (!NativeLoader.isAvailable()) {
+            return;
+        }
+        final TileEntityScreenT4 screenT4 = new TileEntityScreenT4();
+        screenT4.getBuffer()
+            .setResolution(640, 480);
+        final byte[] minimalLinuxKernel = buildMinimalWfiLinuxImage();
+
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = true;
+        try {
+            MutableT4MachineEnv env = new MutableT4MachineEnv(screenT4, minimalLinuxKernel, true, false);
+            final RiscVArchitecture arch = env.createArch(32 * 1024 * 1024);
+            try {
+                assertTrue(arch.initialize());
+                assertTrue("Native session must be active for native deferral test", arch.isNativeAccelerated());
+                bootT4ArchToLinux(arch);
+
+                RamMemory ram = arch.getCpu()
+                    .getRam();
+                PhysicalBus bus = (PhysicalBus) arch.getCpu()
+                    .getBus();
+                bus.write32(PlicDevice.BASE_ADDR + 11L * 4L, 1);
+                bus.write32(PlicDevice.BASE_ADDR + 18L * 4L, 1);
+                bus.write32(PlicDevice.BASE_ADDR + PlicDevice.ENABLE_CTX1_OFFSET, (1 << 11) | (1 << 18));
+                bus.write32(PlicDevice.BASE_ADDR + PlicDevice.THRESHOLD_CTX1_OFFSET, 0);
+
+                VirtioInputDevice kbd = arch.getVirtioInput();
+                VirtioInputDevice ptr = arch.getVirtioInputPointer();
+                long base = ram.getBaseAddress() + 0x40_0000L;
+                setupVirtioInputEventRing(
+                    ram,
+                    kbd,
+                    base + 0x1000L,
+                    base + 0x2000L,
+                    base + 0x3000L,
+                    base + 0x4000L,
+                    16,
+                    true);
+                setupVirtioInputEventRing(
+                    ram,
+                    ptr,
+                    base + 0x6000L,
+                    base + 0x7000L,
+                    base + 0x8000L,
+                    base + 0x9000L,
+                    16,
+                    true);
+
+                screenT4.getBuffer()
+                    .setDisplayMode(ScreenT4Buffer.MODE_PIXEL);
+                arch.flushPendingConsoleOnServerThread();
+
+                // Netty IO callback enqueues events WITHOUT touching native guest RAM yet!
+                final TileEntityScreenT4.InputListener listener = screenT4.getInputListener();
+                assertNotNull(listener);
+                listener.onKeyEvent(30, 30, 'a', true, 0);
+                listener.onMouseButton(0, true, 320, 240, 640, 480, 0);
+
+                assertTrue("Native session must set pendingVirtioInputFlush flag", arch.isPendingVirtioInputFlush());
+                assertEquals(
+                    "Netty thread must NOT write keyboard eventq RAM while native session is active",
+                    0,
+                    ram.read16(base + 0x3002L) & 0xFFFF);
+                assertEquals(
+                    "Netty thread must NOT write tablet eventq RAM while native session is active",
+                    0,
+                    ram.read16(base + 0x8002L) & 0xFFFF);
+                assertEquals(2, kbd.getPendingEventCount());
+                assertEquals(5, ptr.getPendingEventCount());
+
+                // OC Worker Thread runThreaded() immediately flushes all queued events & asserts PLIC IRQ!
+                arch.runThreaded(false);
+                assertFalse("pendingVirtioInputFlush must clear after worker flush", arch.isPendingVirtioInputFlush());
+                assertEquals(2, ram.read16(base + 0x3002L) & 0xFFFF);
+                assertEquals(5, ram.read16(base + 0x8002L) & 0xFFFF);
+                assertEquals(0, kbd.getPendingEventCount());
+                assertEquals(0, ptr.getPendingEventCount());
+                assertTrue(
+                    "Worker flush must assert MIP_SEIP for VirtIO-Input IRQ 11/18",
+                    (arch.getCpu()
+                        .getCsrs()
+                        .getMip() & CsrFile.MIP_SEIP) != 0L);
+
+                // Concurrent Netty mouse/key flood vs OC Worker Thread runThreaded() + close(): zero crash/UAF!
+                final CountDownLatch floodGate = new CountDownLatch(1);
+                final AtomicReference<Throwable> floodErr = new AtomicReference<Throwable>();
+                Thread nettyFlood = new Thread(new Runnable() {
+
+                    @Override
+                    public void run() {
+                        try {
+                            floodGate.await();
+                            for (int i = 0; i < 400; i++) {
+                                listener.onMouseMove(i % 640, (i * 3) % 480, 640, 480, -1, 0);
+                                listener.onMouseButton(0, (i & 1) == 0, i % 640, (i * 3) % 480, 640, 480, 0);
+                                listener.onKeyEvent(30, 30, 'a', (i & 1) == 0, 0);
+                            }
+                        } catch (Throwable t) {
+                            floodErr.compareAndSet(null, t);
+                        }
+                    }
+                }, "t4-native-netty-flood");
+                nettyFlood.start();
+                floodGate.countDown();
+                for (int slice = 0; slice < 25; slice++) {
+                    arch.runThreaded(false);
+                }
+                arch.close();
+                nettyFlood.join(10000L);
+                assertNull("Concurrent Netty input vs native run/close threw: " + floodErr.get(), floodErr.get());
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    private static void runSyntheticEfiUntilExit(RiscVCpu cpu, UefiFirmware fw) throws Exception {
+        boolean exited = false;
+        for (int step = 0; step < 50000; step++) {
+            RiscVCpu.StepOutcome r = cpu.step();
+            if (r == RiscVCpu.StepOutcome.ECALL || r == RiscVCpu.StepOutcome.SBI_ECALL) {
+                if (fw.isStubPc(cpu.getPc())) {
+                    UefiFirmware.Action act = fw.handleEcall(cpu);
+                    if (act == UefiFirmware.Action.SHUTDOWN || act == UefiFirmware.Action.IMAGE_EXITED) {
+                        exited = true;
+                        break;
+                    }
+                    continue;
+                }
+                throw new AssertionError("Unexpected non-UEFI ECALL at PC=0x" + Long.toHexString(cpu.getPc()));
+            }
+            if (r == RiscVCpu.StepOutcome.UNHANDLED_TRAP) {
+                throw new AssertionError("Unhandled trap in EFI app: " + cpu.getLastUnhandledTrap());
+            }
+        }
+        assertTrue("Synthetic EFI app must complete cleanly", exited);
+    }
+
+    private static byte[] buildSyntheticGrubGopOrConOutPe32Plus() {
+        byte[] data = new byte[512];
+        // +0x00: GUID_GRAPHICS_OUTPUT
+        System.arraycopy(UefiConstants.GUID_GRAPHICS_OUTPUT.bytes, 0, data, 0x00, 16);
+        // +0x20: VideoFill pixel (0x0022AAFF)
+        putLe32(data, 0x20, 0x0022_AAFF);
+        // +0x40: UTF-16LE "GNU GRUB MENU\r\n\0"
+        String menuText = "GNU GRUB MENU\r\n";
+        for (int i = 0; i < menuText.length(); i++) {
+            char c = menuText.charAt(i);
+            data[0x40 + i * 2] = (byte) (c & 0xFF);
+            data[0x40 + i * 2 + 1] = (byte) ((c >>> 8) & 0xFF);
+        }
+
+        // GOP gfxterm branch: GOP->Blt(gop, s5+0x20, BLT_VIDEO_FILL=0, 0, 0, 8, 8, 16, Height=16, Delta=0)
+        Rv64Asm gopBranch = new Rv64Asm();
+        gopBranch.ld(20, 21, 0x80); // s4 = gop
+        gopBranch.addi(6, 0, 16);
+        gopBranch.sd(6, 2, 0); // [sp+0] = Height = 16
+        gopBranch.sd(0, 2, 8); // [sp+8] = Delta = 0
+        gopBranch.addi(10, 20, 0); // a0 = gop
+        gopBranch.addi(11, 21, 0x20); // a1 = &fillPixel
+        gopBranch.addi(12, 0, UefiConstants.BLT_VIDEO_FILL); // a2 = op
+        gopBranch.addi(13, 0, 0); // a3 = srcX
+        gopBranch.addi(14, 0, 0); // a4 = srcY
+        gopBranch.addi(15, 0, 8); // a5 = dstX
+        gopBranch.addi(16, 0, 8); // a6 = dstY
+        gopBranch.addi(17, 0, 16); // a7 = width
+        gopBranch.ld(5, 20, 0x10); // gop->Blt
+        gopBranch.jalr(1, 5, 0);
+        byte[] gopBytes = gopBranch.toBytes();
+
+        // ConOut fallback branch: ST->ConOut->OutputString(ST->ConOut, L"GNU GRUB MENU\r\n")
+        Rv64Asm conOutBranch = new Rv64Asm();
+        conOutBranch.ld(10, 8, 0x40); // a0 = ST->ConOut
+        conOutBranch.addi(11, 21, 0x40); // a1 = L"GNU GRUB MENU\r\n"
+        conOutBranch.ld(5, 10, 0x08); // ConOut->OutputString
+        conOutBranch.jalr(1, 5, 0);
+        byte[] conOutBytes = conOutBranch.toBytes();
+
+        Rv64Asm a = new Rv64Asm();
+        a.addi(8, 11, 0); // s0 = SystemTable (offset 0)
+        a.ld(18, 8, 0x60); // s2 = ST->BootServices (offset 4)
+        a.ld(19, 8, 0x58); // s3 = ST->RuntimeServices (offset 8)
+        a.auipc(21, 1); // s5 = pc + 0x1000 (offset 12)
+        a.addi(21, 21, -12); // s5 = .data base (RVA 0x2000)
+        a.addi(2, 2, -32); // reserve stack
+
+        // BS->LocateProtocol(&GUID_GRAPHICS_OUTPUT, NULL, &gopPtr [s5+0x80])
+        a.addi(10, 21, 0x00);
+        a.addi(11, 0, 0);
+        a.addi(12, 21, 0x80);
+        a.ld(5, 18, 0x140);
+        a.jalr(1, 5, 0);
+        a.sd(10, 21, 0x100);
+
+        // If status != EFI_SUCCESS (0), branch over gopBytes + jal(4) to conOutBranch
+        a.bne(10, 0, 4 + gopBytes.length + 4);
+        a.appendBytes(gopBytes);
+        // Jump over conOutBranch to shutdown
+        a.jal(0, 4 + conOutBytes.length);
+        a.appendBytes(conOutBytes);
+
+        // RS->ResetSystem(EFI_RESET_SHUTDOWN=2, 0, 0, NULL)
+        a.addi(10, 0, UefiConstants.EFI_RESET_SHUTDOWN);
+        a.addi(11, 0, 0);
+        a.addi(12, 0, 0);
+        a.addi(13, 0, 0);
+        a.ld(5, 19, 0x68);
+        a.jalr(1, 5, 0);
+
+        return packMinimalPe32Plus(a.toBytes(), data);
+    }
+
+    private static Context makeMockOcContext(final String nodeAddress) {
+        final Node node = (Node) Proxy
+            .newProxyInstance(Node.class.getClassLoader(), new Class<?>[] { Node.class }, new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("address".equals(method.getName())) return nodeAddress;
+                    return defaultReturn(method.getReturnType());
+                }
+            });
+        return (Context) Proxy.newProxyInstance(
+            Context.class.getClassLoader(),
+            new Class<?>[] { Context.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("node".equals(method.getName())) return node;
+                    return defaultReturn(method.getReturnType());
+                }
+            });
+    }
+
+    private static Arguments makeMockOcArgs(final Object... values) {
+        return (Arguments) Proxy.newProxyInstance(
+            Arguments.class.getClassLoader(),
+            new Class<?>[] { Arguments.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String n = method.getName();
+                    if ("checkInteger".equals(n) && args != null && args.length == 1) {
+                        return Integer.valueOf(((Number) values[((Number) args[0]).intValue()]).intValue());
+                    }
+                    if ("count".equals(n)) {
+                        return Integer.valueOf(values.length);
+                    }
+                    return defaultReturn(method.getReturnType());
+                }
+            });
+    }
+
+    private static Message makeMockOcMessage(final String name, final String senderAddress) {
+        final Node src = (Node) Proxy
+            .newProxyInstance(Node.class.getClassLoader(), new Class<?>[] { Node.class }, new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("address".equals(method.getName())) return senderAddress;
+                    return defaultReturn(method.getReturnType());
+                }
+            });
+        return (Message) Proxy.newProxyInstance(
+            Message.class.getClassLoader(),
+            new Class<?>[] { Message.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String n = method.getName();
+                    if ("name".equals(n)) return name;
+                    if ("source".equals(n)) return src;
+                    if ("data".equals(n)) return new Object[0];
+                    return defaultReturn(method.getReturnType());
+                }
+            });
     }
 
     private static boolean pixelsEqual(ScreenT4Buffer a, ScreenT4Buffer b) {

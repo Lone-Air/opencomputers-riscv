@@ -32,12 +32,16 @@ import org.junit.Test;
 
 import com.mojang.authlib.GameProfile;
 import com.ocriscv.OcRiscVConfig;
+import com.ocriscv.cpu.CsrFile;
+import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.display.BlockScreenT4;
 import com.ocriscv.display.PacketScreenT4Input;
 import com.ocriscv.display.ScreenT4Buffer;
 import com.ocriscv.display.TileEntityScreenT4;
+import com.ocriscv.platform.PhysicalBus;
 import com.ocriscv.platform.PlicDevice;
 import com.ocriscv.platform.Uart16550Device;
+import com.ocriscv.platform.VirtioConsoleDevice;
 import com.ocriscv.platform.VirtioInputDevice;
 
 import io.netty.buffer.ByteBuf;
@@ -315,6 +319,158 @@ public class TtyInputAndMouseTest {
         bridge.reset();
         assertFalse(bridge.isMouseTrackingEnabled());
         assertEquals(OcConsoleBridge.MOUSE_ENCODING_NORMAL, bridge.getMouseEncodingMode());
+
+        // 6. Verify OcConsoleBridge replies \033[?997;1n (dark theme) to tmux 3.6 ESC[?996n query
+        bridge.feedOutput("\033[?996n".getBytes(StandardCharsets.US_ASCII), 0, 7, sink);
+        assertEquals("\033[?997;1n", sink.allAscii());
+        sink.clear();
+    }
+
+    @Test
+    public void testHvcTxListenerAndServerThreadResizeImmediatelyAssertPlicIrq12() throws Exception {
+        final TileEntityScreenT4 screenT4 = new TileEntityScreenT4();
+        screenT4.getBuffer()
+            .setResolution(1280, 800); // 160x50 text grid
+
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            MultiTtyEnv env = new MultiTtyEnv(buildMinimalWfiLinuxImage(), screenT4, true, 160, 50);
+            RiscVArchitecture arch = env.createArch(32 * 1024 * 1024);
+            assertTrue(arch.initialize());
+            try {
+                bootToLinuxMode(arch);
+                arch.flushPendingConsoleOnServerThread();
+
+                RamMemory ram = arch.getCpu()
+                    .getRam();
+                PhysicalBus bus = (PhysicalBus) arch.getCpu()
+                    .getBus();
+                VirtioConsoleDevice hvc = arch.getVirtioConsole();
+                assertNotNull(hvc);
+
+                // Enable PLIC IRQ 12 (VirtIO-Console) on S-mode context 1.
+                bus.write32(PlicDevice.BASE_ADDR + (long) VirtioConsoleDevice.IRQ_NUM * 4L, 1);
+                bus.write32(PlicDevice.BASE_ADDR + PlicDevice.ENABLE_CTX1_OFFSET, 1 << VirtioConsoleDevice.IRQ_NUM);
+                bus.write32(PlicDevice.BASE_ADDR + PlicDevice.THRESHOLD_CTX1_OFFSET, 0);
+
+                // Set up RX (queue 0) and TX (queue 1) virtqueues in guest RAM and negotiate F_SIZE.
+                long base = ram.getBaseAddress() + 0x50_0000L;
+                long rxDesc = base + 0x1000L;
+                long rxAvail = base + 0x2000L;
+                long rxUsed = base + 0x3000L;
+                long rxBuf = base + 0x4000L;
+                long txDesc = base + 0x6000L;
+                long txAvail = base + 0x7000L;
+                long txUsed = base + 0x8000L;
+                long txBuf = base + 0x9000L;
+
+                setupHvcQueue(hvc, VirtioConsoleDevice.QUEUE_RX, 16, rxDesc, rxAvail, rxUsed);
+                setupHvcQueue(hvc, VirtioConsoleDevice.QUEUE_TX, 16, txDesc, txAvail, txUsed);
+
+                // Post two writable RX descriptors so replies flush immediately into guest RAM (pendingRxCount == 0).
+                for (int i = 0; i < 2; i++) {
+                    ram.write64(rxDesc + (long) i * 16L, rxBuf + (long) i * 256L);
+                    ram.write32(rxDesc + (long) i * 16L + 8L, 256);
+                    ram.write16(rxDesc + (long) i * 16L + 12L, VirtioConsoleDevice.VRING_DESC_F_WRITE);
+                    ram.write16(rxDesc + (long) i * 16L + 14L, 0);
+                    ram.write16(rxAvail + 4L + (long) i * 2L, i);
+                }
+                ram.write16(rxAvail + 2L, 2);
+
+                hvc.write32(VirtioConsoleDevice.REG_DRIVER_FEATURES_SEL, 0);
+                hvc.write32(VirtioConsoleDevice.REG_DRIVER_FEATURES, (int) VirtioConsoleDevice.VIRTIO_CONSOLE_F_SIZE);
+                hvc.write32(VirtioConsoleDevice.REG_DRIVER_FEATURES_SEL, 1);
+                hvc.write32(VirtioConsoleDevice.REG_DRIVER_FEATURES, 1);
+                hvc.write32(
+                    VirtioConsoleDevice.REG_STATUS,
+                    0x01 | 0x02 | 0x08 | VirtioConsoleDevice.VIRTIO_CONFIG_S_DRIVER_OK);
+
+                // Ack initial config-change IRQ so MIP_SEIP is cleanly 0 before TX query test.
+                assertTrue((hvc.getInterruptStatus() & VirtioConsoleDevice.VIRTIO_MMIO_INT_CONFIG) != 0);
+                hvc.write32(VirtioConsoleDevice.REG_INTERRUPT_ACK, VirtioConsoleDevice.VIRTIO_MMIO_INT_CONFIG);
+                arch.getCpu()
+                    .getCsrs()
+                    .clearMipBits(CsrFile.MIP_SEIP);
+                assertEquals(
+                    0L,
+                    arch.getCpu()
+                        .getCsrs()
+                        .getMip() & CsrFile.MIP_SEIP);
+
+                // 1. Guest sends ESC[18t + ESC[?996n on hvc0 TX virtqueue.
+                // Both replies flush IMMEDIATELY into RX virtqueue (pendingRxCount stays 0!),
+                // and hvc.setTxListener MUST assert MIP_SEIP immediately via hvc.getInterruptStatus() != 0!
+                byte[] probe = "\033[18t\033[?996n".getBytes(StandardCharsets.US_ASCII);
+                ram.writeBytes(txBuf, probe);
+                ram.write64(txDesc, txBuf);
+                ram.write32(txDesc + 8L, probe.length);
+                ram.write16(txDesc + 12L, 0);
+                ram.write16(txDesc + 14L, 0);
+                ram.write16(txAvail + 4L, 0);
+                ram.write16(txAvail + 2L, 1);
+                hvc.write32(VirtioConsoleDevice.REG_QUEUE_NOTIFY, VirtioConsoleDevice.QUEUE_TX);
+
+                assertEquals("Replies must flush immediately into RX virtqueue", 0, hvc.getPendingRxCount());
+                assertEquals("Two reply buffers must be placed in RX used ring", 2, ram.read16(rxUsed + 2L) & 0xFFFF);
+                int len0 = ram.read32(rxUsed + 8L);
+                int len1 = ram.read32(rxUsed + 16L);
+                String reply0 = new String(ram.readBytes(rxBuf, len0), StandardCharsets.US_ASCII);
+                String reply1 = new String(ram.readBytes(rxBuf + 256L, len1), StandardCharsets.US_ASCII);
+                assertEquals("\033[8;50;160t", reply0);
+                assertEquals("\033[?997;1n", reply1);
+                assertTrue(
+                    "hvc.setTxListener must assert MIP_SEIP immediately even when pendingRxCount == 0",
+                    (arch.getCpu()
+                        .getCsrs()
+                        .getMip() & CsrFile.MIP_SEIP) != 0L);
+
+                // 2. Ack VRING IRQ, resize classic GPU/console dimensions, and call
+                // flushPendingConsoleOnServerThread():
+                // hvc.setSize() + flushConsoleIrq() MUST assert MIP_SEIP immediately for live SIGWINCH!
+                hvc.write32(VirtioConsoleDevice.REG_INTERRUPT_ACK, VirtioConsoleDevice.VIRTIO_MMIO_INT_VRING);
+                arch.getCpu()
+                    .getCsrs()
+                    .clearMipBits(CsrFile.MIP_SEIP);
+                assertEquals(
+                    0L,
+                    arch.getCpu()
+                        .getCsrs()
+                        .getMip() & CsrFile.MIP_SEIP);
+
+                env.gpuW = 120;
+                env.gpuH = 40;
+                arch.getConsoleBridge()
+                    .resize(120, 40);
+                arch.flushPendingConsoleOnServerThread();
+
+                assertEquals(120, hvc.getCols());
+                assertEquals(40, hvc.getRows());
+                assertTrue((hvc.getInterruptStatus() & VirtioConsoleDevice.VIRTIO_MMIO_INT_CONFIG) != 0);
+                assertTrue(
+                    "flushPendingConsoleOnServerThread must assert MIP_SEIP immediately after hvc.setSize()",
+                    (arch.getCpu()
+                        .getCsrs()
+                        .getMip() & CsrFile.MIP_SEIP) != 0L);
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    private static void setupHvcQueue(VirtioConsoleDevice dev, int queueIdx, int num, long desc, long avail,
+        long used) {
+        dev.write32(VirtioConsoleDevice.REG_QUEUE_SEL, queueIdx);
+        dev.write32(VirtioConsoleDevice.REG_QUEUE_NUM, num);
+        dev.write32(VirtioConsoleDevice.REG_QUEUE_DESC_LOW, (int) desc);
+        dev.write32(VirtioConsoleDevice.REG_QUEUE_DESC_HIGH, (int) (desc >>> 32));
+        dev.write32(VirtioConsoleDevice.REG_QUEUE_DRIVER_LOW, (int) avail);
+        dev.write32(VirtioConsoleDevice.REG_QUEUE_DRIVER_HIGH, (int) (avail >>> 32));
+        dev.write32(VirtioConsoleDevice.REG_QUEUE_DEVICE_LOW, (int) used);
+        dev.write32(VirtioConsoleDevice.REG_QUEUE_DEVICE_HIGH, (int) (used >>> 32));
+        dev.write32(VirtioConsoleDevice.REG_QUEUE_READY, 1);
     }
 
     @Test
@@ -340,7 +496,7 @@ public class TtyInputAndMouseTest {
         String[][] queriesAndExpected = new String[][] { { "\033[18t", "\033[8;50;160t" },
             { "\033[14t", "\033[4;800;1280t" }, { "\033[16t", "\033[6;16;8t" }, { "\033[c", "\033[?62;22c" },
             { "\033[>c", "\033[>0;95;0c" }, { "\033[>q", "\033P>|xterm(370)\033\\" },
-            { "\033[?1002$p", "\033[?1002;2$y" }, { "\033[6n", "\033[1;1R" } };
+            { "\033[?1002$p", "\033[?1002;2$y" }, { "\033[6n", "\033[1;1R" }, { "\033[?996n", "\033[?997;1n" } };
 
         for (int q = 0; q < queriesAndExpected.length; q++) {
             String query = queriesAndExpected[q][0];
@@ -1178,8 +1334,8 @@ public class TtyInputAndMouseTest {
         final Map<String, Component> compNodes = new HashMap<String, Component>();
         final Deque<Signal> signals = new ArrayDeque<Signal>();
         final List<String> attachedKeyboards = new ArrayList<String>();
-        final int gpuW;
-        final int gpuH;
+        int gpuW;
+        int gpuH;
         long worldTime = 1L;
 
         MultiTtyEnv(final byte[] kernelImage, final TileEntityScreenT4 screenT4, final boolean hasClassicScreen,

@@ -270,6 +270,25 @@ public final class VirtioConsoleDevice implements MmioDevice {
         flushPendingRxLocked();
     }
 
+    /**
+     * Enqueues RX bytes into the host ring buffer without touching guest RAM, so cross-thread
+     * producers (such as the Netty IO thread when a native CPU session is active) can hand off
+     * console input safely to {@link #poll()} on the VM execution thread.
+     */
+    public synchronized void enqueueRxBytes(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return;
+        }
+        for (int i = 0; i < bytes.length; i++) {
+            enqueueRxLocked(bytes[i] & 0xFF);
+        }
+    }
+
+    /** Flushes any queued RX bytes into available guest {@code receiveq} buffers on the VM thread. */
+    public synchronized void poll() {
+        flushPendingRxLocked();
+    }
+
     public synchronized int getPendingRxCount() {
         return rxCount;
     }
@@ -493,9 +512,18 @@ public final class VirtioConsoleDevice implements MmioDevice {
                 if (value == 0) {
                     reset();
                 } else {
+                    boolean wasDriverOk = (status & VIRTIO_CONFIG_S_DRIVER_OK) != 0;
                     status = value & 0xFF;
-                    if ((status & VIRTIO_CONFIG_S_DRIVER_OK) != 0) {
+                    boolean isDriverOk = (status & VIRTIO_CONFIG_S_DRIVER_OK) != 0;
+                    if (isDriverOk) {
                         flushPendingRxLocked();
+                        if (!wasDriverOk && (driverFeatures & VIRTIO_CONSOLE_F_SIZE) != 0L) {
+                            // Raise a one-shot config-change IRQ on 0 -> DRIVER_OK so Linux <= 6.12
+                            // initializes TIOCGWINSZ immediately via config_work_handler() (idempotent
+                            // on Linux 6.13+ / 7.3.8).
+                            interruptStatus |= VIRTIO_MMIO_INT_CONFIG;
+                            updateIrq();
+                        }
                     }
                 }
             } else if (offset == REG_QUEUE_DESC_LOW) {
