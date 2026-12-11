@@ -54,6 +54,7 @@ import com.ocriscv.platform.SysconDevice;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
 import com.ocriscv.platform.VirtioNetDevice;
+import com.ocriscv.platform.VirtioScsiDevice;
 
 import li.cil.oc.api.fs.FileSystem;
 import li.cil.oc.api.machine.ExecutionResult;
@@ -217,7 +218,12 @@ public class UefiVmIsoBootTest {
                 res instanceof ExecutionResult.Shutdown);
             assertFalse("Expected shutdown (not reboot)", ((ExecutionResult.Shutdown) res).reboot);
             assertTrue("Architecture must enter Linux/VM mode", arch.isLinuxMode());
-            assertEquals("VirtIO-Blk CD-ROM slot must be attached", 1, arch.getVirtioBlockCount());
+            assertEquals("Expected 0 VirtIO-Blk HDDs (CD-ROM is on VirtIO-SCSI)", 0, arch.getVirtioBlockCount());
+            assertNotNull("VirtioScsiDevice must be attached", arch.getVirtioScsi());
+            assertNotNull(
+                "SCSI optical target 0 CD-ROM must be attached",
+                arch.getVirtioScsi()
+                    .getBackend(VirtioScsiDevice.OPTICAL_TARGET_START));
             assertNotNull("UefiFirmware instance must be active", arch.getUefiFirmware());
             assertTrue(
                 "ExitBootServices() must have succeeded",
@@ -227,7 +233,7 @@ public class UefiVmIsoBootTest {
             String screen = arch.getConsoleBridge()
                 .getScreenText();
             assertTrue("Expected VM POST banner on OC screen:\n" + screen, screen.contains("OC-RISC-V UEFI Firmware"));
-            assertTrue("Expected VirtIO0 CD-ROM in POST:\n" + screen, screen.contains("VirtIO0: [CD-ROM]"));
+            assertTrue("Expected SCSI0 CD-ROM in POST:\n" + screen, screen.contains("SCSI0: [CD-ROM]"));
             assertTrue("Expected PE32+ ConOut output 'UEFI-VM-OK':\n" + screen, screen.contains("UEFI-VM-OK"));
             assertTrue("Expected ExitBootServices confirmation 'EBS-OK':\n" + screen, screen.contains("EBS-OK"));
 
@@ -1002,6 +1008,210 @@ public class UefiVmIsoBootTest {
             slice.read(Long.MAX_VALUE - 4L, new byte[16], 0, 16);
             fail("Expected IOException for overflowing offset + len");
         } catch (IOException expected) {}
+    }
+
+    @Test
+    public void testUefiLiveIsoLoadOptionsPatchingAndStartImageIntegration() throws Exception {
+        // 1. Live ISO (no root=, has modules= without console=) -> adds virtio_console,virtio_scsi,sr_mod +
+        // console=ttyS0 console=hvc0
+        String isoNoConsole = UefiFirmware
+            .patchLiveIsoLoadOptions("vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage quiet");
+        assertEquals(
+            "vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,virtio_console,virtio_scsi,sr_mod quiet console=ttyS0 console=hvc0",
+            isoNoConsole);
+
+        // 2. Live ISO (no root=, has modules= AND console=ttyS0,115200) -> adds modules + appends console=hvc0
+        String isoWithTtyS0 = UefiFirmware
+            .patchLiveIsoLoadOptions("vmlinuz-lts modules=loop,squashfs quiet console=ttyS0,115200");
+        assertEquals(
+            "vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod quiet console=ttyS0,115200 console=hvc0",
+            isoWithTtyS0);
+
+        // 3. Live ISO (no root=, has console=ttyS0 without modules=) -> appends console=hvc0
+        String isoConsoleOnly = UefiFirmware.patchLiveIsoLoadOptions("vmlinuz-lts console=ttyS0");
+        assertEquals("vmlinuz-lts console=ttyS0 console=hvc0", isoConsoleOnly);
+
+        // 4. Already has virtio_console,virtio_scsi,sr_mod and console=hvc0 -> idempotent
+        assertEquals(isoWithTtyS0, UefiFirmware.patchLiveIsoLoadOptions(isoWithTtyS0));
+
+        // 5. Installed HDD cmdlines specifying root= MUST remain 100% untouched!
+        String hddUuid = "vmlinuz-lts root=UUID=abcd-1234 modules=sd-mod,usb-storage,ext4 quiet rootfstype=ext4 console=ttyS0,9600";
+        assertEquals(hddUuid, UefiFirmware.patchLiveIsoLoadOptions(hddUuid));
+        String hddDev = "vmlinuz-lts root=/dev/vda3 console=ttyS0";
+        assertEquals(hddDev, UefiFirmware.patchLiveIsoLoadOptions(hddDev));
+
+        // 6. Non-Linux EFI app options / unrelated args remain 100% untouched!
+        String efiPath = "\\EFI\\BOOT\\BOOTRISCV64.EFI";
+        assertEquals(efiPath, UefiFirmware.patchLiveIsoLoadOptions(efiPath));
+        String debianArgs = "BOOT_IMAGE=/install/vmlinuz --- quiet";
+        assertEquals(debianArgs, UefiFirmware.patchLiveIsoLoadOptions(debianArgs));
+
+        // 7. End-to-end BS->LoadImage + BS->StartImage integration test in UefiFirmware:
+        // Parent PE32+ loads child PE32+, writes LoadOptions into child's EFI_LOADED_IMAGE_PROTOCOL,
+        // calls BS->StartImage; child reads its own LoadOptions back and records pointer/size in RAM.
+        String liveObserved = runStartImageLoadOptionsCase("vmlinuz-lts modules=loop,squashfs console=ttyS0");
+        assertEquals(
+            "vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod console=ttyS0 console=hvc0",
+            liveObserved);
+
+        String hddObserved = runStartImageLoadOptionsCase(hddUuid);
+        assertEquals(hddUuid, hddObserved);
+    }
+
+    private static String runStartImageLoadOptionsCase(String initialLoadOptions) throws Exception {
+        // Child PE32+: calls BS->HandleProtocol(ImageHandle, &GUID_LOADED_IMAGE, &liPtr),
+        // loads li->LoadOptionsSize into s6 (x22) and li->LoadOptions into s7 (x23), then calls RS->ResetSystem!
+        byte[] childData = new byte[256];
+        System.arraycopy(UefiConstants.GUID_LOADED_IMAGE.bytes, 0, childData, 0x00, 16);
+        RvAsm childAsm = new RvAsm();
+        childAsm.mv(8, 10); // s0 = ImageHandle
+        childAsm.mv(9, 11); // s1 = SystemTable
+        childAsm.ld(18, 9, 0x60); // s2 = BS
+        childAsm.ld(19, 9, 0x58); // s3 = RS
+        int cAuipc = childAsm.size();
+        int cRel = 0x1000 - cAuipc;
+        int cHi = (cRel + 0x800) & ~0xFFF;
+        int cLo = cRel - cHi;
+        childAsm.auipc(21, cHi);
+        childAsm.addi(21, 21, cLo); // s5 = child .data
+
+        // BS->HandleProtocol(s0, &GUID_LOADED_IMAGE, &childData[0x40])
+        childAsm.mv(10, 8);
+        childAsm.addi(11, 21, 0x00);
+        childAsm.addi(12, 21, 0x40);
+        childAsm.ld(5, 18, 0x98); // BS->HandleProtocol
+        childAsm.jalr(1, 5, 0);
+
+        // s4 = liPtr; s6 = *(u32*)(s4 + 0x30); s7 = *(u64*)(s4 + 0x38)
+        childAsm.ld(20, 21, 0x40);
+        // lw s6(22), 0x30(s4=20)
+        childAsm
+            .emit(((UefiConstants.LI_OFF_LOAD_OPTIONS_SIZE & 0xFFF) << 20) | (20 << 15) | (2 << 12) | (22 << 7) | 0x03);
+        childAsm.ld(23, 20, UefiConstants.LI_OFF_LOAD_OPTIONS);
+
+        // RS->ResetSystem(SHUTDOWN)
+        childAsm.addi(10, 0, UefiConstants.EFI_RESET_SHUTDOWN);
+        childAsm.addi(11, 0, 0);
+        childAsm.addi(12, 0, 0);
+        childAsm.addi(13, 0, 0);
+        childAsm.ld(5, 19, 0x68);
+        childAsm.jalr(1, 5, 0);
+        byte[] childPe = buildSyntheticPe32Plus(0L, childAsm.toBytes(), childData, null);
+
+        // Parent PE32+: stores childPe + initial UTF-16LE LoadOptions in .data, calls:
+        // 1) BS->LoadImage(0, ImageHandle, NULL, &childPe, childPe.length, &childHandle)
+        // 2) BS->HandleProtocol(childHandle, &GUID_LOADED_IMAGE, &childLiPtr)
+        // 3) childLi->LoadOptionsSize = optBytesLen; childLi->LoadOptions = &optUtf16
+        // 4) BS->StartImage(childHandle, NULL, NULL)
+        int optBytesLen = (initialLoadOptions.length() + 1) * 2;
+        int childPeOff = 0x200;
+        int parentDataSize = alignUp(childPeOff + childPe.length, 64);
+        byte[] parentData = new byte[parentDataSize];
+        System.arraycopy(UefiConstants.GUID_LOADED_IMAGE.bytes, 0, parentData, 0x00, 16);
+        writeUtf16(parentData, 0x60, initialLoadOptions);
+        putU64LE(parentData, 0x20, childPe.length);
+        putU64LE(parentData, 0x28, optBytesLen);
+        System.arraycopy(childPe, 0, parentData, childPeOff, childPe.length);
+
+        RvAsm pAsm = new RvAsm();
+        pAsm.mv(8, 10); // s0 = parent ImageHandle
+        pAsm.mv(9, 11); // s1 = SystemTable
+        pAsm.ld(18, 9, 0x60); // s2 = BS
+        int pAuipc = pAsm.size();
+        int pRel = 0x1000 - pAuipc;
+        int pHi = (pRel + 0x800) & ~0xFFF;
+        int pLo = pRel - pHi;
+        pAsm.auipc(21, pHi);
+        pAsm.addi(21, 21, pLo); // s5 = parent .data
+
+        // 1. BS->LoadImage(0, s0, 0, s5+0x200, *(u64*)(s5+0x20), s5+0x30)
+        pAsm.addi(10, 0, 0);
+        pAsm.mv(11, 8);
+        pAsm.addi(12, 0, 0);
+        pAsm.addi(13, 21, childPeOff);
+        pAsm.ld(14, 21, 0x20);
+        pAsm.addi(15, 21, 0x30);
+        pAsm.ld(5, 18, 0xC8); // BS->LoadImage
+        pAsm.jalr(1, 5, 0);
+
+        // 2. BS->HandleProtocol(childHandle, &GUID_LOADED_IMAGE, s5+0x38)
+        pAsm.ld(10, 21, 0x30);
+        pAsm.addi(11, 21, 0x00);
+        pAsm.addi(12, 21, 0x38);
+        pAsm.ld(5, 18, 0x98); // BS->HandleProtocol
+        pAsm.jalr(1, 5, 0);
+
+        // 3. Write LoadOptionsSize (u32) & LoadOptions (u64) into child LoadedImage
+        pAsm.ld(20, 21, 0x38); // s4 = childLi
+        pAsm.ld(6, 21, 0x28); // t1 = optBytesLen
+        // sw t1(6), 0x30(s4=20)
+        int swHi = (UefiConstants.LI_OFF_LOAD_OPTIONS_SIZE >>> 5) & 0x7F;
+        int swLo = UefiConstants.LI_OFF_LOAD_OPTIONS_SIZE & 0x1F;
+        pAsm.emit((swHi << 25) | (6 << 20) | (20 << 15) | (2 << 12) | (swLo << 7) | 0x23);
+        pAsm.addi(7, 21, 0x60); // t2 = &optUtf16
+        pAsm.sd(7, 20, UefiConstants.LI_OFF_LOAD_OPTIONS);
+
+        // 4. BS->StartImage(childHandle, NULL, NULL)
+        pAsm.ld(10, 21, 0x30);
+        pAsm.addi(11, 0, 0);
+        pAsm.addi(12, 0, 0);
+        pAsm.ld(5, 18, 0xD0); // BS->StartImage
+        pAsm.jalr(1, 5, 0);
+
+        byte[] parentPe = buildSyntheticPe32Plus(0L, pAsm.toBytes(), parentData, null);
+
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, 32 * 1024 * 1024);
+        PhysicalBus bus = new PhysicalBus(ram);
+        SysconDevice syscon = new SysconDevice();
+        ClintDevice clint = new ClintDevice();
+        PlicDevice plic = new PlicDevice();
+        Uart16550Device uart = new Uart16550Device(plic);
+        bus.registerDevice(syscon);
+        bus.registerDevice(clint);
+        bus.registerDevice(plic);
+        bus.registerDevice(uart);
+
+        RiscVCpu cpu = new RiscVCpu(bus);
+        clint.attachCsrs(cpu.getCsrs());
+
+        UefiFirmware.BootCandidate cand = UefiFirmware.createStandaloneBootCandidate(parentPe, "/EFI/BOOT/GRUBSIM.EFI");
+        UefiFirmware fw = UefiFirmware
+            .boot(cand, Collections.<UefiFirmware.DriveDescriptor>emptyList(), cpu, clint, uart);
+
+        boolean shutdown = false;
+        for (int step = 0; step < 50_000; step++) {
+            RiscVCpu.StepOutcome r = cpu.step();
+            if (r == RiscVCpu.StepOutcome.ECALL || r == RiscVCpu.StepOutcome.SBI_ECALL) {
+                if (fw.isStubPc(cpu.getPc())) {
+                    UefiFirmware.Action act = fw.handleEcall(cpu);
+                    if (act == UefiFirmware.Action.SHUTDOWN) {
+                        shutdown = true;
+                        break;
+                    }
+                    continue;
+                }
+                throw new AssertionError("Unexpected ECALL at 0x" + Long.toHexString(cpu.getPc()));
+            }
+            if (r == RiscVCpu.StepOutcome.UNHANDLED_TRAP) {
+                throw new AssertionError("Unhandled trap: " + cpu.getLastUnhandledTrap());
+            }
+        }
+        assertTrue("Child EFI app must reach shutdown cleanly", shutdown);
+
+        int observedSize = (int) cpu.getReg(22); // s6
+        long observedPtr = cpu.getReg(23); // s7
+        assertTrue("Child LoadOptionsSize must be > 0", observedSize >= 2);
+        assertTrue("Child LoadOptions pointer must be valid", observedPtr >= RamMemory.RAM_BASE);
+        byte[] raw = ram.readBytes(observedPtr, observedSize);
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i + 1 < raw.length; i += 2) {
+            int ch = (raw[i] & 0xFF) | ((raw[i + 1] & 0xFF) << 8);
+            if (ch == 0) {
+                break;
+            }
+            sb.append((char) ch);
+        }
+        return sb.toString();
     }
 
     // -------------------------------------------------------------------------

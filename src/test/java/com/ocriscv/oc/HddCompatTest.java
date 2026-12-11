@@ -52,6 +52,7 @@ import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.platform.SysconDevice;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
+import com.ocriscv.platform.VirtioScsiDevice;
 
 import li.cil.oc.api.fs.FileSystem;
 import li.cil.oc.api.fs.Handle;
@@ -544,62 +545,69 @@ public class HddCompatTest {
             assertTrue("Expected clean UEFI shutdown, got: " + describe(res), res instanceof ExecutionResult.Shutdown);
             assertTrue(arch.isLinuxMode());
 
-            // 7 VirtIO-Blk slots attached: CD-ROM, 512M HDD, 4G HDD, 2M RW drive, 1M RO drive, plus
-            // 512K RW floppy & RO loot floppy synthesized as FAT16 VirtIO-Blk devices (tmpfs still excluded!).
-            assertEquals("Expected 7 VirtIO-Blk devices (5 HDD/CD + 2 OC floppies)", 7, arch.getVirtioBlockCount());
+            // Unified storage bus:
+            // - 4 VirtIO-Blk boot HDDs (/dev/vda..vdd): 512M HDD, 4G HDD, 2M RW drive, 1M RO drive
+            // - VirtIO-SCSI target 0 (/dev/sr0): CD-ROM ISO
+            // - VirtIO-SCSI targets 8..9 (/dev/sda..sdb): 512K RW floppy & RO loot floppy (tmpfs still excluded!)
+            assertEquals(
+                "Expected 4 VirtIO-Blk HDD devices (boot HDDs never shifted by CD/floppies)",
+                4,
+                arch.getVirtioBlockCount());
+            assertNotNull("Expected VirtioScsiDevice attached", arch.getVirtioScsi());
 
-            VirtioBlockDevice d0 = arch.getVirtioBlock(0);
-            VirtioBlockDevice d1 = arch.getVirtioBlock(1);
-            VirtioBlockDevice d2 = arch.getVirtioBlock(2);
-            VirtioBlockDevice d3 = arch.getVirtioBlock(3);
-            VirtioBlockDevice d4 = arch.getVirtioBlock(4);
-            VirtioBlockDevice d5 = arch.getVirtioBlock(5);
-            VirtioBlockDevice d6 = arch.getVirtioBlock(6);
+            VirtioBlockDevice hdd0 = arch.getVirtioBlock(0);
+            VirtioBlockDevice hdd1 = arch.getVirtioBlock(1);
+            VirtioBlockDevice hdd2 = arch.getVirtioBlock(2);
+            VirtioBlockDevice hdd3 = arch.getVirtioBlock(3);
 
+            VirtioScsiDevice scsi = arch.getVirtioScsi();
+            assertEquals("Expected 3 SCSI targets (1 optical + 2 floppies)", 3, scsi.getAttachedTargetCount());
+            assertNotNull(scsi.getBackend(VirtioScsiDevice.OPTICAL_TARGET_START));
             assertTrue(
-                d0.getBackend()
+                scsi.getBackend(VirtioScsiDevice.OPTICAL_TARGET_START)
                     .isReadOnly());
-            assertTrue(d1.getBackend() instanceof SparseDiskBlockBackend);
+
+            assertTrue(hdd0.getBackend() instanceof SparseDiskBlockBackend);
             assertFalse(
-                d1.getBackend()
+                hdd0.getBackend()
                     .isReadOnly());
             assertEquals(
                 512L * 1024L * 1024L,
-                d1.getBackend()
+                hdd0.getBackend()
                     .getSizeBytes());
 
-            assertTrue(d2.getBackend() instanceof SparseDiskBlockBackend);
+            assertTrue(hdd1.getBackend() instanceof SparseDiskBlockBackend);
             assertFalse(
-                d2.getBackend()
+                hdd1.getBackend()
                     .isReadOnly());
             assertEquals(
                 4L * 1024L * 1024L * 1024L,
-                d2.getBackend()
+                hdd1.getBackend()
                     .getSizeBytes());
 
             assertFalse(
-                d3.getBackend()
+                hdd2.getBackend()
                     .isReadOnly());
             assertEquals(
                 2L * 1024L * 1024L,
-                d3.getBackend()
+                hdd2.getBackend()
                     .getSizeBytes());
 
             assertTrue(
-                d4.getBackend()
+                hdd3.getBackend()
                     .isReadOnly());
             assertEquals(
                 1024L * 1024L,
-                d4.getBackend()
+                hdd3.getBackend()
                     .getSizeBytes());
 
-            assertTrue(d5.getBackend() instanceof OcFloppyBlockBackend);
+            assertTrue(scsi.getBackend(VirtioScsiDevice.FLOPPY_TARGET_START) instanceof OcFloppyBlockBackend);
             assertFalse(
-                d5.getBackend()
+                scsi.getBackend(VirtioScsiDevice.FLOPPY_TARGET_START)
                     .isReadOnly());
-            assertTrue(d6.getBackend() instanceof OcFloppyBlockBackend);
+            assertTrue(scsi.getBackend(VirtioScsiDevice.FLOPPY_TARGET_START + 1) instanceof OcFloppyBlockBackend);
             assertTrue(
-                d6.getBackend()
+                scsi.getBackend(VirtioScsiDevice.FLOPPY_TARGET_START + 1)
                     .isReadOnly());
 
             // Verify .svhd files live in <worldSave>/ocriscv/disks/<uuid>.svhd (outside opencomputers/<uuid>!).
@@ -619,8 +627,8 @@ public class HddCompatTest {
             // Verify POST banner lists every attached drive with type, label/UUID, and real size.
             String screen = arch.getConsoleBridge()
                 .getScreenText();
-            assertTrue("POST missing VirtIO0 CD-ROM:\n" + screen, screen.contains("VirtIO0: [CD-ROM]"));
-            assertTrue("POST missing VirtIO1 512 MiB RW HDD:\n" + screen, screen.contains("VirtIO1: [HDD]"));
+            assertTrue("POST missing SCSI0 CD-ROM:\n" + screen, screen.contains("SCSI0: [CD-ROM]"));
+            assertTrue("POST missing VirtIO0 512 MiB RW HDD:\n" + screen, screen.contains("VirtIO0: [HDD]"));
             assertTrue("POST missing alpine-hdd (512 MiB, RW):\n" + screen, screen.contains("512 MiB, RW"));
             assertTrue("POST missing linux-4g (4096 MiB, RW):\n" + screen, screen.contains("4096 MiB, RW"));
             assertTrue("POST missing raw-hdd (2 MiB, RW):\n" + screen, screen.contains("2 MiB, RW"));
@@ -629,9 +637,9 @@ public class HddCompatTest {
 
             // Verify writing through unmanaged drive backend updates Drive.data() and flushes to savePath!
             byte[] marker = "UNMANAGED_DRIVE_PERSIST".getBytes(StandardCharsets.US_ASCII);
-            d3.getBackend()
+            hdd2.getBackend()
                 .write(512L, marker, 0, marker.length);
-            d3.getBackend()
+            hdd2.getBackend()
                 .flush();
             assertArrayEquals(marker, Arrays.copyOfRange(rwDrive.data(), 512, 512 + marker.length));
             assertTrue("Expected unmanaged drive savePath persisted", unmanagedSaveFile.isFile());
@@ -639,8 +647,8 @@ public class HddCompatTest {
             assertArrayEquals(marker, Arrays.copyOfRange(savedDiskBytes, 512, 512 + marker.length));
 
             // Close architecture -> all FDs and backends closed cleanly.
-            VirtioBlockDevice.BlockBackend svhdBackendRef = d1.getBackend();
-            VirtioBlockDevice.BlockBackend driveBackendRef = d3.getBackend();
+            VirtioBlockDevice.BlockBackend svhdBackendRef = hdd0.getBackend();
+            VirtioBlockDevice.BlockBackend driveBackendRef = hdd2.getBackend();
             arch.close();
             assertEquals(0, arch.getVirtioBlockCount());
             assertReadThrows(svhdBackendRef, 0L, 512);

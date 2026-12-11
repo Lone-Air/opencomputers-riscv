@@ -35,7 +35,7 @@ item.ocriscv.ram.256m.name=大容量内存 (256 MB)
 item.ocriscv.ram.512m.name=大容量内存 (512 MB)
 item.ocriscv.card_gfx_accel.name=RISC-V 图形加速卡 (三级)
 item.ocriscv.card_oc_bridge.name=OC 世界桥接卡 (二级)
-floppy.ocriscv.liboc_sdk.name=OC-RISC-V C SDK (liboc)
+floppy.ocriscv.liboc_sdk.name=OC-RISC-V SDK (liboc + Python)
 
 tooltip.ocriscv.optical_drive=读取并启动 CD、DVD、EVD 及可启动 RISC-V Live CD 光盘（仅只读）。
 tooltip.ocriscv.optical_burner=需供电的激光光盘刻录机，支持刻录 CD、DVD、EVD 服务器 ISO 镜像及 RISC-V 自定义数据。
@@ -45,7 +45,7 @@ tooltip.ocriscv.disc_maker.hint=需要 OC 供电（6000 OC 缓存）。右键打
 tooltip.ocriscv.screen_t4=24 位真彩色多方块像素显示屏（最大 8x6 方块、最高 1920x1200），支持 VirtIO-GPU 动态热缩放、Linux /dev/fb0、多模式 UEFI GOP 与 VirtIO-Input 键鼠交互。
 tooltip.ocriscv.card_gfx_accel=解锁 T4 高速极速流式传输（最高 12 包/刻）、硬件 2D 加速/DMA（0x1000E000）以及 Linux org.ocriscv.gfx 加速通道。
 tooltip.ocriscv.card_oc_bridge=通过 Linux org.ocriscv.bridge 通道（0x1000D000，IRQ 14）开放 OpenComputers 组件调用、红石控制、调制解调器与实时信号事件。
-tooltip.ocriscv.floppy_liboc_sdk=可挂载的 VFAT 软盘，内置纯 C11 的 liboc 与 oc_gfx SDK、Makefile 及 5 个可运行的 Linux 示例程序。
+tooltip.ocriscv.floppy_liboc_sdk=可挂载的 VFAT 软盘，内置纯 C11 的 liboc.so/oc_gfx SDK、纯 Python 3 的 oc/oc_gfx 模块、install.sh、Makefile 及 10 个 Linux 示例程序。
 tooltip.ocriscv.disc.cdrom=只读 CD 光盘介质 (700 MB)。
 tooltip.ocriscv.disc.cdr=一次性刻录 CD 光盘介质 (700 MB，支持封盘锁定为只读)。
 tooltip.ocriscv.disc.cdrw=可擦写 CD 光盘介质 (700 MB，支持反复刻录与擦除)。

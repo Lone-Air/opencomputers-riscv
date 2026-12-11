@@ -1,5 +1,10 @@
 package com.ocriscv.platform;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.lang.reflect.UndeclaredThrowableException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -11,13 +16,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 
+import net.minecraft.item.ItemStack;
+import net.minecraft.nbt.NBTBase;
 import net.minecraft.nbt.NBTTagCompound;
 
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.oc.OcValueCodec;
 
+import li.cil.oc.api.machine.Arguments;
 import li.cil.oc.api.machine.Callback;
+import li.cil.oc.api.machine.Context;
 import li.cil.oc.api.machine.LimitReachedException;
 import li.cil.oc.api.machine.Machine;
 import li.cil.oc.api.machine.MachineHost;
@@ -42,7 +51,7 @@ import li.cil.oc.api.network.Node;
  *   [4..5]   version     = 1
  *   [6..7]   opcode      = 0x01..0x22 (response sets bit 15 = 0x8000 FLAG_REPLY)
  *   [8..11]  req_id      = non-zero client request ID (0 = async server-pushed 0x8022 signal)
- *   [12..15] payload_len = payload byte count (0 .. 262_144)
+ *   [12..15] payload_len = payload byte count (0 .. 1_048_576)
  *   [16..]   payload[payload_len] (OcValueCodec tuple)
  * </pre>
  *
@@ -51,13 +60,15 @@ import li.cil.oc.api.network.Node;
  * <ul>
  * <li>Worker-thread immediate path: {@code PING}, {@code COMPUTER_INFO},
  * {@code COMPONENT_LIST/TYPE/SLOT/METHODS/DOC}, {@code SIGNAL_PULL} (when queued),
- * {@code SIGNAL_PUSH}, {@code SIGNAL_SUBSCRIBE}, {@code VALUE_METHODS/DISPOSE}, and
+ * {@code SIGNAL_PUSH}, {@code SIGNAL_SUBSCRIBE}, {@code VALUE_METHODS/DOC/DISPOSE}, and
  * {@code COMPONENT_INVOKE}/{@code VALUE_INVOKE} when {@code cb.direct() == true} (falling through
  * cleanly to the server-thread queue on {@link LimitReachedException}).</li>
  * <li>Server-thread async queue (bounded cap 32): indirect calls ({@code cb.direct() == false}),
- * {@link LimitReachedException} retries, {@code COMPUTER_BEEP}, and {@code COMPUTER_POWER} are
- * drained on {@code ServerTickEvent.Phase.END} (up to 16 calls or 2.0 ms wall time per tick),
- * writing framed responses into the RX ring and asserting PLIC IRQ 14.</li>
+ * {@link LimitReachedException} retries, {@code VALUE_CALL}/{@code VALUE_APPLY}/
+ * {@code VALUE_UNAPPLY}, {@code COMPUTER_BEEP}, and {@code COMPUTER_POWER} are drained on
+ * {@code ServerTickEvent.Phase.END} (up to 16 calls or 2.0 ms wall time per tick) using a
+ * non-locking {@link Context} whose {@code pause()} is a no-op, writing framed responses into the
+ * RX ring and asserting PLIC IRQ 14.</li>
  * </ul>
  *
  * <p>
@@ -75,7 +86,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
     public static final int MAGIC_OCB1 = 0x3142_434F;
     public static final int PROTOCOL_VERSION = 1;
     public static final int HEADER_BYTES = 16;
-    public static final int MAX_PAYLOAD_BYTES = 256 * 1024;
+    public static final int MAX_PAYLOAD_BYTES = 1024 * 1024;
     public static final int FLAG_REPLY = 0x8000;
     public static final int OPCODE_MASK = 0x7FFF;
 
@@ -93,6 +104,10 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
     public static final int OP_VALUE_INVOKE = 0x16;
     public static final int OP_VALUE_METHODS = 0x17;
     public static final int OP_VALUE_DISPOSE = 0x18;
+    public static final int OP_VALUE_CALL = 0x19;
+    public static final int OP_VALUE_APPLY = 0x1A;
+    public static final int OP_VALUE_UNAPPLY = 0x1B;
+    public static final int OP_VALUE_DOC = 0x1C;
     public static final int OP_SIGNAL_PULL = 0x20;
     public static final int OP_SIGNAL_PUSH = 0x21;
     public static final int OP_SIGNAL_SUBSCRIBE = 0x22;
@@ -104,10 +119,96 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
     public static final int MAX_SIGNAL_RING = 256;
     public static final int MAX_PENDING_SIGNAL_WAITS = 8;
     private static final int MAX_SERVER_LIMIT_RETRIES = 2;
-    private static final long MAX_SIGNAL_PULL_TIMEOUT_MS = 3_600_000L;
+    public static final long MAX_SIGNAL_PULL_TIMEOUT_MS = 60_000L;
 
     private static final int MAX_TX_FRAME_BYTES = HEADER_BYTES + MAX_PAYLOAD_BYTES;
-    private static final int MAX_RX_QUEUE_BYTES = 512 * 1024;
+    private static final int MAX_RX_QUEUE_BYTES = 2 * 1024 * 1024;
+
+    private static final Object[] VALUE_CALLBACK_UNHANDLED = new Object[0];
+
+    // Cached optional OpenComputers runtime reflection handles (safe fallback when absent in headless tests)
+    private static final Object OC_REGISTRY_MODULE;
+    private static final Method OC_REGISTRY_CONVERT;
+    private static final Method OC_REGISTRY_CONVERTERS;
+    private static final Method SCALA_TRAVERSABLE_IS_EMPTY;
+
+    private static final Object OC_CALLBACKS_MODULE;
+    private static final Method OC_CALLBACKS_APPLY;
+    private static final Method OC_CALLBACK_ANNOTATION;
+    private static final Method OC_CALLBACK_APPLY;
+    private static final Method SCALA_MAP_GET;
+    private static final Method SCALA_OPTION_IS_EMPTY;
+    private static final Method SCALA_OPTION_GET;
+
+    private static final Object SCALA_PREDEF_MODULE;
+    private static final Method SCALA_PREDEF_WRAP_REF_ARRAY;
+    private static final Constructor<?> OC_ARGUMENTS_IMPL_CTOR;
+
+    static {
+        ClassLoader cl = VirtioOcBridgeDevice.class.getClassLoader();
+        Object regMod = null;
+        Method regConv = null;
+        Method regConvs = null;
+        Method travIsEmpty = null;
+        try {
+            Class<?> regCls = Class.forName("li.cil.oc.server.driver.Registry$", false, cl);
+            regMod = regCls.getField("MODULE$")
+                .get(null);
+            regConv = regCls.getMethod("convert", Object[].class);
+            regConvs = regCls.getMethod("converters");
+            Class<?> travCls = Class.forName("scala.collection.TraversableOnce", false, cl);
+            travIsEmpty = travCls.getMethod("isEmpty");
+        } catch (Throwable ignored) {}
+        OC_REGISTRY_MODULE = regMod;
+        OC_REGISTRY_CONVERT = regConv;
+        OC_REGISTRY_CONVERTERS = regConvs;
+        SCALA_TRAVERSABLE_IS_EMPTY = travIsEmpty;
+
+        Object cbMod = null;
+        Method cbApply = null;
+        Method cbAnn = null;
+        Method cbInvoke = null;
+        Method mapGet = null;
+        Method optEmpty = null;
+        Method optGet = null;
+        try {
+            Class<?> cbsCls = Class.forName("li.cil.oc.server.machine.Callbacks$", false, cl);
+            cbMod = cbsCls.getField("MODULE$")
+                .get(null);
+            cbApply = cbsCls.getMethod("apply", Object.class);
+            Class<?> cbCls = Class.forName("li.cil.oc.server.machine.Callbacks$Callback", false, cl);
+            cbAnn = cbCls.getMethod("annotation");
+            cbInvoke = cbCls.getMethod("apply", Object.class, Context.class, Arguments.class);
+            Class<?> scalaMapCls = Class.forName("scala.collection.Map", false, cl);
+            mapGet = scalaMapCls.getMethod("get", Object.class);
+            Class<?> scalaOptCls = Class.forName("scala.Option", false, cl);
+            optEmpty = scalaOptCls.getMethod("isEmpty");
+            optGet = scalaOptCls.getMethod("get");
+        } catch (Throwable ignored) {}
+        OC_CALLBACKS_MODULE = cbMod;
+        OC_CALLBACKS_APPLY = cbApply;
+        OC_CALLBACK_ANNOTATION = cbAnn;
+        OC_CALLBACK_APPLY = cbInvoke;
+        SCALA_MAP_GET = mapGet;
+        SCALA_OPTION_IS_EMPTY = optEmpty;
+        SCALA_OPTION_GET = optGet;
+
+        Object predefMod = null;
+        Method wrapRef = null;
+        Constructor<?> argsCtor = null;
+        try {
+            Class<?> predefCls = Class.forName("scala.Predef$", false, cl);
+            predefMod = predefCls.getField("MODULE$")
+                .get(null);
+            wrapRef = predefCls.getMethod("wrapRefArray", Object[].class);
+            Class<?> seqCls = Class.forName("scala.collection.Seq", false, cl);
+            Class<?> argsCls = Class.forName("li.cil.oc.server.machine.ArgumentsImpl", false, cl);
+            argsCtor = argsCls.getConstructor(seqCls);
+        } catch (Throwable ignored) {}
+        SCALA_PREDEF_MODULE = predefMod;
+        SCALA_PREDEF_WRAP_REF_ARRAY = wrapRef;
+        OC_ARGUMENTS_IMPL_CTOR = argsCtor;
+    }
 
     private static final String NBT_SUBSCRIBED = "ocbSubscribed";
     private static final String NBT_REQ_TOTAL = "ocbReqTotal";
@@ -182,6 +283,9 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         enum Kind {
             COMPONENT_INVOKE,
             VALUE_INVOKE,
+            VALUE_CALL,
+            VALUE_APPLY,
+            VALUE_UNAPPLY,
             BEEP_TONE,
             BEEP_PATTERN,
             POWER
@@ -243,6 +347,54 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 null,
                 value,
                 method,
+                args,
+                (short) 0,
+                (short) 0,
+                null,
+                false);
+        }
+
+        static PendingServerCall valueCall(int reqId, long sessionGen, Value value, Object[] args) {
+            return new PendingServerCall(
+                Kind.VALUE_CALL,
+                OP_VALUE_CALL,
+                reqId,
+                sessionGen,
+                null,
+                value,
+                null,
+                args,
+                (short) 0,
+                (short) 0,
+                null,
+                false);
+        }
+
+        static PendingServerCall valueApply(int reqId, long sessionGen, Value value, Object[] args) {
+            return new PendingServerCall(
+                Kind.VALUE_APPLY,
+                OP_VALUE_APPLY,
+                reqId,
+                sessionGen,
+                null,
+                value,
+                null,
+                args,
+                (short) 0,
+                (short) 0,
+                null,
+                false);
+        }
+
+        static PendingServerCall valueUnapply(int reqId, long sessionGen, Value value, Object[] args) {
+            return new PendingServerCall(
+                Kind.VALUE_UNAPPLY,
+                OP_VALUE_UNAPPLY,
+                reqId,
+                sessionGen,
+                null,
+                value,
+                null,
                 args,
                 (short) 0,
                 (short) 0,
@@ -449,10 +601,11 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             nextValueHandleId = 1;
         }
         Machine m = host.getMachine();
+        Context ctx = (m != null) ? new BridgeContext(m, false) : null;
         for (int i = 0; i < toDispose.size(); i++) {
             try {
                 toDispose.get(i)
-                    .dispose(m);
+                    .dispose(ctx);
             } catch (Throwable ignored) {}
         }
     }
@@ -657,7 +810,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             for (int i = 0; i < completed.size(); i++) {
                 ParsedFrame f = completed.get(i);
                 if (f.version < 0) {
-                    sendErrorReply(f.opcode, f.reqId, "payload exceeds 256 KiB limit");
+                    sendErrorReply(f.opcode, f.reqId, "payload exceeds 1 MiB limit");
                 } else {
                     dispatchFrame(f.version, f.opcode, f.reqId, f.payload);
                 }
@@ -734,6 +887,18 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 return;
             case OP_VALUE_DISPOSE:
                 handleValueDispose(reqId, machine, args);
+                return;
+            case OP_VALUE_CALL:
+                handleValueCall(reqId, curGen, args);
+                return;
+            case OP_VALUE_APPLY:
+                handleValueApply(reqId, curGen, args);
+                return;
+            case OP_VALUE_UNAPPLY:
+                handleValueUnapply(reqId, curGen, args);
+                return;
+            case OP_VALUE_DOC:
+                handleValueDoc(reqId, machine, args);
                 return;
             case OP_SIGNAL_PULL:
                 handleSignalPull(reqId, curGen, args);
@@ -910,7 +1075,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         }
         String addr = (String) args[0];
         String method = (String) args[1];
-        Object[] invokeArgs = extractTupleArg(args, 2);
+        Object[] invokeArgs = normalizeForOcArguments(extractTupleArg(args, 2));
 
         Component comp = host.findVisibleComponent(addr);
         if (comp == null) {
@@ -928,17 +1093,19 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
 
         if (cb.direct()) {
             try {
-                Object[] result = machine.invoke(addr, method, invokeArgs);
+                Object[] result = invokeComponentDirect(machine, comp, addr, method, cb, invokeArgs);
                 directCalls.incrementAndGet();
                 sendOkInvokeReply(OP_COMPONENT_INVOKE, reqId, result);
                 return;
-            } catch (LimitReachedException limit) {
-                limitRetries.incrementAndGet();
-                // Fall through cleanly to server-thread queue!
             } catch (Throwable t) {
-                errorsTotal.incrementAndGet();
-                sendErrorReply(OP_COMPONENT_INVOKE, reqId, errorMessage(t));
-                return;
+                if (unwrapException(t) instanceof LimitReachedException) {
+                    limitRetries.incrementAndGet();
+                    // Fall through cleanly to server-thread queue!
+                } else {
+                    errorsTotal.incrementAndGet();
+                    sendErrorReply(OP_COMPONENT_INVOKE, reqId, errorMessage(t));
+                    return;
+                }
             }
         }
 
@@ -958,7 +1125,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             return;
         }
         String method = (String) args[1];
-        Object[] invokeArgs = extractTupleArg(args, 2);
+        Object[] invokeArgs = normalizeForOcArguments(extractTupleArg(args, 2));
 
         Map<String, Callback> methods = machine.methods(val);
         Callback cb = (methods != null) ? methods.get(method) : null;
@@ -970,17 +1137,19 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
 
         if (cb.direct()) {
             try {
-                Object[] result = machine.invoke(val, method, invokeArgs);
+                Object[] result = invokeValueMethod(machine, val, method, invokeArgs, true, true);
                 directCalls.incrementAndGet();
                 sendOkInvokeReply(OP_VALUE_INVOKE, reqId, result);
                 return;
-            } catch (LimitReachedException limit) {
-                limitRetries.incrementAndGet();
-                // Fall through cleanly to server-thread queue!
             } catch (Throwable t) {
-                errorsTotal.incrementAndGet();
-                sendErrorReply(OP_VALUE_INVOKE, reqId, errorMessage(t));
-                return;
+                if (unwrapException(t) instanceof LimitReachedException) {
+                    limitRetries.incrementAndGet();
+                    // Fall through cleanly to server-thread queue!
+                } else {
+                    errorsTotal.incrementAndGet();
+                    sendErrorReply(OP_VALUE_INVOKE, reqId, errorMessage(t));
+                    return;
+                }
             }
         }
 
@@ -1016,18 +1185,83 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             return;
         }
         try {
-            removed.dispose(machine);
+            removed.dispose(new BridgeContext(machine, false));
         } catch (Throwable ignored) {}
         sendOkReply(OP_VALUE_DISPOSE, reqId);
+    }
+
+    private void handleValueCall(int reqId, long sessionGen, Object[] args) {
+        if (args.length < 1) {
+            errorsTotal.incrementAndGet();
+            sendErrorReply(OP_VALUE_CALL, reqId, "expected (handle, [args])");
+            return;
+        }
+        Value val = resolveValueArg(args[0]);
+        if (val == null) {
+            errorsTotal.incrementAndGet();
+            sendErrorReply(OP_VALUE_CALL, reqId, "invalid value handle");
+            return;
+        }
+        Object[] callArgs = normalizeForOcArguments(extractTupleArg(args, 1));
+        enqueueServerCall(PendingServerCall.valueCall(reqId, sessionGen, val, callArgs));
+    }
+
+    private void handleValueApply(int reqId, long sessionGen, Object[] args) {
+        if (args.length < 1) {
+            errorsTotal.incrementAndGet();
+            sendErrorReply(OP_VALUE_APPLY, reqId, "expected (handle, [args])");
+            return;
+        }
+        Value val = resolveValueArg(args[0]);
+        if (val == null) {
+            errorsTotal.incrementAndGet();
+            sendErrorReply(OP_VALUE_APPLY, reqId, "invalid value handle");
+            return;
+        }
+        Object[] applyArgs = normalizeForOcArguments(extractTupleArg(args, 1));
+        enqueueServerCall(PendingServerCall.valueApply(reqId, sessionGen, val, applyArgs));
+    }
+
+    private void handleValueUnapply(int reqId, long sessionGen, Object[] args) {
+        if (args.length < 1) {
+            errorsTotal.incrementAndGet();
+            sendErrorReply(OP_VALUE_UNAPPLY, reqId, "expected (handle, [args])");
+            return;
+        }
+        Value val = resolveValueArg(args[0]);
+        if (val == null) {
+            errorsTotal.incrementAndGet();
+            sendErrorReply(OP_VALUE_UNAPPLY, reqId, "invalid value handle");
+            return;
+        }
+        Object[] unapplyArgs = normalizeForOcArguments(extractTupleArg(args, 1));
+        enqueueServerCall(PendingServerCall.valueUnapply(reqId, sessionGen, val, unapplyArgs));
+    }
+
+    private void handleValueDoc(int reqId, Machine machine, Object[] args) {
+        if (args.length < 2 || !(args[1] instanceof String)) {
+            errorsTotal.incrementAndGet();
+            sendErrorReply(OP_VALUE_DOC, reqId, "expected (handle, method)");
+            return;
+        }
+        Value val = resolveValueArg(args[0]);
+        if (val == null) {
+            errorsTotal.incrementAndGet();
+            sendErrorReply(OP_VALUE_DOC, reqId, "invalid value handle");
+            return;
+        }
+        String method = (String) args[1];
+        Map<String, Callback> methods = machine.methods(val);
+        Callback cb = (methods != null) ? methods.get(method) : null;
+        String doc = (cb != null) ? cb.doc() : null;
+        sendOkReply(OP_VALUE_DOC, reqId, doc);
     }
 
     private void handleSignalPull(int reqId, long sessionGen, Object[] args) {
         long timeoutMs = 0L;
         if (args.length >= 1 && args[0] instanceof Number) {
             timeoutMs = ((Number) args[0]).longValue();
-            if (timeoutMs < 0L) {
-                timeoutMs = 0L;
-            } else if (timeoutMs > MAX_SIGNAL_PULL_TIMEOUT_MS) {
+            if (timeoutMs < 0L || timeoutMs > MAX_SIGNAL_PULL_TIMEOUT_MS) {
                 timeoutMs = MAX_SIGNAL_PULL_TIMEOUT_MS;
             }
         }
@@ -1073,7 +1307,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             return;
         }
         String name = (String) args[0];
-        Object[] sigArgs = extractTupleArg(args, 1);
+        Object[] sigArgs = normalizeForOcArguments(extractTupleArg(args, 1));
         boolean ok = machine.signal(name, sigArgs);
         if (ok) {
             sendOkReply(OP_SIGNAL_PUSH, reqId);
@@ -1130,7 +1364,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         if (name == null || name.isEmpty()) {
             return false;
         }
-        TeedSignal sig = new TeedSignal(name, rawArgs);
+        TeedSignal sig = new TeedSignal(name, convertSignalArgs(rawArgs));
         PendingSignalWait matchedWait = null;
         boolean pushAsync = false;
 
@@ -1308,67 +1542,194 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
 
                 case COMPONENT_INVOKE:
                     try {
-                        Object[] res = machine.invoke(call.address, call.method, call.args);
+                        Object[] res = invokeComponentOnServer(machine, call.address, call.method, call.args, true);
                         serverThreadCalls.incrementAndGet();
                         sendOkInvokeReply(OP_COMPONENT_INVOKE, call.reqId, res);
                         emitted++;
-                    } catch (LimitReachedException limit) {
-                        if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
-                            call.serverLimitRetries++;
-                            limitRetries.incrementAndGet();
-                            if (deferredNextTick == null) {
-                                deferredNextTick = new ArrayList<PendingServerCall>(2);
-                            }
-                            deferredNextTick.add(call);
-                        } else {
-                            // Final server-thread fallback bypassing callBudget via Component.invoke()
-                            Component comp = host.findVisibleComponent(call.address);
-                            if (comp != null) {
+                    } catch (Throwable t) {
+                        if (unwrapException(t) instanceof LimitReachedException) {
+                            if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
+                                call.serverLimitRetries++;
+                                limitRetries.incrementAndGet();
+                                if (deferredNextTick == null) {
+                                    deferredNextTick = new ArrayList<PendingServerCall>(2);
+                                }
+                                deferredNextTick.add(call);
+                            } else {
+                                // Final server-thread fallback bypassing callBudget via non-locking BridgeContext
                                 try {
-                                    Object[] res = comp.invoke(call.method, machine, call.args);
+                                    Object[] res = invokeComponentOnServer(
+                                        machine,
+                                        call.address,
+                                        call.method,
+                                        call.args,
+                                        false);
                                     serverThreadCalls.incrementAndGet();
                                     sendOkInvokeReply(OP_COMPONENT_INVOKE, call.reqId, res);
-                                } catch (Throwable t) {
+                                } catch (Throwable retryErr) {
                                     errorsTotal.incrementAndGet();
-                                    sendErrorReply(OP_COMPONENT_INVOKE, call.reqId, errorMessage(t));
+                                    sendErrorReply(OP_COMPONENT_INVOKE, call.reqId, errorMessage(retryErr));
                                 }
-                            } else {
-                                errorsTotal.incrementAndGet();
-                                sendErrorReply(OP_COMPONENT_INVOKE, call.reqId, "no such component");
+                                emitted++;
                             }
+                        } else {
+                            errorsTotal.incrementAndGet();
+                            sendErrorReply(OP_COMPONENT_INVOKE, call.reqId, errorMessage(t));
                             emitted++;
                         }
-                    } catch (Throwable t) {
-                        errorsTotal.incrementAndGet();
-                        sendErrorReply(OP_COMPONENT_INVOKE, call.reqId, errorMessage(t));
-                        emitted++;
                     }
                     executed++;
                     break;
 
                 case VALUE_INVOKE:
                     try {
-                        Object[] res = machine.invoke(call.value, call.method, call.args);
+                        Object[] res = invokeValueMethod(machine, call.value, call.method, call.args, false, true);
                         serverThreadCalls.incrementAndGet();
                         sendOkInvokeReply(OP_VALUE_INVOKE, call.reqId, res);
                         emitted++;
-                    } catch (LimitReachedException limit) {
-                        if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
-                            call.serverLimitRetries++;
-                            limitRetries.incrementAndGet();
-                            if (deferredNextTick == null) {
-                                deferredNextTick = new ArrayList<PendingServerCall>(2);
+                    } catch (Throwable t) {
+                        if (unwrapException(t) instanceof LimitReachedException) {
+                            if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
+                                call.serverLimitRetries++;
+                                limitRetries.incrementAndGet();
+                                if (deferredNextTick == null) {
+                                    deferredNextTick = new ArrayList<PendingServerCall>(2);
+                                }
+                                deferredNextTick.add(call);
+                            } else {
+                                // Final server-thread fallback bypassing callBudget via BridgeContext
+                                try {
+                                    Object[] res = invokeValueMethod(
+                                        machine,
+                                        call.value,
+                                        call.method,
+                                        call.args,
+                                        false,
+                                        false);
+                                    serverThreadCalls.incrementAndGet();
+                                    sendOkInvokeReply(OP_VALUE_INVOKE, call.reqId, res);
+                                } catch (Throwable retryErr) {
+                                    errorsTotal.incrementAndGet();
+                                    sendErrorReply(OP_VALUE_INVOKE, call.reqId, errorMessage(retryErr));
+                                }
+                                emitted++;
                             }
-                            deferredNextTick.add(call);
                         } else {
                             errorsTotal.incrementAndGet();
-                            sendErrorReply(OP_VALUE_INVOKE, call.reqId, "call limit reached");
+                            sendErrorReply(OP_VALUE_INVOKE, call.reqId, errorMessage(t));
                             emitted++;
                         }
-                    } catch (Throwable t) {
-                        errorsTotal.incrementAndGet();
-                        sendErrorReply(OP_VALUE_INVOKE, call.reqId, errorMessage(t));
+                    }
+                    executed++;
+                    break;
+
+                case VALUE_CALL:
+                    try {
+                        Object[] raw = call.value.call(new BridgeContext(machine, true), createOcArguments(call.args));
+                        Object[] converted = (raw != null) ? convertWithOcRegistry(raw) : new Object[0];
+                        serverThreadCalls.incrementAndGet();
+                        sendOkInvokeReply(OP_VALUE_CALL, call.reqId, converted);
                         emitted++;
+                    } catch (Throwable t) {
+                        if (unwrapException(t) instanceof LimitReachedException) {
+                            if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
+                                call.serverLimitRetries++;
+                                limitRetries.incrementAndGet();
+                                if (deferredNextTick == null) {
+                                    deferredNextTick = new ArrayList<PendingServerCall>(2);
+                                }
+                                deferredNextTick.add(call);
+                            } else {
+                                try {
+                                    Object[] raw = call.value
+                                        .call(new BridgeContext(machine, false), createOcArguments(call.args));
+                                    Object[] converted = (raw != null) ? convertWithOcRegistry(raw) : new Object[0];
+                                    serverThreadCalls.incrementAndGet();
+                                    sendOkInvokeReply(OP_VALUE_CALL, call.reqId, converted);
+                                } catch (Throwable retryErr) {
+                                    errorsTotal.incrementAndGet();
+                                    sendErrorReply(OP_VALUE_CALL, call.reqId, errorMessage(retryErr));
+                                }
+                                emitted++;
+                            }
+                        } else {
+                            errorsTotal.incrementAndGet();
+                            sendErrorReply(OP_VALUE_CALL, call.reqId, errorMessage(t));
+                            emitted++;
+                        }
+                    }
+                    executed++;
+                    break;
+
+                case VALUE_APPLY:
+                    try {
+                        Object raw = call.value.apply(new BridgeContext(machine, true), createOcArguments(call.args));
+                        Object converted = convertSingleWithOcRegistry(raw);
+                        serverThreadCalls.incrementAndGet();
+                        sendOkReply(OP_VALUE_APPLY, call.reqId, converted);
+                        emitted++;
+                    } catch (Throwable t) {
+                        if (unwrapException(t) instanceof LimitReachedException) {
+                            if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
+                                call.serverLimitRetries++;
+                                limitRetries.incrementAndGet();
+                                if (deferredNextTick == null) {
+                                    deferredNextTick = new ArrayList<PendingServerCall>(2);
+                                }
+                                deferredNextTick.add(call);
+                            } else {
+                                try {
+                                    Object raw = call.value
+                                        .apply(new BridgeContext(machine, false), createOcArguments(call.args));
+                                    Object converted = convertSingleWithOcRegistry(raw);
+                                    serverThreadCalls.incrementAndGet();
+                                    sendOkReply(OP_VALUE_APPLY, call.reqId, converted);
+                                } catch (Throwable retryErr) {
+                                    errorsTotal.incrementAndGet();
+                                    sendErrorReply(OP_VALUE_APPLY, call.reqId, errorMessage(retryErr));
+                                }
+                                emitted++;
+                            }
+                        } else {
+                            errorsTotal.incrementAndGet();
+                            sendErrorReply(OP_VALUE_APPLY, call.reqId, errorMessage(t));
+                            emitted++;
+                        }
+                    }
+                    executed++;
+                    break;
+
+                case VALUE_UNAPPLY:
+                    try {
+                        call.value.unapply(new BridgeContext(machine, true), createOcArguments(call.args));
+                        serverThreadCalls.incrementAndGet();
+                        sendOkReply(OP_VALUE_UNAPPLY, call.reqId);
+                        emitted++;
+                    } catch (Throwable t) {
+                        if (unwrapException(t) instanceof LimitReachedException) {
+                            if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
+                                call.serverLimitRetries++;
+                                limitRetries.incrementAndGet();
+                                if (deferredNextTick == null) {
+                                    deferredNextTick = new ArrayList<PendingServerCall>(2);
+                                }
+                                deferredNextTick.add(call);
+                            } else {
+                                try {
+                                    call.value.unapply(new BridgeContext(machine, false), createOcArguments(call.args));
+                                    serverThreadCalls.incrementAndGet();
+                                    sendOkReply(OP_VALUE_UNAPPLY, call.reqId);
+                                } catch (Throwable retryErr) {
+                                    errorsTotal.incrementAndGet();
+                                    sendErrorReply(OP_VALUE_UNAPPLY, call.reqId, errorMessage(retryErr));
+                                }
+                                emitted++;
+                            }
+                        } else {
+                            errorsTotal.incrementAndGet();
+                            sendErrorReply(OP_VALUE_UNAPPLY, call.reqId, errorMessage(t));
+                            emitted++;
+                        }
                     }
                     executed++;
                     break;
@@ -1404,7 +1765,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         byte[] payload = OcValueCodec.encodeTuple(tuple, this);
         if (payload.length > MAX_PAYLOAD_BYTES) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(opcode, reqId, "response exceeds 256 KiB limit");
+            sendErrorReply(opcode, reqId, "response exceeds 1 MiB limit");
             return;
         }
         sendPortRxBytes(buildFrame((opcode & OPCODE_MASK) | FLAG_REPLY, reqId, payload));
@@ -1468,16 +1829,491 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         return out;
     }
 
+    private static Throwable unwrapException(Throwable t) {
+        Throwable cur = t;
+        for (int depth = 0; depth < 8 && cur != null; depth++) {
+            if (cur instanceof InvocationTargetException) {
+                Throwable target = ((InvocationTargetException) cur).getTargetException();
+                if (target != null && target != cur) {
+                    cur = target;
+                    continue;
+                }
+            } else if (cur instanceof UndeclaredThrowableException) {
+                Throwable target = ((UndeclaredThrowableException) cur).getUndeclaredThrowable();
+                if (target != null && target != cur) {
+                    cur = target;
+                    continue;
+                }
+            }
+            break;
+        }
+        return cur;
+    }
+
     private static String errorMessage(Throwable t) {
         if (t == null) {
             return "unknown error";
         }
-        String msg = t.getMessage();
+        Throwable cur = unwrapException(t);
+        String msg = cur.getMessage();
         if (msg != null && !msg.isEmpty()) {
             return msg;
         }
-        return t.getClass()
+        Throwable cause = cur.getCause();
+        for (int depth = 0; depth < 4 && cause != null; depth++) {
+            String cmsg = cause.getMessage();
+            if (cmsg != null && !cmsg.isEmpty()) {
+                return cmsg;
+            }
+            cause = cause.getCause();
+        }
+        return cur.getClass()
             .getSimpleName();
+    }
+
+    // -------------------------------------------------------------------------
+    // Non-Locking BridgeContext, OC Invocation & Registry Conversion Helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Recursively normalizes decoded OCB1 arguments for OpenComputers callbacks (converting nested
+     * {@code Object[]} into 1-based {@link LinkedHashMap} tables while preserving 0-based
+     * {@code TAG_MAP} keys and raw {@code byte[]}).
+     */
+    public static Object[] normalizeForOcArguments(Object[] args) {
+        return OcValueCodec.normalizeForOcArguments(args);
+    }
+
+    private static boolean isDirectInvocableComponent(Component comp) {
+        return comp != null && !Proxy.isProxyClass(comp.getClass());
+    }
+
+    private Object[] invokeComponentDirect(Machine machine, Component comp, String addr, String method, Callback cb,
+        Object[] args) throws Exception {
+        if (isDirectInvocableComponent(comp)) {
+            BridgeContext ctx = new BridgeContext(machine, true);
+            int limit = Math.max(1, cb.limit());
+            ctx.consumeCallBudget(1.0 / (double) limit);
+            return comp.invoke(method, ctx, args);
+        }
+        return machine.invoke(addr, method, args);
+    }
+
+    private Object[] invokeComponentOnServer(Machine machine, String addr, String method, Object[] args,
+        boolean enforceCallBudget) throws Exception {
+        Component comp = host.findVisibleComponent(addr);
+        if (isDirectInvocableComponent(comp)) {
+            return comp.invoke(method, new BridgeContext(machine, enforceCallBudget), args);
+        }
+        if (enforceCallBudget || comp == null) {
+            return machine.invoke(addr, method, args);
+        }
+        return comp.invoke(method, new BridgeContext(machine, false), args);
+    }
+
+    private Object[] invokeValueMethod(Machine machine, Value val, String method, Object[] args,
+        boolean consumeDirectBudget, boolean enforceCallBudget) throws Exception {
+        BridgeContext ctx = new BridgeContext(machine, enforceCallBudget);
+        Object[] directRes = tryInvokeValueCallback(val, method, ctx, args, consumeDirectBudget);
+        if (directRes != VALUE_CALLBACK_UNHANDLED) {
+            return directRes;
+        }
+        return machine.invoke(val, method, args);
+    }
+
+    private static Object[] tryInvokeValueCallback(Value val, String method, Context ctx, Object[] args,
+        boolean consumeDirectBudget) throws Exception {
+        if (val == null || OC_CALLBACKS_MODULE == null
+            || OC_CALLBACKS_APPLY == null
+            || OC_CALLBACK_APPLY == null
+            || SCALA_MAP_GET == null
+            || SCALA_OPTION_IS_EMPTY == null
+            || SCALA_OPTION_GET == null) {
+            return VALUE_CALLBACK_UNHANDLED;
+        }
+        Object cbObj;
+        try {
+            Object cbMap = OC_CALLBACKS_APPLY.invoke(OC_CALLBACKS_MODULE, val);
+            if (cbMap == null) {
+                return VALUE_CALLBACK_UNHANDLED;
+            }
+            Object opt = SCALA_MAP_GET.invoke(cbMap, method);
+            if (opt == null || Boolean.TRUE.equals(SCALA_OPTION_IS_EMPTY.invoke(opt))) {
+                return VALUE_CALLBACK_UNHANDLED;
+            }
+            cbObj = SCALA_OPTION_GET.invoke(opt);
+            if (cbObj == null) {
+                return VALUE_CALLBACK_UNHANDLED;
+            }
+        } catch (Throwable ignored) {
+            return VALUE_CALLBACK_UNHANDLED;
+        }
+
+        if (consumeDirectBudget && OC_CALLBACK_ANNOTATION != null) {
+            Callback ann = null;
+            try {
+                ann = (Callback) OC_CALLBACK_ANNOTATION.invoke(cbObj);
+            } catch (Throwable ignored) {}
+            if (ann != null && ann.direct()) {
+                int limit = Math.max(1, ann.limit());
+                ctx.consumeCallBudget(1.0 / (double) limit);
+            }
+        }
+
+        Arguments ocArgs = createOcArguments(args);
+        try {
+            Object raw = OC_CALLBACK_APPLY.invoke(cbObj, val, ctx, ocArgs);
+            return (raw instanceof Object[]) ? convertWithOcRegistry((Object[]) raw) : new Object[0];
+        } catch (InvocationTargetException ite) {
+            Throwable target = unwrapException(ite);
+            if (target instanceof LimitReachedException) {
+                throw (LimitReachedException) target;
+            }
+            if (target instanceof Exception) {
+                throw (Exception) target;
+            }
+            if (target instanceof Error) {
+                throw (Error) target;
+            }
+            throw ite;
+        }
+    }
+
+    private static boolean hasRegisteredOcConverters() {
+        if (OC_REGISTRY_MODULE == null || OC_REGISTRY_CONVERT == null
+            || OC_REGISTRY_CONVERTERS == null
+            || SCALA_TRAVERSABLE_IS_EMPTY == null) {
+            return false;
+        }
+        try {
+            Object converters = OC_REGISTRY_CONVERTERS.invoke(OC_REGISTRY_MODULE);
+            return converters != null && !Boolean.TRUE.equals(SCALA_TRAVERSABLE_IS_EMPTY.invoke(converters));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static Object[] convertWithOcRegistry(Object[] values) {
+        if (values == null || values.length == 0) {
+            return new Object[0];
+        }
+        if (!hasRegisteredOcConverters()) {
+            return values;
+        }
+        Object[] out = new Object[values.length];
+        for (int i = 0; i < values.length; i++) {
+            Object v = values[i];
+            if (v == null || v instanceof Boolean
+                || v instanceof Number
+                || v instanceof String
+                || v instanceof byte[]
+                || v instanceof NBTBase
+                || v instanceof Value) {
+                out[i] = v;
+            } else {
+                try {
+                    Object converted = OC_REGISTRY_CONVERT
+                        .invoke(OC_REGISTRY_MODULE, new Object[] { new Object[] { v } });
+                    if (converted instanceof Object[] && ((Object[]) converted).length > 0) {
+                        out[i] = ((Object[]) converted)[0];
+                    } else {
+                        out[i] = v;
+                    }
+                } catch (Throwable ignored) {
+                    out[i] = v;
+                }
+            }
+        }
+        return out;
+    }
+
+    private static Object convertSingleWithOcRegistry(Object value) {
+        if (value == null) {
+            return null;
+        }
+        Object[] converted = convertWithOcRegistry(new Object[] { value });
+        return (converted != null && converted.length > 0) ? converted[0] : null;
+    }
+
+    private static Object[] convertSignalArgs(Object[] rawArgs) {
+        if (rawArgs == null || rawArgs.length == 0) {
+            return new Object[0];
+        }
+        boolean hasNonPrimitive = false;
+        for (int i = 0; i < rawArgs.length; i++) {
+            Object v = rawArgs[i];
+            if (v != null && !(v instanceof Boolean)
+                && !(v instanceof Number)
+                && !(v instanceof String)
+                && !(v instanceof byte[])) {
+                hasNonPrimitive = true;
+                break;
+            }
+        }
+        if (!hasNonPrimitive) {
+            return rawArgs;
+        }
+        return convertWithOcRegistry(rawArgs);
+    }
+
+    private static Arguments createOcArguments(Object[] args) {
+        Object[] safeArgs = (args != null) ? args : new Object[0];
+        if (SCALA_PREDEF_MODULE != null && SCALA_PREDEF_WRAP_REF_ARRAY != null && OC_ARGUMENTS_IMPL_CTOR != null) {
+            try {
+                Object seq = SCALA_PREDEF_WRAP_REF_ARRAY.invoke(SCALA_PREDEF_MODULE, new Object[] { safeArgs });
+                return (Arguments) OC_ARGUMENTS_IMPL_CTOR.newInstance(seq);
+            } catch (Throwable ignored) {}
+        }
+        return new FallbackArguments(safeArgs);
+    }
+
+    /**
+     * Non-locking {@link Context} wrapper for OC World Bridge invocations.
+     *
+     * <p>
+     * Delegates {@code node()}, {@code canInteract()}, {@code isRunning()}, {@code isPaused()},
+     * {@code start()}, {@code stop()}, {@code signal()}, and {@code consumeCallBudget()} to the
+     * owning {@link Machine}, while making {@code pause(double)} a non-locking no-op returning
+     * {@code false}. This prevents 26 pausing OC callbacks ({@code redstone.setOutput},
+     * {@code hologram.setRaw}, {@code transposer.transferFluid}, etc.) from blocking the
+     * Minecraft server thread on {@code synchronized(machine)} or freezing the Linux VM.
+     */
+    private static final class BridgeContext implements Context {
+
+        private final Machine machine;
+        private final boolean enforceCallBudget;
+
+        BridgeContext(Machine machine, boolean enforceCallBudget) {
+            this.machine = machine;
+            this.enforceCallBudget = enforceCallBudget;
+        }
+
+        @Override
+        public Node node() {
+            return machine.node();
+        }
+
+        @Override
+        public boolean canInteract(String player) {
+            return machine.canInteract(player);
+        }
+
+        @Override
+        public boolean isRunning() {
+            return machine.isRunning();
+        }
+
+        @Override
+        public boolean isPaused() {
+            return machine.isPaused();
+        }
+
+        @Override
+        public boolean start() {
+            return machine.start();
+        }
+
+        @Override
+        public boolean pause(double seconds) {
+            return false;
+        }
+
+        @Override
+        public boolean stop() {
+            return machine.stop();
+        }
+
+        @Override
+        public void consumeCallBudget(double callCost) {
+            if (enforceCallBudget) {
+                machine.consumeCallBudget(callCost);
+            }
+        }
+
+        @Override
+        public boolean signal(String name, Object... args) {
+            return machine.signal(name, args);
+        }
+    }
+
+    /** Minimal pure-Java {@link Arguments} fallback used only if OC's {@code ArgumentsImpl} is unavailable. */
+    private static final class FallbackArguments implements Arguments {
+
+        private final Object[] args;
+
+        FallbackArguments(Object[] args) {
+            this.args = (args != null) ? args : new Object[0];
+        }
+
+        @Override
+        public Iterator<Object> iterator() {
+            return Arrays.asList(args)
+                .iterator();
+        }
+
+        @Override
+        public int count() {
+            return args.length;
+        }
+
+        @Override
+        public Object checkAny(int index) {
+            if (index < 0 || index >= args.length) {
+                throw new IllegalArgumentException("bad argument #" + (index + 1) + " (value expected)");
+            }
+            return args[index];
+        }
+
+        @Override
+        public boolean checkBoolean(int index) {
+            Object v = checkAny(index);
+            if (v instanceof Boolean) return ((Boolean) v).booleanValue();
+            throw new IllegalArgumentException("bad argument #" + (index + 1) + " (boolean expected)");
+        }
+
+        @Override
+        public double checkDouble(int index) {
+            Object v = checkAny(index);
+            if (v instanceof Number) return ((Number) v).doubleValue();
+            throw new IllegalArgumentException("bad argument #" + (index + 1) + " (number expected)");
+        }
+
+        @Override
+        public int checkInteger(int index) {
+            Object v = checkAny(index);
+            if (v instanceof Number) return ((Number) v).intValue();
+            throw new IllegalArgumentException("bad argument #" + (index + 1) + " (integer expected)");
+        }
+
+        @Override
+        public long checkLong(int index) {
+            Object v = checkAny(index);
+            if (v instanceof Number) return ((Number) v).longValue();
+            throw new IllegalArgumentException("bad argument #" + (index + 1) + " (integer expected)");
+        }
+
+        @Override
+        public String checkString(int index) {
+            Object v = checkAny(index);
+            if (v instanceof String) return (String) v;
+            if (v instanceof byte[]) return new String((byte[]) v, java.nio.charset.StandardCharsets.UTF_8);
+            throw new IllegalArgumentException("bad argument #" + (index + 1) + " (string expected)");
+        }
+
+        @Override
+        public byte[] checkByteArray(int index) {
+            Object v = checkAny(index);
+            if (v instanceof byte[]) return (byte[]) v;
+            if (v instanceof String) return ((String) v).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            throw new IllegalArgumentException("bad argument #" + (index + 1) + " (string/bytes expected)");
+        }
+
+        @Override
+        public Map<?, ?> checkTable(int index) {
+            Object v = checkAny(index);
+            if (v instanceof Map) return (Map<?, ?>) v;
+            throw new IllegalArgumentException("bad argument #" + (index + 1) + " (table expected)");
+        }
+
+        @Override
+        public ItemStack checkItemStack(int index) {
+            Object v = checkAny(index);
+            if (v instanceof ItemStack) return (ItemStack) v;
+            throw new IllegalArgumentException("bad argument #" + (index + 1) + " (itemstack expected)");
+        }
+
+        @Override
+        public Object optAny(int index, Object def) {
+            return (index >= 0 && index < args.length && args[index] != null) ? args[index] : def;
+        }
+
+        @Override
+        public boolean optBoolean(int index, boolean def) {
+            return (index >= 0 && index < args.length && args[index] != null) ? checkBoolean(index) : def;
+        }
+
+        @Override
+        public double optDouble(int index, double def) {
+            return (index >= 0 && index < args.length && args[index] != null) ? checkDouble(index) : def;
+        }
+
+        @Override
+        public int optInteger(int index, int def) {
+            return (index >= 0 && index < args.length && args[index] != null) ? checkInteger(index) : def;
+        }
+
+        @Override
+        public long optLong(int index, long def) {
+            return (index >= 0 && index < args.length && args[index] != null) ? checkLong(index) : def;
+        }
+
+        @Override
+        public String optString(int index, String def) {
+            return (index >= 0 && index < args.length && args[index] != null) ? checkString(index) : def;
+        }
+
+        @Override
+        public byte[] optByteArray(int index, byte[] def) {
+            return (index >= 0 && index < args.length && args[index] != null) ? checkByteArray(index) : def;
+        }
+
+        @Override
+        @SuppressWarnings("rawtypes")
+        public Map optTable(int index, Map def) {
+            return (index >= 0 && index < args.length && args[index] != null) ? checkTable(index) : def;
+        }
+
+        @Override
+        public ItemStack optItemStack(int index, ItemStack def) {
+            return (index >= 0 && index < args.length && args[index] != null) ? checkItemStack(index) : def;
+        }
+
+        @Override
+        public boolean isBoolean(int index) {
+            return index >= 0 && index < args.length && args[index] instanceof Boolean;
+        }
+
+        @Override
+        public boolean isDouble(int index) {
+            return index >= 0 && index < args.length && args[index] instanceof Number;
+        }
+
+        @Override
+        public boolean isInteger(int index) {
+            return index >= 0 && index < args.length && args[index] instanceof Number;
+        }
+
+        @Override
+        public boolean isLong(int index) {
+            return index >= 0 && index < args.length && args[index] instanceof Number;
+        }
+
+        @Override
+        public boolean isString(int index) {
+            return index >= 0 && index < args.length
+                && (args[index] instanceof String || args[index] instanceof byte[]);
+        }
+
+        @Override
+        public boolean isByteArray(int index) {
+            return index >= 0 && index < args.length
+                && (args[index] instanceof byte[] || args[index] instanceof String);
+        }
+
+        @Override
+        public boolean isTable(int index) {
+            return index >= 0 && index < args.length && args[index] instanceof Map;
+        }
+
+        @Override
+        public boolean isItemStack(int index) {
+            return index >= 0 && index < args.length && args[index] instanceof ItemStack;
+        }
+
+        @Override
+        public Object[] toArray() {
+            return Arrays.copyOf(args, args.length);
+        }
     }
 
     // -------------------------------------------------------------------------

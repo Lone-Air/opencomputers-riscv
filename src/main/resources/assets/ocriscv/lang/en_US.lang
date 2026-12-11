@@ -35,7 +35,7 @@ item.ocriscv.ram.256m.name=Memory (256 MB)
 item.ocriscv.ram.512m.name=Memory (512 MB)
 item.ocriscv.card_gfx_accel.name=RISC-V Graphics Accelerator Card (Tier 3)
 item.ocriscv.card_oc_bridge.name=OC World Bridge Card (Tier 2)
-floppy.ocriscv.liboc_sdk.name=OC-RISC-V C SDK (liboc)
+floppy.ocriscv.liboc_sdk.name=OC-RISC-V SDK (liboc + Python)
 
 tooltip.ocriscv.optical_drive=Reads and boots CD, DVD, EVD, and RISC-V Live CDs (read-only).
 tooltip.ocriscv.optical_burner=Powered laser burner for CD, DVD, and EVD discs. Burns server ISO images or custom RISC-V data.
@@ -45,7 +45,7 @@ tooltip.ocriscv.disc_maker.hint=Requires OC power (6000 OC buffer). Right-click 
 tooltip.ocriscv.screen_t4=24-bit TrueColor multiblock display (up to 8x6 blocks, 1920x1200) with VirtIO-GPU live hot-resize, Linux /dev/fb0, multi-mode UEFI GOP, and VirtIO-Input mouse & keyboard.
 tooltip.ocriscv.card_gfx_accel=Unlocks Turbo T4 streaming (up to 12 pkt/tick), 2D hardware blitter/DMA (0x1000E000), and Linux org.ocriscv.gfx channel.
 tooltip.ocriscv.card_oc_bridge=Exposes OpenComputers components, redstone, modems, and live signals to Linux via org.ocriscv.bridge (0x1000D000, IRQ 14).
-tooltip.ocriscv.floppy_liboc_sdk=Mountable VFAT floppy containing the pure-C11 liboc & oc_gfx SDK, Makefile, and 5 runnable Linux examples.
+tooltip.ocriscv.floppy_liboc_sdk=Mountable VFAT floppy containing the C11 liboc.so/oc_gfx SDK, pure-Python 3 oc & oc_gfx modules, install.sh, Makefile, and 10 Linux examples.
 tooltip.ocriscv.disc.cdrom=Read-only pressed CD optical media (700 MB).
 tooltip.ocriscv.disc.cdr=Recordable CD media (700 MB; can be finalized read-only).
 tooltip.ocriscv.disc.cdrw=Rewritable CD media (700 MB; supports burning and erasing).

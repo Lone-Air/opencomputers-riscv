@@ -13,22 +13,35 @@ import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.TrapException;
 
 /**
- * Modern VirtIO-MMIO v2 Input Device ({@code virtio-input}, {@code device_id = 18}) providing a
- * combined absolute-tablet pointer ({@code ABS_X/ABS_Y} {@code 0..32767}, mouse buttons, scroll
- * wheel) and full Linux {@code evdev} keyboard for graphical Linux guest OSes.
- *
- * <p>
- * Mapped at {@code 0x1000A000} (size {@code 0x1000}) with dedicated PLIC IRQ {@code 11}
- * (zero overlap with VirtIO-Blk slots {@code 0..7} IRQs {@code 1..8}, VirtIO-Net IRQ {@code 9},
- * and UART16550 IRQ {@code 10}).
+ * Modern VirtIO-MMIO v2 Input Device ({@code virtio-input}, {@code device_id = 18}) split cleanly
+ * into QEMU-style dedicated {@link DeviceRole#KEYBOARD} ({@code 0x1000A000}, PLIC IRQ {@code 11})
+ * and {@link DeviceRole#POINTER_TABLET} ({@code 0x10011000}, PLIC IRQ {@code 18}) devices so Linux
+ * {@code evdev}/{@code udev}/{@code libinput}/Xorg/Wayland/SDL classify keyboard and absolute
+ * tablet pointer cleanly with zero {@code INPUT_PROP_DIRECT} touchscreen misclassification.
  */
 public final class VirtioInputDevice implements MmioDevice {
 
+    /** Hardware role for split QEMU-style VirtIO-Input devices. */
+    public enum DeviceRole {
+        KEYBOARD,
+        POINTER_TABLET
+    }
+
     public static final long BASE_ADDR = 0x1000_A000L;
     public static final long MMIO_BASE = BASE_ADDR;
+    public static final long KEYBOARD_BASE_ADDR = BASE_ADDR;
+    public static final long POINTER_BASE_ADDR = 0x1001_1000L;
     public static final long SIZE = 0x1000L;
     public static final int IRQ_NUM = 11;
     public static final int PLIC_IRQ = IRQ_NUM;
+    public static final int KEYBOARD_IRQ_NUM = IRQ_NUM;
+    public static final int POINTER_IRQ_NUM = 18;
+
+    // VirtIO device status bits (VirtIO 1.1 spec section 2.1)
+    public static final int VIRTIO_CONFIG_S_ACKNOWLEDGE = 1;
+    public static final int VIRTIO_CONFIG_S_DRIVER = 2;
+    public static final int VIRTIO_CONFIG_S_DRIVER_OK = 4;
+    public static final int VIRTIO_CONFIG_S_FEATURES_OK = 8;
 
     public static final int MAGIC_VALUE = 0x7472_6976; // "virt"
     public static final int VERSION_MODERN = 2;
@@ -87,11 +100,15 @@ public final class VirtioInputDevice implements MmioDevice {
     public static final int EV_KEY = 0x01;
     public static final int EV_REL = 0x02;
     public static final int EV_ABS = 0x03;
+    public static final int EV_REP = 0x14;
 
     public static final int SYN_REPORT = 0x00;
     public static final int ABS_X = 0x00;
     public static final int ABS_Y = 0x01;
+    public static final int REL_HWHEEL = 0x06;
     public static final int REL_WHEEL = 0x08;
+    public static final int REP_DELAY = 0x00;
+    public static final int REP_PERIOD = 0x01;
 
     public static final int BTN_LEFT = 0x110;
     public static final int BTN_RIGHT = 0x111;
@@ -105,8 +122,12 @@ public final class VirtioInputDevice implements MmioDevice {
     /** Size in bytes of {@code struct virtio_input_event} ({@code le16 type, le16 code, le32 value}). */
     public static final int EVENT_STRUCT_SIZE = 8;
 
-    public static final String DEVICE_NAME = "OC-RISCV T4 Tablet & Keyboard";
-    public static final String DEVICE_SERIAL = "ocriscv-input-0";
+    public static final String KEYBOARD_DEVICE_NAME = "OC-RISC-V VirtIO Keyboard";
+    public static final String KEYBOARD_DEVICE_SERIAL = "ocriscv-kbd-0";
+    public static final String POINTER_DEVICE_NAME = "OC-RISC-V VirtIO Tablet";
+    public static final String POINTER_DEVICE_SERIAL = "ocriscv-tablet-0";
+    public static final String DEVICE_NAME = KEYBOARD_DEVICE_NAME;
+    public static final String DEVICE_SERIAL = KEYBOARD_DEVICE_SERIAL;
 
     private static final int MAX_PENDING_EVENTS = 1024;
     private static final int CONFIG_UNION_SIZE = 128;
@@ -246,6 +267,9 @@ public final class VirtioInputDevice implements MmioDevice {
 
     private final RamMemory ram;
     private final PlicDevice plic;
+    private final DeviceRole role;
+    private final long baseAddr;
+    private final int irqNum;
     private final VirtQueue[] queues = new VirtQueue[NUM_QUEUES];
     private final Deque<InputEvent> pendingEvents = new ArrayDeque<InputEvent>(64);
 
@@ -262,11 +286,24 @@ public final class VirtioInputDevice implements MmioDevice {
     private final byte[] cfgUnion = new byte[CONFIG_UNION_SIZE];
 
     public VirtioInputDevice(RamMemory ram, PlicDevice plic) {
+        this(ram, plic, DeviceRole.KEYBOARD);
+    }
+
+    public VirtioInputDevice(RamMemory ram, PlicDevice plic, DeviceRole role) {
         if (ram == null) {
             throw new IllegalArgumentException("ram must not be null");
         }
+        DeviceRole resolvedRole = (role != null) ? role : DeviceRole.KEYBOARD;
         this.ram = ram;
         this.plic = plic;
+        this.role = resolvedRole;
+        if (resolvedRole == DeviceRole.POINTER_TABLET) {
+            this.baseAddr = POINTER_BASE_ADDR;
+            this.irqNum = POINTER_IRQ_NUM;
+        } else {
+            this.baseAddr = KEYBOARD_BASE_ADDR;
+            this.irqNum = KEYBOARD_IRQ_NUM;
+        }
         for (int i = 0; i < NUM_QUEUES; i++) {
             this.queues[i] = new VirtQueue();
         }
@@ -274,7 +311,7 @@ public final class VirtioInputDevice implements MmioDevice {
 
     @Override
     public long getBaseAddress() {
-        return BASE_ADDR;
+        return baseAddr;
     }
 
     @Override
@@ -283,11 +320,23 @@ public final class VirtioInputDevice implements MmioDevice {
     }
 
     public int getIrqNumber() {
-        return IRQ_NUM;
+        return irqNum;
+    }
+
+    public DeviceRole getRole() {
+        return role;
+    }
+
+    public String getDeviceName() {
+        return (role == DeviceRole.POINTER_TABLET) ? POINTER_DEVICE_NAME : KEYBOARD_DEVICE_NAME;
+    }
+
+    public String getDeviceSerial() {
+        return (role == DeviceRole.POINTER_TABLET) ? POINTER_DEVICE_SERIAL : KEYBOARD_DEVICE_SERIAL;
     }
 
     public synchronized boolean isDriverReady() {
-        return queues[QUEUE_EVENT].ready && queues[QUEUE_EVENT].num > 0;
+        return (status & VIRTIO_CONFIG_S_DRIVER_OK) != 0 && queues[QUEUE_EVENT].ready && queues[QUEUE_EVENT].num > 0;
     }
 
     public synchronized int getPendingEventCount() {
@@ -365,6 +414,17 @@ public final class VirtioInputDevice implements MmioDevice {
     }
 
     /**
+     * Pushes a horizontal mouse wheel scroll delta ({@code +1} right, {@code -1} left).
+     */
+    public synchronized void pushMouseHWheel(int delta) {
+        if (delta == 0) {
+            return;
+        }
+        pushEvent(EV_REL, REL_HWHEEL, delta);
+        pushEvent(EV_SYN, SYN_REPORT, 0);
+    }
+
+    /**
      * Pushes a Linux {@code KEY_*} press or release followed by {@code EV_SYN / SYN_REPORT}.
      */
     public synchronized void pushKey(int linuxKeyCode, boolean pressed) {
@@ -393,14 +453,14 @@ public final class VirtioInputDevice implements MmioDevice {
 
         switch (cfgSelect) {
             case VIRTIO_INPUT_CFG_ID_NAME: {
-                byte[] bytes = DEVICE_NAME.getBytes(StandardCharsets.UTF_8);
+                byte[] bytes = getDeviceName().getBytes(StandardCharsets.UTF_8);
                 int len = Math.min(bytes.length, CONFIG_UNION_SIZE);
                 System.arraycopy(bytes, 0, cfgUnion, 0, len);
                 cfgSize = len;
                 break;
             }
             case VIRTIO_INPUT_CFG_ID_SERIAL: {
-                byte[] bytes = DEVICE_SERIAL.getBytes(StandardCharsets.UTF_8);
+                byte[] bytes = getDeviceSerial().getBytes(StandardCharsets.UTF_8);
                 int len = Math.min(bytes.length, CONFIG_UNION_SIZE);
                 System.arraycopy(bytes, 0, cfgUnion, 0, len);
                 cfgSize = len;
@@ -410,39 +470,50 @@ public final class VirtioInputDevice implements MmioDevice {
                 // struct virtio_input_devids { le16 bustype, vendor, product, version }
                 putLe16(cfgUnion, 0, 0x0006); // BUS_VIRTUAL
                 putLe16(cfgUnion, 2, 0x0627); // QEMU/OC-RISCV vendor
-                putLe16(cfgUnion, 4, 0x0001); // product
+                putLe16(cfgUnion, 4, role == DeviceRole.POINTER_TABLET ? 0x0002 : 0x0001); // product
                 putLe16(cfgUnion, 6, 0x0001); // version
                 cfgSize = 8;
                 break;
             }
             case VIRTIO_INPUT_CFG_PROP_BITS: {
-                // INPUT_PROP_DIRECT (bit 1)
-                setBit(cfgUnion, INPUT_PROP_DIRECT);
-                cfgSize = 1;
+                // Intentionally empty (ZERO INPUT_PROP_DIRECT!) so udev/libinput/Xorg/SDL classify
+                // the VirtIO Tablet as a real pointer/mouse rather than a touchscreen without BTN_TOUCH.
+                cfgSize = 0;
                 break;
             }
             case VIRTIO_INPUT_CFG_EV_BITS: {
-                if (cfgSubsel == EV_KEY) {
-                    // Keyboard keys 1..248 + mouse buttons BTN_LEFT/RIGHT/MIDDLE (0x110..0x112)
-                    for (int k = 1; k <= 248; k++) {
-                        setBit(cfgUnion, k);
+                if (role == DeviceRole.POINTER_TABLET) {
+                    if (cfgSubsel == EV_KEY) {
+                        setBit(cfgUnion, BTN_LEFT);
+                        setBit(cfgUnion, BTN_RIGHT);
+                        setBit(cfgUnion, BTN_MIDDLE);
+                        cfgSize = (BTN_MIDDLE >>> 3) + 1; // 35 bytes (mouse buttons only, zero keyboard keys)
+                    } else if (cfgSubsel == EV_REL) {
+                        setBit(cfgUnion, REL_HWHEEL);
+                        setBit(cfgUnion, REL_WHEEL);
+                        cfgSize = (REL_WHEEL >>> 3) + 1; // 2 bytes
+                    } else if (cfgSubsel == EV_ABS) {
+                        setBit(cfgUnion, ABS_X);
+                        setBit(cfgUnion, ABS_Y);
+                        cfgSize = 1;
                     }
-                    setBit(cfgUnion, BTN_LEFT);
-                    setBit(cfgUnion, BTN_RIGHT);
-                    setBit(cfgUnion, BTN_MIDDLE);
-                    cfgSize = (BTN_MIDDLE >>> 3) + 1; // 35 bytes
-                } else if (cfgSubsel == EV_REL) {
-                    setBit(cfgUnion, REL_WHEEL);
-                    cfgSize = (REL_WHEEL >>> 3) + 1; // 2 bytes
-                } else if (cfgSubsel == EV_ABS) {
-                    setBit(cfgUnion, ABS_X);
-                    setBit(cfgUnion, ABS_Y);
-                    cfgSize = 1;
+                } else {
+                    if (cfgSubsel == EV_KEY) {
+                        // Keyboard keys 1..248 only (zero pointer buttons)
+                        for (int k = 1; k <= 248; k++) {
+                            setBit(cfgUnion, k);
+                        }
+                        cfgSize = (248 >>> 3) + 1; // 32 bytes
+                    } else if (cfgSubsel == EV_REP) {
+                        setBit(cfgUnion, REP_DELAY);
+                        setBit(cfgUnion, REP_PERIOD);
+                        cfgSize = 1;
+                    }
                 }
                 break;
             }
             case VIRTIO_INPUT_CFG_ABS_INFO: {
-                if (cfgSubsel == ABS_X || cfgSubsel == ABS_Y) {
+                if (role == DeviceRole.POINTER_TABLET && (cfgSubsel == ABS_X || cfgSubsel == ABS_Y)) {
                     // struct virtio_input_absinfo { le32 min, max, fuzz, flat, res }
                     putLe32(cfgUnion, 0, ABS_MIN);
                     putLe32(cfgUnion, 4, ABS_MAX);
@@ -506,7 +577,7 @@ public final class VirtioInputDevice implements MmioDevice {
 
     private void updateIrq() {
         if (plic != null) {
-            plic.setIrqLevel(IRQ_NUM, interruptStatus != 0);
+            plic.setIrqLevel(irqNum, interruptStatus != 0);
         }
     }
 
@@ -687,6 +758,9 @@ public final class VirtioInputDevice implements MmioDevice {
                 reset();
             } else {
                 status = value & 0xFF;
+                if ((status & VIRTIO_CONFIG_S_DRIVER_OK) != 0 && !pendingEvents.isEmpty()) {
+                    flushPendingEvents();
+                }
             }
         } else if (offset == REG_QUEUE_DESC_LOW) {
             VirtQueue q = selectedQueue();
@@ -762,10 +836,16 @@ public final class VirtioInputDevice implements MmioDevice {
         ram.write16(q.usedAddr + 2L, q.lastUsedIdx);
     }
 
-    private void flushPendingEvents() {
+    /**
+     * Immediately drains pending input events into guest {@code eventq} buffers and asserts this
+     * device's PLIC IRQ if any events were delivered.
+     *
+     * @return {@code true} if at least one event was written into the guest event ring
+     */
+    public synchronized boolean flushPendingEvents() {
         VirtQueue evq = queues[QUEUE_EVENT];
-        if (!evq.ready || evq.num <= 0 || pendingEvents.isEmpty()) {
-            return;
+        if (!isDriverReady() || pendingEvents.isEmpty()) {
+            return false;
         }
         boolean deliveredAny = false;
         byte[] raw = new byte[EVENT_STRUCT_SIZE];
@@ -808,6 +888,7 @@ public final class VirtioInputDevice implements MmioDevice {
             interruptStatus |= 1;
             updateIrq();
         }
+        return deliveredAny;
     }
 
     private void drainStatusQueue() {

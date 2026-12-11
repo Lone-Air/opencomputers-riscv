@@ -9,6 +9,19 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import net.minecraft.nbt.NBTBase;
+import net.minecraft.nbt.NBTTagByte;
+import net.minecraft.nbt.NBTTagByteArray;
+import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NBTTagDouble;
+import net.minecraft.nbt.NBTTagFloat;
+import net.minecraft.nbt.NBTTagInt;
+import net.minecraft.nbt.NBTTagIntArray;
+import net.minecraft.nbt.NBTTagList;
+import net.minecraft.nbt.NBTTagLong;
+import net.minecraft.nbt.NBTTagShort;
+import net.minecraft.nbt.NBTTagString;
+
 import li.cil.oc.api.machine.Value;
 
 /**
@@ -47,10 +60,32 @@ public final class OcValueCodec {
     private static final Class<?> SCALA_OPTION_CLASS = findOptionalClass("scala.Option");
     private static final Class<?> SCALA_MAP_CLASS = findOptionalClass("scala.collection.Map");
     private static final Class<?> SCALA_ITERABLE_CLASS = findOptionalClass("scala.collection.Iterable");
+    private static final Class<?> SCALA_ITERATOR_CLASS = findOptionalClass("scala.collection.Iterator");
+    private static final Class<?> SCALA_TUPLE2_CLASS = findOptionalClass("scala.Tuple2");
+
+    private static final Method SCALA_OPTION_IS_EMPTY = findOptionalMethod(SCALA_OPTION_CLASS, "isEmpty");
+    private static final Method SCALA_OPTION_GET = findOptionalMethod(SCALA_OPTION_CLASS, "get");
+    private static final Method SCALA_MAP_ITERATOR = findOptionalMethod(SCALA_MAP_CLASS, "iterator");
+    private static final Method SCALA_ITERABLE_ITERATOR = findOptionalMethod(SCALA_ITERABLE_CLASS, "iterator");
+    private static final Method SCALA_ITERATOR_HAS_NEXT = findOptionalMethod(SCALA_ITERATOR_CLASS, "hasNext");
+    private static final Method SCALA_ITERATOR_NEXT = findOptionalMethod(SCALA_ITERATOR_CLASS, "next");
+    private static final Method SCALA_TUPLE2_1 = findOptionalMethod(SCALA_TUPLE2_CLASS, "_1");
+    private static final Method SCALA_TUPLE2_2 = findOptionalMethod(SCALA_TUPLE2_CLASS, "_2");
 
     private static Class<?> findOptionalClass(String name) {
         try {
             return Class.forName(name, false, OcValueCodec.class.getClassLoader());
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static Method findOptionalMethod(Class<?> cls, String name, Class<?>... params) {
+        if (cls == null) {
+            return null;
+        }
+        try {
+            return cls.getMethod(name, params);
         } catch (Throwable ignored) {
             return null;
         }
@@ -181,6 +216,13 @@ public final class OcValueCodec {
             for (int i = 0; i < arr.length; i++) {
                 out.write(arr[i] ? TAG_TRUE : TAG_FALSE);
             }
+        } else if (obj instanceof char[]) {
+            byte[] utf8 = new String((char[]) obj).getBytes(StandardCharsets.UTF_8);
+            out.write(TAG_STRING);
+            writeU32(out, utf8.length);
+            out.write(utf8, 0, utf8.length);
+        } else if (obj instanceof NBTBase) {
+            encodeNbt(out, (NBTBase) obj, registry, depth);
         } else if (tryEncodeScalaObject(out, obj, registry, depth)) {
             // Encoded Scala Option / Map / Iterable natively as NIL / MAP / ARRAY.
         } else {
@@ -193,40 +235,92 @@ public final class OcValueCodec {
         }
     }
 
+    private static void encodeNbt(ByteArrayOutputStream out, NBTBase nbt, ValueHandleRegistry registry, int depth) {
+        if (nbt == null || depth >= MAX_DEPTH) {
+            out.write(TAG_NIL);
+            return;
+        }
+        if (nbt instanceof NBTTagCompound) {
+            NBTTagCompound tag = (NBTTagCompound) nbt;
+            @SuppressWarnings("unchecked")
+            java.util.Set<String> keys = tag.func_150296_c();
+            out.write(TAG_MAP);
+            writeU32(out, keys.size());
+            for (String key : keys) {
+                encodeValue(out, key, registry, depth + 1);
+                encodeNbt(out, tag.getTag(key), registry, depth + 1);
+            }
+        } else if (nbt instanceof NBTTagList) {
+            NBTTagList copy = (NBTTagList) nbt.copy();
+            int count = copy.tagCount();
+            NBTBase[] elems = new NBTBase[count];
+            for (int i = count - 1; i >= 0; i--) {
+                elems[i] = copy.removeTag(i);
+            }
+            out.write(TAG_ARRAY);
+            writeU32(out, count);
+            for (int i = 0; i < count; i++) {
+                encodeNbt(out, elems[i], registry, depth + 1);
+            }
+        } else if (nbt instanceof NBTTagString) {
+            encodeValue(out, ((NBTTagString) nbt).func_150285_a_(), registry, depth + 1);
+        } else if (nbt instanceof NBTTagByteArray) {
+            encodeValue(out, ((NBTTagByteArray) nbt).func_150292_c(), registry, depth + 1);
+        } else if (nbt instanceof NBTTagIntArray) {
+            encodeValue(out, ((NBTTagIntArray) nbt).func_150302_c(), registry, depth + 1);
+        } else if (nbt instanceof NBTTagByte) {
+            out.write(TAG_INT64);
+            writeI64(out, (long) ((NBTTagByte) nbt).func_150290_f());
+        } else if (nbt instanceof NBTTagShort) {
+            out.write(TAG_INT64);
+            writeI64(out, (long) ((NBTTagShort) nbt).func_150289_e());
+        } else if (nbt instanceof NBTTagInt) {
+            out.write(TAG_INT64);
+            writeI64(out, (long) ((NBTTagInt) nbt).func_150287_d());
+        } else if (nbt instanceof NBTTagLong) {
+            out.write(TAG_INT64);
+            writeI64(out, ((NBTTagLong) nbt).func_150291_c());
+        } else if (nbt instanceof NBTTagFloat) {
+            out.write(TAG_DOUBLE);
+            writeI64(out, Double.doubleToRawLongBits((double) ((NBTTagFloat) nbt).func_150288_h()));
+        } else if (nbt instanceof NBTTagDouble) {
+            out.write(TAG_DOUBLE);
+            writeI64(out, Double.doubleToRawLongBits(((NBTTagDouble) nbt).func_150286_g()));
+        } else {
+            out.write(TAG_NIL);
+        }
+    }
+
     private static boolean tryEncodeScalaObject(ByteArrayOutputStream out, Object obj, ValueHandleRegistry registry,
         int depth) {
-        if (SCALA_OPTION_CLASS != null && SCALA_OPTION_CLASS.isInstance(obj)) {
+        if (SCALA_OPTION_CLASS != null && SCALA_OPTION_IS_EMPTY != null
+            && SCALA_OPTION_GET != null
+            && SCALA_OPTION_CLASS.isInstance(obj)) {
             try {
-                Method isEmpty = SCALA_OPTION_CLASS.getMethod("isEmpty");
-                if (Boolean.TRUE.equals(isEmpty.invoke(obj))) {
+                if (Boolean.TRUE.equals(SCALA_OPTION_IS_EMPTY.invoke(obj))) {
                     out.write(TAG_NIL);
                     return true;
                 }
-                Method get = SCALA_OPTION_CLASS.getMethod("get");
-                encodeValue(out, get.invoke(obj), registry, depth + 1);
+                encodeValue(out, SCALA_OPTION_GET.invoke(obj), registry, depth + 1);
                 return true;
             } catch (Throwable ignored) {
                 return false;
             }
         }
-        if (SCALA_MAP_CLASS != null && SCALA_MAP_CLASS.isInstance(obj)) {
+        if (SCALA_MAP_CLASS != null && SCALA_MAP_ITERATOR != null
+            && SCALA_ITERATOR_HAS_NEXT != null
+            && SCALA_ITERATOR_NEXT != null
+            && SCALA_TUPLE2_1 != null
+            && SCALA_TUPLE2_2 != null
+            && SCALA_MAP_CLASS.isInstance(obj)) {
             try {
-                Method iteratorM = SCALA_MAP_CLASS.getMethod("iterator");
-                Object iter = iteratorM.invoke(obj);
-                Method hasNext = iter.getClass()
-                    .getMethod("hasNext");
-                Method next = iter.getClass()
-                    .getMethod("next");
+                Object iter = SCALA_MAP_ITERATOR.invoke(obj);
                 List<Object> keys = new ArrayList<Object>();
                 List<Object> vals = new ArrayList<Object>();
-                while (Boolean.TRUE.equals(hasNext.invoke(iter))) {
-                    Object pair = next.invoke(iter);
-                    Method m1 = pair.getClass()
-                        .getMethod("_1");
-                    Method m2 = pair.getClass()
-                        .getMethod("_2");
-                    keys.add(m1.invoke(pair));
-                    vals.add(m2.invoke(pair));
+                while (Boolean.TRUE.equals(SCALA_ITERATOR_HAS_NEXT.invoke(iter))) {
+                    Object pair = SCALA_ITERATOR_NEXT.invoke(iter);
+                    keys.add(SCALA_TUPLE2_1.invoke(pair));
+                    vals.add(SCALA_TUPLE2_2.invoke(pair));
                 }
                 out.write(TAG_MAP);
                 writeU32(out, keys.size());
@@ -239,17 +333,15 @@ public final class OcValueCodec {
                 return false;
             }
         }
-        if (SCALA_ITERABLE_CLASS != null && SCALA_ITERABLE_CLASS.isInstance(obj)) {
+        if (SCALA_ITERABLE_CLASS != null && SCALA_ITERABLE_ITERATOR != null
+            && SCALA_ITERATOR_HAS_NEXT != null
+            && SCALA_ITERATOR_NEXT != null
+            && SCALA_ITERABLE_CLASS.isInstance(obj)) {
             try {
-                Method iteratorM = SCALA_ITERABLE_CLASS.getMethod("iterator");
-                Object iter = iteratorM.invoke(obj);
-                Method hasNext = iter.getClass()
-                    .getMethod("hasNext");
-                Method next = iter.getClass()
-                    .getMethod("next");
+                Object iter = SCALA_ITERABLE_ITERATOR.invoke(obj);
                 List<Object> items = new ArrayList<Object>();
-                while (Boolean.TRUE.equals(hasNext.invoke(iter))) {
-                    items.add(next.invoke(iter));
+                while (Boolean.TRUE.equals(SCALA_ITERATOR_HAS_NEXT.invoke(iter))) {
+                    items.add(SCALA_ITERATOR_NEXT.invoke(iter));
                 }
                 out.write(TAG_ARRAY);
                 writeU32(out, items.size());
@@ -262,6 +354,49 @@ public final class OcValueCodec {
             }
         }
         return false;
+    }
+
+    /**
+     * Recursively normalizes decoded OC invocation arguments for OpenComputers callbacks:
+     * converts any nested {@code Object[]} (from {@link #TAG_ARRAY}) into a 1-based
+     * {@link LinkedHashMap} ({@code 1..N}) required by {@code ArgumentsImpl.checkTable()} and
+     * {@code ConverterNBT}, while preserving {@link Map} ({@link #TAG_MAP}) keys (such as 0-based
+     * {@code Integer} side/color indices) and raw {@code byte[]} ({@link #TAG_BYTES}) untouched.
+     */
+    public static Object[] normalizeForOcArguments(Object[] args) {
+        if (args == null || args.length == 0) {
+            return new Object[0];
+        }
+        Object[] out = new Object[args.length];
+        for (int i = 0; i < args.length; i++) {
+            out[i] = normalizeForOcArgValue(args[i], 0);
+        }
+        return out;
+    }
+
+    private static Object normalizeForOcArgValue(Object value, int depth) {
+        if (value == null || depth >= MAX_DEPTH) {
+            return value;
+        }
+        if (value instanceof Object[]) {
+            Object[] arr = (Object[]) value;
+            Map<Integer, Object> table = new LinkedHashMap<Integer, Object>(arr.length);
+            for (int i = 0; i < arr.length; i++) {
+                table.put(Integer.valueOf(i + 1), normalizeForOcArgValue(arr[i], depth + 1));
+            }
+            return table;
+        }
+        if (value instanceof Map) {
+            Map<?, ?> src = (Map<?, ?>) value;
+            Map<Object, Object> dst = new LinkedHashMap<Object, Object>(src.size());
+            for (Map.Entry<?, ?> entry : src.entrySet()) {
+                Object normKey = normalizeForOcArgValue(entry.getKey(), depth + 1);
+                Object normVal = normalizeForOcArgValue(entry.getValue(), depth + 1);
+                dst.put(normKey, normVal);
+            }
+            return dst;
+        }
+        return value;
     }
 
     public static Object[] decodeTuple(byte[] data, ValueHandleRegistry registry) {

@@ -468,9 +468,9 @@ public final class NativeExecutionSession implements AutoCloseable {
                 }
 
                 // Check wall-clock deadline and cooperative yield periodically on MMIO bursts
-                // (every 16 MMIO ops, or on every VirtIO/GfxAccel queue notify) so heavy disk/console/gfx I/O
-                // cannot overrun maxSliceMillis or stall server autosave/pause.
-                if ((mmioExitCount & 15) == 0 || (mmioAddr >= 0x1000_1000L && mmioAddr < 0x1001_0000L)) {
+                // (every 16 MMIO ops, or on every VirtIO/GfxAccel/SCSI/Tablet MMIO access) so heavy disk/console/gfx
+                // I/O cannot overrun maxSliceMillis or stall server autosave/pause.
+                if ((mmioExitCount & 15) == 0 || (mmioAddr >= 0x1000_1000L && mmioAddr < 0x1002_0000L)) {
                     if ((deadlineNanos != 0L && System.nanoTime() - deadlineNanos >= 0L)
                         || (yieldCheck != null && yieldCheck.shouldYield())) {
                         finalExitCode = NativeCpuBridge.EXIT_BUDGET;

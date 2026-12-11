@@ -1,28 +1,76 @@
-# liboc — OpenComputers RISC-V C11 SDK
+# liboc — OpenComputers RISC-V C11 & Python 3 SDK (v0.14.0)
 
-Zero-dependency pure C11 library for unprivileged RISC-V Linux programs running on **OpenComputers RISC-V**:
+Zero-dependency **pure C11** (`liboc.so.1` / `liboc.a`) and **pure Python 3 stdlib** (`oc` / `oc_gfx`) SDK for unprivileged RISC-V Linux programs running on **OpenComputers RISC-V**:
 
-- **`include/oc.h` (`OCB1`)** — OpenComputers World Bridge over VirtIO-Console multiport `"org.ocriscv.bridge"` (requires Tier 2 **OC World Bridge Card**, `ocriscv:card_oc_bridge`).
-  - Full `OcValueCodec` typed value API (`oc_val_t`: nil, bool, int64, double, string, bytes, array, map, userdata handles).
-  - Computer info, beep, power (shutdown/reboot), component discovery/methods/docs, direct & server-marshaled `oc_invoke` / `oc_invoke_v`, userdata value lifecycle, `oc_signal_pull` / `oc_signal_push`, async `oc_signal_subscribe` + `poll()` event loop, and redstone/modem wrappers.
-- **`include/oc_gfx.h` (`OCG1`)** — Hardware 2D Graphics Accelerator over VirtIO-Console multiport `"org.ocriscv.gfx"` with optional root `/dev/mem` (`0x1000E000`) MMIO fallback (requires Tier 3 **RISC-V Graphics Accelerator Card**, `ocriscv:card_gfx_accel` + Tier 4 TrueColor Screen).
-  - Double-buffered tear-free `oc_gfx_clear`, `oc_gfx_fill_rect` (with alpha blend), `oc_gfx_copy_rect`, `oc_gfx_draw_line`, `oc_gfx_blit_rgba`, `oc_gfx_draw_text`, `oc_gfx_set_cursor`, and `oc_gfx_present`.
+- **OC World Bridge (`OCB1`, up to 1 MiB payload)** over VirtIO-Console multiport `"org.ocriscv.bridge"` (requires Tier 2 **OC World Bridge Card**, `ocriscv:card_oc_bridge`):
+  - Full `OcValueCodec` typed values (`nil`, `bool`, `int64`, `double`, `string`, `bytes`, `array`, `map`, `userdata` handles, `NBTTagCompound`).
+  - Full official OC world-block compatibility: non-locking `BridgeContext` (pausing callbacks like `redstone.setOutput`, `hologram.setRaw`, `transposer.transferFluid` never freeze Linux), full `Value` userdata protocol (`call` / `apply` / `unapply` / `doc` / `invoke` / `methods` / `dispose`, supporting `ItemStackArrayValue` & GTNH AE2 `NetworkContents`), 1-based table normalization for arrays while preserving 0-based side/color maps, `oc.sides` / `oc.colors` constants, blocking `signal_pull`, and real-time `0x8022` async signal streaming.
+- **2D Graphics Accelerator (`OCG1`)** over VirtIO-Console multiport `"org.ocriscv.gfx"` (with optional root `/dev/mem` MMIO fallback in C; requires Tier 3 **RISC-V Graphics Accelerator Card**, `ocriscv:card_gfx_accel` + Tier 4 TrueColor Screen):
+  - Double-buffered tear-free `clear`, `fill_rect` (with alpha blend), `copy_rect`, `draw_line`, `blit`, `draw_text`, `set_cursor`, and `present`.
 
 ## Quick Start in Alpine Linux (In-Game Floppy)
 
-Craft the **OC-RISC-V C SDK (liboc)** loot floppy (`Floppy + Book`), insert it into a Disk Drive, and run:
+Craft the **OC-RISC-V SDK (liboc)** loot floppy (`Floppy + Book`), insert it into a Disk Drive (exposed as a VirtIO-SCSI block device such as `/dev/sda` — check `lsblk`), and mount it:
+
+```sh
+mkdir -p /mnt/sdk && mount /dev/sda /mnt/sdk
+```
+
+### Option A — Instant Pure-Python 3 SDK (Zero C Compiler Required!)
+
+```sh
+apk add python3
+sh /mnt/sdk/install.sh
+python3 /mnt/sdk/examples/python/py_ls.py -m
+```
+
+```python
+import oc
+
+rs = oc.component.redstone
+rs.setOutput(oc.sides.top, 15)
+
+with oc.component.transposer.getAllStacks(oc.sides.north) as stacks:
+    for stack in stacks:
+        if stack:
+            print(stack["name"], stack["size"])
+```
+
+### Option B — C11 Shared Library (`liboc.so.1`) & Static Library (`liboc.a`)
 
 ```sh
 apk add gcc musl-dev make
-mkdir -p /mnt/sdk && mount /dev/vdb /mnt/sdk
-cp -r /mnt/sdk ~/liboc && cd ~/liboc
-make
+sh /mnt/sdk/install.sh              # builds & installs liboc.so.1, liboc.a, headers, liboc.pc (+ Python if installed)
 ```
 
-## Included Examples
+Or build in a writable copy:
 
-- `./examples/oc_ls [-m] [-d] [filter]` — Inspect computer stats, components, slots, methods & docs.
-- `./examples/oc_invoke <type_or_addr> <method> [args...]` — Invoke any OC component method from the shell.
-- `./examples/oc_redstone get|set|watch ...` — Control Redstone I/O and watch live `redstone_changed` events.
-- `./examples/oc_events [filter]` — Stream all real-time OC signals via `oc_signal_subscribe()` + `poll()`.
-- `./examples/oc_gfx_demo [--frames N]` — 20 FPS animated alpha-blended TrueColor 2D & hardware cursor demo.
+```sh
+cp -r /mnt/sdk ~/liboc && cd ~/liboc
+make shared static examples-shared # or `make` for static examples
+sudo make install                  # PREFIX=/usr/local
+```
+
+Compile your own C programs dynamically against `liboc.so`:
+
+```sh
+gcc -O2 my_app.c -loc -o my_app
+# or via pkg-config:
+gcc -O2 my_app.c $(pkg-config --cflags --libs liboc) -o my_app
+```
+
+## Included C Examples (`examples/`)
+
+- `oc_ls [-m] [-d] [filter]` — Inspect computer stats, components, slots, methods & docs.
+- `oc_invoke <type_or_addr> <method> [args...]` — Invoke any OC component method from the shell.
+- `oc_redstone get|set|watch ...` — Control Redstone I/O and watch live `redstone_changed` events.
+- `oc_events [filter]` — Stream all real-time OC signals via `oc_signal_subscribe()` + `poll()`.
+- `oc_gfx_demo [--frames N]` — 20 FPS animated alpha-blended TrueColor 2D & hardware cursor demo.
+
+## Included Python 3 Examples (`examples/python/`)
+
+- `py_ls.py [-m] [-d] [filter]` — Computer info, components, slots, methods & docs.
+- `py_redstone.py get|set|bundled-get|bundled-set|watch ...` — Analog & bundled Redstone + live stream.
+- `py_transposer.py [side]` — Stream inventories with `ValueProxy` (`with` auto-dispose, iteration & indexing).
+- `py_geolyzer.py [x z y w d]` — Scan nearby blocks and draw an ASCII hardness slice.
+- `py_gfx_demo.py [--frames N]` — Pure-Python TrueColor 2D animated demo via `oc_gfx.Gfx`.

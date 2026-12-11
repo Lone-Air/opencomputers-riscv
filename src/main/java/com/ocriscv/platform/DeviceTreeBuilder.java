@@ -31,6 +31,7 @@ public final class DeviceTreeBuilder {
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_VIRTIO_CONSOLE = new ThreadLocal<Boolean>();
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_GFX_ACCEL = new ThreadLocal<Boolean>();
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_OC_BRIDGE = new ThreadLocal<Boolean>();
+    private static final ThreadLocal<Boolean> THREAD_DEFAULT_VIRTIO_SCSI = new ThreadLocal<Boolean>();
     private static final ThreadLocal<DisplayConfig> THREAD_DEFAULT_DISPLAY = new ThreadLocal<DisplayConfig>();
 
     /**
@@ -121,6 +122,23 @@ public final class DeviceTreeBuilder {
 
     public static boolean isThreadDefaultOcBridge() {
         return Boolean.TRUE.equals(THREAD_DEFAULT_OC_BRIDGE.get());
+    }
+
+    /**
+     * Enables or disables automatic {@link VirtioScsiDevice} ({@code 0x1001_0000}, IRQ 17) DTB
+     * emission on the calling thread for legacy {@link #build} overloads. Always reset in a
+     * {@code finally} block.
+     */
+    public static void setThreadDefaultVirtioScsi(boolean enabled) {
+        if (enabled) {
+            THREAD_DEFAULT_VIRTIO_SCSI.set(Boolean.TRUE);
+        } else {
+            THREAD_DEFAULT_VIRTIO_SCSI.remove();
+        }
+    }
+
+    public static boolean isThreadDefaultVirtioScsi() {
+        return Boolean.TRUE.equals(THREAD_DEFAULT_VIRTIO_SCSI.get());
     }
 
     /**
@@ -287,6 +305,38 @@ public final class DeviceTreeBuilder {
         int virtioBlkCount, boolean virtioNetEnabled, boolean virtioConsoleEnabled, long framebufferBase,
         int framebufferWidth, int framebufferHeight, boolean virtioInputEnabled, boolean virtioGpuEnabled,
         boolean gfxAccelEnabled, boolean ocBridgeEnabled) {
+        return build(
+            ramBase,
+            ramSize,
+            initrdStart,
+            initrdEnd,
+            bootargs,
+            virtioBlkCount,
+            virtioNetEnabled,
+            virtioConsoleEnabled,
+            framebufferBase,
+            framebufferWidth,
+            framebufferHeight,
+            virtioInputEnabled,
+            virtioGpuEnabled,
+            gfxAccelEnabled,
+            ocBridgeEnabled,
+            isThreadDefaultVirtioScsi());
+    }
+
+    /**
+     * Builds a complete FDT v17 binary {@code .dtb} blob for a QEMU-{@code virt}-compatible
+     * single-hart RV64GC Linux machine with optional {@code simple-framebuffer},
+     * {@link VirtioInputDevice} (PLIC IRQ 11), {@link VirtioGpuDevice} (PLIC IRQ 13), Tier 2 OC
+     * World Bridge ({@link VirtioOcBridgeDevice} at {@code 0x1000_D000} IRQ 14), Tier 3 Graphics
+     * Accelerator ({@link GfxAccelDevice} at {@code 0x1000_E000} IRQ 15 +
+     * {@link VirtioGfxChannelDevice} at {@code 0x1000_F000} IRQ 16), and {@link VirtioScsiDevice}
+     * ({@code 0x1001_0000}, IRQ 17).
+     */
+    public static byte[] build(long ramBase, long ramSize, long initrdStart, long initrdEnd, String bootargs,
+        int virtioBlkCount, boolean virtioNetEnabled, boolean virtioConsoleEnabled, long framebufferBase,
+        int framebufferWidth, int framebufferHeight, boolean virtioInputEnabled, boolean virtioGpuEnabled,
+        boolean gfxAccelEnabled, boolean ocBridgeEnabled, boolean virtioScsiEnabled) {
         if (ramSize < 0L) {
             throw new IllegalArgumentException("ramSize must be non-negative: " + ramSize);
         }
@@ -434,13 +484,13 @@ public final class DeviceTreeBuilder {
             w.endNode();
         }
 
-        // /soc/virtio_mmio@1000a000 (VirtIO-Input tablet + keyboard, PLIC IRQ 11 — when T4 Screen attached)
+        // /soc/virtio_mmio@1000a000 (VirtIO-Input keyboard, PLIC IRQ 11 — when T4 Screen attached)
         if (virtioInputEnabled) {
-            w.beginNode("virtio_mmio@" + Long.toHexString(VirtioInputDevice.BASE_ADDR));
+            w.beginNode("virtio_mmio@" + Long.toHexString(VirtioInputDevice.KEYBOARD_BASE_ADDR));
             w.propString("compatible", "virtio,mmio");
-            w.propU64Array("reg", VirtioInputDevice.BASE_ADDR, VirtioInputDevice.SIZE);
+            w.propU64Array("reg", VirtioInputDevice.KEYBOARD_BASE_ADDR, VirtioInputDevice.SIZE);
             w.propU32("interrupt-parent", PHANDLE_PLIC);
-            w.propU32("interrupts", VirtioInputDevice.IRQ_NUM);
+            w.propU32("interrupts", VirtioInputDevice.KEYBOARD_IRQ_NUM);
             w.endNode();
         }
 
@@ -488,6 +538,27 @@ public final class DeviceTreeBuilder {
             w.propU64Array("reg", VirtioGfxChannelDevice.BASE_ADDR, VirtioGfxChannelDevice.SIZE);
             w.propU32("interrupt-parent", PHANDLE_PLIC);
             w.propU32("interrupts", VirtioGfxChannelDevice.IRQ_NUM);
+            w.endNode();
+        }
+
+        // /soc/virtio_mmio@10010000 (VirtIO-SCSI host adapter: /dev/srX optical, removable floppies, hotplug HDDs, IRQ
+        // 17)
+        if (virtioScsiEnabled) {
+            w.beginNode("virtio_mmio@" + Long.toHexString(VirtioScsiDevice.BASE_ADDR));
+            w.propString("compatible", "virtio,mmio");
+            w.propU64Array("reg", VirtioScsiDevice.BASE_ADDR, VirtioScsiDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", VirtioScsiDevice.IRQ_NUM);
+            w.endNode();
+        }
+
+        // /soc/virtio_mmio@10011000 (VirtIO-Input tablet/mouse pointer, PLIC IRQ 18 — when T4 Screen attached)
+        if (virtioInputEnabled) {
+            w.beginNode("virtio_mmio@" + Long.toHexString(VirtioInputDevice.POINTER_BASE_ADDR));
+            w.propString("compatible", "virtio,mmio");
+            w.propU64Array("reg", VirtioInputDevice.POINTER_BASE_ADDR, VirtioInputDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", VirtioInputDevice.POINTER_IRQ_NUM);
             w.endNode();
         }
 

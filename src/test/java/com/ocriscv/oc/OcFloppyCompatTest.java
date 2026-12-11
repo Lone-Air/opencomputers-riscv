@@ -55,6 +55,7 @@ import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.platform.SysconDevice;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
+import com.ocriscv.platform.VirtioScsiDevice;
 
 import li.cil.oc.api.fs.FileSystem;
 import li.cil.oc.api.fs.Handle;
@@ -362,38 +363,39 @@ public class OcFloppyCompatTest {
                 : String.valueOf(res);
             assertTrue("Expected clean UEFI shutdown, got: " + desc, res instanceof ExecutionResult.Shutdown);
 
-            // Exactly 3 VirtIO-Blk slots: VirtIO0 = CD-ROM, VirtIO1 = RW floppy, VirtIO2 = RO floppy (tmpfs excluded!)
-            assertEquals("Expected CD-ROM + 2 floppies (tmpfs excluded)", 3, arch.getVirtioBlockCount());
+            // Optical CD-ROM + 2 OC floppies live on VirtIO-SCSI (0 VirtIO-Blk HDDs; tmpfs excluded!):
+            // SCSI0 = CD-ROM, SCSI8 = RW floppy, SCSI9 = RO floppy.
+            assertEquals(
+                "Expected 0 VirtIO-Blk HDDs (CD-ROM & floppies are on VirtIO-SCSI)",
+                0,
+                arch.getVirtioBlockCount());
+            VirtioScsiDevice scsi = arch.getVirtioScsi();
+            assertNotNull("Expected VirtioScsiDevice attached", scsi);
+            assertEquals(
+                "Expected CD-ROM + 2 floppies on VirtIO-SCSI (tmpfs excluded)",
+                3,
+                scsi.getAttachedTargetCount());
             assertTrue(
-                arch.getVirtioBlock(0)
-                    .getBackend()
+                scsi.getBackend(VirtioScsiDevice.OPTICAL_TARGET_START)
                     .isReadOnly());
-            assertFalse(
-                arch.getVirtioBlock(0)
-                    .getBackend() instanceof OcFloppyBlockBackend);
+            assertFalse(scsi.getBackend(VirtioScsiDevice.OPTICAL_TARGET_START) instanceof OcFloppyBlockBackend);
 
-            assertTrue(
-                arch.getVirtioBlock(1)
-                    .getBackend() instanceof OcFloppyBlockBackend);
+            assertTrue(scsi.getBackend(VirtioScsiDevice.FLOPPY_TARGET_START) instanceof OcFloppyBlockBackend);
             assertFalse(
-                arch.getVirtioBlock(1)
-                    .getBackend()
+                scsi.getBackend(VirtioScsiDevice.FLOPPY_TARGET_START)
                     .isReadOnly());
 
+            assertTrue(scsi.getBackend(VirtioScsiDevice.FLOPPY_TARGET_START + 1) instanceof OcFloppyBlockBackend);
             assertTrue(
-                arch.getVirtioBlock(2)
-                    .getBackend() instanceof OcFloppyBlockBackend);
-            assertTrue(
-                arch.getVirtioBlock(2)
-                    .getBackend()
+                scsi.getBackend(VirtioScsiDevice.FLOPPY_TARGET_START + 1)
                     .isReadOnly());
 
             String screen = arch.getConsoleBridge()
                 .getScreenText();
             assertTrue("Expected CD-ROM UEFI app output:\n" + screen, screen.contains("FLOPPY-BOOT-OK"));
             assertFalse("Floppy must never hijack UEFI boot:\n" + screen, screen.contains("WRONG-FLOPPY-BOOT"));
-            assertTrue("POST must list VirtIO1 [FLOPPY] RW:\n" + screen, screen.contains("VirtIO1: [FLOPPY]"));
-            assertTrue("POST must list VirtIO2 [FLOPPY] RO:\n" + screen, screen.contains("VirtIO2: [FLOPPY]"));
+            assertTrue("POST must list SCSI8 [FLOPPY] RW:\n" + screen, screen.contains("SCSI8: [FLOPPY]"));
+            assertTrue("POST must list SCSI9 [FLOPPY] RO:\n" + screen, screen.contains("SCSI9: [FLOPPY]"));
 
             arch.close();
         } finally {

@@ -112,6 +112,8 @@ public class AlpineIsoBootTest {
         assertFalse("Expected quiet to be removed in: " + adapted, adapted.contains("quiet"));
         assertTrue("Expected virtio_mmio module in: " + adapted, adapted.contains("virtio_mmio"));
         assertTrue("Expected virtio_blk module in: " + adapted, adapted.contains("virtio_blk"));
+        assertTrue("Expected virtio_scsi module in: " + adapted, adapted.contains("virtio_scsi"));
+        assertTrue("Expected sr_mod module in: " + adapted, adapted.contains("sr_mod"));
         assertTrue("Expected virtio_console module in: " + adapted, adapted.contains("virtio_console"));
         assertTrue("Expected isofs module in: " + adapted, adapted.contains("isofs"));
 

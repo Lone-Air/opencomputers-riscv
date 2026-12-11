@@ -11,9 +11,11 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.Set;
 import java.util.zip.CRC32;
 
 import net.minecraft.nbt.NBTTagCompound;
@@ -188,26 +190,52 @@ public final class UefiFirmware {
         IMAGE_EXITED
     }
 
-    /** Description of an attached virtual block drive exposed to both UEFI BlockIO and Linux VirtIO-Blk. */
+    /** Description of an attached virtual block or SCSI drive exposed to UEFI BlockIO and Linux. */
     public static final class DriveDescriptor {
 
         public final int slotIndex;
         public final VirtioBlockDevice.BlockBackend backend;
         public final boolean cdrom;
         public final boolean floppy;
+        public final boolean scsi;
+        public final int scsiTarget;
         public final String label;
 
         public DriveDescriptor(int slotIndex, VirtioBlockDevice.BlockBackend backend, boolean cdrom, String label) {
-            this(slotIndex, backend, cdrom, false, label);
+            this(slotIndex, backend, cdrom, false, false, -1, label);
         }
 
         public DriveDescriptor(int slotIndex, VirtioBlockDevice.BlockBackend backend, boolean cdrom, boolean floppy,
             String label) {
+            this(slotIndex, backend, cdrom, floppy, false, -1, label);
+        }
+
+        private DriveDescriptor(int slotIndex, VirtioBlockDevice.BlockBackend backend, boolean cdrom, boolean floppy,
+            boolean scsi, int scsiTarget, String label) {
             this.slotIndex = slotIndex;
             this.backend = backend;
             this.cdrom = cdrom;
             this.floppy = floppy;
+            this.scsi = scsi;
+            this.scsiTarget = scsiTarget;
             this.label = (label != null && !label.isEmpty()) ? label : (cdrom ? "CD-ROM" : (floppy ? "Floppy" : "HDD"));
+        }
+
+        /**
+         * Creates a UEFI {@link DriveDescriptor} backed by a {@code VirtioScsiDevice} target
+         * (optical CD-ROM, removable OC floppy, or hotplug HDD) using a non-colliding UEFI device
+         * path slot index ({@code VirtioBlockDevice.MAX_SLOTS + scsiTarget}).
+         */
+        public static DriveDescriptor scsi(int scsiTarget, VirtioBlockDevice.BlockBackend backend, boolean cdrom,
+            boolean floppy, String label) {
+            return new DriveDescriptor(
+                VirtioBlockDevice.MAX_SLOTS + Math.max(0, scsiTarget),
+                backend,
+                cdrom,
+                floppy,
+                true,
+                scsiTarget,
+                label);
         }
     }
 
@@ -385,6 +413,7 @@ public final class UefiFirmware {
     private final boolean virtioGpuEnabled;
     private final boolean fdtGfxAccelEnabled;
     private final boolean fdtOcBridgeEnabled;
+    private final boolean fdtVirtioScsiEnabled;
     private int fdtBlkCount;
     private boolean fdtVirtioConsoleEnabled;
 
@@ -465,6 +494,7 @@ public final class UefiFirmware {
         this.virtioGpuEnabled = virtioGpuEnabled;
         this.fdtGfxAccelEnabled = DeviceTreeBuilder.isThreadDefaultGfxAccel();
         this.fdtOcBridgeEnabled = DeviceTreeBuilder.isThreadDefaultOcBridge();
+        this.fdtVirtioScsiEnabled = DeviceTreeBuilder.isThreadDefaultVirtioScsi();
         this.firmwareBase = alignDown(ramEnd - FIRMWARE_RESERVE_BYTES, UefiConstants.PAGE_SIZE);
         this.stubBase = firmwareBase + STUB_PAGE_OFFSET;
         this.stubEnd = stubBase + (long) MAX_SERVICE_ID * STUB_STRIDE;
@@ -1088,7 +1118,16 @@ public final class UefiFirmware {
         }
 
         // 3. Build FDT (without bootargs/initrd — GRUB2 & Linux EFI stub populate them dynamically!).
-        this.fdtBlkCount = (allDrives != null) ? allDrives.size() : 0;
+        int blkCount = 0;
+        if (allDrives != null) {
+            for (int i = 0; i < allDrives.size(); i++) {
+                DriveDescriptor d = allDrives.get(i);
+                if (d != null && !d.scsi) {
+                    blkCount++;
+                }
+            }
+        }
+        this.fdtBlkCount = blkCount;
         // Detect whether VirtIO-Console thread default was requested by caller.
         byte[] probeDtb = DeviceTreeBuilder.build(ramBase, ramSize, 0L, 0L, null, 0, false);
         this.fdtVirtioConsoleEnabled = new String(probeDtb, StandardCharsets.ISO_8859_1)
@@ -1414,12 +1453,21 @@ public final class UefiFirmware {
         if (allDrives != null) {
             for (int i = 0; i < allDrives.size(); i++) {
                 DriveDescriptor d = allDrives.get(i);
+                if (d == null || d.backend == null) {
+                    continue;
+                }
                 long mb = Math.max(1L, d.backend.getSizeBytes() / (1024L * 1024L));
                 String kind = d.cdrom ? "[CD-ROM] " : (d.floppy ? "[FLOPPY] " : "[HDD]    ");
-                sb.append("VirtIO")
-                    .append(d.slotIndex)
-                    .append(": ")
-                    .append(kind)
+                if (d.scsi) {
+                    sb.append("SCSI")
+                        .append(d.scsiTarget)
+                        .append(": ");
+                } else {
+                    sb.append("VirtIO")
+                        .append(d.slotIndex)
+                        .append(": ");
+                }
+                sb.append(kind)
                     .append(d.label)
                     .append(" (")
                     .append(mb)
@@ -2251,6 +2299,10 @@ public final class UefiFirmware {
             return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
         }
 
+        // For Live ISO boots (no root=), ensure console=hvc0 and virtio_console,virtio_scsi,sr_mod
+        // are present in LoadOptions so fresh installs get /dev/hvc0 live sizing and /dev/sr0.
+        maybePatchLiveIsoLoadOptions(entry);
+
         // Save caller frame (ra = caller return address, sp, callee-saved s0..s11).
         StartImageFrame frame = new StartImageFrame(
             cpu.getReg(RiscVCpu.REG_RA),
@@ -2268,6 +2320,186 @@ public final class UefiFirmware {
         cpu.setPc(entry.entryPc);
         cpu.flushTlb();
         return Action.CONTINUE;
+    }
+
+    private void maybePatchLiveIsoLoadOptions(LoadedImageEntry entry) {
+        if (entry == null || entry.loadedImageAddr == 0L) {
+            return;
+        }
+        try {
+            int optsSize = ram.read32(entry.loadedImageAddr + UefiConstants.LI_OFF_LOAD_OPTIONS_SIZE);
+            long optsPtr = ram.read64(entry.loadedImageAddr + UefiConstants.LI_OFF_LOAD_OPTIONS);
+            if (optsPtr == 0L || optsSize < 2 || optsSize > 65536) {
+                return;
+            }
+            int byteLen = optsSize & ~1;
+            byte[] rawBytes = ram.readBytes(optsPtr, byteLen);
+            int charCount = byteLen / 2;
+            while (charCount > 0 && rawBytes[(charCount - 1) * 2] == 0 && rawBytes[(charCount - 1) * 2 + 1] == 0) {
+                charCount--;
+            }
+            if (charCount == 0) {
+                return;
+            }
+            StringBuilder sb = new StringBuilder(charCount);
+            for (int i = 0; i < charCount; i++) {
+                int ch = (rawBytes[i * 2] & 0xFF) | ((rawBytes[i * 2 + 1] & 0xFF) << 8);
+                if (ch == 0) {
+                    break;
+                }
+                sb.append((char) ch);
+            }
+            String original = sb.toString();
+            String patched = patchLiveIsoLoadOptions(original);
+            if (patched == null || patched.equals(original)) {
+                return;
+            }
+            byte[] patchedUtf16 = new byte[(patched.length() + 1) * 2];
+            for (int i = 0; i < patched.length(); i++) {
+                char c = patched.charAt(i);
+                patchedUtf16[i * 2] = (byte) (c & 0xFF);
+                patchedUtf16[i * 2 + 1] = (byte) ((c >>> 8) & 0xFF);
+            }
+            long newPtr = allocatePoolInternal(UefiConstants.EFI_LOADER_DATA, patchedUtf16.length);
+            if (newPtr == 0L) {
+                return;
+            }
+            ram.writeBytes(newPtr, patchedUtf16);
+            ram.write32(entry.loadedImageAddr + UefiConstants.LI_OFF_LOAD_OPTIONS_SIZE, patchedUtf16.length);
+            ram.write64(entry.loadedImageAddr + UefiConstants.LI_OFF_LOAD_OPTIONS, newPtr);
+        } catch (TrapException ignored) {
+            // Invalid guest LoadOptions pointer; leave untouched.
+        }
+    }
+
+    /**
+     * Patches UEFI {@code LoadedImage.LoadOptions} for Live ISO Linux kernel boots (where GRUB2
+     * passes Linux kernel args like {@code modules=} or {@code console=ttyS0} without
+     * {@code root=}): ensures {@code virtio_console,virtio_scsi,sr_mod} are present in
+     * {@code modules=} and appends {@code console=hvc0} (keeping {@code console=ttyS0} as
+     * fallback if no {@code console=} was set yet). Leaves installed HDD command lines specifying
+     * {@code root=} and non-Linux EFI options completely untouched.
+     */
+    public static String patchLiveIsoLoadOptions(String rawOptions) {
+        if (rawOptions == null || rawOptions.isEmpty()) {
+            return rawOptions;
+        }
+        List<String> tokens = splitWhitespaceTokens(rawOptions);
+        if (tokens.isEmpty()) {
+            return rawOptions;
+        }
+
+        boolean hasRoot = false;
+        boolean hasModules = false;
+        boolean hasConsoleTtyS0 = false;
+        boolean hasAnyConsole = false;
+        boolean hasConsoleHvc0 = false;
+
+        for (int i = 0; i < tokens.size(); i++) {
+            String tok = tokens.get(i);
+            if (tok.startsWith("root=")) {
+                hasRoot = true;
+                break;
+            }
+            if (tok.startsWith("modules=")) {
+                hasModules = true;
+            }
+            if (tok.startsWith("console=")) {
+                hasAnyConsole = true;
+                if ("console=ttyS0".equals(tok) || tok.startsWith("console=ttyS0,")) {
+                    hasConsoleTtyS0 = true;
+                } else if ("console=hvc0".equals(tok) || tok.startsWith("console=hvc0,")) {
+                    hasConsoleHvc0 = true;
+                }
+            }
+        }
+
+        if (hasRoot || (!hasModules && !hasConsoleTtyS0)) {
+            return rawOptions;
+        }
+
+        boolean changed = false;
+        List<String> out = new ArrayList<String>(tokens.size() + 2);
+        for (int i = 0; i < tokens.size(); i++) {
+            String tok = tokens.get(i);
+            if (tok.startsWith("modules=")) {
+                String updated = ensureLiveIsoModules(tok);
+                if (!updated.equals(tok)) {
+                    changed = true;
+                }
+                out.add(updated);
+            } else {
+                out.add(tok);
+            }
+        }
+        if (!hasConsoleHvc0) {
+            if (!hasAnyConsole) {
+                out.add("console=ttyS0");
+            }
+            out.add("console=hvc0");
+            changed = true;
+        }
+        if (!changed) {
+            return rawOptions;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < out.size(); i++) {
+            if (i > 0) {
+                sb.append(' ');
+            }
+            sb.append(out.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static List<String> splitWhitespaceTokens(String input) {
+        List<String> tokens = new ArrayList<String>();
+        StringBuilder cur = new StringBuilder();
+        boolean inQuotes = false;
+        for (int i = 0; i < input.length(); i++) {
+            char c = input.charAt(i);
+            if (c == '"') {
+                inQuotes = !inQuotes;
+                cur.append(c);
+            } else if (!inQuotes && Character.isWhitespace(c)) {
+                if (cur.length() > 0) {
+                    tokens.add(cur.toString());
+                    cur.setLength(0);
+                }
+            } else {
+                cur.append(c);
+            }
+        }
+        if (cur.length() > 0) {
+            tokens.add(cur.toString());
+        }
+        return tokens;
+    }
+
+    private static String ensureLiveIsoModules(String modulesArg) {
+        String rawList = modulesArg.substring("modules=".length());
+        String[] parts = rawList.split(",");
+        Set<String> mods = new LinkedHashSet<String>();
+        for (int i = 0; i < parts.length; i++) {
+            String m = parts[i].trim();
+            if (!m.isEmpty()) {
+                mods.add(m);
+            }
+        }
+        mods.add("virtio_console");
+        mods.add("virtio_scsi");
+        mods.add("sr_mod");
+
+        StringBuilder sb = new StringBuilder("modules=");
+        boolean first = true;
+        for (String m : mods) {
+            if (!first) {
+                sb.append(',');
+            }
+            sb.append(m);
+            first = false;
+        }
+        return sb.toString();
     }
 
     private Action handleExit(RiscVCpu cpu) throws TrapException {
@@ -2940,7 +3172,8 @@ public final class UefiFirmware {
             virtioInputEnabled,
             virtioGpuEnabled,
             fdtGfxAccelEnabled,
-            fdtOcBridgeEnabled);
+            fdtOcBridgeEnabled,
+            fdtVirtioScsiEnabled);
         long maxFdtBytes = STACK_AREA_OFFSET - FDT_AREA_OFFSET;
         if (dtb.length <= maxFdtBytes) {
             ram.writeBytes(fdtBase, dtb);

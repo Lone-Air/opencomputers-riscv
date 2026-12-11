@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: liboc
+Description: OpenComputers RISC-V World Bridge (OCB1) and 2D Graphics Accelerator (OCG1) C11 SDK
+Version: @VERSION@
+Libs: -L${libdir} -loc
+Cflags: -I${includedir}

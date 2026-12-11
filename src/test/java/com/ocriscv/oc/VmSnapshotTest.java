@@ -42,6 +42,7 @@ import com.ocriscv.cpu.NativeLoader;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.platform.Uart16550Device;
+import com.ocriscv.platform.VirtioScsiDevice;
 
 import li.cil.oc.api.fs.FileSystem;
 import li.cil.oc.api.fs.Handle;
@@ -732,7 +733,12 @@ public class VmSnapshotTest {
         try {
             bootArchIntoLinux(arch1, 20);
             assertTrue(arch1.isLinuxMode());
-            assertEquals("Expected 1 VirtIO-Blk (OC Floppy) attached", 1, arch1.getVirtioBlockCount());
+            assertEquals("Expected 0 VirtIO-Blk HDDs (OC Floppy is on VirtIO-SCSI)", 0, arch1.getVirtioBlockCount());
+            assertNotNull("Expected VirtioScsiDevice attached", arch1.getVirtioScsi());
+            assertNotNull(
+                "Expected OC Floppy on SCSI target 8",
+                arch1.getVirtioScsi()
+                    .getBackend(VirtioScsiDevice.FLOPPY_TARGET_START));
             arch1.getCpu()
                 .getRam()
                 .write64(markerAddr, 0x1357_9BDF_2468_ACE0L);
@@ -781,7 +787,12 @@ public class VmSnapshotTest {
             arch3.load(secondNbt);
             assertTrue("Reload from deferred-saved NBT must fully restore VM", arch3.isInitialized());
             assertTrue(arch3.isLinuxMode());
-            assertEquals(1, arch3.getVirtioBlockCount());
+            assertEquals(0, arch3.getVirtioBlockCount());
+            assertNotNull("Expected VirtioScsiDevice restored", arch3.getVirtioScsi());
+            assertNotNull(
+                "Expected OC Floppy restored on SCSI target 8",
+                arch3.getVirtioScsi()
+                    .getBackend(VirtioScsiDevice.FLOPPY_TARGET_START));
             assertFalse(".ocsnap must be consumed upon final resume", snapFile.exists());
             assertEquals(
                 0x1357_9BDF_2468_ACE0L,
@@ -915,6 +926,60 @@ public class VmSnapshotTest {
             assertTrue("VM must cleanly cold-boot at 32 MiB after RAM swap", arch2.isLinuxMode());
         } finally {
             arch2.close();
+        }
+    }
+
+    @Test
+    public void testCorruptVirtioScsiTargetKindRejectsSnapshotCleanlyWithoutException() throws Exception {
+        OcRiscVConfig.enableNativeAccelerator = false;
+        String machineUuid = "vm-corrupt-scsi-kind";
+        SnapSimEnv env = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env.addMemoryKernelFs("fs-k1", buildUartSpinLinuxImage());
+
+        File snapFile = new File(snapshotDir, machineUuid + ".ocsnap");
+        String snapId = VmSnapshotStore.newSnapshotId();
+
+        // Craft an otherwise valid .ocsnap whose virtioScsi target has a corrupt targetKind enum value!
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, 16 * 1024 * 1024);
+        NBTTagCompound meta = new NBTTagCompound();
+        meta.setBoolean("initialized", true);
+        meta.setBoolean("linuxMode", true);
+        meta.setInteger("memoryBytes", 16 * 1024 * 1024);
+        meta.setLong("memoryBytesLong", 16L * 1024L * 1024L);
+        NBTTagCompound scsiTag = new NBTTagCompound();
+        NBTTagCompound badTarget = new NBTTagCompound();
+        badTarget.setInteger("target", 0);
+        badTarget.setString("targetKind", "CORRUPT_INVALID_KIND");
+        badTarget.setString("backingKind", VmSnapshotStore.BackingKind.EMPTY.name());
+        net.minecraft.nbt.NBTTagList tList = new net.minecraft.nbt.NBTTagList();
+        tList.appendTag(badTarget);
+        scsiTag.setTag("targets", tList);
+        meta.setTag("virtioScsi", scsiTag);
+        VmSnapshotStore.writeSnapshot(snapFile, snapId, ram, meta, null, null);
+        assertTrue(snapFile.isFile());
+
+        NBTTagCompound ptrRoot = new NBTTagCompound();
+        NBTTagCompound ptrTag = new NBTTagCompound();
+        ptrTag.setString("extSnapId", snapId);
+        ptrTag.setString("extSnapFile", snapFile.getName());
+        ptrTag.setInteger("memoryBytes", 16 * 1024 * 1024);
+        ptrTag.setLong("memoryBytesLong", 16L * 1024L * 1024L);
+        ptrRoot.setTag("ocRiscV", ptrTag);
+
+        RiscVArchitecture arch = env.createArch(16 * 1024 * 1024);
+        try {
+            // Must NOT throw IllegalArgumentException; must reject snapshot cleanly & cold-boot!
+            arch.load(ptrRoot);
+            assertFalse("Corrupt SCSI targetKind snapshot must be rejected", arch.isInitialized());
+            assertFalse("Rejected corrupt snapshot file must be cleaned up", snapFile.exists());
+
+            assertTrue(arch.initialize());
+            bootArchIntoLinux(arch, 20);
+            assertTrue("VM must cleanly cold-boot after rejecting corrupt SCSI targetKind", arch.isLinuxMode());
+        } finally {
+            arch.close();
         }
     }
 

@@ -19,24 +19,35 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
+import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.network.play.server.S35PacketUpdateTileEntity;
 import net.minecraft.util.AxisAlignedBB;
+import net.minecraft.world.World;
 import net.minecraftforge.common.util.ForgeDirection;
 
 import org.junit.Assume;
 import org.junit.Test;
 
+import com.mojang.authlib.GameProfile;
 import com.ocriscv.OcRiscVConfig;
+import com.ocriscv.cpu.CsrFile;
 import com.ocriscv.cpu.NativeCpuBridge;
 import com.ocriscv.cpu.NativeExecutionSession;
 import com.ocriscv.cpu.NativeLoader;
@@ -45,6 +56,7 @@ import com.ocriscv.cpu.RiscVCpu;
 import com.ocriscv.firmware.UefiConstants;
 import com.ocriscv.firmware.UefiFirmware;
 import com.ocriscv.oc.RiscVArchitecture;
+import com.ocriscv.oc.VmSnapshotStore;
 import com.ocriscv.platform.ClintDevice;
 import com.ocriscv.platform.DeviceTreeBuilder;
 import com.ocriscv.platform.FramebufferDevice;
@@ -62,6 +74,7 @@ import com.ocriscv.platform.VirtioInputDevice;
 import li.cil.oc.api.machine.ExecutionResult;
 import li.cil.oc.api.machine.Machine;
 import li.cil.oc.api.machine.MachineHost;
+import li.cil.oc.api.machine.Signal;
 import li.cil.oc.api.network.Component;
 import li.cil.oc.api.network.Network;
 import li.cil.oc.api.network.Node;
@@ -295,105 +308,181 @@ public class ScreenT4Test {
     public void testVirtioInputProbeConfigAndEventDelivery() throws Exception {
         RamMemory ram = new RamMemory(65536);
         PlicDevice plic = new PlicDevice();
-        VirtioInputDevice input = new VirtioInputDevice(ram, plic);
 
-        assertEquals(0x1000_A000L, input.getBaseAddress());
-        assertEquals(11, input.getIrqNumber());
-        assertEquals(VirtioInputDevice.MAGIC_VALUE, input.read32(VirtioInputDevice.REG_MAGIC_VALUE));
-        assertEquals(VirtioInputDevice.VERSION_MODERN, input.read32(VirtioInputDevice.REG_VERSION));
-        assertEquals(18, input.read32(VirtioInputDevice.REG_DEVICE_ID));
-        assertEquals(VirtioInputDevice.VENDOR_ID_QEMU, input.read32(VirtioInputDevice.REG_VENDOR_ID));
+        // 1. Split Keyboard (default constructor & explicit KEYBOARD role): 0x1000_A000, IRQ 11
+        VirtioInputDevice kbd = new VirtioInputDevice(ram, plic);
+        assertEquals(VirtioInputDevice.DeviceRole.KEYBOARD, kbd.getRole());
+        assertEquals(0x1000_A000L, kbd.getBaseAddress());
+        assertEquals(11, kbd.getIrqNumber());
+        assertEquals(VirtioInputDevice.MAGIC_VALUE, kbd.read32(VirtioInputDevice.REG_MAGIC_VALUE));
+        assertEquals(VirtioInputDevice.VERSION_MODERN, kbd.read32(VirtioInputDevice.REG_VERSION));
+        assertEquals(18, kbd.read32(VirtioInputDevice.REG_DEVICE_ID));
+        assertEquals(VirtioInputDevice.VENDOR_ID_QEMU, kbd.read32(VirtioInputDevice.REG_VENDOR_ID));
 
-        input.write32(VirtioInputDevice.REG_DEVICE_FEATURES_SEL, 1);
-        assertEquals(1, input.read32(VirtioInputDevice.REG_DEVICE_FEATURES));
+        kbd.write32(VirtioInputDevice.REG_DEVICE_FEATURES_SEL, 1);
+        assertEquals(1, kbd.read32(VirtioInputDevice.REG_DEVICE_FEATURES));
 
-        input.write8(VirtioInputDevice.REG_CONFIG_BASE + 0L, VirtioInputDevice.VIRTIO_INPUT_CFG_ID_NAME);
-        input.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, 0);
-        int nameSize = input.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L);
-        assertEquals(VirtioInputDevice.DEVICE_NAME.length(), nameSize);
-        byte[] nameBytes = new byte[nameSize];
-        for (int i = 0; i < nameSize; i++) {
-            nameBytes[i] = (byte) input.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L + i);
+        kbd.write8(VirtioInputDevice.REG_CONFIG_BASE + 0L, VirtioInputDevice.VIRTIO_INPUT_CFG_ID_NAME);
+        kbd.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, 0);
+        int kbdNameSize = kbd.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L);
+        assertEquals(VirtioInputDevice.KEYBOARD_DEVICE_NAME.length(), kbdNameSize);
+        byte[] kbdNameBytes = new byte[kbdNameSize];
+        for (int i = 0; i < kbdNameSize; i++) {
+            kbdNameBytes[i] = (byte) kbd.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L + i);
         }
-        assertEquals(VirtioInputDevice.DEVICE_NAME, new String(nameBytes, StandardCharsets.UTF_8));
+        assertEquals("OC-RISC-V VirtIO Keyboard", new String(kbdNameBytes, StandardCharsets.UTF_8));
 
-        input.write8(VirtioInputDevice.REG_CONFIG_BASE + 0L, VirtioInputDevice.VIRTIO_INPUT_CFG_ABS_INFO);
-        input.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, VirtioInputDevice.ABS_X);
-        assertEquals(20, input.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
-        assertEquals(0, input.read32(VirtioInputDevice.REG_CONFIG_BASE + 8L));
-        assertEquals(32767, input.read32(VirtioInputDevice.REG_CONFIG_BASE + 12L));
+        // Keyboard MUST advertise ZERO PROP_BITS (no INPUT_PROP_DIRECT), EV_KEY 1..248 ONLY, EV_REP, NO EV_ABS/EV_REL
+        kbd.write8(VirtioInputDevice.REG_CONFIG_BASE + 0L, VirtioInputDevice.VIRTIO_INPUT_CFG_PROP_BITS);
+        kbd.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, 0);
+        assertEquals(
+            "Keyboard PROP_BITS must be empty (zero INPUT_PROP_DIRECT)",
+            0,
+            kbd.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
 
-        input.write8(VirtioInputDevice.REG_CONFIG_BASE + 0L, VirtioInputDevice.VIRTIO_INPUT_CFG_EV_BITS);
-        input.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, VirtioInputDevice.EV_ABS);
-        assertEquals(1, input.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
-        assertEquals(0x03, input.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L));
+        kbd.write8(VirtioInputDevice.REG_CONFIG_BASE + 0L, VirtioInputDevice.VIRTIO_INPUT_CFG_EV_BITS);
+        kbd.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, VirtioInputDevice.EV_KEY);
+        assertEquals(32, kbd.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
+        assertTrue(
+            "KEY_A (30) must be advertised on keyboard",
+            (kbd.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L + (30 >>> 3)) & (1 << (30 & 7))) != 0);
+        assertEquals(
+            "BTN_LEFT must NOT be advertised on keyboard",
+            0,
+            kbd.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L + (VirtioInputDevice.BTN_LEFT >>> 3)));
 
-        input.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, VirtioInputDevice.EV_KEY);
-        int keyBitsLen = input.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L);
-        assertTrue(keyBitsLen >= 35);
-        int btnByte = input.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L + (VirtioInputDevice.BTN_LEFT >>> 3));
-        assertTrue("BTN_LEFT bit must be set", (btnByte & (1 << (VirtioInputDevice.BTN_LEFT & 7))) != 0);
+        kbd.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, VirtioInputDevice.EV_REP);
+        assertEquals("Keyboard must advertise EV_REP", 1, kbd.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
+        assertEquals(0x03, kbd.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L));
 
+        kbd.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, VirtioInputDevice.EV_ABS);
+        assertEquals("Keyboard must NOT advertise EV_ABS", 0, kbd.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
+        kbd.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, VirtioInputDevice.EV_REL);
+        assertEquals("Keyboard must NOT advertise EV_REL", 0, kbd.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
+
+        // 2. Split Tablet/Mouse (POINTER_TABLET role): 0x1001_1000, IRQ 18
+        VirtioInputDevice tablet = new VirtioInputDevice(ram, plic, VirtioInputDevice.DeviceRole.POINTER_TABLET);
+        assertEquals(VirtioInputDevice.DeviceRole.POINTER_TABLET, tablet.getRole());
+        assertEquals(0x1001_1000L, tablet.getBaseAddress());
+        assertEquals(18, tablet.getIrqNumber());
+
+        tablet.write8(VirtioInputDevice.REG_CONFIG_BASE + 0L, VirtioInputDevice.VIRTIO_INPUT_CFG_ID_NAME);
+        tablet.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, 0);
+        int tabNameSize = tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L);
+        byte[] tabNameBytes = new byte[tabNameSize];
+        for (int i = 0; i < tabNameSize; i++) {
+            tabNameBytes[i] = (byte) tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L + i);
+        }
+        assertEquals("OC-RISC-V VirtIO Tablet", new String(tabNameBytes, StandardCharsets.UTF_8));
+
+        // Tablet MUST have ZERO INPUT_PROP_DIRECT (fixes udev/libinput/Xorg touchscreen misclassification!)
+        tablet.write8(VirtioInputDevice.REG_CONFIG_BASE + 0L, VirtioInputDevice.VIRTIO_INPUT_CFG_PROP_BITS);
+        tablet.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, 0);
+        assertEquals(
+            "Tablet PROP_BITS must be 0 (ZERO INPUT_PROP_DIRECT!)",
+            0,
+            tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
+
+        tablet.write8(VirtioInputDevice.REG_CONFIG_BASE + 0L, VirtioInputDevice.VIRTIO_INPUT_CFG_ABS_INFO);
+        tablet.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, VirtioInputDevice.ABS_X);
+        assertEquals(20, tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
+        assertEquals(0, tablet.read32(VirtioInputDevice.REG_CONFIG_BASE + 8L));
+        assertEquals(32767, tablet.read32(VirtioInputDevice.REG_CONFIG_BASE + 12L));
+
+        tablet.write8(VirtioInputDevice.REG_CONFIG_BASE + 0L, VirtioInputDevice.VIRTIO_INPUT_CFG_EV_BITS);
+        tablet.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, VirtioInputDevice.EV_ABS);
+        assertEquals(1, tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
+        assertEquals(0x03, tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L));
+
+        tablet.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, VirtioInputDevice.EV_REL);
+        assertEquals(2, tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
+        assertTrue(
+            "REL_HWHEEL (6) must be set",
+            (tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L) & (1 << VirtioInputDevice.REL_HWHEEL)) != 0);
+        assertTrue("REL_WHEEL (8) must be set", (tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 9L) & 1) != 0);
+
+        tablet.write8(VirtioInputDevice.REG_CONFIG_BASE + 1L, VirtioInputDevice.EV_KEY);
+        assertEquals(35, tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 2L));
+        assertEquals(
+            "Tablet must NOT advertise keyboard keys 1..248",
+            0,
+            tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L + (30 >>> 3)));
+        int btnByte = tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L + (VirtioInputDevice.BTN_LEFT >>> 3));
+        assertEquals("BTN_LEFT/RIGHT/MIDDLE bits must be set", 0x07, btnByte);
+
+        // 3. Verify VIRTIO_CONFIG_S_DRIVER_OK gating + independent IRQ 11 & IRQ 18 delivery
         long base = ram.getBaseAddress();
-        long descAddr = base + 0x1000L;
-        long availAddr = base + 0x2000L;
-        long usedAddr = base + 0x3000L;
-        long dataBase = base + 0x4000L;
         int qSize = 16;
 
-        for (int i = 0; i < qSize; i++) {
-            long d = descAddr + (long) i * 16L;
-            ram.write64(d, dataBase + (long) i * 8L);
-            ram.write32(d + 8L, 8);
-            ram.write16(d + 12L, VirtioInputDevice.VRING_DESC_F_WRITE);
-            ram.write16(d + 14L, 0);
-            ram.write16(availAddr + 4L + (long) i * 2L, i);
-        }
-        ram.write16(availAddr + 2L, qSize);
+        // Keyboard ring at +0x1000..+0x4FFF
+        setupVirtioInputEventRing(
+            ram,
+            kbd,
+            base + 0x1000L,
+            base + 0x2000L,
+            base + 0x3000L,
+            base + 0x4000L,
+            qSize,
+            false);
+        assertFalse("isDriverReady() MUST be false without VIRTIO_CONFIG_S_DRIVER_OK", kbd.isDriverReady());
+        kbd.write32(
+            VirtioInputDevice.REG_STATUS,
+            VirtioInputDevice.VIRTIO_CONFIG_S_ACKNOWLEDGE | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER
+                | VirtioInputDevice.VIRTIO_CONFIG_S_FEATURES_OK
+                | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER_OK);
+        assertTrue("isDriverReady() MUST be true once VIRTIO_CONFIG_S_DRIVER_OK is set", kbd.isDriverReady());
 
-        input.write32(VirtioInputDevice.REG_QUEUE_SEL, VirtioInputDevice.QUEUE_EVENT);
-        input.write32(VirtioInputDevice.REG_QUEUE_NUM, qSize);
-        input.write32(VirtioInputDevice.REG_QUEUE_DESC_LOW, (int) descAddr);
-        input.write32(VirtioInputDevice.REG_QUEUE_DESC_HIGH, (int) (descAddr >>> 32));
-        input.write32(VirtioInputDevice.REG_QUEUE_DRIVER_LOW, (int) availAddr);
-        input.write32(VirtioInputDevice.REG_QUEUE_DRIVER_HIGH, (int) (availAddr >>> 32));
-        input.write32(VirtioInputDevice.REG_QUEUE_DEVICE_LOW, (int) usedAddr);
-        input.write32(VirtioInputDevice.REG_QUEUE_DEVICE_HIGH, (int) (usedAddr >>> 32));
-        input.write32(VirtioInputDevice.REG_QUEUE_READY, 1);
-        assertTrue(input.isDriverReady());
+        // Tablet ring at +0x6000..+0x9FFF
+        setupVirtioInputEventRing(
+            ram,
+            tablet,
+            base + 0x6000L,
+            base + 0x7000L,
+            base + 0x8000L,
+            base + 0x9000L,
+            qSize,
+            true);
+        assertTrue(tablet.isDriverReady());
 
-        input.pushMouseMove(16384, 8192);
-        input.pushMouseButton(0, true);
-        input.pushKey(30, true);
-        input.poll();
-
-        assertEquals(7, ram.read16(usedAddr + 2L) & 0xFFFF);
-        assertTrue("PLIC IRQ 11 must be pending", plic.isIrqPending(11));
-        assertEquals(1, input.read32(VirtioInputDevice.REG_INTERRUPT_STATUS));
-
-        assertEquals(VirtioInputDevice.EV_ABS, ram.read16(dataBase + 0L) & 0xFFFF);
-        assertEquals(VirtioInputDevice.ABS_X, ram.read16(dataBase + 2L) & 0xFFFF);
-        assertEquals(16384, ram.read32(dataBase + 4L));
-
-        assertEquals(VirtioInputDevice.EV_ABS, ram.read16(dataBase + 8L) & 0xFFFF);
-        assertEquals(VirtioInputDevice.ABS_Y, ram.read16(dataBase + 10L) & 0xFFFF);
-        assertEquals(8192, ram.read32(dataBase + 12L));
-
-        assertEquals(VirtioInputDevice.EV_SYN, ram.read16(dataBase + 16L) & 0xFFFF);
-        assertEquals(VirtioInputDevice.SYN_REPORT, ram.read16(dataBase + 18L) & 0xFFFF);
-        assertEquals(0, ram.read32(dataBase + 20L));
-
-        assertEquals(VirtioInputDevice.EV_KEY, ram.read16(dataBase + 24L) & 0xFFFF);
-        assertEquals(VirtioInputDevice.BTN_LEFT, ram.read16(dataBase + 26L) & 0xFFFF);
-        assertEquals(1, ram.read32(dataBase + 28L));
-
-        assertEquals(VirtioInputDevice.EV_KEY, ram.read16(dataBase + 40L) & 0xFFFF);
-        assertEquals(30, ram.read16(dataBase + 42L) & 0xFFFF);
-        assertEquals(1, ram.read32(dataBase + 44L));
-
-        input.write32(VirtioInputDevice.REG_INTERRUPT_ACK, 1);
-        assertEquals(0, input.read32(VirtioInputDevice.REG_INTERRUPT_STATUS));
+        kbd.pushKey(30, true);
+        assertTrue(kbd.flushPendingEvents());
+        assertEquals(2, ram.read16(base + 0x3000L + 2L) & 0xFFFF);
+        assertTrue("PLIC IRQ 11 must be pending for keyboard", plic.isIrqPending(11));
+        assertFalse("PLIC IRQ 18 must NOT be asserted by keyboard", plic.isIrqPending(18));
+        assertEquals(VirtioInputDevice.EV_KEY, ram.read16(base + 0x4000L) & 0xFFFF);
+        assertEquals(30, ram.read16(base + 0x4002L) & 0xFFFF);
+        assertEquals(1, ram.read32(base + 0x4004L));
+        kbd.write32(VirtioInputDevice.REG_INTERRUPT_ACK, 1);
         assertFalse(plic.isIrqPending(11));
+
+        tablet.pushMouseMove(16384, 8192);
+        tablet.pushMouseButton(0, true);
+        assertTrue(tablet.flushPendingEvents());
+        assertEquals(5, ram.read16(base + 0x8000L + 2L) & 0xFFFF);
+        assertTrue("PLIC IRQ 18 must be pending for tablet", plic.isIrqPending(18));
+        assertFalse("PLIC IRQ 11 must NOT be asserted by tablet", plic.isIrqPending(11));
+        assertEquals(VirtioInputDevice.EV_ABS, ram.read16(base + 0x9000L) & 0xFFFF);
+        assertEquals(VirtioInputDevice.ABS_X, ram.read16(base + 0x9002L) & 0xFFFF);
+        assertEquals(16384, ram.read32(base + 0x9004L));
+        assertEquals(VirtioInputDevice.EV_ABS, ram.read16(base + 0x9008L) & 0xFFFF);
+        assertEquals(VirtioInputDevice.ABS_Y, ram.read16(base + 0x900AL) & 0xFFFF);
+        assertEquals(8192, ram.read32(base + 0x900CL));
+        assertEquals(VirtioInputDevice.EV_KEY, ram.read16(base + 0x9018L) & 0xFFFF);
+        assertEquals(VirtioInputDevice.BTN_LEFT, ram.read16(base + 0x901AL) & 0xFFFF);
+        assertEquals(1, ram.read32(base + 0x901CL));
+
+        // NBT save/load round-trip preserves role config, status, queue, and IRQ 18
+        NBTTagCompound tabNbt = new NBTTagCompound();
+        tablet.save(tabNbt);
+        tablet.write32(VirtioInputDevice.REG_INTERRUPT_ACK, 1);
+        assertFalse(plic.isIrqPending(18));
+
+        VirtioInputDevice restoredTab = new VirtioInputDevice(ram, plic, VirtioInputDevice.DeviceRole.POINTER_TABLET);
+        restoredTab.load(tabNbt);
+        assertTrue(restoredTab.isDriverReady());
+        assertTrue("Restored tablet must reassert pending IRQ 18", plic.isIrqPending(18));
+        restoredTab.write32(VirtioInputDevice.REG_INTERRUPT_ACK, 1);
+        assertFalse(plic.isIrqPending(18));
 
         assertEquals(1, VirtioInputDevice.lwjglToLinuxKey(1));
         assertEquals(28, VirtioInputDevice.lwjglToLinuxKey(28));
@@ -405,6 +494,37 @@ public class ScreenT4Test {
         assertEquals(111, VirtioInputDevice.lwjglToLinuxKey(211));
         assertEquals(97, VirtioInputDevice.lwjglToLinuxKey(157));
         assertEquals(100, VirtioInputDevice.lwjglToLinuxKey(184));
+    }
+
+    private static void setupVirtioInputEventRing(RamMemory ram, VirtioInputDevice dev, long descAddr, long availAddr,
+        long usedAddr, long dataBase, int qSize, boolean setDriverOk) throws Exception {
+        for (int i = 0; i < qSize; i++) {
+            long d = descAddr + (long) i * 16L;
+            ram.write64(d, dataBase + (long) i * 8L);
+            ram.write32(d + 8L, 8);
+            ram.write16(d + 12L, VirtioInputDevice.VRING_DESC_F_WRITE);
+            ram.write16(d + 14L, 0);
+            ram.write16(availAddr + 4L + (long) i * 2L, i);
+        }
+        ram.write16(availAddr + 2L, qSize);
+        ram.write16(usedAddr + 2L, 0);
+
+        dev.write32(VirtioInputDevice.REG_QUEUE_SEL, VirtioInputDevice.QUEUE_EVENT);
+        dev.write32(VirtioInputDevice.REG_QUEUE_NUM, qSize);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DESC_LOW, (int) descAddr);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DESC_HIGH, (int) (descAddr >>> 32));
+        dev.write32(VirtioInputDevice.REG_QUEUE_DRIVER_LOW, (int) availAddr);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DRIVER_HIGH, (int) (availAddr >>> 32));
+        dev.write32(VirtioInputDevice.REG_QUEUE_DEVICE_LOW, (int) usedAddr);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DEVICE_HIGH, (int) (usedAddr >>> 32));
+        dev.write32(VirtioInputDevice.REG_QUEUE_READY, 1);
+        if (setDriverOk) {
+            dev.write32(
+                VirtioInputDevice.REG_STATUS,
+                VirtioInputDevice.VIRTIO_CONFIG_S_ACKNOWLEDGE | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER
+                    | VirtioInputDevice.VIRTIO_CONFIG_S_FEATURES_OK
+                    | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER_OK);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -432,12 +552,14 @@ public class ScreenT4Test {
         assertTrue("Expected x8r8g8b8 format in DTB", latin1.contains("x8r8g8b8"));
         assertTrue("Expected stride property in DTB", latin1.contains("stride"));
         assertTrue("Expected virtio_mmio@1000a000 node in DTB", latin1.contains("virtio_mmio@1000a000"));
+        assertTrue("Expected virtio_mmio@10011000 node in DTB", latin1.contains("virtio_mmio@10011000"));
 
         byte[] dtbWithoutT4 = DeviceTreeBuilder
             .build(RamMemory.RAM_BASE, 64L * 1024L * 1024L, 0L, 0L, "console=ttyS0", 1, false, false, 0L, 0, 0, false);
         String latin1NoT4 = new String(dtbWithoutT4, StandardCharsets.ISO_8859_1);
         assertFalse("Unexpected framebuffer node when disabled", latin1NoT4.contains("framebuffer@50000000"));
-        assertFalse("Unexpected virtio-input node when disabled", latin1NoT4.contains("virtio_mmio@1000a000"));
+        assertFalse("Unexpected virtio-input keyboard node when disabled", latin1NoT4.contains("virtio_mmio@1000a000"));
+        assertFalse("Unexpected virtio-input tablet node when disabled", latin1NoT4.contains("virtio_mmio@10011000"));
     }
 
     // -------------------------------------------------------------------------
@@ -552,7 +674,7 @@ public class ScreenT4Test {
         boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
         OcRiscVConfig.enableNativeAccelerator = false;
         try {
-            Machine mockMachine = createScreenT4MockMachine(screenT4, minimalLinuxKernel);
+            Machine mockMachine = createScreenT4MockMachine(screenT4, minimalLinuxKernel, true);
             RiscVArchitecture arch = new RiscVArchitecture(mockMachine) {
 
                 @Override
@@ -583,10 +705,11 @@ public class ScreenT4Test {
             assertTrue("Expected architecture to enter Linux mode (lastRes=" + lastRes + ")", arch.isLinuxMode());
             assertEquals("Expected TileEntityScreenT4 attached", screenT4, arch.getAttachedScreenT4());
             assertNotNull("Expected FramebufferDevice attached", arch.getFramebuffer());
-            assertNotNull("Expected VirtioInputDevice attached", arch.getVirtioInput());
+            assertNotNull("Expected VirtIO Keyboard attached", arch.getVirtioInput());
+            assertNotNull("Expected VirtIO Tablet attached", arch.getVirtioInputPointer());
             assertNotNull("Expected input listener bound to TileEntityScreenT4", screenT4.getInputListener());
 
-            // 1. TrueColor text mode (before any /dev/fb0 pixel writes)
+            // 1. TrueColor text mode (default MODE_AUTO)
             arch.getConsoleBridge()
                 .feedOutput("\u001B[2J\u001B[H\u001B[38;2;255;128;64m\u001B[48;2;10;20;30m\u2588");
             assertTrue(arch.flushPendingConsoleOnServerThread());
@@ -596,27 +719,41 @@ public class ScreenT4Test {
                 screenT4.getBuffer()
                     .getPixel(0, 0));
 
-            // 2. Automatic switch to pixel framebuffer mode once guest writes to FramebufferDevice
+            // 2. MODE_AUTO MUST NOT let /dev/fb0 (simpledrm/GOP) writes hijack TrueColor console or mouse!
             arch.getFramebuffer()
                 .write32(0L, 0x0044_EE99);
+            arch.flushPendingConsoleOnServerThread();
+            assertEquals(
+                "MODE_AUTO must remain in TrueColor text mode after simpledrm/GOP fb write",
+                0xFF8040,
+                screenT4.getBuffer()
+                    .getPixel(0, 0));
+
+            // 3. Explicit MODE_PIXEL displays FramebufferDevice (/dev/fb0) cleanly
+            screenT4.getBuffer()
+                .setDisplayMode(ScreenT4Buffer.MODE_PIXEL);
             assertTrue(arch.flushPendingConsoleOnServerThread());
             assertEquals(
-                "Pixel framebuffer mode must take over",
+                "Explicit MODE_PIXEL must display FramebufferDevice pixels",
                 0x44EE99,
                 screenT4.getBuffer()
                     .getPixel(0, 0));
 
-            // 3. Input routing: strict mutual exclusion between Text/pre-driver (UART) and Pixel+driverReady
-            // (VirtioInput)
-            // While VirtioInput driver is not yet ready, input routes exclusively to UART/console, NOT VirtioInput.
+            // 4. Input routing: strict mutual exclusion between Text/pre-driver (UART) and Pixel+DRIVER_OK
+            // (split VirtIO Keyboard IRQ 11 + VirtIO Tablet IRQ 18)
             screenT4.getInputListener()
                 .onMouseMove(320, 240, 640, 480, -1, 0);
             screenT4.getInputListener()
                 .onKeyEvent(30, 30, 'a', true, 0);
             assertEquals(
-                "VirtioInput must NOT receive events before driver ready",
+                "VirtIO Keyboard must NOT receive events before DRIVER_OK",
                 0,
                 arch.getVirtioInput()
+                    .getPendingEventCount());
+            assertEquals(
+                "VirtIO Tablet must NOT receive events before DRIVER_OK",
+                0,
+                arch.getVirtioInputPointer()
                     .getPendingEventCount());
             assertTrue(
                 "UART must receive keystroke 'a' when VirtioInput driver is not ready",
@@ -627,25 +764,38 @@ public class ScreenT4Test {
                 arch.getUart()
                     .read8(Uart16550Device.REG_RBR_THR_DLL));
 
-            // Once VirtioInput driver becomes ready in Pixel mode, input routes EXCLUSIVELY to VirtioInput, never UART.
-            VirtioInputDevice vinp = arch.getVirtioInput();
-            vinp.write32(VirtioInputDevice.REG_QUEUE_SEL, VirtioInputDevice.QUEUE_EVENT);
-            vinp.write32(VirtioInputDevice.REG_QUEUE_NUM, 16);
-            vinp.write32(VirtioInputDevice.REG_QUEUE_READY, 1);
-            assertTrue(vinp.isDriverReady());
+            // Mark BOTH keyboard and tablet ready WITH VIRTIO_CONFIG_S_DRIVER_OK
+            VirtioInputDevice vinpKbd = arch.getVirtioInput();
+            VirtioInputDevice vinpPtr = arch.getVirtioInputPointer();
+            int driverOk = VirtioInputDevice.VIRTIO_CONFIG_S_ACKNOWLEDGE | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER
+                | VirtioInputDevice.VIRTIO_CONFIG_S_FEATURES_OK
+                | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER_OK;
+            vinpKbd.write32(VirtioInputDevice.REG_QUEUE_SEL, VirtioInputDevice.QUEUE_EVENT);
+            vinpKbd.write32(VirtioInputDevice.REG_QUEUE_NUM, 16);
+            vinpKbd.write32(VirtioInputDevice.REG_QUEUE_READY, 1);
+            assertFalse("Keyboard must not be ready before DRIVER_OK", vinpKbd.isDriverReady());
+            vinpKbd.write32(VirtioInputDevice.REG_STATUS, driverOk);
+            assertTrue(vinpKbd.isDriverReady());
+
+            vinpPtr.write32(VirtioInputDevice.REG_QUEUE_SEL, VirtioInputDevice.QUEUE_EVENT);
+            vinpPtr.write32(VirtioInputDevice.REG_QUEUE_NUM, 16);
+            vinpPtr.write32(VirtioInputDevice.REG_QUEUE_READY, 1);
+            vinpPtr.write32(VirtioInputDevice.REG_STATUS, driverOk);
+            assertTrue(vinpPtr.isDriverReady());
 
             screenT4.getInputListener()
                 .onMouseMove(320, 240, 640, 480, -1, 0);
             screenT4.getInputListener()
                 .onKeyEvent(30, 30, 'b', true, 0);
-            assertTrue("VirtioInputDevice must queue mouse+key events in Pixel mode", vinp.getPendingEventCount() >= 5);
+            assertTrue("VirtIO Keyboard must queue key events in Pixel mode", vinpKbd.getPendingEventCount() >= 2);
+            assertTrue("VirtIO Tablet must queue mouse events in Pixel mode", vinpPtr.getPendingEventCount() >= 3);
             assertEquals(
                 "UART must NOT receive keystroke 'b' in Pixel mode",
                 0,
                 arch.getUart()
                     .getRxCount());
 
-            // 4. Clean teardown on close()
+            // 5. Clean teardown on close()
             arch.close();
             assertNull("Input listener must be detached on close()", screenT4.getInputListener());
         } finally {
@@ -1935,7 +2085,8 @@ public class ScreenT4Test {
             Uart16550Device uart = new Uart16550Device(plic);
             VirtioBlockDevice vblk = new VirtioBlockDevice(0, ram, plic, diskBackend);
             FramebufferDevice fb = new FramebufferDevice(1280, 960);
-            VirtioInputDevice vinp = new VirtioInputDevice(ram, plic);
+            VirtioInputDevice vinp = new VirtioInputDevice(ram, plic, VirtioInputDevice.DeviceRole.KEYBOARD);
+            VirtioInputDevice vinpPtr = new VirtioInputDevice(ram, plic, VirtioInputDevice.DeviceRole.POINTER_TABLET);
             VirtioGpuDevice vgpu = new VirtioGpuDevice(ram, plic, 1280, 960);
 
             bus.registerDevice(syscon);
@@ -1945,6 +2096,7 @@ public class ScreenT4Test {
             bus.registerDevice(vblk);
             bus.registerDevice(fb);
             bus.registerDevice(vinp);
+            bus.registerDevice(vinpPtr);
             bus.registerDevice(vgpu);
 
             RiscVCpu cpu = new RiscVCpu(bus);
@@ -1993,6 +2145,7 @@ public class ScreenT4Test {
                 if (sr.exitCode == NativeCpuBridge.EXIT_BUDGET) {
                     clint.tick(5_000L, cpu.getCsrs());
                     vinp.poll();
+                    vinpPtr.poll();
                     plic.updateCsrs(cpu.getCsrs());
                     nativeSession.pushCpuRegsToNative(cpu);
                 } else if (sr.exitCode == NativeCpuBridge.EXIT_SBI_ECALL || sr.exitCode == NativeCpuBridge.EXIT_ECALL) {
@@ -2015,6 +2168,7 @@ public class ScreenT4Test {
                 } else if (sr.exitCode == NativeCpuBridge.EXIT_WFI) {
                     clint.tick(500_000L, cpu.getCsrs());
                     vinp.poll();
+                    vinpPtr.poll();
                     plic.updateCsrs(cpu.getCsrs());
                     nativeSession.pushCpuRegsToNative(cpu);
                 }
@@ -2065,6 +2219,8 @@ public class ScreenT4Test {
                     + nonZeroGpuPixels
                     + ", virtioInputReady="
                     + vinp.isDriverReady()
+                    + ", virtioInputPtrReady="
+                    + vinpPtr.isDriverReady()
                     + ", virtioGpuStatus=0x"
                     + Integer.toHexString(vgpu.read32(VirtioGpuDevice.REG_STATUS))
                     + ", virtioGpuReady="
@@ -2092,7 +2248,12 @@ public class ScreenT4Test {
             assertTrue(
                 "Expected real Linux fbcon to draw > 1000 non-zero pixels, got " + nonZeroPixels,
                 nonZeroPixels > 1000);
-            assertTrue("Expected Linux virtio_input driver to initialize eventq (IRQ 11)", vinp.isDriverReady());
+            assertTrue(
+                "Expected Linux virtio_input driver to initialize keyboard eventq (IRQ 11)",
+                vinp.isDriverReady());
+            assertTrue(
+                "Expected Linux virtio_input driver to initialize tablet eventq (IRQ 18)",
+                vinpPtr.isDriverReady());
             assertTrue("Expected Linux virtio_gpu driver to initialize controlq (IRQ 13)", vgpu.isDriverReady());
             assertTrue("Expected Linux virtio_gpu driver to configure active 2D scanout", vgpu.hasActiveScanout());
             assertTrue(
@@ -3659,6 +3820,724 @@ public class ScreenT4Test {
                 "Truncated scatter-gather row tail pixel (" + x + ",1) must be zeroed, not stale rowScratch red!",
                 0x000000,
                 gpu.getScanoutPixelRgb24(x, 1));
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // v0.14.0 Stage 2: T4 GPU Gating, Immediate IRQ Flush & Netty/Tick Stress
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testScreenT4GpuGatingBootLiveRemovalAndSnapshotWithoutGpu() throws Exception {
+        final byte[] minimalLinuxKernel = buildMinimalWfiLinuxImage();
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        File tmpSnapDir = Files.createTempDirectory("ocriscv_t4_gpu_gate_snap_")
+            .toFile();
+        File prevSnapOverride = VmSnapshotStore.getSnapshotDirOverrideForTest();
+        VmSnapshotStore.setSnapshotDirOverrideForTest(tmpSnapDir);
+        try {
+            // 1. NO GPU installed -> T4 stays completely blank and unattached!
+            TileEntityScreenT4 screenNoGpu = new TileEntityScreenT4();
+            screenNoGpu.getBuffer()
+                .setResolution(640, 480);
+            MutableT4MachineEnv noGpuEnv = new MutableT4MachineEnv(screenNoGpu, minimalLinuxKernel, false, false);
+            RiscVArchitecture archNoGpu = noGpuEnv.createArch(32 * 1024 * 1024);
+            try {
+                assertTrue(archNoGpu.initialize());
+                bootT4ArchToLinux(archNoGpu);
+                assertFalse("hasAnyGpuForT4() must be false without GPU", archNoGpu.hasAnyGpuForT4());
+                assertNull("T4 must NOT attach without GPU", archNoGpu.getAttachedScreenT4());
+                assertNull("Framebuffer must NOT attach without GPU", archNoGpu.getFramebuffer());
+                assertNull("VirtIO Keyboard must NOT attach without GPU", archNoGpu.getVirtioInput());
+                assertNull("VirtIO Tablet must NOT attach without GPU", archNoGpu.getVirtioInputPointer());
+                assertNull("VirtIO GPU must NOT attach without GPU", archNoGpu.getVirtioGpu());
+                assertNull("T4 input listener must stay null without GPU", screenNoGpu.getInputListener());
+
+                archNoGpu.getConsoleBridge()
+                    .feedOutput("\u001B[2J\u001B[H\u001B[38;2;255;0;0m\u2588");
+                archNoGpu.flushPendingConsoleOnServerThread();
+                assertEquals(
+                    "T4 pixel must remain blank (0x000000) without any GPU",
+                    0x000000,
+                    screenNoGpu.getBuffer()
+                        .getPixel(0, 0));
+            } finally {
+                archNoGpu.close();
+            }
+
+            // 2. riscv_gpu (Graphics Accelerator Card, NO classic "gpu") -> drives T4 + Turbo ON!
+            TileEntityScreenT4 screenRiscvGpu = new TileEntityScreenT4();
+            screenRiscvGpu.getBuffer()
+                .setResolution(640, 480);
+            MutableT4MachineEnv riscvGpuEnv = new MutableT4MachineEnv(screenRiscvGpu, minimalLinuxKernel, false, true);
+            RiscVArchitecture archRiscvGpu = riscvGpuEnv.createArch(32 * 1024 * 1024);
+            try {
+                assertTrue(archRiscvGpu.initialize());
+                bootT4ArchToLinux(archRiscvGpu);
+                assertTrue("hasAnyGpuForT4() must be true with riscv_gpu", archRiscvGpu.hasAnyGpuForT4());
+                assertEquals(screenRiscvGpu, archRiscvGpu.getAttachedScreenT4());
+                assertNotNull(archRiscvGpu.getGfxAccel());
+                assertTrue("Turbo streaming must be ON with riscv_gpu", screenRiscvGpu.isTurboStreamingEnabled());
+                archRiscvGpu.getGfxAccel()
+                    .clear(0xFF2288EE);
+                archRiscvGpu.getGfxAccel()
+                    .present(false);
+                assertTrue(archRiscvGpu.syncT4DisplayOnServerThread());
+                assertEquals(
+                    0x2288EE,
+                    screenRiscvGpu.getBuffer()
+                        .getPixel(5, 5));
+            } finally {
+                archRiscvGpu.close();
+            }
+
+            // 3. Classic OC "gpu" (covers dGPU T1-T3/Creative & APU) -> drives T4; live removal clears & detaches!
+            TileEntityScreenT4 screenClassicGpu = new TileEntityScreenT4();
+            screenClassicGpu.getBuffer()
+                .setResolution(640, 480);
+            MutableT4MachineEnv liveEnv = new MutableT4MachineEnv(screenClassicGpu, minimalLinuxKernel, true, false);
+            RiscVArchitecture archLive = liveEnv.createArch(32 * 1024 * 1024);
+            NBTTagCompound savedSnapshotNbt = new NBTTagCompound();
+            try {
+                assertTrue(archLive.initialize());
+                bootT4ArchToLinux(archLive);
+                assertTrue(archLive.hasAnyGpuForT4());
+                assertEquals(screenClassicGpu, archLive.getAttachedScreenT4());
+                assertNotNull(archLive.getVirtioInput());
+                assertNotNull(archLive.getVirtioInputPointer());
+
+                archLive.getConsoleBridge()
+                    .feedOutput("\u001B[2J\u001B[H\u001B[38;2;18;200;120m\u2588");
+                assertTrue(archLive.flushPendingConsoleOnServerThread());
+                assertEquals(
+                    0x12C878,
+                    screenClassicGpu.getBuffer()
+                        .getPixel(0, 0));
+
+                // Save an external snapshot while T4 + GPU are active for restore checks below.
+                archLive.markPendingUnloadSnapshot();
+                archLive.save(savedSnapshotNbt);
+
+                // Live GPU removal!
+                liveEnv.removeClassicGpu();
+                liveEnv.signals.add(makeTestSignal("component_removed", "gpu-t4-test", "gpu"));
+                archLive.runThreaded(false);
+                archLive.syncT4DisplayOnServerThread();
+
+                assertFalse(archLive.hasAnyGpuForT4());
+                assertNull("T4 must detach when last GPU is removed", archLive.getAttachedScreenT4());
+                assertNull(
+                    "T4 input listener must detach when last GPU is removed",
+                    screenClassicGpu.getInputListener());
+                assertEquals(
+                    "T4 buffer must be cleared to blank (0x000000) when last GPU is removed",
+                    0x000000,
+                    screenClassicGpu.getBuffer()
+                        .getPixel(0, 0));
+
+                // Further console writes must NOT blit while GPU is absent!
+                archLive.getConsoleBridge()
+                    .feedOutput("\u001B[H\u001B[38;2;255;255;0m\u2588");
+                assertFalse(archLive.syncT4DisplayOnServerThread());
+                assertEquals(
+                    0x000000,
+                    screenClassicGpu.getBuffer()
+                        .getPixel(0, 0));
+
+                // Re-insert GPU live -> T4 reattaches and immediately redraws!
+                liveEnv.addClassicGpu();
+                liveEnv.signals.add(makeTestSignal("component_added", "gpu-t4-test", "gpu"));
+                archLive.runThreaded(false);
+                assertTrue(archLive.syncT4DisplayOnServerThread());
+                assertEquals(screenClassicGpu, archLive.getAttachedScreenT4());
+                assertEquals(
+                    0xFFFF00,
+                    screenClassicGpu.getBuffer()
+                        .getPixel(0, 0));
+            } finally {
+                archLive.close();
+            }
+
+            // 4. Restore snapshot onto a case WITHOUT a GPU -> T4 is blanked & detached!
+            TileEntityScreenT4 snapScreenNoGpu = new TileEntityScreenT4();
+            snapScreenNoGpu.getBuffer()
+                .setResolution(640, 480);
+            snapScreenNoGpu.getBuffer()
+                .clear(0xAA44CC); // pre-existing stale pixels
+            MutableT4MachineEnv snapNoGpuEnv = new MutableT4MachineEnv(
+                snapScreenNoGpu,
+                minimalLinuxKernel,
+                false,
+                false);
+            RiscVArchitecture restoredNoGpu = snapNoGpuEnv.createArch(32 * 1024 * 1024);
+            try {
+                assertTrue(restoredNoGpu.initialize());
+                restoredNoGpu.load((NBTTagCompound) savedSnapshotNbt.copy());
+                restoredNoGpu.onConnect();
+                assertTrue("Snapshot must restore split VirtIO Keyboard", restoredNoGpu.getVirtioInput() != null);
+                assertTrue("Snapshot must restore split VirtIO Tablet", restoredNoGpu.getVirtioInputPointer() != null);
+                assertNull("T4 must NOT bind on snapshot restore without GPU", restoredNoGpu.getAttachedScreenT4());
+                assertNull(snapScreenNoGpu.getInputListener());
+                assertEquals(
+                    "Snapshot restore without GPU must clear T4 buffer to blank",
+                    0x000000,
+                    snapScreenNoGpu.getBuffer()
+                        .getPixel(0, 0));
+            } finally {
+                restoredNoGpu.close();
+            }
+
+            // 5. Legacy v0.13 snapshot (hasVirtioInput=true, NO virtioInputPointer) restores cleanly with GPU!
+            RamMemory legacyRam = new RamMemory(RamMemory.RAM_BASE, 16 * 1024 * 1024);
+            RiscVCpu legacyCpu = new RiscVCpu(new PhysicalBus(legacyRam));
+            NBTTagCompound legacyMeta = new NBTTagCompound();
+            legacyMeta.setBoolean("initialized", true);
+            legacyMeta.setBoolean("linuxMode", true);
+            NBTTagCompound cpuTag = new NBTTagCompound();
+            legacyCpu.saveStateWithoutRam(cpuTag);
+            legacyMeta.setTag("cpu", cpuTag);
+            legacyMeta.setBoolean("hasVirtioInput", true);
+            NBTTagCompound oldVinpTag = new NBTTagCompound();
+            new VirtioInputDevice(legacyRam, new PlicDevice(), VirtioInputDevice.DeviceRole.KEYBOARD).save(oldVinpTag);
+            legacyMeta.setTag("virtioInput", oldVinpTag);
+
+            File legacySnapFile = new File(tmpSnapDir, "machine-t4-test.ocsnap");
+            VmSnapshotStore.writeSnapshot(legacySnapFile, "legacy-v013-vinp", legacyRam, legacyMeta, null, null);
+            NBTTagCompound legacyPtrRoot = new NBTTagCompound();
+            NBTTagCompound legacyPtr = new NBTTagCompound();
+            legacyPtr.setInteger("memoryBytes", 16 * 1024 * 1024);
+            legacyPtr.setLong("memoryBytesLong", 16L * 1024L * 1024L);
+            legacyPtr.setString("extSnapId", "legacy-v013-vinp");
+            legacyPtr.setString("extSnapFile", legacySnapFile.getName());
+            legacyPtrRoot.setTag("ocRiscV", legacyPtr);
+
+            TileEntityScreenT4 legacyScreen = new TileEntityScreenT4();
+            MutableT4MachineEnv legacyEnv = new MutableT4MachineEnv(legacyScreen, minimalLinuxKernel, true, false);
+            RiscVArchitecture restoredLegacy = legacyEnv.createArch(16 * 1024 * 1024);
+            try {
+                assertTrue(restoredLegacy.initialize());
+                restoredLegacy.load(legacyPtrRoot);
+                restoredLegacy.onConnect();
+                assertTrue(restoredLegacy.isLinuxMode());
+                assertNotNull("Legacy v0.13 virtioInput must restore", restoredLegacy.getVirtioInput());
+                assertNull("Legacy v0.13 snapshot has no virtioInputPointer", restoredLegacy.getVirtioInputPointer());
+                assertEquals(legacyScreen, restoredLegacy.getAttachedScreenT4());
+            } finally {
+                restoredLegacy.close();
+            }
+        } finally {
+            VmSnapshotStore.setSnapshotDirOverrideForTest(prevSnapOverride);
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+            deleteTempDirQuietly(tmpSnapDir);
+        }
+    }
+
+    @Test
+    public void testSplitVirtioInputImmediateEventAndIrqFlush() throws Exception {
+        final TileEntityScreenT4 screenT4 = new TileEntityScreenT4();
+        screenT4.getBuffer()
+            .setResolution(640, 480);
+        final byte[] minimalLinuxKernel = buildMinimalWfiLinuxImage();
+
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            MutableT4MachineEnv env = new MutableT4MachineEnv(screenT4, minimalLinuxKernel, true, false);
+            RiscVArchitecture arch = env.createArch(32 * 1024 * 1024);
+            try {
+                assertTrue(arch.initialize());
+                bootT4ArchToLinux(arch);
+
+                // Enable PLIC IRQ 11 (Keyboard) and IRQ 18 (Tablet) on S-mode context 1 via guest physical bus.
+                RamMemory ram = arch.getCpu()
+                    .getRam();
+                PhysicalBus bus = (PhysicalBus) arch.getCpu()
+                    .getBus();
+                bus.write32(PlicDevice.BASE_ADDR + 11L * 4L, 1);
+                bus.write32(PlicDevice.BASE_ADDR + 18L * 4L, 1);
+                bus.write32(PlicDevice.BASE_ADDR + PlicDevice.ENABLE_CTX1_OFFSET, (1 << 11) | (1 << 18));
+                bus.write32(PlicDevice.BASE_ADDR + PlicDevice.THRESHOLD_CTX1_OFFSET, 0);
+
+                VirtioInputDevice kbd = arch.getVirtioInput();
+                VirtioInputDevice ptr = arch.getVirtioInputPointer();
+                long base = ram.getBaseAddress() + 0x40_0000L;
+                setupVirtioInputEventRing(
+                    ram,
+                    kbd,
+                    base + 0x1000L,
+                    base + 0x2000L,
+                    base + 0x3000L,
+                    base + 0x4000L,
+                    16,
+                    true);
+                setupVirtioInputEventRing(
+                    ram,
+                    ptr,
+                    base + 0x6000L,
+                    base + 0x7000L,
+                    base + 0x8000L,
+                    base + 0x9000L,
+                    16,
+                    true);
+
+                // Switch to explicit MODE_PIXEL so T4 input routes to split VirtIO-Input devices.
+                screenT4.getBuffer()
+                    .setDisplayMode(ScreenT4Buffer.MODE_PIXEL);
+                arch.flushPendingConsoleOnServerThread();
+
+                // Push keyboard event -> IMMEDIATELY flushed into guest RAM & PLIC CSRs without calling poll()!
+                arch.getCpu()
+                    .getCsrs()
+                    .clearMipBits(CsrFile.MIP_SEIP);
+                screenT4.getInputListener()
+                    .onKeyEvent(30, 30, 'a', true, 0);
+                assertEquals(
+                    "Keyboard events must flush immediately into eventq used ring (zero tick delay)",
+                    2,
+                    ram.read16(base + 0x3002L) & 0xFFFF);
+                assertEquals(0, kbd.getPendingEventCount());
+                assertTrue(
+                    "MIP_SEIP must be asserted immediately on keyboard event",
+                    (arch.getCpu()
+                        .getCsrs()
+                        .getMip() & CsrFile.MIP_SEIP) != 0L);
+
+                // Ack keyboard IRQ 11 and clear MIP_SEIP
+                kbd.write32(VirtioInputDevice.REG_INTERRUPT_ACK, 1);
+                assertEquals(
+                    0L,
+                    arch.getCpu()
+                        .getCsrs()
+                        .getMip() & CsrFile.MIP_SEIP);
+
+                // Push mouse button event -> IMMEDIATELY flushed into tablet ring & PLIC CSRs without calling poll()!
+                screenT4.getInputListener()
+                    .onMouseButton(0, true, 320, 240, 640, 480, 0);
+                assertEquals(
+                    "Tablet events must flush immediately into eventq used ring (zero tick delay)",
+                    5,
+                    ram.read16(base + 0x8002L) & 0xFFFF);
+                assertEquals(0, ptr.getPendingEventCount());
+                assertTrue(
+                    "MIP_SEIP must be asserted immediately on mouse event",
+                    (arch.getCpu()
+                        .getCsrs()
+                        .getMip() & CsrFile.MIP_SEIP) != 0L);
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    @Test
+    public void testTileEntityScreenT4ConcurrentNettyAndServerTickSyncStress() throws Exception {
+        final AtomicInteger packetsSent = new AtomicInteger();
+        final TileEntityScreenT4 screen = new TileEntityScreenT4() {
+
+            @Override
+            public void markDirty() {}
+
+            @Override
+            protected void sendTilePacketToPlayer(PacketScreenT4Tile pkt, EntityPlayerMP player) {
+                packetsSent.incrementAndGet();
+            }
+        };
+        screen.xCoord = 0;
+        screen.yCoord = 64;
+        screen.zCoord = 0;
+        screen.setOrientationMeta(BlockScreenT4.META_WALL_SOUTH);
+        screen.getBuffer()
+            .setResolution(256, 256);
+
+        World fakeWorld = allocateUninitializedForTest(DummyStressServerWorld.class);
+        fakeWorld.isRemote = false;
+        final List<EntityPlayerMP> players = new ArrayList<EntityPlayerMP>();
+        final List<EntityPlayer> worldPlayers = new ArrayList<EntityPlayer>();
+        for (int i = 0; i < 4; i++) {
+            DummyStressPlayerMP p = allocateUninitializedForTest(DummyStressPlayerMP.class);
+            p.posX = 0.5D;
+            p.posY = 64.5D;
+            p.posZ = 2.0D;
+            p.worldObj = fakeWorld;
+            p.id = UUID.nameUUIDFromBytes(("StressPlayer-" + i).getBytes(StandardCharsets.UTF_8));
+            p.name = "StressPlayer-" + i;
+            players.add(p);
+            worldPlayers.add(p);
+        }
+        fakeWorld.playerEntities = worldPlayers;
+        screen.setWorldObj(fakeWorld);
+        java.lang.reflect.Field addedField = TileEntityScreenT4.class.getDeclaredField("addedToNetwork");
+        addedField.setAccessible(true);
+        addedField.setBoolean(screen, true);
+        java.lang.reflect.Field mbField = TileEntityScreenT4.class.getDeclaredField("shouldCheckMultiBlock");
+        mbField.setAccessible(true);
+        mbField.setBoolean(screen, false);
+
+        final CountDownLatch startGate = new CountDownLatch(1);
+        final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
+        final int iterations = 1500;
+
+        Thread nettyThreadA = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                try {
+                    startGate.await();
+                    for (int i = 0; i < iterations && failure.get() == null; i++) {
+                        EntityPlayerMP p = players.get(i & 3);
+                        screen.handlePlayerInput(p, PacketScreenT4Input.TYPE_GUI_OPEN, 0, 0, '\0', (byte) 0);
+                        screen.requestPlayerFullSync(p);
+                        if ((i & 3) == 0) {
+                            screen.handlePlayerInput(p, PacketScreenT4Input.TYPE_GUI_CLOSE, 0, 0, '\0', (byte) 0);
+                        }
+                    }
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }
+        }, "t4-netty-stress-a");
+
+        Thread nettyThreadB = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                try {
+                    startGate.await();
+                    for (int i = 0; i < iterations && failure.get() == null; i++) {
+                        EntityPlayerMP p = players.get((i + 1) & 3);
+                        screen.requestPlayerFullSync(p);
+                        if ((i % 250) == 0) {
+                            int dim = ((i / 250) & 1) == 0 ? 256 : 192;
+                            screen.handlePlayerControl(p, PacketScreenT4Control.ACTION_SET_RESOLUTION, dim, dim);
+                        }
+                    }
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            }
+        }, "t4-netty-stress-b");
+
+        nettyThreadA.start();
+        nettyThreadB.start();
+        startGate.countDown();
+
+        for (int tick = 0; tick < iterations && failure.get() == null; tick++) {
+            ((DummyStressServerWorld) fakeWorld).tick = tick * 25L;
+            screen.getBuffer()
+                .setPixel(tick & 127, (tick >>> 7) & 127, 0x102030 + tick);
+            try {
+                screen.updateEntity();
+            } catch (Throwable t) {
+                failure.compareAndSet(null, t);
+                break;
+            }
+        }
+
+        nettyThreadA.join(10_000L);
+        nettyThreadB.join(10_000L);
+        assertFalse("Netty stress thread A must finish", nettyThreadA.isAlive());
+        assertFalse("Netty stress thread B must finish", nettyThreadB.isAlive());
+        if (failure.get() != null) {
+            throw new AssertionError("Concurrent Netty/server-tick race detected!", failure.get());
+        }
+        assertTrue("Expected tile sync packets to be delivered during stress test", packetsSent.get() > 0);
+    }
+
+    private static final class DummyStressServerWorld extends World {
+
+        volatile long tick;
+
+        private DummyStressServerWorld() {
+            super(null, null, (net.minecraft.world.WorldProvider) null, null, null);
+        }
+
+        @Override
+        public long getTotalWorldTime() {
+            return tick;
+        }
+
+        @Override
+        public void markBlockForUpdate(int x, int y, int z) {}
+
+        @Override
+        public void markTileEntityChunkModified(int x, int y, int z, net.minecraft.tileentity.TileEntity te) {}
+
+        @Override
+        public net.minecraft.block.Block getBlock(int x, int y, int z) {
+            return null;
+        }
+
+        @Override
+        public int getBlockMetadata(int x, int y, int z) {
+            return BlockScreenT4.META_WALL_SOUTH;
+        }
+
+        @Override
+        public void func_147453_f(int x, int y, int z, net.minecraft.block.Block block) {}
+
+        @Override
+        protected net.minecraft.world.chunk.IChunkProvider createChunkProvider() {
+            return null;
+        }
+
+        @Override
+        protected int func_152379_p() {
+            return 0;
+        }
+
+        @Override
+        public net.minecraft.entity.Entity getEntityByID(int id) {
+            return null;
+        }
+    }
+
+    private static final class DummyStressPlayerMP extends EntityPlayerMP {
+
+        UUID id;
+        String name;
+
+        private DummyStressPlayerMP() {
+            super(null, null, new GameProfile(UUID.randomUUID(), "Stress"), null);
+        }
+
+        @Override
+        public UUID getUniqueID() {
+            return id;
+        }
+
+        @Override
+        public String getCommandSenderName() {
+            return name;
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> T allocateUninitializedForTest(Class<T> clazz) throws Exception {
+        java.lang.reflect.Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        f.setAccessible(true);
+        sun.misc.Unsafe unsafe = (sun.misc.Unsafe) f.get(null);
+        return (T) unsafe.allocateInstance(clazz);
+    }
+
+    private static void bootT4ArchToLinux(RiscVArchitecture arch) {
+        boolean syncReturn = false;
+        for (int tick = 0; tick < 20 && !arch.isLinuxMode(); tick++) {
+            ExecutionResult res = arch.runThreaded(syncReturn);
+            if (res instanceof ExecutionResult.SynchronizedCall) {
+                arch.runSynchronized();
+                syncReturn = true;
+            } else if (res instanceof ExecutionResult.Error) {
+                throw new AssertionError("Unexpected boot error: " + ((ExecutionResult.Error) res).message);
+            } else {
+                syncReturn = false;
+            }
+        }
+        assertTrue("Expected architecture to enter Linux mode", arch.isLinuxMode());
+    }
+
+    private static Signal makeTestSignal(final String name, final Object... args) {
+        return new Signal() {
+
+            @Override
+            public String name() {
+                return name;
+            }
+
+            @Override
+            public Object[] args() {
+                return args;
+            }
+        };
+    }
+
+    private static void deleteTempDirQuietly(File dir) {
+        if (dir == null || !dir.exists()) {
+            return;
+        }
+        File[] kids = dir.listFiles();
+        if (kids != null) {
+            for (int i = 0; i < kids.length; i++) {
+                deleteTempDirQuietly(kids[i]);
+            }
+        }
+        dir.delete();
+    }
+
+    private static final class MutableT4MachineEnv {
+
+        final Map<String, String> components = new LinkedHashMap<String, String>();
+        final Map<String, Component> byAddr = new HashMap<String, Component>();
+        final Deque<Signal> signals = new ArrayDeque<Signal>();
+        final Machine machine;
+
+        MutableT4MachineEnv(final TileEntityScreenT4 screenT4, final byte[] kernelImage, boolean withClassicGpu,
+            boolean withRiscvGpu) {
+            final String eepromAddr = "eeprom-t4-test";
+            final String fsAddr = "fs-t4-test";
+            final String screenAddr = "screen-t4-test";
+            final String riscvGpuAddr = "riscv-gpu-t4-test";
+
+            components.put(eepromAddr, "eeprom");
+            components.put(fsAddr, "filesystem");
+            if (screenT4 != null) {
+                components.put(screenAddr, TileEntityScreenT4.COMPONENT_NAME);
+                byAddr.put(screenAddr, makeProxyComponent(screenAddr, TileEntityScreenT4.COMPONENT_NAME, screenT4));
+            }
+            if (withClassicGpu) {
+                addClassicGpu();
+            }
+            if (withRiscvGpu) {
+                GraphicsAcceleratorEnvironment gfxEnv = new GraphicsAcceleratorEnvironment(null);
+                components.put(riscvGpuAddr, GraphicsAcceleratorEnvironment.COMPONENT_NAME);
+                byAddr.put(
+                    riscvGpuAddr,
+                    makeProxyComponent(riscvGpuAddr, GraphicsAcceleratorEnvironment.COMPONENT_NAME, gfxEnv));
+            }
+
+            final Network mockNetwork = (Network) Proxy.newProxyInstance(
+                Network.class.getClassLoader(),
+                new Class<?>[] { Network.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("node".equals(method.getName()) && args != null && args.length == 1) {
+                            return byAddr.get(args[0]);
+                        }
+                        return defaultReturn(method.getReturnType());
+                    }
+                });
+
+            final Node machineNode = (Node) Proxy
+                .newProxyInstance(Node.class.getClassLoader(), new Class<?>[] { Node.class }, new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("network".equals(method.getName())) return mockNetwork;
+                        if ("address".equals(method.getName())) return "machine-t4-test";
+                        return defaultReturn(method.getReturnType());
+                    }
+                });
+
+            final MachineHost mockHost = (MachineHost) Proxy.newProxyInstance(
+                MachineHost.class.getClassLoader(),
+                new Class<?>[] { MachineHost.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        if ("internalComponents".equals(method.getName())) {
+                            return Collections.<ItemStack>emptyList();
+                        }
+                        return defaultReturn(method.getReturnType());
+                    }
+                });
+
+            final int[] fsCursor = new int[1];
+            this.machine = (Machine) Proxy.newProxyInstance(
+                Machine.class.getClassLoader(),
+                new Class<?>[] { Machine.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String name = method.getName();
+                        if ("host".equals(name)) return mockHost;
+                        if ("node".equals(name)) return machineNode;
+                        if ("components".equals(name)) return components;
+                        if ("isRunning".equals(name)) return Boolean.TRUE;
+                        if ("isPaused".equals(name)) return Boolean.FALSE;
+                        if ("worldTime".equals(name)) return Long.valueOf(100L);
+                        if ("tmpAddress".equals(name)) return null;
+                        if ("popSignal".equals(name)) return signals.pollFirst();
+                        if ("invoke".equals(name) && args != null && args.length >= 2) {
+                            String addr = String.valueOf(args[0]);
+                            String fn = String.valueOf(args[1]);
+                            Object[] fnArgs = (args.length >= 3 && args[2] instanceof Object[]) ? (Object[]) args[2]
+                                : new Object[0];
+                            if (eepromAddr.equals(addr) && "get".equals(fn)) {
+                                return new Object[] { "OCLINUX1".getBytes(StandardCharsets.US_ASCII) };
+                            }
+                            if (fsAddr.equals(addr)) {
+                                if ("exists".equals(fn)) {
+                                    String p = fnArgs.length > 0 ? String.valueOf(fnArgs[0]) : "";
+                                    return new Object[] { Boolean.valueOf("/boot/Image".equals(p)) };
+                                }
+                                if ("isDirectory".equals(fn)) {
+                                    String p = fnArgs.length > 0 ? String.valueOf(fnArgs[0]) : "";
+                                    return new Object[] { Boolean.valueOf("/boot".equals(p) || "/".equals(p)) };
+                                }
+                                if ("size".equals(fn)) {
+                                    return new Object[] { Long.valueOf(kernelImage.length) };
+                                }
+                                if ("open".equals(fn)) {
+                                    fsCursor[0] = 0;
+                                    return new Object[] { Integer.valueOf(1) };
+                                }
+                                if ("read".equals(fn)) {
+                                    if (fsCursor[0] >= kernelImage.length) {
+                                        return new Object[] { null };
+                                    }
+                                    int rem = kernelImage.length - fsCursor[0];
+                                    byte[] chunk = new byte[rem];
+                                    System.arraycopy(kernelImage, fsCursor[0], chunk, 0, rem);
+                                    fsCursor[0] = kernelImage.length;
+                                    return new Object[] { chunk };
+                                }
+                                if ("close".equals(fn)) {
+                                    return new Object[0];
+                                }
+                                if ("list".equals(fn)) {
+                                    String p = fnArgs.length > 0 ? String.valueOf(fnArgs[0]) : "";
+                                    if ("/boot".equals(p)) {
+                                        return new Object[] { new String[] { "Image" } };
+                                    }
+                                    return new Object[] { new String[0] };
+                                }
+                            }
+                        }
+                        return defaultReturn(method.getReturnType());
+                    }
+                });
+        }
+
+        void addClassicGpu() {
+            components.put("gpu-t4-test", "gpu");
+        }
+
+        void removeClassicGpu() {
+            components.remove("gpu-t4-test");
+        }
+
+        RiscVArchitecture createArch(final long ramBytes) {
+            return new RiscVArchitecture(machine) {
+
+                @Override
+                protected long computeInstalledMemoryBytes(Iterable<ItemStack> comps) {
+                    return ramBytes;
+                }
+            };
+        }
+
+        private static Component makeProxyComponent(final String addr, final String type, final Object host) {
+            return (Component) Proxy.newProxyInstance(
+                Component.class.getClassLoader(),
+                new Class<?>[] { Component.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String n = method.getName();
+                        if ("name".equals(n)) return type;
+                        if ("address".equals(n)) return addr;
+                        if ("host".equals(n)) return host;
+                        if ("canBeSeenFrom".equals(n)) return Boolean.TRUE;
+                        return defaultReturn(method.getReturnType());
+                    }
+                });
         }
     }
 

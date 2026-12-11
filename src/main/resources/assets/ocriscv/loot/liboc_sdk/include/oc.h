@@ -21,7 +21,7 @@ extern "C" {
 #define OCB1_MAGIC          0x3142434Fu /* 'O','C','B','1' LE */
 #define OCB1_VERSION        1u
 #define OCB1_HEADER_BYTES   16u
-#define OCB1_MAX_PAYLOAD    (256u * 1024u)
+#define OCB1_MAX_PAYLOAD    (1024u * 1024u)
 #define OCB1_FLAG_REPLY     0x8000u
 #define OCB1_OPCODE_MASK    0x7FFFu
 
@@ -39,6 +39,10 @@ extern "C" {
 #define OC_OP_VALUE_INVOKE      0x0016u
 #define OC_OP_VALUE_METHODS     0x0017u
 #define OC_OP_VALUE_DISPOSE     0x0018u
+#define OC_OP_VALUE_CALL        0x0019u
+#define OC_OP_VALUE_APPLY       0x001Au
+#define OC_OP_VALUE_UNAPPLY     0x001Bu
+#define OC_OP_VALUE_DOC         0x001Cu
 #define OC_OP_SIGNAL_PULL       0x0020u
 #define OC_OP_SIGNAL_PUSH       0x0021u
 #define OC_OP_SIGNAL_SUBSCRIBE  0x0022u
@@ -56,13 +60,50 @@ extern "C" {
 #define OC_TAG_ARRAY    0x08u
 #define OC_TAG_USERDATA 0x09u
 
-/* OpenComputers ForgeDirection / sides constants */
-#define OC_SIDE_BOTTOM 0
-#define OC_SIDE_TOP    1
-#define OC_SIDE_BACK   2
-#define OC_SIDE_FRONT  3
-#define OC_SIDE_RIGHT  4
-#define OC_SIDE_LEFT   5
+/* OpenComputers ForgeDirection / sides.lua constants */
+#define OC_SIDE_BOTTOM  0
+#define OC_SIDE_TOP     1
+#define OC_SIDE_BACK    2
+#define OC_SIDE_FRONT   3
+#define OC_SIDE_RIGHT   4
+#define OC_SIDE_LEFT    5
+#define OC_SIDE_UNKNOWN 6
+
+#define OC_SIDE_DOWN    OC_SIDE_BOTTOM
+#define OC_SIDE_UP      OC_SIDE_TOP
+#define OC_SIDE_NORTH   OC_SIDE_BACK
+#define OC_SIDE_SOUTH   OC_SIDE_FRONT
+#define OC_SIDE_WEST    OC_SIDE_RIGHT
+#define OC_SIDE_EAST    OC_SIDE_LEFT
+
+#define OC_SIDE_NEGY    OC_SIDE_BOTTOM
+#define OC_SIDE_POSY    OC_SIDE_TOP
+#define OC_SIDE_NEGZ    OC_SIDE_BACK
+#define OC_SIDE_POSZ    OC_SIDE_FRONT
+#define OC_SIDE_NEGX    OC_SIDE_RIGHT
+#define OC_SIDE_POSX    OC_SIDE_LEFT
+
+#define OC_SIDE_FORWARD OC_SIDE_FRONT
+
+/* OpenComputers colors.lua constants (0..15) */
+#define OC_COLOR_WHITE      0
+#define OC_COLOR_ORANGE     1
+#define OC_COLOR_MAGENTA    2
+#define OC_COLOR_LIGHTBLUE  3
+#define OC_COLOR_LIGHT_BLUE 3
+#define OC_COLOR_YELLOW     4
+#define OC_COLOR_LIME       5
+#define OC_COLOR_PINK       6
+#define OC_COLOR_GRAY       7
+#define OC_COLOR_SILVER     8
+#define OC_COLOR_LIGHT_GRAY 8
+#define OC_COLOR_CYAN       9
+#define OC_COLOR_PURPLE     10
+#define OC_COLOR_BLUE       11
+#define OC_COLOR_BROWN      12
+#define OC_COLOR_GREEN      13
+#define OC_COLOR_RED        14
+#define OC_COLOR_BLACK      15
 
 /* Error codes returned by liboc functions (0 = success, < 0 = error) */
 #define OC_OK            0
@@ -156,6 +197,7 @@ const oc_val_t *oc_array_get(const oc_val_t *arr, size_t index);
 
 size_t oc_map_len(const oc_val_t *map);
 const oc_val_t *oc_map_find(const oc_val_t *map, const char *key);
+const oc_val_t *oc_map_find_int(const oc_val_t *map, int64_t key);
 
 /* Human-readable value formatter */
 void oc_val_fprint(FILE *fp, const oc_val_t *v);
@@ -231,6 +273,7 @@ int oc_invoke(oc_client_t *c, const char *addr, const char *method,
  *   'd' -> double
  *   'b' -> int (non-zero = true)
  *   's' -> const char * (NULL -> OC_NIL)
+ *   'y' -> const void *ptr, size_t len (OC_BYTES)
  *   'n' -> OC_NIL (consumes no vararg)
  *   'u' -> int32_t (userdata handle)
  *   'v' -> const oc_val_t * (cloned)
@@ -243,9 +286,22 @@ int oc_value_invoke(oc_client_t *c, int32_t handle, const char *method,
                     const oc_val_t *args, size_t argc, oc_val_t *out_results);
 int oc_value_methods(oc_client_t *c, int32_t handle, oc_val_t *out_map);
 int oc_value_dispose(oc_client_t *c, int32_t handle);
+int oc_value_call(oc_client_t *c, int32_t handle,
+                  const oc_val_t *args, size_t argc, oc_val_t *out_results);
+int oc_value_apply(oc_client_t *c, int32_t handle,
+                   const oc_val_t *args, size_t argc, oc_val_t *out_val);
+int oc_value_unapply(oc_client_t *c, int32_t handle,
+                     const oc_val_t *args, size_t argc);
+int oc_value_doc(oc_client_t *c, int32_t handle, const char *method,
+                 char *out_doc, size_t out_cap);
 
 /* Signals & Async Subscriptions (for poll()/select() loops) */
 void oc_signal_free(oc_signal_t *sig);
+/**
+ * Pulls a signal from the bridge queue. timeout_ms == 0 is non-blocking,
+ * timeout_ms > 0 waits up to timeout_ms, and timeout_ms < 0 blocks up to
+ * the bridge's maximum wait window (60,000 ms).
+ */
 int oc_signal_pull(oc_client_t *c, int64_t timeout_ms, const char *filter, oc_signal_t *out_sig);
 int oc_signal_push(oc_client_t *c, const char *name, const oc_val_t *args, size_t argc);
 int oc_signal_subscribe(oc_client_t *c, bool enable);
@@ -261,6 +317,16 @@ int oc_signal_read_event(oc_client_t *c, int timeout_ms, oc_signal_t *out_sig);
 int oc_redstone_get_input(oc_client_t *c, const char *addr, int side, int *out_level);
 int oc_redstone_get_output(oc_client_t *c, const char *addr, int side, int *out_level);
 int oc_redstone_set_output(oc_client_t *c, const char *addr, int side, int level, int *out_prev);
+int oc_redstone_get_all_inputs(oc_client_t *c, const char *addr, int out_levels[6]);
+int oc_redstone_set_all_outputs(oc_client_t *c, const char *addr, const int levels[6], int out_prev[6]);
+int oc_redstone_get_bundled_input(oc_client_t *c, const char *addr, int side, int color, int *out_level);
+int oc_redstone_set_bundled_output(oc_client_t *c, const char *addr, int side, int color, int level, int *out_prev);
+int oc_redstone_get_comparator_input(oc_client_t *c, const char *addr, int side, int *out_level);
+int oc_redstone_get_wireless_input(oc_client_t *c, const char *addr, bool *out_active);
+int oc_redstone_get_wireless_output(oc_client_t *c, const char *addr, bool *out_active);
+int oc_redstone_set_wireless_output(oc_client_t *c, const char *addr, bool active, bool *out_prev);
+int oc_redstone_get_wireless_frequency(oc_client_t *c, const char *addr, int *out_freq);
+int oc_redstone_set_wireless_frequency(oc_client_t *c, const char *addr, int freq, int *out_prev);
 
 int oc_modem_open(oc_client_t *c, const char *addr, int port, bool *out_opened);
 int oc_modem_close(oc_client_t *c, const char *addr, int port, bool *out_closed);

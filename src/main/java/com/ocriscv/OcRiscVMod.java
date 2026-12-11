@@ -292,6 +292,7 @@ public class OcRiscVMod {
                 }
                 RiscVArchitecture.flushAllPendingConsolesOnServerThread();
                 RiscVArchitecture.drainAllOcBridgesOnServerThread();
+                RiscVArchitecture.syncAllScsiStorageOnServerThread();
             }
         }
 

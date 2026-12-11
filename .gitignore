@@ -90,6 +90,8 @@ out/
 ## Gradle ##
 !gradlew.bat
 !gradlew
+!sdk/liboc/install.sh
+!src/main/resources/assets/ocriscv/loot/liboc_sdk/install.sh
 
 ### Local Build Script Addons ###
 addon.local.gradle

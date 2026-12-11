@@ -5,7 +5,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
-import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -140,6 +139,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private transient boolean breaking;
 
     private boolean addedToNetwork;
+    /** Dedicated leaf lock guarding Netty-thread vs server-tick concurrent access to player sync/GUI maps. */
+    private final Object syncStateLock = new Object();
     private final Set<UUID> guiOpenPlayers = new HashSet<UUID>();
     private final Map<UUID, PlayerSyncCursor> fullSyncQueues = new HashMap<UUID, PlayerSyncCursor>();
     private final Map<UUID, Long> lastFullSyncTick = new HashMap<UUID, Long>();
@@ -682,13 +683,21 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             this.autoResolution = false;
         }
 
-        if (!donor.guiOpenPlayers.isEmpty()) {
-            this.guiOpenPlayers.addAll(donor.guiOpenPlayers);
-            donor.guiOpenPlayers.clear();
+        Set<UUID> donorGuiPlayers = null;
+        synchronized (donor.syncStateLock) {
+            if (!donor.guiOpenPlayers.isEmpty()) {
+                donorGuiPlayers = new HashSet<UUID>(donor.guiOpenPlayers);
+                donor.guiOpenPlayers.clear();
+            }
+            donor.fullSyncQueues.clear();
+            donor.lastFullSyncTick.clear();
+            donor.lastFullSyncResGen.clear();
         }
-        donor.fullSyncQueues.clear();
-        donor.lastFullSyncTick.clear();
-        donor.lastFullSyncResGen.clear();
+        if (donorGuiPlayers != null && !donorGuiPlayers.isEmpty()) {
+            synchronized (this.syncStateLock) {
+                this.guiOpenPlayers.addAll(donorGuiPlayers);
+            }
+        }
         donor.inputListener = null;
         donor.attachedVirtioInput = null;
         donor.attachedUart = null;
@@ -750,7 +759,10 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int savedMode = (oldOrig.buffer != null) ? oldOrig.buffer.getDisplayMode() : ScreenT4Buffer.MODE_AUTO;
         int savedW = (oldOrig.buffer != null) ? oldOrig.buffer.getWidth() : ScreenT4Buffer.DEFAULT_WIDTH;
         int savedH = (oldOrig.buffer != null) ? oldOrig.buffer.getHeight() : ScreenT4Buffer.DEFAULT_HEIGHT;
-        Set<UUID> savedGuiPlayers = new HashSet<UUID>(oldOrig.guiOpenPlayers);
+        Set<UUID> savedGuiPlayers;
+        synchronized (oldOrig.syncStateLock) {
+            savedGuiPlayers = new HashSet<UUID>(oldOrig.guiOpenPlayers);
+        }
 
         List<TileEntityScreenT4> survivors = new ArrayList<TileEntityScreenT4>();
         for (TileEntityScreenT4 member : new ArrayList<TileEntityScreenT4>(oldOrig.screens)) {
@@ -773,8 +785,12 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         excluded.attachedVirtioInput = null;
         excluded.attachedUart = null;
         excluded.turboStreamingEnabled = false;
-        excluded.guiOpenPlayers.clear();
-        excluded.fullSyncQueues.clear();
+        synchronized (excluded.syncStateLock) {
+            excluded.guiOpenPlayers.clear();
+            excluded.fullSyncQueues.clear();
+            excluded.lastFullSyncTick.clear();
+            excluded.lastFullSyncResGen.clear();
+        }
 
         // Reset all survivors to standalone 1x1 origins first
         for (int i = 0; i < survivors.size(); i++) {
@@ -790,8 +806,12 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             s.attachedVirtioInput = null;
             s.attachedUart = null;
             s.turboStreamingEnabled = false;
-            s.guiOpenPlayers.clear();
-            s.fullSyncQueues.clear();
+            synchronized (s.syncStateLock) {
+                s.guiOpenPlayers.clear();
+                s.fullSyncQueues.clear();
+                s.lastFullSyncTick.clear();
+                s.lastFullSyncResGen.clear();
+            }
             s.autoResolution = savedAutoRes;
             s.ensureBufferAllocated();
             s.buffer.setDisplayMode(savedMode);
@@ -847,7 +867,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             primarySurvivor.attachedVirtioInput = savedVinp;
             primarySurvivor.attachedUart = savedUart;
             primarySurvivor.turboStreamingEnabled = savedTurbo;
-            primarySurvivor.guiOpenPlayers.addAll(savedGuiPlayers);
+            if (!savedGuiPlayers.isEmpty()) {
+                synchronized (primarySurvivor.syncStateLock) {
+                    primarySurvivor.guiOpenPlayers.addAll(savedGuiPlayers);
+                }
+            }
         }
 
         // Ensure every surviving origin updates its auto-res and notifies clients
@@ -875,7 +899,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 excluded.attachedVirtioInput = savedVinp;
                 excluded.attachedUart = savedUart;
                 excluded.turboStreamingEnabled = savedTurbo;
-                excluded.guiOpenPlayers.addAll(savedGuiPlayers);
+                if (!savedGuiPlayers.isEmpty()) {
+                    synchronized (excluded.syncStateLock) {
+                        excluded.guiOpenPlayers.addAll(savedGuiPlayers);
+                    }
+                }
             }
             excluded.checkMultiBlock();
             TileEntityScreenT4 newOrig = excluded.getOrigin();
@@ -899,9 +927,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     }
 
     private void onResolutionChanged(int newWidth, int newHeight) {
-        fullSyncQueues.clear();
-        lastFullSyncTick.clear();
-        lastFullSyncResGen.clear();
+        synchronized (syncStateLock) {
+            fullSyncQueues.clear();
+            lastFullSyncTick.clear();
+            lastFullSyncResGen.clear();
+        }
         if (worldObj != null && !worldObj.isRemote && screenNode != null && screenNode.network() != null) {
             screenNode.sendToReachable(
                 "computer.signal",
@@ -976,18 +1006,25 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         List<EntityPlayerMP> recipients = collectNearbyRecipients();
         if (recipients.isEmpty()) {
             // Nobody watching: prune stale sync cursors and avoid burning CPU on Deflate.
-            if (!fullSyncQueues.isEmpty()) {
-                fullSyncQueues.clear();
-            }
-            if (!lastFullSyncTick.isEmpty()) {
-                lastFullSyncTick.clear();
-                lastFullSyncResGen.clear();
+            synchronized (syncStateLock) {
+                if (!fullSyncQueues.isEmpty()) {
+                    fullSyncQueues.clear();
+                }
+                if (!lastFullSyncTick.isEmpty()) {
+                    lastFullSyncTick.clear();
+                    lastFullSyncResGen.clear();
+                }
             }
             return;
         }
 
         ScreenT4Buffer buf = ensureBufferAllocated();
-        boolean guiOpen = !guiOpenPlayers.isEmpty();
+        boolean guiOpen;
+        boolean allowCleanCopy;
+        synchronized (syncStateLock) {
+            guiOpen = !guiOpenPlayers.isEmpty();
+            allowCleanCopy = fullSyncQueues.isEmpty();
+        }
         boolean turbo = this.turboStreamingEnabled;
         int maxLive = getEffectiveMaxLivePacketsPerTick(guiOpen);
         int batchHint = getEffectiveTilesPerBatchHint();
@@ -1001,7 +1038,6 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         }
 
         // 1. Broadcast live dirty-tile deltas (<= 24 KiB each).
-        boolean allowCleanCopy = fullSyncQueues.isEmpty();
         int liveSent = 0;
         while (liveSent < maxLive && totalPacketsSent < maxPacketsThisTick && buf.hasDirtyTiles()) {
             boolean useFastRgb565 = turbo && buf.getDirtyTileCount() > TURBO_FAST_MOTION_DIRTY_THRESHOLD;
@@ -1019,68 +1055,100 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 batch.sequence,
                 batch.payload);
             for (int i = 0; i < recipients.size(); i++) {
-                ScreenT4Packets.getChannel()
-                    .sendTo(pkt, recipients.get(i));
+                sendTilePacketToPlayer(pkt, recipients.get(i));
             }
             liveSent++;
             totalPacketsSent++;
         }
 
-        // 2. Drain progressive per-player full-sync queues without bandwidth spikes.
-        if (!fullSyncQueues.isEmpty() && totalPacketsSent < maxPacketsThisTick) {
-            int syncSent = 0;
-            int currentResGen = buf.getResolutionGeneration();
-            Map<UUID, EntityPlayerMP> byUuid = new HashMap<UUID, EntityPlayerMP>(recipients.size());
-            for (int i = 0; i < recipients.size(); i++) {
-                EntityPlayerMP p = recipients.get(i);
-                byUuid.put(p.getUniqueID(), p);
+        // 2. Drain progressive per-player full-sync queues without bandwidth spikes (leaf lock only).
+        if (totalPacketsSent < maxPacketsThisTick) {
+            List<UUID> queuedIds;
+            synchronized (syncStateLock) {
+                queuedIds = fullSyncQueues.isEmpty() ? null : new ArrayList<UUID>(fullSyncQueues.keySet());
             }
+            if (queuedIds != null) {
+                int syncSent = 0;
+                int currentResGen = buf.getResolutionGeneration();
+                Map<UUID, EntityPlayerMP> byUuid = new HashMap<UUID, EntityPlayerMP>(recipients.size());
+                for (int i = 0; i < recipients.size(); i++) {
+                    EntityPlayerMP p = recipients.get(i);
+                    byUuid.put(p.getUniqueID(), p);
+                }
 
-            Iterator<Map.Entry<UUID, PlayerSyncCursor>> it = fullSyncQueues.entrySet()
-                .iterator();
-            while (it.hasNext() && syncSent < maxSync && totalPacketsSent < maxPacketsThisTick) {
-                Map.Entry<UUID, PlayerSyncCursor> entry = it.next();
-                EntityPlayerMP player = byUuid.get(entry.getKey());
-                if (player == null) {
-                    it.remove();
-                    continue;
-                }
-                PlayerSyncCursor cursor = entry.getValue();
-                if (cursor.resolutionGen != currentResGen) {
-                    cursor = new PlayerSyncCursor(buf.getTotalTiles(), currentResGen);
-                    entry.setValue(cursor);
-                }
-                if (cursor.nextIndex >= cursor.tileOrder.length) {
-                    it.remove();
-                    continue;
-                }
-                ScreenT4Buffer.EncodedBatch batch = buf.encodeTilesBatch(
-                    cursor.tileOrder,
-                    cursor.nextIndex,
-                    batchHint,
-                    ScreenT4Buffer.MAX_PACKET_PAYLOAD_BYTES);
-                if (batch == null || batch.tileCount <= 0) {
-                    it.remove();
-                    continue;
-                }
-                cursor.nextIndex += batch.tileCount;
-                PacketScreenT4Tile pkt = new PacketScreenT4Tile(
-                    xCoord,
-                    yCoord,
-                    zCoord,
-                    batch.width,
-                    batch.height,
-                    batch.sequence,
-                    batch.payload);
-                ScreenT4Packets.getChannel()
-                    .sendTo(pkt, player);
-                syncSent++;
-                totalPacketsSent++;
-                if (cursor.nextIndex >= cursor.tileOrder.length) {
-                    it.remove();
+                for (int i = 0; i < queuedIds.size() && syncSent < maxSync
+                    && totalPacketsSent < maxPacketsThisTick; i++) {
+                    UUID playerId = queuedIds.get(i);
+                    EntityPlayerMP player = byUuid.get(playerId);
+                    if (player == null) {
+                        synchronized (syncStateLock) {
+                            fullSyncQueues.remove(playerId);
+                        }
+                        continue;
+                    }
+                    int[] tileOrder;
+                    int startIndex;
+                    int cursorResGen;
+                    synchronized (syncStateLock) {
+                        PlayerSyncCursor cursor = fullSyncQueues.get(playerId);
+                        if (cursor == null) {
+                            continue;
+                        }
+                        if (cursor.resolutionGen != currentResGen) {
+                            cursor = new PlayerSyncCursor(buf.getTotalTiles(), currentResGen);
+                            fullSyncQueues.put(playerId, cursor);
+                        }
+                        if (cursor.nextIndex >= cursor.tileOrder.length) {
+                            fullSyncQueues.remove(playerId);
+                            continue;
+                        }
+                        tileOrder = cursor.tileOrder;
+                        startIndex = cursor.nextIndex;
+                        cursorResGen = cursor.resolutionGen;
+                    }
+                    ScreenT4Buffer.EncodedBatch batch = buf
+                        .encodeTilesBatch(tileOrder, startIndex, batchHint, ScreenT4Buffer.MAX_PACKET_PAYLOAD_BYTES);
+                    if (batch == null || batch.tileCount <= 0) {
+                        synchronized (syncStateLock) {
+                            PlayerSyncCursor cur = fullSyncQueues.get(playerId);
+                            if (cur != null && cur.resolutionGen == cursorResGen && cur.nextIndex == startIndex) {
+                                fullSyncQueues.remove(playerId);
+                            }
+                        }
+                        continue;
+                    }
+                    synchronized (syncStateLock) {
+                        PlayerSyncCursor cur = fullSyncQueues.get(playerId);
+                        if (cur != null && cur.resolutionGen == cursorResGen && cur.nextIndex == startIndex) {
+                            cur.nextIndex += batch.tileCount;
+                            if (cur.nextIndex >= cur.tileOrder.length) {
+                                fullSyncQueues.remove(playerId);
+                            }
+                        }
+                    }
+                    PacketScreenT4Tile pkt = new PacketScreenT4Tile(
+                        xCoord,
+                        yCoord,
+                        zCoord,
+                        batch.width,
+                        batch.height,
+                        batch.sequence,
+                        batch.payload);
+                    sendTilePacketToPlayer(pkt, player);
+                    syncSent++;
+                    totalPacketsSent++;
                 }
             }
         }
+    }
+
+    /**
+     * Dispatches an encoded tile delta packet to a recipient player. Protected so headless unit
+     * tests can stress-test server-tick sync concurrently with Netty packet handlers.
+     */
+    protected void sendTilePacketToPlayer(PacketScreenT4Tile pkt, EntityPlayerMP player) {
+        ScreenT4Packets.getChannel()
+            .sendTo(pkt, player);
     }
 
     private List<EntityPlayerMP> collectNearbyRecipients() {
@@ -1088,7 +1156,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         if (worldObj == null || worldObj.playerEntities == null) {
             return out;
         }
-        Set<UUID> seenGui = guiOpenPlayers.isEmpty() ? null : new HashSet<UUID>();
+        Set<UUID> guiSnapshot;
+        synchronized (syncStateLock) {
+            guiSnapshot = guiOpenPlayers.isEmpty() ? null : new HashSet<UUID>(guiOpenPlayers);
+        }
+        Set<UUID> seenGui = (guiSnapshot != null) ? new HashSet<UUID>() : null;
         List<EntityPlayer> players = worldObj.playerEntities;
         for (int i = 0; i < players.size(); i++) {
             EntityPlayer obj = players.get(i);
@@ -1098,18 +1170,22 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             EntityPlayerMP mp = (EntityPlayerMP) obj;
             UUID id = mp.getUniqueID();
             double distSq = getDistanceSqToMultiBlock(mp.posX, mp.posY, mp.posZ);
-            boolean hasGuiOpen = guiOpenPlayers.contains(id);
+            boolean hasGuiOpen = (guiSnapshot != null && guiSnapshot.contains(id));
             if (hasGuiOpen && distSq <= PacketScreenT4Input.MAX_INPUT_DIST_SQ) {
-                if (seenGui != null) {
-                    seenGui.add(id);
-                }
+                seenGui.add(id);
                 out.add(mp);
             } else if (distSq <= VIEW_RANGE_SQ) {
                 out.add(mp);
             }
         }
-        if (seenGui != null) {
-            guiOpenPlayers.retainAll(seenGui);
+        if (guiSnapshot != null) {
+            synchronized (syncStateLock) {
+                for (UUID snapId : guiSnapshot) {
+                    if (!seenGui.contains(snapId)) {
+                        guiOpenPlayers.remove(snapId);
+                    }
+                }
+            }
         }
         return out;
     }
@@ -1130,22 +1206,26 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         ScreenT4Buffer buf = ensureBufferAllocated();
         UUID id = player.getUniqueID();
         int resGen = buf.getResolutionGeneration();
-        PlayerSyncCursor existing = fullSyncQueues.get(id);
-        if (existing != null && existing.resolutionGen == resGen && existing.nextIndex < existing.tileOrder.length) {
-            return;
-        }
+        int totalTiles = buf.getTotalTiles();
         long nowTick = worldObj.getTotalWorldTime();
-        Long lastTick = lastFullSyncTick.get(id);
-        Integer lastGen = lastFullSyncResGen.get(id);
-        if (lastTick != null && lastGen != null
-            && lastGen.intValue() == resGen
-            && (nowTick - lastTick.longValue()) >= 0L
-            && (nowTick - lastTick.longValue()) < FULL_SYNC_COOLDOWN_TICKS) {
-            return;
+        synchronized (syncStateLock) {
+            PlayerSyncCursor existing = fullSyncQueues.get(id);
+            if (existing != null && existing.resolutionGen == resGen
+                && existing.nextIndex < existing.tileOrder.length) {
+                return;
+            }
+            Long lastTick = lastFullSyncTick.get(id);
+            Integer lastGen = lastFullSyncResGen.get(id);
+            if (lastTick != null && lastGen != null
+                && lastGen.intValue() == resGen
+                && (nowTick - lastTick.longValue()) >= 0L
+                && (nowTick - lastTick.longValue()) < FULL_SYNC_COOLDOWN_TICKS) {
+                return;
+            }
+            lastFullSyncTick.put(id, Long.valueOf(nowTick));
+            lastFullSyncResGen.put(id, Integer.valueOf(resGen));
+            fullSyncQueues.put(id, new PlayerSyncCursor(totalTiles, resGen));
         }
-        lastFullSyncTick.put(id, Long.valueOf(nowTick));
-        lastFullSyncResGen.put(id, Integer.valueOf(resGen));
-        fullSyncQueues.put(id, new PlayerSyncCursor(buf.getTotalTiles(), resGen));
     }
 
     // -------------------------------------------------------------------------
@@ -1215,12 +1295,16 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         String playerName = player.getCommandSenderName();
 
         if (eventType == PacketScreenT4Input.TYPE_GUI_OPEN) {
-            guiOpenPlayers.add(playerId);
+            synchronized (syncStateLock) {
+                guiOpenPlayers.add(playerId);
+            }
             requestPlayerFullSync(player);
             return;
         }
         if (eventType == PacketScreenT4Input.TYPE_GUI_CLOSE) {
-            guiOpenPlayers.remove(playerId);
+            synchronized (syncStateLock) {
+                guiOpenPlayers.remove(playerId);
+            }
             return;
         }
 
@@ -1480,10 +1564,12 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             screenNode.remove();
         }
         addedToNetwork = false;
-        guiOpenPlayers.clear();
-        fullSyncQueues.clear();
-        lastFullSyncTick.clear();
-        lastFullSyncResGen.clear();
+        synchronized (syncStateLock) {
+            guiOpenPlayers.clear();
+            fullSyncQueues.clear();
+            lastFullSyncTick.clear();
+            lastFullSyncResGen.clear();
+        }
         inputListener = null;
         attachedVirtioInput = null;
         attachedUart = null;

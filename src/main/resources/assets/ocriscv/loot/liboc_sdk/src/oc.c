@@ -487,6 +487,22 @@ const oc_val_t *oc_map_find(const oc_val_t *map, const char *key) {
     return NULL;
 }
 
+const oc_val_t *oc_map_find_int(const oc_val_t *map, int64_t key) {
+    if (!map || map->type != OC_MAP) {
+        return NULL;
+    }
+    for (size_t i = 0; i < map->as.map.len; i++) {
+        const oc_val_t *k = &map->as.map.keys[i];
+        if (k->type == OC_INT && k->as.i == key) {
+            return &map->as.map.vals[i];
+        }
+        if (k->type == OC_DOUBLE && (double)key == k->as.d) {
+            return &map->as.map.vals[i];
+        }
+    }
+    return NULL;
+}
+
 void oc_val_fprint(FILE *fp, const oc_val_t *v) {
     if (!fp) fp = stdout;
     if (!v) {
@@ -828,7 +844,7 @@ static int decode_value(oc_cursor_t *c, oc_val_t *out, int depth) {
             uint32_t entries = 0;
             rc = cur_read_u32(c, &entries);
             if (rc != OC_OK) return rc;
-            if (entries > 65536u) return OC_ERR_PROTO;
+            if (entries > 65536u || (size_t)entries > (c->len - c->pos) / 2u) return OC_ERR_PROTO;
             oc_val_t mp = oc_val_map((size_t)entries);
             for (uint32_t i = 0; i < entries; i++) {
                 oc_val_t k = oc_val_nil();
@@ -857,7 +873,7 @@ static int decode_value(oc_cursor_t *c, oc_val_t *out, int depth) {
             uint32_t count = 0;
             rc = cur_read_u32(c, &count);
             if (rc != OC_OK) return rc;
-            if (count > 65536u) return OC_ERR_PROTO;
+            if (count > 65536u || (size_t)count > (c->len - c->pos)) return OC_ERR_PROTO;
             oc_val_t arr = oc_val_array((size_t)count);
             for (uint32_t i = 0; i < count; i++) {
                 oc_val_t item = oc_val_nil();
@@ -1099,7 +1115,7 @@ static int read_one_frame(oc_client_t *c, uint16_t *out_opcode, uint32_t *out_re
         return OC_ERR_PROTO;
     }
     if (plen > OCB1_MAX_PAYLOAD) {
-        oc_set_error(c, "OCB1 frame payload exceeds 256 KiB");
+        oc_set_error(c, "OCB1 frame payload exceeds 1 MiB");
         return OC_ERR_TOO_BIG;
     }
 
@@ -1149,7 +1165,7 @@ static int oc_rpc_call(oc_client_t *c, uint16_t opcode,
     }
     if (plen > OCB1_MAX_PAYLOAD) {
         free(payload);
-        oc_set_error(c, "OCB1 request payload exceeds 256 KiB");
+        oc_set_error(c, "OCB1 request payload exceeds 1 MiB");
         return OC_ERR_TOO_BIG;
     }
 
@@ -1478,7 +1494,7 @@ static oc_val_t borrow_args_array(const oc_val_t *args, size_t argc) {
 
 int oc_invoke(oc_client_t *c, const char *addr, const char *method,
               const oc_val_t *args, size_t argc, oc_val_t *out_results) {
-    if (!c || !addr || !method) return OC_ERR_INVALID;
+    if (!c || !addr || !method || (argc > 0u && !args)) return OC_ERR_INVALID;
     if (out_results) *out_results = oc_val_nil();
 
     oc_val_t req[3];
@@ -1532,6 +1548,15 @@ int oc_invoke_v(oc_client_t *c, const char *addr, const char *method,
                     args[i] = s ? oc_val_string(s) : oc_val_nil();
                     break;
                 }
+                case 'y': {
+                    const void *ptr = va_arg(ap, const void *);
+                    size_t blen = va_arg(ap, size_t);
+                    args[i] = oc_val_bytes(ptr, blen);
+                    if (blen > 0u && args[i].type != OC_BYTES) {
+                        build_rc = OC_ERR_NOMEM;
+                    }
+                    break;
+                }
                 case 'n':
                     args[i] = oc_val_nil();
                     break;
@@ -1568,7 +1593,7 @@ int oc_invoke_v(oc_client_t *c, const char *addr, const char *method,
 
 int oc_value_invoke(oc_client_t *c, int32_t handle, const char *method,
                     const oc_val_t *args, size_t argc, oc_val_t *out_results) {
-    if (!c || !method) return OC_ERR_INVALID;
+    if (!c || !method || (argc > 0u && !args)) return OC_ERR_INVALID;
     if (out_results) *out_results = oc_val_nil();
 
     oc_val_t req[3];
@@ -1620,6 +1645,97 @@ int oc_value_dispose(oc_client_t *c, int32_t handle) {
     return oc_rpc_call(c, OC_OP_VALUE_DISPOSE, req, 1u, NULL, NULL);
 }
 
+int oc_value_call(oc_client_t *c, int32_t handle,
+                  const oc_val_t *args, size_t argc, oc_val_t *out_results) {
+    if (!c || (argc > 0u && !args)) return OC_ERR_INVALID;
+    if (out_results) *out_results = oc_val_nil();
+
+    oc_val_t req[2];
+    req[0] = oc_val_int((int64_t)handle);
+    req[1] = borrow_args_array(args, argc);
+
+    oc_val_t *items = NULL;
+    size_t count = 0u;
+    int rc = oc_rpc_call(c, OC_OP_VALUE_CALL, req, 2u, &items, &count);
+    if (rc != OC_OK) return rc;
+
+    if (out_results) {
+        if (count >= 2u && items[1].type == OC_ARRAY) {
+            *out_results = items[1];
+            items[1] = oc_val_nil();
+        } else {
+            *out_results = oc_val_array(0u);
+        }
+    }
+    oc_val_tuple_free(items, count);
+    return OC_OK;
+}
+
+int oc_value_apply(oc_client_t *c, int32_t handle,
+                   const oc_val_t *args, size_t argc, oc_val_t *out_val) {
+    if (!c || (argc > 0u && !args)) return OC_ERR_INVALID;
+    if (out_val) *out_val = oc_val_nil();
+
+    oc_val_t req[2];
+    req[0] = oc_val_int((int64_t)handle);
+    req[1] = borrow_args_array(args, argc);
+
+    oc_val_t *items = NULL;
+    size_t count = 0u;
+    int rc = oc_rpc_call(c, OC_OP_VALUE_APPLY, req, 2u, &items, &count);
+    if (rc != OC_OK) return rc;
+
+    if (out_val) {
+        if (count >= 2u) {
+            *out_val = items[1];
+            items[1] = oc_val_nil();
+        } else {
+            *out_val = oc_val_nil();
+        }
+    }
+    oc_val_tuple_free(items, count);
+    return OC_OK;
+}
+
+int oc_value_unapply(oc_client_t *c, int32_t handle,
+                     const oc_val_t *args, size_t argc) {
+    if (!c || (argc > 0u && !args)) return OC_ERR_INVALID;
+    oc_val_t req[2];
+    req[0] = oc_val_int((int64_t)handle);
+    req[1] = borrow_args_array(args, argc);
+    return oc_rpc_call(c, OC_OP_VALUE_UNAPPLY, req, 2u, NULL, NULL);
+}
+
+int oc_value_doc(oc_client_t *c, int32_t handle, const char *method,
+                 char *out_doc, size_t out_cap) {
+    if (!c || !method || !out_doc || out_cap == 0u) return OC_ERR_INVALID;
+    out_doc[0] = '\0';
+    oc_val_t req[2];
+    req[0] = oc_val_int((int64_t)handle);
+    req[1] = oc_val_string(method);
+    oc_val_t *items = NULL;
+    size_t count = 0u;
+    int rc = oc_rpc_call(c, OC_OP_VALUE_DOC, req, 2u, &items, &count);
+    oc_val_free(&req[1]);
+    if (rc != OC_OK) return rc;
+    if (count < 2u || items[1].type == OC_NIL) {
+        oc_val_tuple_free(items, count);
+        return OC_ERR_NOTFOUND;
+    }
+    if (items[1].type != OC_STRING) {
+        oc_val_tuple_free(items, count);
+        return OC_ERR_PROTO;
+    }
+    size_t dlen = items[1].as.str.len;
+    if (dlen + 1u > out_cap) {
+        dlen = out_cap - 1u;
+    }
+    memcpy(out_doc, items[1].as.str.ptr, dlen);
+    out_doc[dlen] = '\0';
+    oc_val_tuple_free(items, count);
+    return OC_OK;
+}
+
 /* -------------------------------------------------------------------------
  * Signals & Async Event Stream
  * ------------------------------------------------------------------------- */
@@ -1637,7 +1753,7 @@ int oc_signal_pull(oc_client_t *c, int64_t timeout_ms, const char *filter, oc_si
     out_sig->args = oc_val_nil();
 
     oc_val_t req[2];
-    req[0] = oc_val_int(timeout_ms < 0 ? 0 : timeout_ms);
+    req[0] = oc_val_int(timeout_ms);
     req[1] = (filter && filter[0]) ? oc_val_string(filter) : oc_val_nil();
 
     oc_val_t *items = NULL;
@@ -1667,7 +1783,7 @@ int oc_signal_pull(oc_client_t *c, int64_t timeout_ms, const char *filter, oc_si
 }
 
 int oc_signal_push(oc_client_t *c, const char *name, const oc_val_t *args, size_t argc) {
-    if (!c || !name || !name[0]) return OC_ERR_INVALID;
+    if (!c || !name || !name[0] || (argc > 0u && !args)) return OC_ERR_INVALID;
     oc_val_t req[2];
     req[0] = oc_val_string(name);
     req[1] = borrow_args_array(args, argc);
@@ -1782,6 +1898,143 @@ int oc_redstone_set_output(oc_client_t *c, const char *addr, int side, int level
     return OC_OK;
 }
 
+static void extract_six_sides(const oc_val_t *table, int out_levels[6]) {
+    for (int side = 0; side < 6; side++) {
+        out_levels[side] = 0;
+    }
+    if (!table) return;
+    if (table->type == OC_MAP) {
+        for (int side = 0; side < 6; side++) {
+            const oc_val_t *v = oc_map_find_int(table, (int64_t)side);
+            if (v) {
+                out_levels[side] = (int)oc_val_as_int(v, 0);
+            }
+        }
+    } else if (table->type == OC_ARRAY) {
+        for (int side = 0; side < 6 && (size_t)side < oc_array_len(table); side++) {
+            out_levels[side] = (int)oc_val_as_int(oc_array_get(table, (size_t)side), 0);
+        }
+    }
+}
+
+int oc_redstone_get_all_inputs(oc_client_t *c, const char *addr, int out_levels[6]) {
+    if (!c || !addr || !out_levels) return OC_ERR_INVALID;
+    oc_val_t res = oc_val_nil();
+    int rc = oc_invoke(c, addr, "getInput", NULL, 0u, &res);
+    if (rc != OC_OK) return rc;
+    extract_six_sides(oc_array_get(&res, 0u), out_levels);
+    oc_val_free(&res);
+    return OC_OK;
+}
+
+int oc_redstone_set_all_outputs(oc_client_t *c, const char *addr, const int levels[6], int out_prev[6]) {
+    if (!c || !addr || !levels) return OC_ERR_INVALID;
+    oc_val_t tbl = oc_val_map(6u);
+    for (int side = 0; side < 6; side++) {
+        int prc = oc_map_put(&tbl, oc_val_int((int64_t)side), oc_val_int((int64_t)levels[side]));
+        if (prc != OC_OK) {
+            oc_val_free(&tbl);
+            return prc;
+        }
+    }
+    oc_val_t res = oc_val_nil();
+    int rc = oc_invoke(c, addr, "setOutput", &tbl, 1u, &res);
+    oc_val_free(&tbl);
+    if (rc != OC_OK) return rc;
+    if (out_prev) {
+        extract_six_sides(oc_array_get(&res, 0u), out_prev);
+    }
+    oc_val_free(&res);
+    return OC_OK;
+}
+
+int oc_redstone_get_bundled_input(oc_client_t *c, const char *addr, int side, int color, int *out_level) {
+    if (!c || !addr || !out_level) return OC_ERR_INVALID;
+    oc_val_t res = oc_val_nil();
+    int rc = oc_invoke_v(c, addr, "getBundledInput", &res, "ii", (int64_t)side, (int64_t)color);
+    if (rc != OC_OK) return rc;
+    *out_level = (int)oc_val_as_int(oc_array_get(&res, 0u), 0);
+    oc_val_free(&res);
+    return OC_OK;
+}
+
+int oc_redstone_set_bundled_output(oc_client_t *c, const char *addr, int side, int color, int level, int *out_prev) {
+    if (!c || !addr) return OC_ERR_INVALID;
+    oc_val_t res = oc_val_nil();
+    int rc = oc_invoke_v(c, addr, "setBundledOutput", &res, "iii",
+                         (int64_t)side, (int64_t)color, (int64_t)level);
+    if (rc != OC_OK) return rc;
+    if (out_prev) {
+        *out_prev = (int)oc_val_as_int(oc_array_get(&res, 0u), 0);
+    }
+    oc_val_free(&res);
+    return OC_OK;
+}
+
+int oc_redstone_get_comparator_input(oc_client_t *c, const char *addr, int side, int *out_level) {
+    if (!c || !addr || !out_level) return OC_ERR_INVALID;
+    oc_val_t res = oc_val_nil();
+    int rc = oc_invoke_v(c, addr, "getComparatorInput", &res, "i", (int64_t)side);
+    if (rc != OC_OK) return rc;
+    *out_level = (int)oc_val_as_int(oc_array_get(&res, 0u), 0);
+    oc_val_free(&res);
+    return OC_OK;
+}
+
+int oc_redstone_get_wireless_input(oc_client_t *c, const char *addr, bool *out_active) {
+    if (!c || !addr || !out_active) return OC_ERR_INVALID;
+    oc_val_t res = oc_val_nil();
+    int rc = oc_invoke(c, addr, "getWirelessInput", NULL, 0u, &res);
+    if (rc != OC_OK) return rc;
+    *out_active = oc_val_as_bool(oc_array_get(&res, 0u), false);
+    oc_val_free(&res);
+    return OC_OK;
+}
+
+int oc_redstone_get_wireless_output(oc_client_t *c, const char *addr, bool *out_active) {
+    if (!c || !addr || !out_active) return OC_ERR_INVALID;
+    oc_val_t res = oc_val_nil();
+    int rc = oc_invoke(c, addr, "getWirelessOutput", NULL, 0u, &res);
+    if (rc != OC_OK) return rc;
+    *out_active = oc_val_as_bool(oc_array_get(&res, 0u), false);
+    oc_val_free(&res);
+    return OC_OK;
+}
+
+int oc_redstone_set_wireless_output(oc_client_t *c, const char *addr, bool active, bool *out_prev) {
+    if (!c || !addr) return OC_ERR_INVALID;
+    oc_val_t res = oc_val_nil();
+    int rc = oc_invoke_v(c, addr, "setWirelessOutput", &res, "b", active ? 1 : 0);
+    if (rc != OC_OK) return rc;
+    if (out_prev) {
+        *out_prev = oc_val_as_bool(oc_array_get(&res, 0u), false);
+    }
+    oc_val_free(&res);
+    return OC_OK;
+}
+
+int oc_redstone_get_wireless_frequency(oc_client_t *c, const char *addr, int *out_freq) {
+    if (!c || !addr || !out_freq) return OC_ERR_INVALID;
+    oc_val_t res = oc_val_nil();
+    int rc = oc_invoke(c, addr, "getWirelessFrequency", NULL, 0u, &res);
+    if (rc != OC_OK) return rc;
+    *out_freq = (int)oc_val_as_int(oc_array_get(&res, 0u), 0);
+    oc_val_free(&res);
+    return OC_OK;
+}
+
+int oc_redstone_set_wireless_frequency(oc_client_t *c, const char *addr, int freq, int *out_prev) {
+    if (!c || !addr) return OC_ERR_INVALID;
+    oc_val_t res = oc_val_nil();
+    int rc = oc_invoke_v(c, addr, "setWirelessFrequency", &res, "i", (int64_t)freq);
+    if (rc != OC_OK) return rc;
+    if (out_prev) {
+        *out_prev = (int)oc_val_as_int(oc_array_get(&res, 0u), 0);
+    }
+    oc_val_free(&res);
+    return OC_OK;
+}
+
 int oc_modem_open(oc_client_t *c, const char *addr, int port, bool *out_opened) {
     if (!c || !addr) return OC_ERR_INVALID;
     oc_val_t res = oc_val_nil();
@@ -1808,7 +2061,7 @@ int oc_modem_close(oc_client_t *c, const char *addr, int port, bool *out_closed)
 
 int oc_modem_broadcast(oc_client_t *c, const char *addr, int port,
                        const oc_val_t *payload, size_t payload_count) {
-    if (!c || !addr) return OC_ERR_INVALID;
+    if (!c || !addr || (payload_count > 0u && !payload)) return OC_ERR_INVALID;
     size_t total = 1u + payload_count;
     oc_val_t *args = (oc_val_t *)calloc(total, sizeof(oc_val_t));
     if (!args) return OC_ERR_NOMEM;
@@ -1827,7 +2080,7 @@ int oc_modem_broadcast(oc_client_t *c, const char *addr, int port,
 
 int oc_modem_send(oc_client_t *c, const char *addr, const char *dest_addr, int port,
                   const oc_val_t *payload, size_t payload_count) {
-    if (!c || !addr || !dest_addr) return OC_ERR_INVALID;
+    if (!c || !addr || !dest_addr || (payload_count > 0u && !payload)) return OC_ERR_INVALID;
     size_t total = 2u + payload_count;
     oc_val_t *args = (oc_val_t *)calloc(total, sizeof(oc_val_t));
     if (!args) return OC_ERR_NOMEM;

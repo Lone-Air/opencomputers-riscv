@@ -171,6 +171,11 @@ public class TtyInputAndMouseTest {
     }
 
     private static void makeVirtioInputReady(VirtioInputDevice vinp) {
+        vinp.write32(
+            VirtioInputDevice.REG_STATUS,
+            VirtioInputDevice.VIRTIO_CONFIG_S_ACKNOWLEDGE | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER
+                | VirtioInputDevice.VIRTIO_CONFIG_S_FEATURES_OK
+                | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER_OK);
         vinp.write32(VirtioInputDevice.REG_QUEUE_SEL, VirtioInputDevice.QUEUE_EVENT);
         vinp.write32(VirtioInputDevice.REG_QUEUE_NUM, 16);
         vinp.write32(VirtioInputDevice.REG_QUEUE_READY, 1);
@@ -715,8 +720,12 @@ public class TtyInputAndMouseTest {
                     arch.getConsoleBridge()
                         .getHeight());
 
-                VirtioInputDevice vinp = arch.getVirtioInput();
-                makeVirtioInputReady(vinp);
+                VirtioInputDevice vinpKbd = arch.getVirtioInput();
+                VirtioInputDevice vinpPtr = arch.getVirtioInputPointer();
+                assertNotNull("Split VirtIO Keyboard must be attached", vinpKbd);
+                assertNotNull("Split VirtIO Tablet/Pointer must be attached", vinpPtr);
+                makeVirtioInputReady(vinpKbd);
+                makeVirtioInputReady(vinpPtr);
                 Uart16550Device uart = arch.getUart();
                 TileEntityScreenT4.InputListener listener = screenT4.getInputListener();
                 assertNotNull(listener);
@@ -744,10 +753,17 @@ public class TtyInputAndMouseTest {
                 listener.onMouseButton(1, false, 88, 64, 1280, 800, 0); // cell (12,5), Right=2 release 'm'
                 listener.onMouseScroll(-1, 88, 64, 1280, 800, PacketScreenT4Input.MOD_SHIFT); // wheel down=65+4=69
 
-                assertEquals("VirtioInput MUST receive ZERO events in T4 Text mode", 0, vinp.getPendingEventCount());
+                assertEquals(
+                    "VirtIO Keyboard MUST receive ZERO events in T4 Text mode",
+                    0,
+                    vinpKbd.getPendingEventCount());
+                assertEquals(
+                    "VirtIO Tablet MUST receive ZERO events in T4 Text mode",
+                    0,
+                    vinpPtr.getPendingEventCount());
                 assertEquals("x\033[<22;11;4M\033[<42;12;5M\033[<2;12;5m\033[<69;12;5M", drainUartRxAscii(uart));
 
-                // 2. T4 PIXEL MODE: keyboard & mouse route EXCLUSIVELY to VirtioInput, NEVER UART!
+                // 2. T4 PIXEL MODE: keyboard routes to VirtIO Keyboard, mouse routes to VirtIO Tablet, NEVER UART!
                 screenT4.getBuffer()
                     .setDisplayMode(ScreenT4Buffer.MODE_PIXEL);
                 arch.getFramebuffer()
@@ -760,14 +776,100 @@ public class TtyInputAndMouseTest {
 
                 assertEquals("UART MUST receive ZERO bytes in T4 Pixel mode", 0, uart.getRxCount());
                 assertTrue(
-                    "VirtioInput must receive key + button + move+scroll events in Pixel mode",
-                    vinp.getPendingEventCount() >= 12);
+                    "VirtIO Keyboard must receive key events in Pixel mode",
+                    vinpKbd.getPendingEventCount() >= 2);
+                assertTrue(
+                    "VirtIO Tablet must receive button + move + scroll events in Pixel mode",
+                    vinpPtr.getPendingEventCount() >= 10);
 
                 // 3. T4-only VM (no classic OC screen bound) MUST reject unrelated OC network key_down!
                 env.signals.add(makeSignal("key_down", "kb-unrelated-pc", Integer.valueOf('z'), Integer.valueOf(44)));
                 env.signals.add(makeSignal("key_down", "screen-t4-1", Integer.valueOf('w'), Integer.valueOf(17)));
                 arch.runThreaded(false);
                 assertEquals("Unrelated OC keyboard & screen_t4 key_down must be ignored", 0, uart.getRxCount());
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    @Test
+    public void testT4ModeAutoKeepsConsoleMouseActiveAfterGopAndSimpledrmWrites() throws Exception {
+        final TileEntityScreenT4 screenT4 = new TileEntityScreenT4();
+        screenT4.getBuffer()
+            .setResolution(1280, 960); // 160x60 text grid, default MODE_AUTO
+        assertEquals(
+            ScreenT4Buffer.MODE_AUTO,
+            screenT4.getBuffer()
+                .getDisplayMode());
+
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            MultiTtyEnv env = new MultiTtyEnv(buildMinimalWfiLinuxImage(), screenT4, true, 160, 50);
+            RiscVArchitecture arch = env.createArch(32 * 1024 * 1024);
+            assertTrue(arch.initialize());
+            try {
+                bootToLinuxMode(arch);
+                arch.flushPendingConsoleOnServerThread();
+
+                VirtioInputDevice vinpKbd = arch.getVirtioInput();
+                VirtioInputDevice vinpPtr = arch.getVirtioInputPointer();
+                makeVirtioInputReady(vinpKbd);
+                makeVirtioInputReady(vinpPtr);
+                Uart16550Device uart = arch.getUart();
+                TileEntityScreenT4.InputListener listener = screenT4.getInputListener();
+                assertNotNull(listener);
+
+                // Simulate UEFI GOP clear + Linux simpledrm/fbcon writing pixels to /dev/fb0!
+                arch.getFramebuffer()
+                    .write32(0L, 0x0044_5566);
+                assertTrue(
+                    arch.getFramebuffer()
+                        .hasPixelWrites());
+
+                // Render distinctive TrueColor console text and flush in MODE_AUTO.
+                arch.getConsoleBridge()
+                    .feedOutput("\u001B[2J\u001B[H\u001B[38;2;240;120;30m\u2588");
+                arch.flushPendingConsoleOnServerThread();
+                assertEquals(
+                    "MODE_AUTO must NOT let simpledrm/GOP fb writes hijack OcConsoleBridge TrueColor text!",
+                    0xF0781E,
+                    screenT4.getBuffer()
+                        .getPixel(0, 0));
+
+                // 1. nano -m (?1006;1000h): T4 click & release route to SGR-1006 console, NOT black-holed!
+                arch.getConsoleBridge()
+                    .feedOutput("\033[?1006;1000h");
+                listener.onMouseButton(0, true, 80, 64, 1280, 960, 0); // col=11, row=5
+                listener.onMouseButton(0, false, 80, 64, 1280, 960, 0);
+                assertEquals(
+                    "VirtIO Tablet must receive ZERO events in MODE_AUTO console",
+                    0,
+                    vinpPtr.getPendingEventCount());
+                assertEquals("\033[<0;11;5M\033[<0;11;5m", drainUartRxAscii(uart));
+
+                // 2. tmux (?1002;1006h): T4 click/drag/release/wheel AND classic T3 screen mouse both work!
+                arch.getConsoleBridge()
+                    .feedOutput("\033[?1002;1006h");
+                listener.onMouseButton(0, true, 160, 96, 1280, 960, 0); // col=21, row=7
+                listener.onMouseMove(168, 112, 1280, 960, 0, 0); // col=22, row=8, drag Left=32
+                listener.onMouseButton(0, false, 168, 112, 1280, 960, 0);
+                listener.onMouseScroll(1, 168, 112, 1280, 960, 0); // wheel up=64
+                assertEquals("\033[<0;21;7M\033[<32;22;8M\033[<0;22;8m\033[<64;22;8M", drainUartRxAscii(uart));
+                assertEquals(0, vinpPtr.getPendingEventCount());
+
+                // Classic T3 screen mouse signals on the same VM also produce exact SGR-1006!
+                env.signals.add(
+                    makeSignal("touch", "screen-1", Integer.valueOf(100), Integer.valueOf(40), Integer.valueOf(0)));
+                env.signals
+                    .add(makeSignal("drag", "screen-1", Integer.valueOf(105), Integer.valueOf(42), Integer.valueOf(0)));
+                env.signals
+                    .add(makeSignal("drop", "screen-1", Integer.valueOf(105), Integer.valueOf(42), Integer.valueOf(0)));
+                arch.runThreaded(false);
+                assertEquals("\033[<0;100;40M\033[<32;105;42M\033[<0;105;42m", drainUartRxAscii(uart));
             } finally {
                 arch.close();
             }
@@ -1089,6 +1191,9 @@ public class TtyInputAndMouseTest {
             if (hasClassicScreen) {
                 components.put("gpu-1", "gpu");
                 components.put("screen-1", "screen");
+            } else if (screenT4 != null) {
+                // T4 screen requires at least one OC "gpu" (dGPU/APU) or "riscv_gpu" component.
+                components.put("gpu-t4", "gpu");
             }
             if (screenT4 != null) {
                 components.put("screen-t4-1", TileEntityScreenT4.COMPONENT_NAME);
@@ -1131,6 +1236,8 @@ public class TtyInputAndMouseTest {
             if (hasClassicScreen) {
                 compNodes.put("gpu-1", makeComp("gpu-1", "gpu", emptyEnv, net));
                 compNodes.put("screen-1", makeComp("screen-1", "screen", emptyEnv, net));
+            } else if (screenT4 != null) {
+                compNodes.put("gpu-t4", makeComp("gpu-t4", "gpu", emptyEnv, net));
             }
             if (screenT4 != null) {
                 compNodes.put("screen-t4-1", makeComp("screen-t4-1", TileEntityScreenT4.COMPONENT_NAME, screenT4, net));

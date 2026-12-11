@@ -80,6 +80,11 @@ public final class VmSnapshotStore {
     private static final int IO_BUFFER_BYTES = 64 * 1024;
     private static final int MAX_METADATA_NBT_BYTES = 8 * 1024 * 1024;
     private static final int MAX_INLINE_BLOCK_BYTES = 32 * 1024 * 1024;
+    /** Base inline-image slot ID offset for VirtIO-SCSI targets (distinguishing them from VirtIO-Blk slots 0..7). */
+    public static final int SCSI_INLINE_SLOT_BASE = 1000;
+    /** Optional backward-compatible metadata keys for the split VirtIO-Input tablet/pointer device (IRQ 18). */
+    public static final String NBT_HAS_VIRTIO_INPUT_POINTER = "hasVirtioInputPointer";
+    public static final String NBT_VIRTIO_INPUT_POINTER = "virtioInputPointer";
 
     private static volatile File snapshotDirOverride;
 
@@ -95,14 +100,114 @@ public final class VmSnapshotStore {
         return snapshotDirOverride;
     }
 
-    /** Storage backing kind recorded for each attached VirtIO-Blk slot in a VM snapshot. */
+    /** Storage backing kind recorded for each attached VirtIO-Blk slot or VirtIO-SCSI target in a VM snapshot. */
     public enum BackingKind {
+        EMPTY,
         CDROM_ISO,
         HDD_SVHD,
         HDD_RAW,
         UNMANAGED_DRIVE,
         FLOPPY,
         MEMORY_IMG
+    }
+
+    /**
+     * Persistent metadata and integrity fingerprint for a single attached {@code VirtioScsiDevice}
+     * target ({@code 0..23}) stored under optional {@code "virtioScsi"} snapshot metadata.
+     */
+    public static final class ScsiTargetMeta {
+
+        public final int target;
+        public final String targetKind;
+        public final BackingKind backingKind;
+        public final String driveComponentAddr;
+        public final String fsComponentAddr;
+        public final String hostPath;
+        public final String volumeLabel;
+        public final String productId;
+        public final long capacityBytes;
+        public final boolean readOnly;
+        public long fileLength;
+        public long lastModified;
+        public long dataCrc32;
+        public boolean hasInlineImage;
+
+        public ScsiTargetMeta(int target, String targetKind, BackingKind backingKind, String driveComponentAddr,
+            String fsComponentAddr, String hostPath, String volumeLabel, String productId, long capacityBytes,
+            boolean readOnly) {
+            this.target = target;
+            this.targetKind = targetKind;
+            this.backingKind = backingKind != null ? backingKind : BackingKind.EMPTY;
+            this.driveComponentAddr = driveComponentAddr;
+            this.fsComponentAddr = fsComponentAddr;
+            this.hostPath = hostPath;
+            this.volumeLabel = volumeLabel;
+            this.productId = productId;
+            this.capacityBytes = capacityBytes;
+            this.readOnly = readOnly;
+        }
+
+        public NBTTagCompound toNbt(NBTTagCompound senseState) {
+            NBTTagCompound tag = new NBTTagCompound();
+            tag.setInteger("target", target);
+            if (targetKind != null) {
+                tag.setString("targetKind", targetKind);
+            }
+            tag.setString("backingKind", backingKind.name());
+            if (driveComponentAddr != null) {
+                tag.setString("driveComponentAddr", driveComponentAddr);
+            }
+            if (fsComponentAddr != null) {
+                tag.setString("fsComponentAddr", fsComponentAddr);
+            }
+            if (hostPath != null) {
+                tag.setString("hostPath", hostPath);
+            }
+            if (volumeLabel != null) {
+                tag.setString("volumeLabel", volumeLabel);
+            }
+            if (productId != null) {
+                tag.setString("productId", productId);
+            }
+            tag.setLong("capacityBytes", capacityBytes);
+            tag.setBoolean("readOnly", readOnly);
+            tag.setLong("fileLength", fileLength);
+            tag.setLong("lastModified", lastModified);
+            tag.setLong("dataCrc32", dataCrc32);
+            tag.setBoolean("hasInlineImage", hasInlineImage);
+            if (senseState != null) {
+                tag.setTag("senseState", senseState);
+            }
+            return tag;
+        }
+
+        public static ScsiTargetMeta fromNbt(NBTTagCompound tag) throws IOException {
+            if (tag == null || !tag.hasKey("targetKind") || !tag.hasKey("backingKind")) {
+                throw new IOException("Missing VirtIO-SCSI target metadata");
+            }
+            BackingKind kind;
+            try {
+                kind = BackingKind.valueOf(tag.getString("backingKind"));
+            } catch (IllegalArgumentException e) {
+                throw new IOException("Unknown VirtIO-SCSI backing kind: " + tag.getString("backingKind"));
+            }
+            ScsiTargetMeta meta = new ScsiTargetMeta(
+                tag.getInteger("target"),
+                tag.getString("targetKind"),
+                kind,
+                tag.hasKey("driveComponentAddr") ? tag.getString("driveComponentAddr") : null,
+                tag.hasKey("fsComponentAddr") ? tag.getString("fsComponentAddr") : null,
+                tag.hasKey("hostPath") ? tag.getString("hostPath") : null,
+                tag.hasKey("volumeLabel") ? tag.getString("volumeLabel") : null,
+                tag.hasKey("productId") ? tag.getString("productId") : null,
+                tag.getLong("capacityBytes"),
+                tag.getBoolean("readOnly"));
+            meta.fileLength = tag.getLong("fileLength");
+            meta.lastModified = tag.getLong("lastModified");
+            meta.dataCrc32 = tag.getLong("dataCrc32");
+            meta.hasInlineImage = tag.getBoolean("hasInlineImage");
+            return meta;
+        }
     }
 
     /**
@@ -627,7 +732,7 @@ public final class VmSnapshotStore {
                 }
 
                 int inlineCount = payIn.readInt();
-                if (inlineCount < 0 || inlineCount > 16) {
+                if (inlineCount < 0 || inlineCount > 64) {
                     return RestoreResult.rejected("invalid inline block image count: " + inlineCount);
                 }
                 for (int i = 0; i < inlineCount; i++) {
