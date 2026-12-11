@@ -4,6 +4,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.Iterator;
 import java.util.List;
 
 import net.minecraft.nbt.NBTTagCompound;
@@ -175,10 +176,12 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
     private static final class PendingRxChunk {
 
         final byte[] data;
+        final boolean droppable;
         int offset;
 
-        PendingRxChunk(byte[] data) {
+        PendingRxChunk(byte[] data, boolean droppable) {
             this.data = data;
+            this.droppable = droppable;
             this.offset = 0;
         }
 
@@ -246,8 +249,31 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
     /** Invoked when guest userspace closes {@code /dev/vportXp0} ({@code PORT_OPEN=0}). */
     protected void onGuestPortClose() {}
 
+    /**
+     * Invoked while holding the transport monitor ({@code synchronized (this)}) at the exact instant
+     * {@code PORT_OPEN=0} clears {@code portRxQueue}. Subclasses MUST keep this lock-free and fast
+     * (e.g. bumping an atomic session generation counter).
+     */
+    protected void onGuestPortCloseLocked() {}
+
     /** Invoked when the VirtIO device is reset via {@code REG_STATUS = 0} or {@link #reset()}. */
     protected void onDeviceReset() {}
+
+    /**
+     * Invoked while holding the transport monitor ({@code synchronized (this)}) at the exact instant
+     * {@code resetTransportLocked()} clears transport state. Subclasses MUST keep this lock-free and fast.
+     */
+    protected void onDeviceResetLocked() {}
+
+    /**
+     * Invoked while holding the transport monitor ({@code synchronized (this)}) during RX flush when
+     * port RX capacity may be available to promote subclass backpressure queues.
+     *
+     * @return {@code true} if one or more chunks were promoted into {@code portRxQueue}.
+     */
+    protected boolean onPortRxSpaceAvailableLocked() {
+        return false;
+    }
 
     // -------------------------------------------------------------------------
     // Accessors & host -> guest binary transmit
@@ -300,6 +326,10 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
         return portRxQueuedBytes;
     }
 
+    protected int getMaxRxQueueBytes() {
+        return maxRxQueueBytes;
+    }
+
     public synchronized int getPendingCtrlRxCount() {
         return ctrlRxQueue.size();
     }
@@ -311,16 +341,85 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
      * @return {@code true} if enqueued (or immediately delivered); {@code false} if RX queue full.
      */
     public synchronized boolean sendPortRxBytes(byte[] data) {
+        return sendPortRxBytes(data, true);
+    }
+
+    /**
+     * Enqueues a binary response/event payload on port 0 RX ({@code receiveq(0)}) without touching
+     * guest RAM; call {@link #poll()} on the VM worker thread to flush descriptors and raise IRQ.
+     */
+    public synchronized boolean enqueuePortRxBytes(byte[] data) {
+        return sendPortRxBytes(data, false);
+    }
+
+    /**
+     * Enqueues a binary response/event payload on port 0 RX ({@code receiveq(0)}), optionally
+     * flushing posted guest RX descriptors immediately when {@code flushNow} is {@code true}.
+     *
+     * @return {@code true} if enqueued (or immediately delivered); {@code false} if RX queue full.
+     */
+    public synchronized boolean sendPortRxBytes(byte[] data, boolean flushNow) {
+        return sendPortRxBytesLocked(data, flushNow, false);
+    }
+
+    /**
+     * Transport-locked helper allowing subclasses to enqueue droppable (best-effort async event) or
+     * non-droppable (RPC reply) frames atomically under {@code synchronized (this)}.
+     */
+    protected boolean sendPortRxBytesLocked(byte[] data, boolean flushNow, boolean droppable) {
         if (data == null || data.length == 0) {
             return true;
+        }
+        if (flushNow && portRxQueuedBytes + data.length > maxRxQueueBytes) {
+            flushPortRxLocked();
         }
         if (portRxQueuedBytes + data.length > maxRxQueueBytes) {
             return false;
         }
-        portRxQueue.addLast(new PendingRxChunk(data));
+        portRxQueue.addLast(new PendingRxChunk(data, droppable));
         portRxQueuedBytes += data.length;
-        flushPortRxLocked();
+        if (flushNow) {
+            flushPortRxLocked();
+        }
         return true;
+    }
+
+    /**
+     * Evicts completely unsent ({@code offset == 0}) droppable RX chunks to free space for a
+     * non-droppable reply of {@code bytesNeeded} bytes (never splitting a partially delivered frame).
+     * Must be invoked while holding {@code synchronized (this)}.
+     *
+     * @return number of droppable chunks evicted.
+     */
+    protected int evictDroppablePortRxLocked(int bytesNeeded) {
+        if (bytesNeeded <= 0 || portRxQueuedBytes + bytesNeeded <= maxRxQueueBytes) {
+            return 0;
+        }
+        int evicted = 0;
+        Iterator<PendingRxChunk> it = portRxQueue.iterator();
+        while (it.hasNext() && portRxQueuedBytes + bytesNeeded > maxRxQueueBytes) {
+            PendingRxChunk chunk = it.next();
+            if (chunk.droppable && chunk.offset == 0) {
+                it.remove();
+                portRxQueuedBytes -= chunk.data.length;
+                evicted++;
+            }
+        }
+        return evicted;
+    }
+
+    /** Flushes pending port 0 RX chunks while already holding {@code synchronized (this)}. */
+    protected void flushPortRxDirectLocked() {
+        flushPortRxLocked();
+    }
+
+    /**
+     * Flushes any pending controlq and port 0 RX frames into posted guest virtqueue buffers and
+     * asserts the PLIC IRQ (must be invoked on the VM worker thread when native RAM is active).
+     */
+    public synchronized void poll() {
+        flushCtrlRxLocked();
+        flushPortRxLocked();
     }
 
     /** Drops any buffered unread port RX bytes (e.g. on guest port close / frame reset). */
@@ -705,6 +804,7 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
                 guestPortOpen = false;
                 portRxQueue.clear();
                 portRxQueuedBytes = 0;
+                onGuestPortCloseLocked();
                 return Integer.valueOf(0);
             }
         }
@@ -789,7 +889,11 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
 
     private void flushPortRxLocked() {
         VirtQueue q = queues[QUEUE_PORT0_RX];
-        if (!q.ready || q.num <= 0 || portRxQueue.isEmpty()) {
+        if (!q.ready || q.num <= 0) {
+            return;
+        }
+        onPortRxSpaceAvailableLocked();
+        if (portRxQueue.isEmpty()) {
             return;
         }
         boolean deliveredAny = false;
@@ -797,7 +901,13 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
             int availIdx = ram.read16(q.availAddr + 2L) & 0xFFFF;
             int maxIterations = Math.max(q.num, 1);
             int delivered = 0;
-            while (q.lastAvailIdx != availIdx && delivered < maxIterations && !portRxQueue.isEmpty()) {
+            while (q.lastAvailIdx != availIdx && delivered < maxIterations) {
+                if (portRxQueue.isEmpty() && !onPortRxSpaceAvailableLocked()) {
+                    break;
+                }
+                if (portRxQueue.isEmpty()) {
+                    break;
+                }
                 int ringSlot = q.lastAvailIdx % q.num;
                 int headIdx = ram.read16(q.availAddr + 4L + (long) ringSlot * 2L) & 0xFFFF;
                 q.lastAvailIdx = (q.lastAvailIdx + 1) & 0xFFFF;
@@ -826,6 +936,7 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
                 pushUsed(q, headIdx, totalWritten);
                 deliveredAny = true;
                 delivered++;
+                onPortRxSpaceAvailableLocked();
             }
         } catch (TrapException ignored) {
             // Malformed guest ring pointers; abort cleanly.
@@ -916,6 +1027,7 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
         for (int i = 0; i < NUM_QUEUES; i++) {
             queues[i].reset();
         }
+        onDeviceResetLocked();
         updateIrqLocked();
     }
 
@@ -929,6 +1041,9 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
 
     @Override
     public synchronized void save(NBTTagCompound nbt) {
+        if (nbt == null) {
+            return;
+        }
         nbt.setInteger(NBT_STATUS, status);
         nbt.setInteger(NBT_DEV_FEAT_SEL, deviceFeaturesSel);
         nbt.setLong(NBT_DRV_FEAT, driverFeatures);
@@ -960,6 +1075,9 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
                 System.arraycopy(chunk.data, chunk.offset, copy, 0, rem);
                 NBTTagCompound pt = new NBTTagCompound();
                 pt.setByteArray("d", copy);
+                if (chunk.droppable) {
+                    pt.setBoolean("dr", true);
+                }
                 portList.appendTag(pt);
             }
         }
@@ -967,8 +1085,18 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
     }
 
     @Override
-    public synchronized void load(NBTTagCompound nbt) {
+    public void load(NBTTagCompound nbt) {
+        synchronized (this) {
+            loadTransportLocked(nbt);
+        }
+        onDeviceReset();
+    }
+
+    private void loadTransportLocked(NBTTagCompound nbt) {
         resetTransportLocked();
+        if (nbt == null) {
+            return;
+        }
         status = nbt.getInteger(NBT_STATUS) & 0xFF;
         deviceFeaturesSel = nbt.getInteger(NBT_DEV_FEAT_SEL);
         driverFeatures = nbt.getLong(NBT_DRV_FEAT);
@@ -996,10 +1124,10 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
         if (nbt.hasKey(NBT_PORT_RX)) {
             NBTTagList portList = nbt.getTagList(NBT_PORT_RX, 10);
             for (int i = 0; i < portList.tagCount(); i++) {
-                byte[] d = portList.getCompoundTagAt(i)
-                    .getByteArray("d");
+                NBTTagCompound pt = portList.getCompoundTagAt(i);
+                byte[] d = pt.getByteArray("d");
                 if (d != null && d.length > 0 && portRxQueuedBytes + d.length <= maxRxQueueBytes) {
-                    portRxQueue.addLast(new PendingRxChunk(d));
+                    portRxQueue.addLast(new PendingRxChunk(d, pt.getBoolean("dr")));
                     portRxQueuedBytes += d.length;
                 }
             }

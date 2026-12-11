@@ -152,7 +152,17 @@ public final class UefiConstants {
     public static final int SCAN_PAGE_UP = 0x09;
     public static final int SCAN_PAGE_DOWN = 0x0A;
     public static final int SCAN_F1 = 0x0B;
+    public static final int SCAN_F2 = 0x0C;
+    public static final int SCAN_F3 = 0x0D;
+    public static final int SCAN_F4 = 0x0E;
+    public static final int SCAN_F5 = 0x0F;
+    public static final int SCAN_F6 = 0x10;
+    public static final int SCAN_F7 = 0x11;
+    public static final int SCAN_F8 = 0x12;
+    public static final int SCAN_F9 = 0x13;
     public static final int SCAN_F10 = 0x14;
+    public static final int SCAN_F11 = 0x15;
+    public static final int SCAN_F12 = 0x16;
     public static final int SCAN_ESC = 0x17;
 
     /**

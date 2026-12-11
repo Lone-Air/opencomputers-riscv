@@ -1016,47 +1016,71 @@ public class UefiVmIsoBootTest {
 
     @Test
     public void testUefiLiveIsoLoadOptionsPatchingAndStartImageIntegration() throws Exception {
-        // 1. Alpine Live ISO (no root=, has modules= without console=) -> adds virtio_console,virtio_scsi,sr_mod
-        // + console=hvc0 WITHOUT preceding console=ttyS0 (so Alpine setup-disk picks hvc0!).
+        // 1. Alpine Live ISO (no root=, has modules= without console=) -> adds virtio_mmio,virtio_console,
+        // virtio_scsi,sr_mod,isofs AND console=ttyS0 console=hvc0 (built-in ttyS0 MUST precede hvc0!).
         String isoNoConsole = UefiFirmware
             .patchLiveIsoLoadOptions("vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage quiet");
         assertEquals(
-            "vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,virtio_console,virtio_scsi,sr_mod quiet console=hvc0",
+            "vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,virtio_mmio,virtio_console,virtio_scsi,sr_mod,isofs quiet console=ttyS0 console=hvc0",
             isoNoConsole);
-        assertFalse("Alpine Live ISO must NOT emit preceding console=ttyS0", isoNoConsole.contains("console=ttyS0"));
+        assertTrue(
+            "console=ttyS0 must precede console=hvc0: " + isoNoConsole,
+            isoNoConsole.indexOf("console=ttyS0") >= 0
+                && isoNoConsole.indexOf("console=ttyS0") < isoNoConsole.indexOf("console=hvc0"));
 
-        // 2. Alpine Live ISO (no root=, has modules= AND console=ttyS0,115200) -> drops console=ttyS0,* and emits
-        // console=hvc0 so BOTH Linux /dev/console and setup-disk find_serial_console() pick hvc0!
+        // 2. Alpine Live ISO (no root=, has modules= AND console=ttyS0,115200) -> NEVER strips console=ttyS0,*;
+        // keeps built-in console=ttyS0,115200 first and appends console=hvc0!
         String isoWithTtyS0 = UefiFirmware
             .patchLiveIsoLoadOptions("vmlinuz-lts modules=loop,squashfs quiet console=ttyS0,115200");
         assertEquals(
-            "vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod quiet console=hvc0",
+            "vmlinuz-lts modules=loop,squashfs,virtio_mmio,virtio_console,virtio_scsi,sr_mod,isofs quiet console=ttyS0,115200 console=hvc0",
             isoWithTtyS0);
-        assertFalse("Alpine Live ISO must strip preceding console=ttyS0", isoWithTtyS0.contains("console=ttyS0"));
+        assertTrue(isoWithTtyS0.indexOf("console=ttyS0,115200") < isoWithTtyS0.indexOf("console=hvc0"));
 
-        // 2b. Alpine Live ISO that already had both console=ttyS0 and console=hvc0 -> drops preceding console=ttyS0
+        // 2b. Alpine Live ISO that already had both console=ttyS0 and console=hvc0 -> keeps BOTH in order!
         String isoBothConsoles = UefiFirmware
             .patchLiveIsoLoadOptions("vmlinuz-lts modules=loop,squashfs console=ttyS0 console=hvc0");
         assertEquals(
-            "vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod console=hvc0",
+            "vmlinuz-lts modules=loop,squashfs,virtio_mmio,virtio_console,virtio_scsi,sr_mod,isofs console=ttyS0 console=hvc0",
             isoBothConsoles);
 
+        // 2c. Alpine Live ISO with console=hvc0 alone -> inserts built-in console=ttyS0 BEFORE console=hvc0!
+        String isoHvcOnly = UefiFirmware.patchLiveIsoLoadOptions("vmlinuz-lts modules=loop,squashfs console=hvc0");
+        assertEquals(
+            "vmlinuz-lts modules=loop,squashfs,virtio_mmio,virtio_console,virtio_scsi,sr_mod,isofs console=ttyS0 console=hvc0",
+            isoHvcOnly);
+
+        // 2d. Alpine Live ISO with reversed console=hvc0 console=ttyS0 -> reorders console=ttyS0 before console=hvc0!
+        String isoReversed = UefiFirmware
+            .patchLiveIsoLoadOptions("vmlinuz-lts modules=loop,squashfs console=hvc0 console=ttyS0");
+        assertEquals(
+            "vmlinuz-lts modules=loop,squashfs,virtio_mmio,virtio_console,virtio_scsi,sr_mod,isofs console=ttyS0 console=hvc0",
+            isoReversed);
+
         // 3. Non-Alpine Live ISO (no root=, has console=ttyS0 without modules=) -> keeps console=ttyS0 + appends
-        // console=hvc0 (since virtio_console was not injected into modules=).
+        // console=hvc0.
         String isoConsoleOnly = UefiFirmware.patchLiveIsoLoadOptions("vmlinuz-lts console=ttyS0");
         assertEquals("vmlinuz-lts console=ttyS0 console=hvc0", isoConsoleOnly);
 
-        // 4. Already has virtio_console,virtio_scsi,sr_mod and console=hvc0 -> idempotent
+        // 4. Already has virtio_mmio,virtio_console,virtio_scsi,sr_mod,isofs and console=ttyS0 console=hvc0 ->
+        // idempotent!
         assertEquals(isoNoConsole, UefiFirmware.patchLiveIsoLoadOptions(isoNoConsole));
         assertEquals(isoWithTtyS0, UefiFirmware.patchLiveIsoLoadOptions(isoWithTtyS0));
+        assertEquals(isoBothConsoles, UefiFirmware.patchLiveIsoLoadOptions(isoBothConsoles));
+        assertEquals(isoHvcOnly, UefiFirmware.patchLiveIsoLoadOptions(isoHvcOnly));
+        assertEquals(isoReversed, UefiFirmware.patchLiveIsoLoadOptions(isoReversed));
 
-        // 4b. RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS also emits console=hvc0 WITHOUT preceding console=ttyS0!
-        assertTrue(
-            "ALPINE_DEFAULT_BOOTARGS must include console=hvc0",
-            RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS.contains("console=hvc0"));
-        assertFalse(
-            "ALPINE_DEFAULT_BOOTARGS must NOT emit preceding console=ttyS0",
-            RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS.contains("console=ttyS0"));
+        // 4b. RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS MUST emit console=ttyS0 before console=hvc0 (and before
+        // earlycon=sbi) plus virtio_mmio and isofs!
+        int defTty = RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS.indexOf("console=ttyS0");
+        int defHvc = RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS.indexOf("console=hvc0");
+        int defEarly = RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS.indexOf("earlycon=sbi");
+        assertTrue("ALPINE_DEFAULT_BOOTARGS must include console=ttyS0", defTty >= 0);
+        assertTrue("ALPINE_DEFAULT_BOOTARGS must include console=hvc0", defHvc >= 0);
+        assertTrue("ALPINE_DEFAULT_BOOTARGS must place console=ttyS0 before console=hvc0", defTty < defHvc);
+        assertTrue("ALPINE_DEFAULT_BOOTARGS must place console=hvc0 before earlycon=sbi", defHvc < defEarly);
+        assertTrue(RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS.contains("virtio_mmio"));
+        assertTrue(RiscVArchitecture.ALPINE_DEFAULT_BOOTARGS.contains("isofs"));
 
         // 5. Installed HDD cmdlines specifying root= MUST remain 100% untouched!
         String hddUuid = "vmlinuz-lts root=UUID=abcd-1234 modules=sd-mod,usb-storage,ext4 quiet rootfstype=ext4 console=ttyS0,9600";
@@ -1074,18 +1098,22 @@ public class UefiVmIsoBootTest {
         // Parent PE32+ loads child PE32+, writes LoadOptions into child's EFI_LOADED_IMAGE_PROTOCOL,
         // calls BS->StartImage; child reads its own LoadOptions back and records pointer/size in RAM.
         String liveObserved = runStartImageLoadOptionsCase("vmlinuz-lts modules=loop,squashfs console=ttyS0", true);
-        assertEquals("vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod console=hvc0", liveObserved);
+        assertEquals(
+            "vmlinuz-lts modules=loop,squashfs,virtio_mmio,virtio_console,virtio_scsi,sr_mod,isofs console=ttyS0 console=hvc0",
+            liveObserved);
 
         // Without VirtIO-Console in DTB, console=ttyS0 must NOT be stripped or replaced with console=hvc0!
         String liveNoHvc = runStartImageLoadOptionsCase("vmlinuz-lts modules=loop,squashfs quiet", false);
-        assertEquals("vmlinuz-lts modules=loop,squashfs,virtio_console,virtio_scsi,sr_mod quiet", liveNoHvc);
+        assertEquals(
+            "vmlinuz-lts modules=loop,squashfs,virtio_mmio,virtio_console,virtio_scsi,sr_mod,isofs quiet",
+            liveNoHvc);
 
         String hddObserved = runStartImageLoadOptionsCase(hddUuid, true);
         assertEquals(hddUuid, hddObserved);
     }
 
     @Test
-    public void testLiveRealAlpineIsoWithVirtioConsoleReceivesHvc0OnlyCmdline() throws Exception {
+    public void testLiveRealAlpineIsoWithVirtioConsoleBootsThroughSwitchRootOnHvc0() throws Exception {
         Assume.assumeTrue("Real Alpine ISO not present on host", REAL_ALPINE_ISO.isFile());
         Assume.assumeTrue("Native TCG-JIT v2 not available on host", NativeLoader.isAvailable());
 
@@ -1105,39 +1133,71 @@ public class UefiVmIsoBootTest {
             VirtioConsoleDevice vcon = new VirtioConsoleDevice(ram, plic);
             vcon.setSize(200, 75);
             SbiHandler sbi = new SbiHandler(clint, uart);
-            VirtioBlockDevice vblk = new VirtioBlockDevice(0, ram, plic, isoBackend);
+            VirtioScsiDevice vscsi = new VirtioScsiDevice(ram, plic);
+            vscsi.attachTarget(0, VirtioScsiDevice.TargetKind.OPTICAL, isoBackend, "Optical CD-ROM  ", "alpine", false);
 
             bus.registerDevice(syscon);
             bus.registerDevice(clint);
             bus.registerDevice(plic);
             bus.registerDevice(uart);
             bus.registerDevice(vcon);
-            bus.registerDevice(vblk);
+            bus.registerDevice(vscsi);
 
             RiscVCpu cpu = new RiscVCpu(bus);
             clint.attachCsrs(cpu.getCsrs());
 
-            List<UefiFirmware.DriveDescriptor> drives = Collections
-                .singletonList(new UefiFirmware.DriveDescriptor(0, isoBackend, true, REAL_ALPINE_ISO.getName()));
+            List<UefiFirmware.DriveDescriptor> drives = Collections.singletonList(
+                UefiFirmware.DriveDescriptor.scsi(0, isoBackend, true, false, REAL_ALPINE_ISO.getName()));
             UefiFirmware.BootCandidate cand = UefiFirmware.findBootableEfi(drives);
             assertNotNull(cand);
 
             UefiFirmware uefi;
             DeviceTreeBuilder.setThreadDefaultVirtioConsole(true);
+            DeviceTreeBuilder.setThreadDefaultVirtioScsi(true);
             try {
                 uefi = UefiFirmware.boot(cand, drives, cpu, clint, uart);
             } finally {
                 DeviceTreeBuilder.setThreadDefaultVirtioConsole(false);
+                DeviceTreeBuilder.setThreadDefaultVirtioScsi(false);
             }
             clint.attachCsrs(cpu.getCsrs());
             plic.updateCsrs(cpu.getCsrs());
             nativeSession.pushCpuStateToNative(cpu);
 
-            long deadline = System.currentTimeMillis() + 20_000L;
+            final StringBuilder hvcOut = new StringBuilder();
+            vcon.setTxListener(new VirtioConsoleDevice.TxListener() {
+
+                @Override
+                public void onGuestTxBytes(byte[] bytes, int offset, int length) {
+                    synchronized (hvcOut) {
+                        hvcOut.append(new String(bytes, offset, length, StandardCharsets.ISO_8859_1));
+                    }
+                }
+            });
+            StringBuilder uartOut = new StringBuilder();
+            long deadline = System.currentTimeMillis() + 60_000L;
             long postEbsSteps = 0L;
-            while (System.currentTimeMillis() < deadline && postEbsSteps < 300_000_000L) {
+            boolean reachedUserspaceOnHvc0 = false;
+            while (System.currentTimeMillis() < deadline && postEbsSteps < 6_000_000_000L) {
+                if (uart.hasTxData()) {
+                    uartOut.append(new String(uart.drainTxBytes(), StandardCharsets.ISO_8859_1));
+                }
+                String hvcStr;
+                synchronized (hvcOut) {
+                    hvcStr = hvcOut.toString();
+                }
+                if (hvcStr.contains("OpenRC") || hvcStr.contains("Welcome to Alpine")
+                    || hvcStr.contains("localhost login:")) {
+                    reachedUserspaceOnHvc0 = true;
+                    break;
+                }
+                if (hvcStr.contains("switch_root: can't execute '/sbin/init'") || hvcStr.contains("Kernel panic")) {
+                    fail("Regression: Alpine Live ISO hit switch_root kernel panic!\nhvc0:\n" + hvcStr);
+                }
+
                 NativeExecutionSession.SliceResult res = nativeSession
                     .runBatch(cpu, bus, clint, plic, syscon, 5_000_000, 16L);
+                vscsi.poll();
                 if (uefi.isBootServicesExited()) {
                     postEbsSteps += res.stepsExecuted;
                 }
@@ -1176,15 +1236,279 @@ public class UefiVmIsoBootTest {
             }
             assertTrue("Alpine EFI stub must complete ExitBootServices()", uefi.isBootServicesExited());
             String dmesg = extractDmesgFromRam(ram, ramSize);
-            assertTrue("Expected Linux kernel cmdline with console=hvc0 in dmesg", dmesg.contains("console=hvc0"));
+            int idxTty = dmesg.indexOf("console=ttyS0");
+            int idxHvc = dmesg.indexOf("console=hvc0");
+            assertTrue("Expected console=ttyS0 in Linux cmdline:\n" + dmesg, idxTty >= 0);
+            assertTrue("Expected console=hvc0 in Linux cmdline:\n" + dmesg, idxHvc >= 0);
+            assertTrue("console=ttyS0 must precede console=hvc0 in Linux cmdline:\n" + dmesg, idxTty < idxHvc);
+            String finalHvc;
+            synchronized (hvcOut) {
+                finalHvc = hvcOut.toString();
+            }
+            String allOut = uartOut.toString() + "\n" + finalHvc;
             assertFalse(
-                "Alpine Live ISO cmdline must NOT contain preceding console=ttyS0 so setup-disk picks hvc0",
-                dmesg.contains("console=ttyS0"));
+                "Must NEVER hit switch_root /sbin/init panic:\n" + allOut,
+                allOut.contains("switch_root: can't execute '/sbin/init'"));
+            assertFalse("Must NEVER hit kernel panic:\n" + allOut, allOut.contains("Kernel panic"));
+            assertTrue(
+                "Expected Alpine Live ISO to pass switch_root and reach OpenRC/userspace on /dev/hvc0!\nhvc0:\n"
+                    + finalHvc
+                    + "\nuart:\n"
+                    + uartOut,
+                reachedUserspaceOnHvc0);
         } finally {
             ram.detachNativeHandle();
             nativeSession.close();
             isoBackend.close();
         }
+    }
+
+    @Test
+    public void testUefiConInDecodesF1ThroughF12Ss3AndSpecialKeys() throws Exception {
+        // Synthetic PE32+ UEFI app that reads 20 EFI_INPUT_KEY structs from ST->ConIn->ReadKeyStroke
+        // into .data[0..79], then shuts down cleanly via RS->ResetSystem(SHUTDOWN).
+        final int expectedCount = 20;
+        byte[] data = new byte[256];
+        RvAsm a = new RvAsm();
+        a.mv(9, 11); // s1 = SystemTable
+        a.ld(18, 9, 0x30); // s2 = ST->ConIn
+        a.ld(19, 9, 0x58); // s3 = ST->RuntimeServices
+        int auipcPos = a.size();
+        int dataRel = 0x1000 - auipcPos;
+        int hi = (dataRel + 0x800) & ~0xFFF;
+        int lo = dataRel - hi;
+        a.auipc(21, hi);
+        a.addi(21, 21, lo); // s5 = .data base
+        for (int i = 0; i < expectedCount; i++) {
+            a.mv(10, 18); // a0 = ConIn
+            a.addi(11, 21, i * 4); // a1 = &data[i * 4]
+            a.ld(5, 18, 0x08); // t0 = ConIn->ReadKeyStroke
+            a.jalr(1, 5, 0);
+        }
+        a.addi(10, 0, UefiConstants.EFI_RESET_SHUTDOWN);
+        a.addi(11, 0, 0);
+        a.addi(12, 0, 0);
+        a.addi(13, 0, 0);
+        a.ld(5, 19, 0x68);
+        a.jalr(1, 5, 0);
+
+        byte[] pe = buildSyntheticPe32Plus(0L, a.toBytes(), data, null);
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, 16 * 1024 * 1024);
+        PhysicalBus bus = new PhysicalBus(ram);
+        SysconDevice syscon = new SysconDevice();
+        ClintDevice clint = new ClintDevice();
+        PlicDevice plic = new PlicDevice();
+        Uart16550Device uart = new Uart16550Device(plic);
+        bus.registerDevice(syscon);
+        bus.registerDevice(clint);
+        bus.registerDevice(plic);
+        bus.registerDevice(uart);
+
+        RiscVCpu cpu = new RiscVCpu(bus);
+        clint.attachCsrs(cpu.getCsrs());
+
+        // Push F1..F12 (SS3 + CSI tilde), Insert, Delete, PgUp, PgDn, Home, End, SS3 Up, standalone ESC!
+        String[] seqs = new String[] { "\033OP", "\033OQ", "\033OR", "\033OS", "\033[15~", "\033[17~", "\033[18~",
+            "\033[19~", "\033[20~", "\033[21~", "\033[23~", "\033[24~", "\033[2~", "\033[3~", "\033[5~", "\033[6~",
+            "\033[1~", "\033[4~", "\033OA", "\033" };
+        int[] expectedScans = new int[] { UefiConstants.SCAN_F1, UefiConstants.SCAN_F2, UefiConstants.SCAN_F3,
+            UefiConstants.SCAN_F4, UefiConstants.SCAN_F5, UefiConstants.SCAN_F6, UefiConstants.SCAN_F7,
+            UefiConstants.SCAN_F8, UefiConstants.SCAN_F9, UefiConstants.SCAN_F10, UefiConstants.SCAN_F11,
+            UefiConstants.SCAN_F12, UefiConstants.SCAN_INSERT, UefiConstants.SCAN_DELETE, UefiConstants.SCAN_PAGE_UP,
+            UefiConstants.SCAN_PAGE_DOWN, UefiConstants.SCAN_HOME, UefiConstants.SCAN_END, UefiConstants.SCAN_UP,
+            UefiConstants.SCAN_ESC };
+        assertEquals(expectedCount, seqs.length);
+        for (int i = 0; i < seqs.length; i++) {
+            uart.pushRxBytes(seqs[i].getBytes(StandardCharsets.ISO_8859_1));
+        }
+
+        UefiFirmware.BootCandidate cand = UefiFirmware.createStandaloneBootCandidate(pe, "/EFI/BOOT/KEYTEST.EFI");
+        UefiFirmware fw = UefiFirmware
+            .boot(cand, Collections.<UefiFirmware.DriveDescriptor>emptyList(), cpu, clint, uart);
+
+        boolean shutdown = false;
+        for (int step = 0; step < 50_000; step++) {
+            RiscVCpu.StepOutcome r = cpu.step();
+            if (r == RiscVCpu.StepOutcome.ECALL || r == RiscVCpu.StepOutcome.SBI_ECALL) {
+                UefiFirmware.Action act = fw.handleEcall(cpu);
+                if (act == UefiFirmware.Action.SHUTDOWN) {
+                    shutdown = true;
+                    break;
+                }
+            } else if (r == RiscVCpu.StepOutcome.UNHANDLED_TRAP) {
+                throw new AssertionError("Unhandled trap: " + cpu.getLastUnhandledTrap());
+            }
+        }
+        assertTrue("Key test EFI app must reach shutdown", shutdown);
+        long dataBase = cpu.getReg(21); // s5
+        for (int i = 0; i < expectedCount; i++) {
+            int scan = ram.read16(dataBase + (long) i * 4L) & 0xFFFF;
+            int uni = ram.read16(dataBase + (long) i * 4L + 2L) & 0xFFFF;
+            assertEquals("Mismatch at key index " + i, expectedScans[i], scan);
+            assertEquals("Expected unicodeChar == 0 for special key " + i, 0, uni);
+        }
+    }
+
+    @Test
+    public void testElToritoNon2048AlignedFatEspFinalSectorsReadableViaBlockIo() throws Exception {
+        // Build a synthetic PE32+ UEFI app that queries LoadedImage->DeviceHandle's EFI_BLOCK_IO_PROTOCOL,
+        // records BlockSize (s6) and LastBlock (s7), reads the VERY LAST block into .data[0x100..0x2FF]
+        // (storing status in s8), and attempts an out-of-range read at LastBlock+1 (storing status in s9).
+        byte[] data = new byte[2048];
+        System.arraycopy(UefiConstants.GUID_LOADED_IMAGE.bytes, 0, data, 0x00, 16);
+        System.arraycopy(UefiConstants.GUID_BLOCK_IO.bytes, 0, data, 0x10, 16);
+
+        RvAsm a = new RvAsm();
+        a.mv(8, 10); // s0 = ImageHandle
+        a.mv(9, 11); // s1 = SystemTable
+        a.ld(18, 9, 0x60); // s2 = BS
+        a.ld(19, 9, 0x58); // s3 = RS
+        int auipcPos = a.size();
+        int dataRel = 0x1000 - auipcPos;
+        int hi = (dataRel + 0x800) & ~0xFFF;
+        int lo = dataRel - hi;
+        a.auipc(21, hi);
+        a.addi(21, 21, lo); // s5 = .data base
+
+        // 1. BS->HandleProtocol(ImageHandle, &GUID_LOADED_IMAGE, &data[0x40])
+        a.mv(10, 8);
+        a.addi(11, 21, 0x00);
+        a.addi(12, 21, 0x40);
+        a.ld(5, 18, 0x98);
+        a.jalr(1, 5, 0);
+
+        // 2. deviceHandle = li->DeviceHandle (+0x18); BS->HandleProtocol(deviceHandle, &GUID_BLOCK_IO, &data[0x48])
+        a.ld(20, 21, 0x40); // s4 = li
+        a.ld(10, 20, UefiConstants.LI_OFF_DEVICE_HANDLE);
+        a.addi(11, 21, 0x10);
+        a.addi(12, 21, 0x48);
+        a.ld(5, 18, 0x98);
+        a.jalr(1, 5, 0);
+
+        // 3. s4 = blkIo; t1 = blkIo->Media (+0x08);
+        // t2 (x7) = MediaId (lw +0x00); s6 (x22) = BlockSize (lw +0x0C); s7 (x23) = LastBlock (ld +0x18)
+        a.ld(20, 21, 0x48); // s4 = blkIo
+        a.ld(6, 20, 0x08); // t1 = Media
+        a.emit((0x000 << 20) | (6 << 15) | (2 << 12) | (7 << 7) | 0x03); // lw t2(7), 0(t1)
+        a.emit((0x00C << 20) | (6 << 15) | (2 << 12) | (22 << 7) | 0x03); // lw s6(22), 12(t1)
+        a.ld(23, 6, 0x18); // ld s7(23), 24(t1)
+
+        // 4. ReadBlocks(blkIo, MediaId, LastBlock, BlockSize, &data[0x100]) -> s8 (x24) = status
+        a.mv(10, 20);
+        a.mv(11, 7);
+        a.mv(12, 23);
+        a.mv(13, 22);
+        a.addi(14, 21, 0x100);
+        a.ld(5, 20, 0x18); // blkIo->ReadBlocks
+        a.jalr(1, 5, 0);
+        a.mv(24, 10); // s8 = lastBlockReadStatus
+
+        // 5. ReadBlocks(blkIo, MediaId, LastBlock + 1, BlockSize, &data[0x100]) -> s9 (x25) = oobStatus
+        a.mv(10, 20);
+        a.mv(11, 7);
+        a.addi(12, 23, 1);
+        a.mv(13, 22);
+        a.addi(14, 21, 0x100);
+        a.ld(5, 20, 0x18);
+        a.jalr(1, 5, 0);
+        a.mv(25, 10); // s9 = oobReadStatus
+
+        // 6. RS->ResetSystem(SHUTDOWN)
+        a.addi(10, 0, UefiConstants.EFI_RESET_SHUTDOWN);
+        a.addi(11, 0, 0);
+        a.addi(12, 0, 0);
+        a.addi(13, 0, 0);
+        a.ld(5, 19, 0x68);
+        a.jalr(1, 5, 0);
+
+        byte[] efiPe = buildSyntheticPe32Plus(0L, a.toBytes(), data, null);
+        // Build a FAT12 ESP image and extend its exact sector count by +3 sectors (NOT divisible by 4 ->
+        // +1536 bytes past the last 2048B boundary!) with unique sentinel bytes in the very last 512B sector!
+        byte[] baseEsp = buildMinimalFat12Esp("bootriscv64.efi", efiPe);
+        assertEquals(0, baseEsp.length % 2048);
+        int oddSectors512 = (baseEsp.length / 512) + 3;
+        int lastSectorIdx = oddSectors512 - 1;
+        byte[] oddEsp = Arrays.copyOf(baseEsp, oddSectors512 * 512);
+        putU16LE(oddEsp, 19, oddSectors512); // BPB_TotSec16
+        byte[] tailSentinel = "ELTORITO_NON_2048_TAIL_SECTOR_INTACT!".getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(tailSentinel, 0, oddEsp, lastSectorIdx * 512, tailSentinel.length);
+        oddEsp[oddSectors512 * 512 - 1] = (byte) 0xA7;
+
+        // Build an El Torito ISO (no GPT, pure El Torito) whose boot catalog declares secCount512 = 67!
+        int espLba2048 = 24;
+        int totalIsoSectors = espLba2048 + ((oddEsp.length + ISO_SECTOR - 1) / ISO_SECTOR);
+        byte[] iso = new byte[totalIsoSectors * ISO_SECTOR];
+        int pvd = 16 * ISO_SECTOR;
+        iso[pvd] = 1;
+        writeAscii(iso, pvd + 1, "CD001");
+        iso[pvd + 6] = 1;
+        putU16LE(iso, pvd + 128, ISO_SECTOR);
+        int brvd = 17 * ISO_SECTOR;
+        iso[brvd] = 0;
+        writeAscii(iso, brvd + 1, "CD001");
+        iso[brvd + 6] = 1;
+        writeAscii(iso, brvd + 7, "EL TORITO SPECIFICATION");
+        putU32LE(iso, brvd + 71, 21);
+        int term = 18 * ISO_SECTOR;
+        iso[term] = (byte) 0xFF;
+        writeAscii(iso, term + 1, "CD001");
+        iso[term + 6] = 1;
+        int cat = 21 * ISO_SECTOR;
+        iso[cat] = 0x01;
+        iso[cat + 1] = (byte) 0xEF;
+        iso[cat + 30] = 0x55;
+        iso[cat + 31] = (byte) 0xAA;
+        iso[cat + 32] = (byte) 0x88;
+        putU16LE(iso, cat + 32 + 6, oddSectors512);
+        putU32LE(iso, cat + 32 + 8, espLba2048);
+        System.arraycopy(oddEsp, 0, iso, espLba2048 * ISO_SECTOR, oddEsp.length);
+
+        VirtioBlockDevice.MemoryBlockBackend isoBackend = new VirtioBlockDevice.MemoryBlockBackend(iso, true);
+        List<UefiFirmware.DriveDescriptor> drives = Collections
+            .singletonList(UefiFirmware.DriveDescriptor.scsi(0, isoBackend, true, false, "odd-esp.iso"));
+        UefiFirmware.BootCandidate cand = UefiFirmware.findBootableEfi(drives);
+        assertNotNull("Non-2048-aligned El Torito FAT ESP must be bootable", cand);
+        assertEquals(ElToritoGptScanner.PartitionScheme.EL_TORITO, cand.espPartition.scheme);
+        assertEquals((long) oddSectors512 * 512L, cand.espPartition.byteLength);
+
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, 16 * 1024 * 1024);
+        PhysicalBus bus = new PhysicalBus(ram);
+        SysconDevice syscon = new SysconDevice();
+        ClintDevice clint = new ClintDevice();
+        PlicDevice plic = new PlicDevice();
+        Uart16550Device uart = new Uart16550Device(plic);
+        bus.registerDevice(syscon);
+        bus.registerDevice(clint);
+        bus.registerDevice(plic);
+        bus.registerDevice(uart);
+        RiscVCpu cpu = new RiscVCpu(bus);
+        clint.attachCsrs(cpu.getCsrs());
+
+        UefiFirmware fw = UefiFirmware.boot(cand, drives, cpu, clint, uart);
+        boolean shutdown = false;
+        for (int step = 0; step < 50_000; step++) {
+            RiscVCpu.StepOutcome r = cpu.step();
+            if (r == RiscVCpu.StepOutcome.ECALL || r == RiscVCpu.StepOutcome.SBI_ECALL) {
+                UefiFirmware.Action act = fw.handleEcall(cpu);
+                if (act == UefiFirmware.Action.SHUTDOWN) {
+                    shutdown = true;
+                    break;
+                }
+            } else if (r == RiscVCpu.StepOutcome.UNHANDLED_TRAP) {
+                throw new AssertionError("Unhandled trap: " + cpu.getLastUnhandledTrap());
+            }
+        }
+        assertTrue("El Torito tail-read EFI app must reach shutdown", shutdown);
+        assertEquals("Non-2048-aligned El Torito FAT ESP should expose 512B blocks", 512L, cpu.getReg(22));
+        assertEquals("LastBlock must equal secCount512 - 1", (long) lastSectorIdx, cpu.getReg(23));
+        assertEquals("Reading final 512B tail sector must succeed", UefiConstants.EFI_SUCCESS, cpu.getReg(24));
+        assertEquals(
+            "Reading past LastBlock must return EFI_INVALID_PARAMETER",
+            UefiConstants.EFI_INVALID_PARAMETER,
+            cpu.getReg(25));
+        byte[] readBack = ram.readBytes(cpu.getReg(21) + 0x100L, 512);
+        assertArrayEquals(tailSentinel, Arrays.copyOf(readBack, tailSentinel.length));
+        assertEquals((byte) 0xA7, readBack[511]);
     }
 
     @Test

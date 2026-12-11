@@ -113,6 +113,7 @@ public final class FramebufferDevice implements MmioDevice {
             NativeExecutionSession session = this.nativeSession;
             if (session != null && session.isOpen()) {
                 session.configureVram(BASE_ADDR, this.width, this.height);
+                session.writeVramPixels(null, false, false);
             }
         }
     }

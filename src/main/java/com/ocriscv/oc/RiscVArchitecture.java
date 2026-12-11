@@ -22,6 +22,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
@@ -154,7 +156,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private static final String[] LINUX_ROOTFS_PATHS = new String[] { "/virtio-disk.img", "/disk.img",
         "/boot/rootfs.ext2", "/boot/rootfs.img", "/rootfs.img" };
 
-    static final String ALPINE_DEFAULT_BOOTARGS = "console=hvc0 earlycon=sbi modules=loop,squashfs,sd-mod,usb-storage,virtio_mmio,virtio_blk,virtio_scsi,sr_mod,virtio_net,virtio_console,virtio_input,virtio_gpu,isofs";
+    static final String ALPINE_DEFAULT_BOOTARGS = "console=ttyS0 console=hvc0 earlycon=sbi modules=loop,squashfs,sd-mod,usb-storage,virtio_mmio,virtio_blk,virtio_scsi,sr_mod,virtio_net,virtio_console,virtio_input,virtio_gpu,isofs";
 
     /** Execution engine mode currently driving a RISC-V machine instance. */
     public enum ExecutionMode {
@@ -656,6 +658,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private VirtioInputDevice virtioInput;
     private VirtioInputDevice virtioInputPointer;
     private volatile boolean pendingVirtioInputFlush;
+    /** Guards Java-mode guest RAM execution vs off-thread VirtIO input/console virtqueue flushes. */
+    private final ReentrantLock javaSliceExecLock = new ReentrantLock();
+    private volatile Thread activeWorkerThread;
     private VirtioGpuDevice virtioGpu;
     private GfxAccelDevice gfxAccel;
     private VirtioGfxChannelDevice virtioGfxChannel;
@@ -678,6 +683,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private int lastClassicMouseRow = 1;
     private volatile boolean pendingUnloadSnapshot;
     private volatile boolean snapshotWrittenThisLifecycle;
+    private volatile NBTTagCompound lastWrittenSnapshotPointer;
     private PendingExternalSnapshot pendingExternalSnapshot;
 
     private long memoryBytes;
@@ -1152,7 +1158,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 session = new NativeExecutionSession(ram.getBaseAddress(), ram.getSizeBytes());
                 session.setJitEnabled(OcRiscVConfig.enableNativeJit);
                 this.nativeSession = session;
-                ram.attachNativeHandle(session.getHandle());
+                ram.attachNativeSession(session);
                 synchronized (telemetryLock) {
                     refreshNativeTelemetryLocked(session);
                 }
@@ -1271,7 +1277,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
-    private void pollVirtioNet() {
+    void pollVirtioNet() {
         this.pendingVirtioInputFlush = false;
         if (virtioNet != null) {
             virtioNet.poll();
@@ -1286,7 +1292,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             virtioInputPointer.poll();
         }
         if (virtioScsi != null) {
-            virtioScsi.poll();
+            virtioScsi.pollEvents();
+        }
+        if (virtioOcBridge != null) {
+            virtioOcBridge.poll();
         }
     }
 
@@ -1328,7 +1337,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private void suspendScreenT4OutputForMissingGpu() {
         TileEntityScreenT4 prev = this.attachedScreenT4;
         if (prev != null) {
-            TileEntityScreenT4 orig = prev.isInvalid() ? prev : prev.getOrigin();
+            TileEntityScreenT4 orig = prev.isUnloadedOrInvalid() ? prev : prev.getOrigin();
             orig.setInputListener(null);
             orig.setTurboStreamingEnabled(false);
             orig.getBuffer()
@@ -1367,7 +1376,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (cur == null) {
             return null;
         }
-        if (cur.isInvalid()) {
+        if (cur.isUnloadedOrInvalid()) {
             TileEntityScreenT4 rebound = findAttachedScreenT4();
             if (rebound != null) {
                 bindScreenT4Listener(rebound);
@@ -1378,7 +1387,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return null;
         }
         TileEntityScreenT4 orig = cur.getOrigin();
-        if (orig != cur && orig != null && !orig.isInvalid()) {
+        if (orig != cur && orig != null && !orig.isUnloadedOrInvalid()) {
             bindScreenT4Listener(orig);
             return orig;
         }
@@ -1501,11 +1510,49 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 env.bindRuntimeDevice(bridge);
             }
         }
-        int emitted = bridge.drainServerThreadCalls();
-        if (emitted > 0 && plic != null && cpu != null) {
-            plic.updateCsrs(cpu.getCsrs());
+        // Always run OC callbacks with flushRxNow=false so we never hold javaSliceExecLock
+        // across slow OC component calls, then flush guest-RAM RX virtqueue DMA safely.
+        int emitted = bridge.drainServerThreadCalls(
+            VirtioOcBridgeDevice.DEFAULT_MAX_CALLS_PER_TICK,
+            VirtioOcBridgeDevice.DEFAULT_MAX_NANOS_PER_TICK,
+            false);
+        if (emitted > 0) {
+            flushOcBridgeRxAndIrq(bridge);
         }
         return emitted;
+    }
+
+    private void flushOcBridgeRxAndIrq(VirtioOcBridgeDevice bridge) {
+        if (bridge == null) {
+            return;
+        }
+        if (isNativeRamActive()) {
+            // Defer guest-RAM RX virtqueue DMA and PLIC CSR sync to the OC Worker Thread so
+            // the server thread never races NativeCpuBridge.runSlice() or destroy()!
+            this.pendingVirtioInputFlush = true;
+            return;
+        }
+        if (Thread.currentThread() == this.activeWorkerThread) {
+            bridge.poll();
+            flushConsoleIrq();
+            return;
+        }
+        if (!javaSliceExecLock.tryLock()) {
+            // Java-mode worker slice is actively executing cpu.step(); defer guest-RAM RX
+            // virtqueue writes to pollVirtioNet() on the OC worker thread so RamMemory is never raced!
+            this.pendingVirtioInputFlush = true;
+            return;
+        }
+        try {
+            if (isNativeRamActive()) {
+                this.pendingVirtioInputFlush = true;
+                return;
+            }
+            bridge.poll();
+            flushConsoleIrq();
+        } finally {
+            javaSliceExecLock.unlock();
+        }
     }
 
     private boolean hasGraphicsAcceleratorComponent() {
@@ -1525,7 +1572,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private void attachGraphicsAcceleratorIfPresent(TileEntityScreenT4 screenT4) {
         detachGraphicsAccelerator();
-        TileEntityScreenT4 orig = (screenT4 != null && !screenT4.isInvalid()) ? screenT4.getOrigin() : null;
+        TileEntityScreenT4 orig = (screenT4 != null && !screenT4.isUnloadedOrInvalid()) ? screenT4.getOrigin() : null;
         if (!hasGraphicsAcceleratorComponent() || cpu == null || physicalBus == null || plic == null) {
             if (orig != null) {
                 orig.setTurboStreamingEnabled(false);
@@ -1559,7 +1606,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private void detachScreenT4Display(boolean clearBuffer) {
         TileEntityScreenT4 prev = this.attachedScreenT4;
         if (prev != null) {
-            TileEntityScreenT4 orig = prev.isInvalid() ? prev : prev.getOrigin();
+            TileEntityScreenT4 orig = prev.isUnloadedOrInvalid() ? prev : prev.getOrigin();
             orig.setInputListener(null);
             orig.setTurboStreamingEnabled(false);
             if (clearBuffer) {
@@ -1652,16 +1699,63 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         if (isNativeRamActive()) {
             // Defer native RAM virtqueue writes to the OC Worker Thread (pollVirtioNet / runSlice)
-            // so the Netty IO thread never races NativeCpuBridge.runSlice() or destroy()!
+            // so the Netty/server thread never races NativeCpuBridge.runSlice() or destroy()!
             this.pendingVirtioInputFlush = true;
             return;
         }
-        dev.flushPendingEvents();
-        PlicDevice p = this.plic;
-        RiscVCpu c = this.cpu;
-        if (p != null && c != null) {
-            p.updateCsrs(c.getCsrs());
+        if (Thread.currentThread() == this.activeWorkerThread) {
+            dev.flushPendingEvents();
+            flushConsoleIrq();
+            return;
         }
+        if (!javaSliceExecLock.tryLock()) {
+            // Java-mode worker slice is actively executing cpu.step(); defer guest-RAM virtqueue
+            // writes to pollVirtioNet() on the OC worker thread so RamMemory is never raced!
+            this.pendingVirtioInputFlush = true;
+            return;
+        }
+        try {
+            dev.flushPendingEvents();
+            flushConsoleIrq();
+        } finally {
+            javaSliceExecLock.unlock();
+        }
+    }
+
+    private void releaseHeldVirtioKeys() {
+        VirtioInputDevice kbd = this.virtioInput;
+        if (kbd != null && kbd.releaseAllPressedKeys() > 0) {
+            flushVirtioInputAndIrq(kbd);
+        }
+    }
+
+    private void pushPixelPointerMove(VirtioInputDevice dev, int px, int py, int screenWidth, int screenHeight) {
+        if (dev == null) {
+            return;
+        }
+        int srcW = screenWidth;
+        int srcH = screenHeight;
+        if (this.screenT4WasGfxAccel) {
+            GfxAccelDevice gfx = this.gfxAccel;
+            if (gfx != null) {
+                srcW = gfx.getWidth();
+                srcH = gfx.getHeight();
+            }
+        } else if (this.screenT4WasVirtioGpu) {
+            VirtioGpuDevice gpu = this.virtioGpu;
+            if (gpu != null && gpu.hasActiveScanout()) {
+                srcW = gpu.getScanoutWidth();
+                srcH = gpu.getScanoutHeight();
+            }
+        } else {
+            FramebufferDevice fb = this.framebuffer;
+            if (fb != null) {
+                srcW = fb.getWidth();
+                srcH = fb.getHeight();
+            }
+        }
+        int[] mapped = ScreenT4Buffer.mapPointerThroughLetterbox(px, py, screenWidth, screenHeight, srcW, srcH);
+        dev.pushMouseMovePixel(mapped[0], mapped[1], mapped[2], mapped[3]);
     }
 
     private void flushConsoleIrq() {
@@ -1683,25 +1777,79 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             && hvc.hasTxActivity()
             && (virtioConsoleLastTx || u == null || !u.isRxIrqEnabled());
         if (routeToHvc) {
-            return new OcConsoleBridge.ReplySink() {
+            return new OcConsoleBridge.BoundedReplySink() {
 
                 @Override
                 public void pushRxBytes(byte[] bytes) {
-                    if (deferNativeRam) {
+                    if (deferNativeRam || isNativeRamActive()) {
                         hvc.enqueueRxBytes(bytes);
                         pendingVirtioInputFlush = true;
-                    } else {
+                        return;
+                    }
+                    if (Thread.currentThread() == activeWorkerThread) {
                         hvc.pushRxBytes(bytes);
+                        return;
+                    }
+                    if (!javaSliceExecLock.tryLock()) {
+                        hvc.enqueueRxBytes(bytes);
+                        pendingVirtioInputFlush = true;
+                        return;
+                    }
+                    try {
+                        hvc.pushRxBytes(bytes);
+                    } finally {
+                        javaSliceExecLock.unlock();
+                    }
+                }
+
+                @Override
+                public int getAvailableRxBytes() {
+                    return hvc.getAvailableRxSpace();
+                }
+
+                @Override
+                public boolean pushFramedRxBytes(byte[] prefix, byte[] payload, byte[] suffix) {
+                    if (deferNativeRam || isNativeRamActive()) {
+                        boolean ok = hvc.pushFramedRxBytes(prefix, payload, suffix, false);
+                        if (ok) {
+                            pendingVirtioInputFlush = true;
+                        }
+                        return ok;
+                    }
+                    if (Thread.currentThread() == activeWorkerThread) {
+                        return hvc.pushFramedRxBytes(prefix, payload, suffix, true);
+                    }
+                    if (!javaSliceExecLock.tryLock()) {
+                        boolean ok = hvc.pushFramedRxBytes(prefix, payload, suffix, false);
+                        if (ok) {
+                            pendingVirtioInputFlush = true;
+                        }
+                        return ok;
+                    }
+                    try {
+                        return hvc.pushFramedRxBytes(prefix, payload, suffix, true);
+                    } finally {
+                        javaSliceExecLock.unlock();
                     }
                 }
             };
         }
         if (u != null) {
-            return new OcConsoleBridge.ReplySink() {
+            return new OcConsoleBridge.BoundedReplySink() {
 
                 @Override
                 public void pushRxBytes(byte[] bytes) {
                     u.pushRxBytes(bytes);
+                }
+
+                @Override
+                public int getAvailableRxBytes() {
+                    return u.getAvailableRxSpace();
+                }
+
+                @Override
+                public boolean pushFramedRxBytes(byte[] prefix, byte[] payload, byte[] suffix) {
+                    return u.pushFramedRxBytes(prefix, payload, suffix);
                 }
             };
         }
@@ -1721,15 +1869,29 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private void bindScreenT4Listener(TileEntityScreenT4 screen) {
         TileEntityScreenT4 orig = (screen != null) ? screen.getOrigin() : null;
         TileEntityScreenT4 prev = this.attachedScreenT4;
-        if (prev != null && prev != orig && !prev.isInvalid()) {
+        if (prev != null && prev != orig && !prev.isUnloadedOrInvalid() && prev.getOrigin() != orig) {
             prev.setInputListener(null);
+            prev.setTurboStreamingEnabled(false);
         }
         this.attachedScreenT4 = orig;
         this.pendingScreenT4Bind = (orig == null);
         if (orig == null) {
             return;
         }
-        orig.setInputListener(new TileEntityScreenT4.InputListener() {
+        if (this.gfxAccel != null) {
+            GraphicsAcceleratorEnvironment gfxEnv = this.attachedGfxAccelEnv;
+            if (gfxEnv != null) {
+                gfxEnv.bindRuntimeDevices(this.gfxAccel, this.virtioGfxChannel, orig);
+            } else if (hasGraphicsAcceleratorComponent()) {
+                orig.setTurboStreamingEnabled(this.gfxAccel.isTurboMode());
+            }
+        }
+        orig.setInputListener(new TileEntityScreenT4.GuiLifecycleInputListener() {
+
+            @Override
+            public void onGuiClosed(UUID playerId) {
+                releaseHeldVirtioKeys();
+            }
 
             @Override
             public void onKeyEvent(int lwjglKeyCode, int linuxKeyCode, char typedChar, boolean pressed, int modifiers) {
@@ -1742,14 +1904,22 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     }
                     return;
                 }
+                // Release any lingering key still held in VirtIO Keyboard if a mode switch happened
+                // between key-down and key-up so guest evdev never gets stuck autorepeating.
+                if (!pressed) {
+                    VirtioInputDevice dev = virtioInput;
+                    if (dev != null && linuxKeyCode > 0 && dev.isKeyPressed(linuxKeyCode)) {
+                        dev.pushKey(linuxKeyCode, false);
+                        flushVirtioInputAndIrq(dev);
+                    }
+                    return;
+                }
                 // Text mode (or UEFI / pre-driver): route EXCLUSIVELY to OcConsoleBridge (ttyS0/hvc0), never
                 // VirtIO-Input!
-                if (pressed) {
-                    forwardScreenT4KeyToConsole(lwjglKeyCode, typedChar, modifiers);
-                    flushConsoleIrq();
-                    if (isNativeRamActive()) {
-                        pendingVirtioInputFlush = true;
-                    }
+                forwardScreenT4KeyToConsole(lwjglKeyCode, typedChar, modifiers);
+                flushConsoleIrq();
+                if (isNativeRamActive()) {
+                    pendingVirtioInputFlush = true;
                 }
             }
 
@@ -1758,7 +1928,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 if (isScreenT4PixelPointerInputActive()) {
                     VirtioInputDevice dev = activePixelPointerDevice();
                     if (dev != null) {
-                        dev.pushMouseMovePixel(px, py, screenWidth, screenHeight);
+                        pushPixelPointerMove(dev, px, py, screenWidth, screenHeight);
                         flushVirtioInputAndIrq(dev);
                     }
                     return;
@@ -1785,7 +1955,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 if (isScreenT4PixelPointerInputActive()) {
                     VirtioInputDevice dev = activePixelPointerDevice();
                     if (dev != null) {
-                        dev.pushMouseMovePixel(px, py, screenWidth, screenHeight);
+                        pushPixelPointerMove(dev, px, py, screenWidth, screenHeight);
                         dev.pushMouseButton(button, pressed);
                         flushVirtioInputAndIrq(dev);
                     }
@@ -1812,7 +1982,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 if (isScreenT4PixelPointerInputActive()) {
                     VirtioInputDevice dev = activePixelPointerDevice();
                     if (dev != null) {
-                        dev.pushMouseMovePixel(px, py, screenWidth, screenHeight);
+                        pushPixelPointerMove(dev, px, py, screenWidth, screenHeight);
                         dev.pushMouseWheel(delta);
                         flushVirtioInputAndIrq(dev);
                     }
@@ -1890,12 +2060,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
-    private static byte[] encodeKeyForConsole(int lwjglKey, char typedChar, int modifiers, boolean appCursorKeys) {
+    static byte[] encodeKeyForConsole(int lwjglKey, char typedChar, int modifiers, boolean appCursorKeys) {
+        boolean ctrl = (modifiers & PacketScreenT4Input.MOD_CTRL) != 0;
+        boolean alt = (modifiers & PacketScreenT4Input.MOD_ALT) != 0;
         switch (lwjglKey) {
             case 1: // ESC
                 return new byte[] { 0x1B };
             case 14: // BACKSPACE
-                return new byte[] { 0x7F };
+                return alt ? new byte[] { 0x1B, 0x7F } : new byte[] { 0x7F };
             case 15: // TAB
                 return new byte[] { '\t' };
             case 28: // RETURN
@@ -1948,15 +2120,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             default:
                 break;
         }
-        boolean ctrl = (modifiers & PacketScreenT4Input.MOD_CTRL) != 0;
-        if (ctrl && typedChar >= 1 && typedChar <= 31) {
-            return new byte[] { (byte) typedChar };
+        if (ctrl) {
+            int ctrlByte = TileEntityScreenT4.resolveCtrlByte(lwjglKey, typedChar);
+            if (ctrlByte >= 0) {
+                if (alt) {
+                    return new byte[] { 0x1B, (byte) ctrlByte };
+                }
+                return new byte[] { (byte) ctrlByte };
+            }
         }
         if (typedChar >= 0x20 && typedChar <= 0x7E) {
-            if ((modifiers & PacketScreenT4Input.MOD_ALT) != 0) {
+            if (alt) {
                 return new byte[] { 0x1B, (byte) typedChar };
             }
             return new byte[] { (byte) typedChar };
+        }
+        if (alt && !ctrl) {
+            int altAscii = TileEntityScreenT4.lwjglKeyToLowerAsciiLetter(lwjglKey);
+            if (altAscii > 0) {
+                return new byte[] { 0x1B, (byte) altAscii };
+            }
         }
         if (typedChar >= 0x80) {
             return String.valueOf(typedChar)
@@ -2064,6 +2247,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.pendingExternalSnapshot = null;
         this.pendingUnloadSnapshot = false;
         this.snapshotWrittenThisLifecycle = false;
+        this.lastWrittenSnapshotPointer = null;
         return true;
     }
 
@@ -2100,6 +2284,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.pendingExternalSnapshot = null;
         this.pendingUnloadSnapshot = false;
         this.snapshotWrittenThisLifecycle = false;
+        this.lastWrittenSnapshotPointer = null;
     }
 
     @Override
@@ -2437,7 +2622,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     case NativeCpuBridge.EXIT_UNHANDLED_TRAP:
                         return unhandledTrapError();
                     case NativeCpuBridge.EXIT_SBI_ECALL: {
-                        SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                        SbiHandler.Action sbiAction = sbiHandler.handle(cpu, nativeSession);
                         sliceSteps++;
                         if (sbiAction == SbiHandler.Action.SHUTDOWN) {
                             return new ExecutionResult.Shutdown(false);
@@ -2510,22 +2695,28 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         long syncNanosStart = SparseDiskBlockBackend.getThreadDiskSyncNanos();
         long sliceLimitNanos = maxSliceNanos();
         boolean wasRunningAtEntry = safeMachineIsRunning(machine);
-        clint.advanceFromWallClock(sliceStartNanos, 0L, cpu.getCsrs());
-        drainLinuxSignals();
-        pollVirtioNet();
-        plic.updateCsrs(cpu.getCsrs());
-
-        boolean unlimited = OcRiscVConfig.unlimitedExecutionSpeed;
-        long remaining = unlimited ? Long.MAX_VALUE
-            : Math.max(10_000L, (long) OcRiscVConfig.linuxInstructionsPerTickSlice);
         long sliceSteps = 0L;
-
+        javaSliceExecLock.lock();
+        activeWorkerThread = Thread.currentThread();
         try {
+            clint.advanceFromWallClock(sliceStartNanos, 0L, cpu.getCsrs());
+            drainLinuxSignals();
+            pollVirtioNet();
+            plic.updateCsrs(cpu.getCsrs());
+
+            boolean unlimited = OcRiscVConfig.unlimitedExecutionSpeed;
+            long remaining = unlimited ? Long.MAX_VALUE
+                : Math.max(10_000L, (long) OcRiscVConfig.linuxInstructionsPerTickSlice);
+
             sliceLoop: while (remaining > 0L) {
                 int chunkLimit = (int) Math.min(remaining, JAVA_CHUNK_INSNS);
                 int chunkSteps = 0;
 
                 for (int i = 0; i < chunkLimit; i++) {
+                    if (pendingVirtioInputFlush && (i & 255) == 0) {
+                        pollVirtioNet();
+                        plic.updateCsrs(cpu.getCsrs());
+                    }
                     RiscVCpu.StepOutcome outcome = cpu.step();
                     chunkSteps++;
                     sliceSteps++;
@@ -2623,6 +2814,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 }
             }
         } finally {
+            activeWorkerThread = null;
+            javaSliceExecLock.unlock();
             recordSliceTelemetry(
                 sliceSteps,
                 sliceStartNanos,
@@ -2734,7 +2927,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                             }
                             break;
                         }
-                        SbiHandler.Action sbiAction = sbiHandler.handle(cpu);
+                        SbiHandler.Action sbiAction = sbiHandler.handle(cpu, nativeSession);
                         if (sbiAction == SbiHandler.Action.SHUTDOWN) {
                             return finishLinuxShutdown(false);
                         }
@@ -2955,10 +3148,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     }
                 }
             } else {
-                boolean switchedBack = this.screenT4WasPixelMode || resChanged;
+                boolean leavingPixelMode = this.screenT4WasPixelMode;
+                boolean switchedBack = leavingPixelMode || resChanged;
                 this.screenT4WasPixelMode = false;
                 this.screenT4WasVirtioGpu = false;
                 this.screenT4WasGfxAccel = false;
+                if (leavingPixelMode) {
+                    releaseHeldVirtioKeys();
+                }
                 if (bridge.flushToScreenT4(t4Buf, switchedBack, !hasClassicDisplay)) {
                     flushedAny = true;
                 }
@@ -3315,8 +3512,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private void drainLinuxSignals() {
         VirtioOcBridgeDevice ocBridge = this.virtioOcBridge;
         VirtioScsiDevice scsi = this.virtioScsi;
+        VirtioNetDevice net = this.virtioNet;
         OcConsoleBridge.ReplySink activeSink = (uart != null && consoleBridge != null) ? getActiveConsoleSink() : null;
-        if (activeSink == null && ocBridge == null && scsi == null) {
+        if (activeSink == null && ocBridge == null && scsi == null && net == null) {
             return;
         }
         boolean pushedAny = false;
@@ -3364,6 +3562,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     || "optical_drive".equals(compType)
                     || "optical_burner".equals(compType)) {
                         this.scsiStorageSyncDirty = true;
+                    } else if (OcInternetAccessPolicy.COMPONENT_TYPE_INTERNET.equals(compType) && net != null) {
+                        if (!OcInternetAccessPolicy.hasInternetCard(machine)) {
+                            net.setExternalAccessEnabled(false);
+                            pushedAny = true;
+                        } else if (!isRemoved) {
+                            OcInternetAccessPolicy p = createInternetAccessPolicy();
+                            p.probeInternetComponent();
+                            net.setExternalAccessEnabled(p.isNetworkingEnabled());
+                            pushedAny = true;
+                        }
                     }
             }
             if (activeSink == null) {
@@ -3972,13 +4180,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         // and non-empty optical ISOs are placed FIRST in UEFI drive enumeration for El Torito boot!
         int nextOpticalTarget = VirtioScsiDevice.OPTICAL_TARGET_START;
         if (opticalDrives != null) {
+            for (int i = 0; i < opticalDrives.size(); i++) {
+                OpticalDriveSpec spec = opticalDrives.get(i);
+                if (spec.mountedFsAddr != null && !spec.mountedFsAddr.isEmpty()) {
+                    claimedOpticalFsAddrs.add(spec.mountedFsAddr);
+                }
+            }
             for (int i = 0; i < opticalDrives.size() && nextOpticalTarget <= VirtioScsiDevice.OPTICAL_TARGET_END; i++) {
                 OpticalDriveSpec spec = opticalDrives.get(i);
                 int target = nextOpticalTarget++;
                 String prodId = spec.isBurner ? "Optical Burner  " : "Optical CD-ROM  ";
-                if (spec.mountedFsAddr != null && !spec.mountedFsAddr.isEmpty()) {
-                    claimedOpticalFsAddrs.add(spec.mountedFsAddr);
-                }
                 VirtioBlockDevice.BlockBackend backend = null;
                 String isoPathKey = null;
                 long isoLen = 0L;
@@ -4216,7 +4427,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 String attachedFsAddr = null;
                 String volLabel = null;
                 boolean ro = false;
-                if (dd.mediaFsAddr != null && !dd.mediaFsAddr.isEmpty()) {
+                if (dd.mediaFsAddr != null && !dd.mediaFsAddr.isEmpty()
+                    && !claimedOpticalFsAddrs.contains(dd.mediaFsAddr)) {
                     Integer idx = fsIndexByAddr.get(dd.mediaFsAddr);
                     if (idx != null && !attachedFsIndices.contains(idx)) {
                         BootFsView view = fsViews.get(idx.intValue());
@@ -4267,6 +4479,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 continue;
             }
             BootFsView view = fsViews.get(i);
+            if (view.fsAddr != null && claimedOpticalFsAddrs.contains(view.fsAddr)) {
+                continue;
+            }
             if (!isEligibleOcFloppy(view, tmpAddr)) {
                 continue;
             }
@@ -5591,6 +5806,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.scsiPollTickCounter = 0;
 
         boolean changedAny = false;
+        // Always defer eventq guest-RAM DMA during the server-thread world/disk scan so we never
+        // hold javaSliceExecLock across filesystem I/O or race RamMemory during a Java worker slice.
+        boolean flushEventNow = false;
 
         // 0. Periodically flush dirty writable OC floppies (~1s cadence) so guest writes stay durable.
         if (++scsiFloppyFlushTickCounter >= 4) {
@@ -5623,57 +5841,101 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 flushBackend(scsi.getBackend(target), true);
                 continue;
             }
-            VirtioBlockDevice.BlockBackend prev = scsi.ejectMedia(target);
+            Component opticalComp = null;
+            if (binding.kind == VirtioScsiDevice.TargetKind.OPTICAL) {
+                opticalComp = findVisibleComponent(binding.driveComponentAddr);
+                if (opticalComp != null && opticalComp.host() instanceof TileEntityOpticalBurner
+                    && ((TileEntityOpticalBurner) opticalComp.host()).isBurning()) {
+                    // Reject guest eject while an Optical Burner is actively burning to avoid SCSI desync.
+                    continue;
+                }
+            }
+            VirtioBlockDevice.BlockBackend prev = scsi.ejectMedia(target, flushEventNow);
             flushBackend(prev, true);
             closeBackendQuietly(prev);
             binding.fsComponentAddr = null;
             binding.hostPath = null;
             binding.hostFileLen = 0L;
             binding.hostFileMtime = 0L;
+            binding.failedHostPath = null;
+            binding.failedHostFileLen = 0L;
+            binding.failedHostFileMtime = 0L;
+            binding.failedFsComponentAddr = null;
             binding.label = null;
             binding.backingKind = VmSnapshotStore.BackingKind.EMPTY;
             changedAny = true;
 
-            if (binding.kind == VirtioScsiDevice.TargetKind.OPTICAL && binding.driveComponentAddr != null) {
-                Component comp = findVisibleComponent(binding.driveComponentAddr);
-                if (comp != null && comp.host() instanceof TileEntityOpticalDrive) {
-                    ((TileEntityOpticalDrive) comp.host()).eject(null, null);
-                } else if (comp != null && comp.host() instanceof TileEntityOpticalBurner) {
-                    TileEntityOpticalBurner burner = (TileEntityOpticalBurner) comp.host();
-                    if (!burner.isBurning()) {
-                        burner.ejectFromGui();
-                    }
+            if (binding.kind == VirtioScsiDevice.TargetKind.OPTICAL) {
+                if (opticalComp != null && opticalComp.host() instanceof TileEntityOpticalDrive) {
+                    ((TileEntityOpticalDrive) opticalComp.host()).eject(null, null);
+                } else if (opticalComp != null && opticalComp.host() instanceof TileEntityOpticalBurner) {
+                    ((TileEntityOpticalBurner) opticalComp.host()).ejectFromGui();
                 }
-            } else if (binding.kind == VirtioScsiDevice.TargetKind.FLOPPY && binding.driveComponentAddr != null) {
+            } else if (binding.kind == VirtioScsiDevice.TargetKind.FLOPPY) {
                 tryEjectDiskDriveOnServerThread(binding.driveComponentAddr);
             }
         }
 
         // 2. Sync Optical Drives & Burners (targets 0..7)
-        if (syncOpticalTargetsOnServerThread(scsi)) {
+        Set<String> claimedOpticalFsAddrs = new HashSet<String>();
+        if (syncOpticalTargetsOnServerThread(scsi, claimedOpticalFsAddrs, flushEventNow)) {
             changedAny = true;
         }
 
         // 3. Sync OC Floppy Disk Drives & standalone floppies (targets 8..15)
-        if (syncFloppyTargetsOnServerThread(scsi)) {
+        if (syncFloppyTargetsOnServerThread(scsi, claimedOpticalFsAddrs, flushEventNow)) {
             changedAny = true;
         }
 
         // 4. Sync Dynamic Hot-Add / Hot-Remove External HDDs (targets 16..23)
-        if (syncHotplugHddTargetsOnServerThread(scsi)) {
+        if (syncHotplugHddTargetsOnServerThread(scsi, claimedOpticalFsAddrs, flushEventNow)) {
             changedAny = true;
         }
 
-        if ((changedAny || scsi.getInterruptStatus() != 0) && plic != null && cpu != null) {
-            plic.updateCsrs(cpu.getCsrs());
+        if (changedAny || scsi.getPendingEventCount() > 0) {
+            flushScsiEventsAndIrq(scsi);
         }
     }
 
-    private boolean syncOpticalTargetsOnServerThread(VirtioScsiDevice scsi) {
+    private void flushScsiEventsAndIrq(VirtioScsiDevice scsi) {
+        if (scsi == null) {
+            return;
+        }
+        if (isNativeRamActive()) {
+            // Defer guest-RAM eventq DMA and PLIC CSR sync to the OC Worker Thread!
+            this.pendingVirtioInputFlush = true;
+            return;
+        }
+        if (Thread.currentThread() == this.activeWorkerThread) {
+            scsi.pollEvents();
+            flushConsoleIrq();
+            return;
+        }
+        if (!javaSliceExecLock.tryLock()) {
+            // Java-mode worker slice is actively executing cpu.step(); defer guest-RAM eventq
+            // writes to pollVirtioNet() on the OC worker thread so RamMemory is never raced!
+            this.pendingVirtioInputFlush = true;
+            return;
+        }
+        try {
+            if (isNativeRamActive()) {
+                this.pendingVirtioInputFlush = true;
+                return;
+            }
+            scsi.pollEvents();
+            flushConsoleIrq();
+        } finally {
+            javaSliceExecLock.unlock();
+        }
+    }
+
+    private boolean syncOpticalTargetsOnServerThread(VirtioScsiDevice scsi, Set<String> outClaimedOpticalFsAddrs,
+        boolean flushEventNow) {
         boolean changed = false;
         List<OpticalDriveSpec> liveOptical = collectOpticalDrivesOnServerThread();
         Map<String, OpticalDriveSpec> liveByDriveAddr = new HashMap<String, OpticalDriveSpec>();
-        Set<String> claimedOpticalFsAddrs = new HashSet<String>();
+        Set<String> claimedOpticalFsAddrs = (outClaimedOpticalFsAddrs != null) ? outClaimedOpticalFsAddrs
+            : new HashSet<String>();
         for (int i = 0; i < liveOptical.size(); i++) {
             OpticalDriveSpec spec = liveOptical.get(i);
             liveByDriveAddr.put(spec.driveAddr, spec);
@@ -5692,7 +5954,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             if (b.driveComponentAddr != null) {
                 OpticalDriveSpec live = liveByDriveAddr.get(b.driveComponentAddr);
                 if (live == null) {
-                    closeBackendQuietly(scsi.detachTarget(t, true));
+                    closeBackendQuietly(scsi.detachTarget(t, true, flushEventNow));
                     scsiTargetBindings[t] = null;
                     changed = true;
                     continue;
@@ -5706,32 +5968,66 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 long newMtime = (newPath != null) ? iso.lastModified() : 0L;
                 if (!equalsNullableStr(newPath, b.hostPath) || newLen != b.hostFileLen || newMtime != b.hostFileMtime) {
                     if (newPath != null) {
-                        try {
-                            VirtioBlockDevice.FileBlockBackend nb = new VirtioBlockDevice.FileBlockBackend(iso, true);
-                            closeBackendQuietly(scsi.replaceMedia(t, nb, iso.getName()));
+                        if (equalsNullableStr(newPath, b.failedHostPath) && newLen == b.failedHostFileLen
+                            && newMtime == b.failedHostFileMtime) {
                             b.fsComponentAddr = live.mountedFsAddr;
-                            b.hostPath = newPath;
-                            b.hostFileLen = newLen;
-                            b.hostFileMtime = newMtime;
-                            b.label = iso.getName();
-                            b.backingKind = VmSnapshotStore.BackingKind.CDROM_ISO;
-                            changed = true;
-                        } catch (IOException ignored) {}
+                        } else {
+                            try {
+                                VirtioBlockDevice.FileBlockBackend nb = new VirtioBlockDevice.FileBlockBackend(
+                                    iso,
+                                    true);
+                                closeBackendQuietly(scsi.replaceMedia(t, nb, iso.getName(), flushEventNow));
+                                b.fsComponentAddr = live.mountedFsAddr;
+                                b.hostPath = newPath;
+                                b.hostFileLen = newLen;
+                                b.hostFileMtime = newMtime;
+                                b.failedHostPath = null;
+                                b.failedHostFileLen = 0L;
+                                b.failedHostFileMtime = 0L;
+                                b.label = iso.getName();
+                                b.backingKind = VmSnapshotStore.BackingKind.CDROM_ISO;
+                                changed = true;
+                            } catch (IOException ignored) {
+                                VirtioBlockDevice.BlockBackend old = scsi.ejectMedia(t, flushEventNow);
+                                closeBackendQuietly(old);
+                                b.fsComponentAddr = live.mountedFsAddr;
+                                b.hostPath = null;
+                                b.hostFileLen = 0L;
+                                b.hostFileMtime = 0L;
+                                b.failedHostPath = newPath;
+                                b.failedHostFileLen = newLen;
+                                b.failedHostFileMtime = newMtime;
+                                b.label = null;
+                                b.backingKind = VmSnapshotStore.BackingKind.EMPTY;
+                                if (old != null) {
+                                    changed = true;
+                                }
+                            }
+                        }
                     } else {
-                        closeBackendQuietly(scsi.ejectMedia(t));
-                        b.fsComponentAddr = null;
+                        VirtioBlockDevice.BlockBackend old = scsi.ejectMedia(t, flushEventNow);
+                        closeBackendQuietly(old);
+                        b.fsComponentAddr = live.mountedFsAddr;
                         b.hostPath = null;
                         b.hostFileLen = 0L;
                         b.hostFileMtime = 0L;
+                        b.failedHostPath = null;
+                        b.failedHostFileLen = 0L;
+                        b.failedHostFileMtime = 0L;
                         b.label = null;
                         b.backingKind = VmSnapshotStore.BackingKind.EMPTY;
-                        changed = true;
+                        if (old != null) {
+                            changed = true;
+                        }
                     }
+                } else {
+                    // Always track optical drive's mounted filesystem (including built-in Live CDs without ISO files).
+                    b.fsComponentAddr = live.mountedFsAddr;
                 }
             } else if (b.fsComponentAddr != null) {
                 if (findVisibleComponent(b.fsComponentAddr) == null
                     || claimedOpticalFsAddrs.contains(b.fsComponentAddr)) {
-                    closeBackendQuietly(scsi.detachTarget(t, true));
+                    closeBackendQuietly(scsi.detachTarget(t, true, flushEventNow));
                     scsiTargetBindings[t] = null;
                     changed = true;
                 } else {
@@ -5755,22 +6051,31 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             String isoPath = null;
             long isoLen = 0L;
             long isoMtime = 0L;
+            String failedPath = null;
+            long failedLen = 0L;
+            long failedMtime = 0L;
             String label = null;
             if (spec.isoFile != null && spec.isoFile.isFile()
                 && spec.isoFile.length() >= VirtioBlockDevice.SECTOR_SIZE) {
+                String candidatePath = canonicalOrAbsPath(spec.isoFile);
+                long candidateLen = spec.isoFile.length();
+                long candidateMtime = spec.isoFile.lastModified();
                 try {
                     nb = new VirtioBlockDevice.FileBlockBackend(spec.isoFile, true);
-                    isoPath = canonicalOrAbsPath(spec.isoFile);
-                    isoLen = spec.isoFile.length();
-                    isoMtime = spec.isoFile.lastModified();
+                    isoPath = candidatePath;
+                    isoLen = candidateLen;
+                    isoMtime = candidateMtime;
                     label = spec.isoFile.getName();
                 } catch (IOException ignored) {
                     nb = null;
+                    failedPath = candidatePath;
+                    failedLen = candidateLen;
+                    failedMtime = candidateMtime;
                 }
             }
             String prodId = spec.isBurner ? "Optical Burner  " : "Optical CD-ROM  ";
-            scsi.attachTarget(freeTarget, VirtioScsiDevice.TargetKind.OPTICAL, nb, prodId, label, true);
-            scsiTargetBindings[freeTarget] = new ScsiTargetBinding(
+            scsi.attachTarget(freeTarget, VirtioScsiDevice.TargetKind.OPTICAL, nb, prodId, label, true, flushEventNow);
+            ScsiTargetBinding newBinding = new ScsiTargetBinding(
                 freeTarget,
                 VirtioScsiDevice.TargetKind.OPTICAL,
                 spec.driveAddr,
@@ -5783,6 +6088,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 prodId,
                 nb != null ? VmSnapshotStore.BackingKind.CDROM_ISO : VmSnapshotStore.BackingKind.EMPTY,
                 true);
+            newBinding.failedHostPath = failedPath;
+            newBinding.failedHostFileLen = failedLen;
+            newBinding.failedHostFileMtime = failedMtime;
+            scsiTargetBindings[freeTarget] = newBinding;
             changed = true;
         }
 
@@ -5811,7 +6120,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     nb,
                     "Optical CD-ROM  ",
                     iso.getName(),
-                    true);
+                    true,
+                    flushEventNow);
                 scsiTargetBindings[freeTarget] = new ScsiTargetBinding(
                     freeTarget,
                     VirtioScsiDevice.TargetKind.OPTICAL,
@@ -5831,7 +6141,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return changed;
     }
 
-    private boolean syncFloppyTargetsOnServerThread(VirtioScsiDevice scsi) {
+    private boolean syncFloppyTargetsOnServerThread(VirtioScsiDevice scsi, Set<String> claimedOpticalFsAddrs,
+        boolean flushEventNow) {
         boolean changed = false;
         String tmpAddr = machine.tmpAddress();
         List<DiskDriveSpec> liveDiskDrives = collectDiskDrivesOnServerThread();
@@ -5855,7 +6166,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             if (b.driveComponentAddr != null) {
                 DiskDriveSpec live = liveByDriveAddr.get(b.driveComponentAddr);
                 if (live == null) {
-                    VirtioBlockDevice.BlockBackend old = scsi.detachTarget(t, true);
+                    VirtioBlockDevice.BlockBackend old = scsi.detachTarget(t, true, flushEventNow);
                     flushBackend(old, true);
                     closeBackendQuietly(old);
                     scsiTargetBindings[t] = null;
@@ -5866,39 +6177,67 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 String newFsAddr = live.mediaFsAddr;
                 if (!equalsNullableStr(newFsAddr, b.fsComponentAddr)) {
                     if (newFsAddr != null && !newFsAddr.isEmpty()) {
-                        li.cil.oc.api.fs.FileSystem directFs = tryGetDirectFileSystem(newFsAddr);
-                        BootFsView view = new BootFsView(newFsAddr, directFs, tryGetComponentLabel(newFsAddr));
-                        if (isEligibleOcFloppy(view, tmpAddr)) {
-                            boolean ro = safeIsReadOnly(directFs);
-                            String volLabel = (view.label != null && !view.label.trim()
-                                .isEmpty()) ? view.label : "OC FLOPPY";
-                            try {
-                                OcFloppyBlockBackend nb = new OcFloppyBlockBackend(directFs, volLabel, ro);
-                                VirtioBlockDevice.BlockBackend old = scsi.replaceMedia(t, nb, volLabel);
+                        if (!equalsNullableStr(newFsAddr, b.failedFsComponentAddr)) {
+                            li.cil.oc.api.fs.FileSystem directFs = tryGetDirectFileSystem(newFsAddr);
+                            BootFsView view = new BootFsView(newFsAddr, directFs, tryGetComponentLabel(newFsAddr));
+                            boolean mountedNew = false;
+                            boolean eligible = directFs != null
+                                && (claimedOpticalFsAddrs == null || !claimedOpticalFsAddrs.contains(newFsAddr))
+                                && isEligibleOcFloppy(view, tmpAddr);
+                            if (eligible) {
+                                boolean ro = safeIsReadOnly(directFs);
+                                String volLabel = (view.label != null && !view.label.trim()
+                                    .isEmpty()) ? view.label : "OC FLOPPY";
+                                try {
+                                    OcFloppyBlockBackend nb = new OcFloppyBlockBackend(directFs, volLabel, ro);
+                                    VirtioBlockDevice.BlockBackend old = scsi
+                                        .replaceMedia(t, nb, volLabel, flushEventNow);
+                                    flushBackend(old, true);
+                                    closeBackendQuietly(old);
+                                    b.fsComponentAddr = newFsAddr;
+                                    b.failedFsComponentAddr = null;
+                                    b.label = volLabel;
+                                    b.backingKind = VmSnapshotStore.BackingKind.FLOPPY;
+                                    b.readOnly = ro;
+                                    mountedNew = true;
+                                    changed = true;
+                                } catch (IOException ignored) {}
+                            }
+                            if (!mountedNew) {
+                                // Replacement is ineligible or unreadable: explicitly eject any stale media!
+                                VirtioBlockDevice.BlockBackend old = scsi.ejectMedia(t, flushEventNow);
                                 flushBackend(old, true);
                                 closeBackendQuietly(old);
-                                b.fsComponentAddr = newFsAddr;
-                                b.label = volLabel;
-                                b.backingKind = VmSnapshotStore.BackingKind.FLOPPY;
-                                b.readOnly = ro;
-                                changed = true;
-                            } catch (IOException ignored) {}
+                                b.fsComponentAddr = null;
+                                b.label = null;
+                                b.backingKind = VmSnapshotStore.BackingKind.EMPTY;
+                                b.readOnly = false;
+                                if (directFs != null) {
+                                    b.failedFsComponentAddr = newFsAddr;
+                                }
+                                if (old != null) {
+                                    changed = true;
+                                }
+                            }
                         }
                     } else {
-                        VirtioBlockDevice.BlockBackend old = scsi.ejectMedia(t);
+                        VirtioBlockDevice.BlockBackend old = scsi.ejectMedia(t, flushEventNow);
                         flushBackend(old, true);
                         closeBackendQuietly(old);
                         b.fsComponentAddr = null;
+                        b.failedFsComponentAddr = null;
                         b.label = null;
                         b.backingKind = VmSnapshotStore.BackingKind.EMPTY;
                         b.readOnly = false;
-                        changed = true;
+                        if (old != null) {
+                            changed = true;
+                        }
                     }
                 }
             } else if (b.fsComponentAddr != null) {
-                if (findVisibleComponent(b.fsComponentAddr) == null
-                    || claimedFloppyFsAddrs.contains(b.fsComponentAddr)) {
-                    VirtioBlockDevice.BlockBackend old = scsi.detachTarget(t, true);
+                if (findVisibleComponent(b.fsComponentAddr) == null || claimedFloppyFsAddrs.contains(b.fsComponentAddr)
+                    || (claimedOpticalFsAddrs != null && claimedOpticalFsAddrs.contains(b.fsComponentAddr))) {
+                    VirtioBlockDevice.BlockBackend old = scsi.detachTarget(t, true, flushEventNow);
                     flushBackend(old, true);
                     closeBackendQuietly(old);
                     scsiTargetBindings[t] = null;
@@ -5922,12 +6261,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
             OcFloppyBlockBackend nb = null;
             String attachedFsAddr = null;
+            String failedFsAddr = null;
             String volLabel = null;
             boolean ro = false;
             if (dd.mediaFsAddr != null && !dd.mediaFsAddr.isEmpty()) {
                 li.cil.oc.api.fs.FileSystem directFs = tryGetDirectFileSystem(dd.mediaFsAddr);
                 BootFsView view = new BootFsView(dd.mediaFsAddr, directFs, tryGetComponentLabel(dd.mediaFsAddr));
-                if (isEligibleOcFloppy(view, tmpAddr)) {
+                boolean eligible = directFs != null
+                    && (claimedOpticalFsAddrs == null || !claimedOpticalFsAddrs.contains(dd.mediaFsAddr))
+                    && isEligibleOcFloppy(view, tmpAddr);
+                if (eligible) {
                     ro = safeIsReadOnly(directFs);
                     volLabel = (view.label != null && !view.label.trim()
                         .isEmpty()) ? view.label : "OC FLOPPY";
@@ -5936,11 +6279,21 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         attachedFsAddr = dd.mediaFsAddr;
                     } catch (IOException ignored) {
                         nb = null;
+                        failedFsAddr = dd.mediaFsAddr;
                     }
+                } else if (directFs != null) {
+                    failedFsAddr = dd.mediaFsAddr;
                 }
             }
-            scsi.attachTarget(freeTarget, VirtioScsiDevice.TargetKind.FLOPPY, nb, "OC Floppy Drive ", volLabel, true);
-            scsiTargetBindings[freeTarget] = new ScsiTargetBinding(
+            scsi.attachTarget(
+                freeTarget,
+                VirtioScsiDevice.TargetKind.FLOPPY,
+                nb,
+                "OC Floppy Drive ",
+                volLabel,
+                true,
+                flushEventNow);
+            ScsiTargetBinding newBinding = new ScsiTargetBinding(
                 freeTarget,
                 VirtioScsiDevice.TargetKind.FLOPPY,
                 dd.driveAddr,
@@ -5953,12 +6306,17 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 "OC Floppy Drive ",
                 nb != null ? VmSnapshotStore.BackingKind.FLOPPY : VmSnapshotStore.BackingKind.EMPTY,
                 ro);
+            newBinding.failedFsComponentAddr = failedFsAddr;
+            scsiTargetBindings[freeTarget] = newBinding;
             changed = true;
         }
 
         // Attach newly connected standalone floppy filesystems (not inside a disk_drive, optical/HDD SCSI, tmpfs,
         // or boot VirtIO-Blk HDD).
         Set<String> boundOtherScsiFsAddrs = new HashSet<String>();
+        if (claimedOpticalFsAddrs != null) {
+            boundOtherScsiFsAddrs.addAll(claimedOpticalFsAddrs);
+        }
         for (int t = VirtioScsiDevice.OPTICAL_TARGET_START; t <= VirtioScsiDevice.OPTICAL_TARGET_END; t++) {
             ScsiTargetBinding b = scsiTargetBindings[t];
             if (b != null && b.fsComponentAddr != null) {
@@ -6003,7 +6361,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     nb,
                     "OC Floppy Drive ",
                     volLabel,
-                    true);
+                    true,
+                    flushEventNow);
                 scsiTargetBindings[freeTarget] = new ScsiTargetBinding(
                     freeTarget,
                     VirtioScsiDevice.TargetKind.FLOPPY,
@@ -6023,11 +6382,15 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return changed;
     }
 
-    private boolean syncHotplugHddTargetsOnServerThread(VirtioScsiDevice scsi) {
+    private boolean syncHotplugHddTargetsOnServerThread(VirtioScsiDevice scsi, Set<String> claimedOpticalFsAddrs,
+        boolean flushEventNow) {
         boolean changed = false;
         String tmpAddr = machine.tmpAddress();
         Set<String> boundHddAddrs = new HashSet<String>();
         Set<String> boundHddPaths = new HashSet<String>(bootVirtioBlkHostPaths);
+        if (claimedOpticalFsAddrs != null) {
+            boundHddAddrs.addAll(claimedOpticalFsAddrs);
+        }
 
         // Exclude filesystems already bound on optical/floppy SCSI targets (0..15) so mounted floppies
         // are never double-attached as HDDs and incur zero steady-state stat()/getLabel churn.
@@ -6045,7 +6408,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 continue;
             }
             if (b.fsComponentAddr == null || findVisibleComponent(b.fsComponentAddr) == null) {
-                VirtioBlockDevice.BlockBackend old = scsi.detachTarget(t, true);
+                VirtioBlockDevice.BlockBackend old = scsi.detachTarget(t, true, flushEventNow);
                 flushBackend(old, true);
                 closeBackendQuietly(old);
                 scsiTargetBindings[t] = null;
@@ -6058,9 +6421,18 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
         }
 
+        // Avoid opening/creating/fsyncing any .svhd or raw image when all external HDD SCSI slots (16..23) are full!
+        if (scsi.findFreeTarget(VirtioScsiDevice.HDD_TARGET_START, VirtioScsiDevice.HDD_TARGET_END) < 0) {
+            return changed;
+        }
+
         // 2. Detect newly hot-added managed OC HDD filesystems (>= 1 MiB or explicit raw .img).
         List<String> allFs = findComponentsOfType("filesystem");
         for (int i = 0; i < allFs.size(); i++) {
+            int freeTarget = scsi.findFreeTarget(VirtioScsiDevice.HDD_TARGET_START, VirtioScsiDevice.HDD_TARGET_END);
+            if (freeTarget < 0) {
+                break;
+            }
             String fsAddr = allFs.get(i);
             if (fsAddr == null || fsAddr.equals(tmpAddr)
                 || bootVirtioBlkComponentAddrs.contains(fsAddr)
@@ -6127,13 +6499,15 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             if (label == null) {
                 label = formatHddDriveLabel(fsAddr, tryGetComponentLabel(fsAddr), "OC-HDD");
             }
-            int freeTarget = scsi.findFreeTarget(VirtioScsiDevice.HDD_TARGET_START, VirtioScsiDevice.HDD_TARGET_END);
-            if (freeTarget < 0) {
-                closeBackendQuietly(backend);
-                break;
-            }
             File hf = (hostPathKey != null) ? new File(hostPathKey) : null;
-            scsi.attachTarget(freeTarget, VirtioScsiDevice.TargetKind.HDD, backend, "OC External HDD ", label, true);
+            scsi.attachTarget(
+                freeTarget,
+                VirtioScsiDevice.TargetKind.HDD,
+                backend,
+                "OC External HDD ",
+                label,
+                true,
+                flushEventNow);
             scsiTargetBindings[freeTarget] = new ScsiTargetBinding(
                 freeTarget,
                 VirtioScsiDevice.TargetKind.HDD,
@@ -6155,8 +6529,15 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
 
         // 3. Detect newly hot-added unmanaged OC "drive" components.
+        if (scsi.findFreeTarget(VirtioScsiDevice.HDD_TARGET_START, VirtioScsiDevice.HDD_TARGET_END) < 0) {
+            return changed;
+        }
         List<String> driveAddrs = findComponentsOfType("drive");
         for (int i = 0; i < driveAddrs.size(); i++) {
+            int freeTarget = scsi.findFreeTarget(VirtioScsiDevice.HDD_TARGET_START, VirtioScsiDevice.HDD_TARGET_END);
+            if (freeTarget < 0) {
+                break;
+            }
             String driveAddr = driveAddrs.get(i);
             if (driveAddr == null || bootVirtioBlkComponentAddrs.contains(driveAddr)
                 || boundHddAddrs.contains(driveAddr)) {
@@ -6170,11 +6551,6 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             if (backend == null) {
                 continue;
             }
-            int freeTarget = scsi.findFreeTarget(VirtioScsiDevice.HDD_TARGET_START, VirtioScsiDevice.HDD_TARGET_END);
-            if (freeTarget < 0) {
-                closeBackendQuietly(backend);
-                break;
-            }
             String label = formatHddDriveLabel(driveAddr, tryGetComponentLabel(driveAddr), "OC-Drive");
             String savePathKey = null;
             if (backend instanceof UnmanagedOcDriveBackend) {
@@ -6183,7 +6559,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     savePathKey = canonicalOrAbsPath(sp);
                 }
             }
-            scsi.attachTarget(freeTarget, VirtioScsiDevice.TargetKind.HDD, backend, "OC External HDD ", label, true);
+            scsi.attachTarget(
+                freeTarget,
+                VirtioScsiDevice.TargetKind.HDD,
+                backend,
+                "OC External HDD ",
+                label,
+                true,
+                flushEventNow);
             scsiTargetBindings[freeTarget] = new ScsiTargetBinding(
                 freeTarget,
                 VirtioScsiDevice.TargetKind.HDD,
@@ -7207,7 +7590,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (gfxAccel != null) {
             meta.setBoolean("hasGfxAccel", true);
             NBTTagCompound gfxTag = new NBTTagCompound();
-            gfxAccel.save(gfxTag);
+            // Stream full Deflate-compressed frontBuffer/backBuffer in the external .ocsnap
+            // payload (via VmSnapshotStore.GFX_ACCEL_INLINE_SLOT) instead of the 256 KiB NBT cap!
+            gfxAccel.saveMetadataOnly(gfxTag);
             meta.setTag("gfxAccel", gfxTag);
             if (virtioGfxChannel != null) {
                 NBTTagCompound chTag = new NBTTagCompound();
@@ -7384,7 +7769,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         try {
             VmSnapshotStore.SnapshotWriteResult res = VmSnapshotStore
-                .writeSnapshot(targetFile, snapshotId, cpu.getRam(), meta, framebuffer, inlineBlocks);
+                .writeSnapshot(targetFile, snapshotId, cpu.getRam(), meta, framebuffer, gfxAccel, inlineBlocks);
             OcRiscVMod.LOG.info(
                 "Saved external RISC-V VM snapshot {} ({} RAM pages, {} KiB compressed, {} VirtIO block(s) in {} ms)",
                 res.snapshotFile.getName(),
@@ -7433,6 +7818,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.pendingVirtioNetState = null;
         this.pendingExternalSnapshot = null;
         this.snapshotWrittenThisLifecycle = false;
+        this.lastWrittenSnapshotPointer = null;
         if (cpu != null) {
             cpu.getRam()
                 .clear();
@@ -7501,6 +7887,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         final VirtioBlockDevice.BlockBackend[] restoredScsiBackends = new VirtioBlockDevice.BlockBackend[VirtioScsiDevice.MAX_TARGETS];
         final Map<Integer, li.cil.oc.api.fs.FileSystem> scsiFloppyFsByTarget = new HashMap<Integer, li.cil.oc.api.fs.FileSystem>();
         final FramebufferDevice[] restoredFb = new FramebufferDevice[1];
+        final byte[][] restoredGfxPixels = new byte[1][];
         boolean ownershipTransferred = false;
 
         try {
@@ -7676,6 +8063,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                                     restoredScsiSenseStates.add(
                                         raw.hasKey("senseState") ? raw.getCompoundTag("senseState")
                                             : new NBTTagCompound());
+                                    if (!finalAttempt) {
+                                        if (tm.driveComponentAddr != null && !tm.driveComponentAddr.isEmpty()
+                                            && findVisibleComponent(tm.driveComponentAddr) == null) {
+                                            return VmSnapshotStore.PrepareStatus.DEFER_FOR_COMPONENTS;
+                                        }
+                                        if (tm.fsComponentAddr != null && !tm.fsComponentAddr.isEmpty()
+                                            && findVisibleComponent(tm.fsComponentAddr) == null) {
+                                            return VmSnapshotStore.PrepareStatus.DEFER_FOR_COMPONENTS;
+                                        }
+                                    }
                                     try {
                                         if (tm.backingKind == VmSnapshotStore.BackingKind.EMPTY) {
                                             restoredScsiBackends[tm.target] = null;
@@ -7792,6 +8189,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
                     @Override
                     public void attachInlineBlockImage(int slotIndex, byte[] imageBytes) throws IOException {
+                        if (slotIndex == VmSnapshotStore.GFX_ACCEL_INLINE_SLOT) {
+                            restoredGfxPixels[0] = imageBytes;
+                            return;
+                        }
                         if (slotIndex >= VmSnapshotStore.SCSI_INLINE_SLOT_BASE) {
                             int target = slotIndex - VmSnapshotStore.SCSI_INLINE_SLOT_BASE;
                             if (target < 0 || target >= VirtioScsiDevice.MAX_TARGETS) {
@@ -7979,6 +8380,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 if (meta.hasKey("gfxAccel")) {
                     this.gfxAccel.load(meta.getCompoundTag("gfxAccel"));
                 }
+                if (restoredGfxPixels[0] != null) {
+                    try {
+                        this.gfxAccel.importSnapshotPixels(restoredGfxPixels[0]);
+                    } catch (IOException e) {
+                        OcRiscVMod.LOG.warn(
+                            "Failed to restore GfxAccel snapshot pixel buffer ({}): {}",
+                            snapFile.getName(),
+                            e.getMessage());
+                    }
+                }
                 this.virtioGfxChannel = new VirtioGfxChannelDevice(cpu.getRam(), plic, this.gfxAccel);
                 if (meta.hasKey("virtioGfxChannel")) {
                     this.virtioGfxChannel.load(meta.getCompoundTag("virtioGfxChannel"));
@@ -8096,6 +8507,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             this.bufferedSignal = null;
             this.pendingExternalSnapshot = null;
             this.snapshotWrittenThisLifecycle = false;
+            this.lastWrittenSnapshotPointer = null;
 
             if (nativeSession != null && nativeSession.isOpen()) {
                 nativeSession.setJitEnabled(OcRiscVConfig.enableNativeJit);
@@ -8189,6 +8601,15 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             nbt.setTag(NBT_ROOT, pointerTag);
             return;
         }
+        // 0b. If an atomic external snapshot was already written during this unload/shutdown
+        // lifecycle (with runThreaded() quiesced until close()), return a copy of its exact
+        // pointer NBT on repeat save() calls rather than clobbering it with coldBootOnReload=true
+        // or rewriting the deterministic .ocsnap file with a conflicting snapshotId.
+        NBTTagCompound cachedPointer = this.lastWrittenSnapshotPointer;
+        if (this.snapshotWrittenThisLifecycle && cachedPointer != null) {
+            nbt.setTag(NBT_ROOT, cachedPointer.copy());
+            return;
+        }
         boolean shutdownOrUnload = shouldWriteExternalSnapshot();
         long allocatedRamBytes = (long) cpu.getRam()
             .getAllocatedPageCount() * (long) RamMemory.PAGE_SIZE;
@@ -8208,6 +8629,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             NBTTagCompound extPointer = tryWriteExternalSnapshot();
             if (extPointer != null) {
                 this.pendingUnloadSnapshot = false;
+                this.lastWrittenSnapshotPointer = (NBTTagCompound) extPointer.copy();
                 this.snapshotWrittenThisLifecycle = true;
                 nbt.setTag(NBT_ROOT, extPointer);
                 return;
@@ -8307,6 +8729,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (!nbt.hasKey(NBT_ROOT)) {
             return;
         }
+        this.snapshotWrittenThisLifecycle = false;
+        this.lastWrittenSnapshotPointer = null;
         NBTTagCompound tag = nbt.getCompoundTag(NBT_ROOT);
         long savedMem = tag.hasKey("memoryBytesLong") ? tag.getLong("memoryBytesLong")
             : (long) tag.getInteger("memoryBytes");
@@ -8637,6 +9061,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         String hostPath;
         long hostFileLen;
         long hostFileMtime;
+        String failedHostPath;
+        long failedHostFileLen;
+        long failedHostFileMtime;
+        String failedFsComponentAddr;
         String label;
         String productId;
         VmSnapshotStore.BackingKind backingKind;

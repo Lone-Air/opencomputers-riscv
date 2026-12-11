@@ -11,6 +11,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.lang.reflect.InvocationHandler;
@@ -40,6 +41,10 @@ import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
 import com.ocriscv.cpu.NativeLoader;
 import com.ocriscv.cpu.RamMemory;
+import com.ocriscv.display.GraphicsAcceleratorEnvironment;
+import com.ocriscv.display.TileEntityScreenT4;
+import com.ocriscv.optical.TileEntityOpticalDrive;
+import com.ocriscv.platform.GfxAccelDevice;
 import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioScsiDevice;
@@ -47,6 +52,8 @@ import com.ocriscv.platform.VirtioScsiDevice;
 import li.cil.oc.api.fs.FileSystem;
 import li.cil.oc.api.fs.Handle;
 import li.cil.oc.api.fs.Mode;
+import li.cil.oc.api.machine.Arguments;
+import li.cil.oc.api.machine.Context;
 import li.cil.oc.api.machine.ExecutionResult;
 import li.cil.oc.api.machine.Machine;
 import li.cil.oc.api.machine.MachineHost;
@@ -983,6 +990,358 @@ public class VmSnapshotTest {
         }
     }
 
+    @Test
+    public void testVirtioScsiOpticalAndExternalHddSnapshotDefersUntilComponentsConnect() throws Exception {
+        OcRiscVConfig.enableNativeAccelerator = false;
+        String machineUuid = "vm-scsi-defer-connect";
+        final int ramSize = 16 * 1024 * 1024;
+        final long markerAddr = RamMemory.RAM_BASE + (5L * 1024L * 1024L);
+        File snapFile = new File(snapshotDir, machineUuid + ".ocsnap");
+        File isoFile = new File(tempDir, "snap_live_cd.iso");
+        try (FileOutputStream fos = new FileOutputStream(isoFile)) {
+            fos.write(new byte[8192]);
+        }
+        File worldDir = new File(tempDir, "scsi_defer_world");
+        File ocDir = new File(worldDir, "opencomputers");
+        File extHddDir = new File(ocDir, "ext-hdd-1");
+        assertTrue(extHddDir.mkdirs());
+
+        NBTTagCompound savedNbt = new NBTTagCompound();
+        // Phase 1: Boot VM with an ISO optical_drive (target 0), an EMPTY optical_drive (target 1),
+        // and a hot-added external SCSI HDD (target 16), then save shutdown snapshot!
+        SnapSimEnv env1 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env1.addMemoryKernelFs("fs-kernel", buildUartSpinLinuxImage());
+        env1.addOpticalDrive("opt-iso", new SnapOpticalDrive(isoFile, "fs-iso-1"));
+        env1.addHostFilesystem("fs-iso-1", new File(tempDir, "iso_fs_dummy"), 0L, "iso-1");
+        env1.addOpticalDrive("opt-empty", new SnapOpticalDrive(null, null));
+
+        RiscVArchitecture arch1 = env1.createArch(ramSize);
+        assertTrue(arch1.initialize());
+        try {
+            bootArchIntoLinux(arch1, 20);
+            assertNotNull(arch1.getVirtioScsi());
+            // Hot-add external HDD on SCSI target 16
+            env1.addHostFilesystem("ext-hdd-1", extHddDir, 4L * 1024L * 1024L, "ext-hdd-1");
+            arch1.syncScsiStorageOnServerThread(true);
+            assertNotNull(
+                "Target 0 (CDROM_ISO) must be attached",
+                arch1.getVirtioScsi()
+                    .getTarget(0));
+            assertTrue(
+                "Target 0 must have ISO media",
+                arch1.getVirtioScsi()
+                    .getTarget(0)
+                    .hasMedia());
+            assertNotNull(
+                "Target 1 (EMPTY optical) must be attached",
+                arch1.getVirtioScsi()
+                    .getTarget(1));
+            assertNotNull(
+                "Target 16 (HDD_SVHD) must be attached",
+                arch1.getVirtioScsi()
+                    .getTarget(VirtioScsiDevice.HDD_TARGET_START));
+
+            arch1.getCpu()
+                .getRam()
+                .write64(markerAddr, 0xCAFE_BABE_1234_5678L);
+            OcRiscVMod.setServerStoppingForTest(true);
+            arch1.save(savedNbt);
+            OcRiscVMod.setServerStoppingForTest(false);
+            assertTrue("Expected shutdown .ocsnap on disk", snapFile.isFile());
+        } finally {
+            arch1.close();
+        }
+
+        // Phase 2: Reload BEFORE optical drives & external HDD connect on the OC network!
+        SnapSimEnv env2 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env2.addMemoryKernelFs("fs-kernel", buildUartSpinLinuxImage());
+        RiscVArchitecture arch2 = env2.createArch(ramSize);
+        assertTrue(arch2.initialize());
+        try {
+            arch2.load(savedNbt);
+            assertFalse(
+                "Snapshot with SCSI CDROM_ISO/EMPTY/HDD_SVHD must DEFER until OC components connect",
+                arch2.isInitialized());
+            assertTrue("Deferred snapshot file must stay on disk until components connect", snapFile.isFile());
+
+            // Connect optical drives & external HDD, then trigger onConnect()!
+            env2.addOpticalDrive("opt-iso", new SnapOpticalDrive(isoFile, "fs-iso-1"));
+            env2.addHostFilesystem("fs-iso-1", new File(tempDir, "iso_fs_dummy"), 0L, "iso-1");
+            env2.addOpticalDrive("opt-empty", new SnapOpticalDrive(null, null));
+            env2.addHostFilesystem("ext-hdd-1", extHddDir, 4L * 1024L * 1024L, "ext-hdd-1");
+            arch2.onConnect();
+
+            assertTrue("Snapshot must resume cleanly once SCSI OC components connect", arch2.isInitialized());
+            assertFalse(".ocsnap must be consumed upon resume", snapFile.exists());
+            assertEquals(
+                0xCAFE_BABE_1234_5678L,
+                arch2.getCpu()
+                    .getRam()
+                    .read64(markerAddr));
+
+            // Running server-thread SCSI sync right after resume MUST NOT hot-unplug ANY live drive!
+            arch2.syncScsiStorageOnServerThread(true);
+            VirtioScsiDevice scsi2 = arch2.getVirtioScsi();
+            assertNotNull(scsi2);
+            assertNotNull("Target 0 (CDROM_ISO) must NOT be hot-unplugged after resume", scsi2.getTarget(0));
+            assertTrue(
+                "Target 0 ISO media must remain mounted",
+                scsi2.getTarget(0)
+                    .hasMedia());
+            assertNotNull("Target 1 (EMPTY optical) must NOT be hot-unplugged after resume", scsi2.getTarget(1));
+            assertNotNull(
+                "Target 16 (HDD_SVHD) must NOT be hot-unplugged after resume",
+                scsi2.getTarget(VirtioScsiDevice.HDD_TARGET_START));
+        } finally {
+            arch2.close();
+        }
+    }
+
+    @Test
+    public void testRepeatSaveDuringChunkUnloadAndServerStopPreservesValidSnapshotPointer() throws Exception {
+        OcRiscVConfig.enableNativeAccelerator = false;
+        final int ramSize = 16 * 1024 * 1024;
+        final long markerAddr = RamMemory.RAM_BASE + (5L * 1024L * 1024L);
+
+        // Case A: Repeat save() during chunk unload (!isServerStopping) must NOT clobber pointer with
+        // coldBootOnReload=true!
+        String unloadUuid = "vm-repeat-save-unload";
+        File unloadSnap = new File(snapshotDir, unloadUuid + ".ocsnap");
+        SnapSimEnv envUnload = new SnapSimEnv(
+            unloadUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        envUnload.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+
+        NBTTagCompound unloadNbt1 = new NBTTagCompound();
+        NBTTagCompound unloadNbt2 = new NBTTagCompound();
+        RiscVArchitecture archA = envUnload.createArch(ramSize);
+        assertTrue(archA.initialize());
+        try {
+            bootArchIntoLinux(archA, 20);
+            archA.getCpu()
+                .getRam()
+                .write64(markerAddr, 0x1122_3344_5566_7788L);
+            OcRiscVMod.setServerStoppingForTest(false);
+            archA.markPendingUnloadSnapshot();
+            archA.save(unloadNbt1);
+            archA.save(unloadNbt2); // Repeat save() before close()!
+        } finally {
+            archA.close();
+        }
+        assertTrue(unloadSnap.isFile());
+        NBTTagCompound r1 = unloadNbt1.getCompoundTag("ocRiscV");
+        NBTTagCompound r2 = unloadNbt2.getCompoundTag("ocRiscV");
+        assertFalse("Repeat unload save must keep coldBootOnReload=false", r2.getBoolean("coldBootOnReload"));
+        assertEquals(
+            "Repeat unload save must preserve exact extSnapId",
+            r1.getString("extSnapId"),
+            r2.getString("extSnapId"));
+        assertEquals(
+            "Repeat unload save must preserve exact extSnapFile",
+            r1.getString("extSnapFile"),
+            r2.getString("extSnapFile"));
+
+        RiscVArchitecture archARestore = envUnload.createArch(ramSize);
+        assertTrue(archARestore.initialize());
+        try {
+            archARestore.load(unloadNbt2);
+            assertTrue("Reload from 2nd chunk-unload save NBT must restore seamlessly", archARestore.isInitialized());
+            assertEquals(
+                0x1122_3344_5566_7788L,
+                archARestore.getCpu()
+                    .getRam()
+                    .read64(markerAddr));
+        } finally {
+            archARestore.close();
+        }
+
+        // Case B: Repeat save() during server stop (isServerStopping()==true) must NOT rewrite .ocsnap with a
+        // conflicting new snapshotId!
+        String stopUuid = "vm-repeat-save-stop";
+        File stopSnap = new File(snapshotDir, stopUuid + ".ocsnap");
+        SnapSimEnv envStop = new SnapSimEnv(
+            stopUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        envStop.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+
+        NBTTagCompound stopNbt1 = new NBTTagCompound();
+        NBTTagCompound stopNbt2 = new NBTTagCompound();
+        RiscVArchitecture archB = envStop.createArch(ramSize);
+        assertTrue(archB.initialize());
+        try {
+            bootArchIntoLinux(archB, 20);
+            archB.getCpu()
+                .getRam()
+                .write64(markerAddr, 0x8877_6655_4433_2211L);
+            OcRiscVMod.setServerStoppingForTest(true);
+            archB.save(stopNbt1);
+            archB.save(stopNbt2); // Repeat server-stop save()!
+            OcRiscVMod.setServerStoppingForTest(false);
+        } finally {
+            OcRiscVMod.setServerStoppingForTest(false);
+            archB.close();
+        }
+        assertTrue(stopSnap.isFile());
+        assertEquals(
+            "Repeat server-stop save must preserve exact same snapshotId (no snapshotId mismatch!)",
+            stopNbt1.getCompoundTag("ocRiscV")
+                .getString("extSnapId"),
+            stopNbt2.getCompoundTag("ocRiscV")
+                .getString("extSnapId"));
+
+        // Restoring from the FIRST saved NBT must succeed without snapshotId mismatch!
+        RiscVArchitecture archBRestore = envStop.createArch(ramSize);
+        assertTrue(archBRestore.initialize());
+        try {
+            archBRestore.load(stopNbt1);
+            assertTrue(
+                "Reload from 1st server-stop save NBT must succeed without snapshotId mismatch",
+                archBRestore.isInitialized());
+            assertEquals(
+                0x8877_6655_4433_2211L,
+                archBRestore.getCpu()
+                    .getRam()
+                    .read64(markerAddr));
+        } finally {
+            archBRestore.close();
+        }
+    }
+
+    @Test
+    public void testGfxAccelExternalSnapshotPreservesIncompressibleHighResFrameAbove256KiB() throws Exception {
+        OcRiscVConfig.enableNativeAccelerator = false;
+        final int ramSize = 16 * 1024 * 1024;
+        final String machineUuid = "vm-gfx-highres-snap";
+        final File snapFile = new File(snapshotDir, machineUuid + ".ocsnap");
+
+        // Build 1280x720 incompressible pseudorandom noise RGBA buffer (> 1.5 MiB deflated >> 256 KiB NBT cap!)
+        final int w = 1280;
+        final int h = 720;
+        byte[] noiseRgba = new byte[w * h * 4];
+        Random rng = new Random(0x5EED_CAFE_1234L);
+        rng.nextBytes(noiseRgba);
+        for (int i = 3; i < noiseRgba.length; i += 4) {
+            noiseRgba[i] = (byte) 0xFF;
+        }
+
+        TileEntityScreenT4 screen1 = new TileEntityScreenT4();
+        screen1.getBuffer()
+            .setResolution(w, h);
+        GraphicsAcceleratorEnvironment gfxEnv1 = new GraphicsAcceleratorEnvironment(null);
+        SnapSimEnv env1 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env1.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+        env1.addGenericComponent("screen-t4-1", TileEntityScreenT4.COMPONENT_NAME, screen1);
+        env1.addGenericComponent("riscv-gpu-1", GraphicsAcceleratorEnvironment.COMPONENT_NAME, gfxEnv1);
+
+        NBTTagCompound savedChunkNbt = new NBTTagCompound();
+        int expectedP0;
+        int expectedMid;
+        int expectedEnd;
+        RiscVArchitecture arch1 = env1.createArch(ramSize);
+        assertTrue(arch1.initialize());
+        try {
+            bootArchIntoLinux(arch1, 20);
+            GfxAccelDevice gfx1 = arch1.getGfxAccel();
+            assertNotNull("GfxAccelDevice must be attached when riscv_gpu card is present", gfx1);
+            assertEquals(w, gfx1.getWidth());
+            assertEquals(h, gfx1.getHeight());
+
+            // Blit full 1280x720 incompressible noise frame and present it!
+            assertEquals(
+                GfxAccelDevice.ERR_OK,
+                gfx1.blitPixels(0, 0, w, h, w * 4, GfxAccelDevice.FMT_RGBA8888, noiseRgba, 0, noiseRgba.length));
+            gfx1.present(false);
+            assertTrue(gfx1.hasPresentedFrame());
+            expectedP0 = gfx1.getFrontPixelRgb24(0, 0);
+            expectedMid = gfx1.getFrontPixelRgb24(640, 360);
+            expectedEnd = gfx1.getFrontPixelRgb24(w - 1, h - 1);
+
+            // Also draw an unpresented distinct rect into backBuffer + visible cursor to verify both survive!
+            gfx1.fillRect(10, 10, 16, 16, 0xFF_123456, false);
+            gfx1.setCursor(true, 100, 200, 2, 2, 0, 0, new int[] { 0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFFFFFFFF });
+
+            // Confirm inline save() stays compact (drops >256 KiB blob by design for inline NBT)
+            NBTTagCompound inlineProbe = new NBTTagCompound();
+            gfx1.save(inlineProbe);
+            assertFalse(
+                "Incompressible 1280x720 noise must exceed 256 KiB inline cap",
+                inlineProbe.hasKey("gfxFrontZlib"));
+
+            // Save full external .ocsnap snapshot!
+            OcRiscVMod.setServerStoppingForTest(true);
+            arch1.save(savedChunkNbt);
+            OcRiscVMod.setServerStoppingForTest(false);
+            assertTrue(snapFile.isFile());
+
+            // Verify external .ocsnap holds the full high-res pixels (> 512 KiB) while chunk NBT has zero gfxAccel
+            // pixels and stays tiny (< 20 KiB GZIP-compressed as stored in Minecraft region chunks)!
+            assertTrue(
+                "External .ocsnap must hold full high-res incompressible pixel payload, actual=" + snapFile.length(),
+                snapFile.length() > 512 * 1024);
+            assertFalse("Chunk NBT pointer must NOT inline gfxAccel pixels", savedChunkNbt.hasKey("gfxAccel"));
+            ByteArrayOutputStream compressedChunkBytes = new ByteArrayOutputStream();
+            CompressedStreamTools.writeCompressed(savedChunkNbt, compressedChunkBytes);
+            assertTrue(
+                "Compressed chunk NBT pointer must stay tiny (< 20 KiB), actual=" + compressedChunkBytes.size(),
+                compressedChunkBytes.size() < 20 * 1024);
+            assertTrue(
+                "Raw chunk NBT pointer must not embed megabyte pixel buffers, actual="
+                    + serializedNbtSize(savedChunkNbt),
+                serializedNbtSize(savedChunkNbt) < 100 * 1024);
+        } finally {
+            OcRiscVMod.setServerStoppingForTest(false);
+            arch1.close();
+        }
+
+        // Restore into a brand-new VM instance -> EVERY frontBuffer pixel, backBuffer diff, and cursor MUST match!
+        TileEntityScreenT4 screen2 = new TileEntityScreenT4();
+        screen2.getBuffer()
+            .setResolution(w, h);
+        GraphicsAcceleratorEnvironment gfxEnv2 = new GraphicsAcceleratorEnvironment(null);
+        SnapSimEnv env2 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env2.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+        env2.addGenericComponent("screen-t4-1", TileEntityScreenT4.COMPONENT_NAME, screen2);
+        env2.addGenericComponent("riscv-gpu-1", GraphicsAcceleratorEnvironment.COMPONENT_NAME, gfxEnv2);
+
+        RiscVArchitecture arch2 = env2.createArch(ramSize);
+        assertTrue(arch2.initialize());
+        try {
+            arch2.load(savedChunkNbt);
+            assertTrue("VM snapshot with high-res GfxAccel must restore cleanly", arch2.isInitialized());
+            GfxAccelDevice gfx2 = arch2.getGfxAccel();
+            assertNotNull(gfx2);
+            assertTrue(gfx2.hasPresentedFrame());
+            assertEquals(w, gfx2.getWidth());
+            assertEquals(h, gfx2.getHeight());
+            assertEquals(
+                "Top-left frontBuffer pixel must not drop to black",
+                expectedP0,
+                gfx2.getFrontPixelRgb24(0, 0));
+            assertEquals("Center frontBuffer pixel must match exactly", expectedMid, gfx2.getFrontPixelRgb24(640, 360));
+            assertEquals(
+                "Bottom-right frontBuffer pixel must match exactly",
+                expectedEnd,
+                gfx2.getFrontPixelRgb24(w - 1, h - 1));
+            assertEquals(
+                "Unpresented backBuffer rect must also survive restore",
+                0x123456,
+                gfx2.getBackPixelRgb24(12, 12));
+            assertTrue("Hardware cursor visibility must survive restore", gfx2.isCursorVisible());
+            assertEquals(100, gfx2.getCursorX());
+            assertEquals(200, gfx2.getCursorY());
+        } finally {
+            arch2.close();
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
@@ -1223,6 +1582,41 @@ public class VmSnapshotTest {
             registerFsComponent(addr, fs, "kernel-fs");
         }
 
+        void addOpticalDrive(final String addr, final TileEntityOpticalDrive drive) {
+            addGenericComponent(addr, "optical_drive", drive);
+        }
+
+        void addGenericComponent(final String addr, final String typeName, final Object hostObj) {
+            Component comp = (Component) Proxy.newProxyInstance(
+                Component.class.getClassLoader(),
+                new Class<?>[] { Component.class },
+                new InvocationHandler() {
+
+                    @Override
+                    public Object invoke(Object proxy, Method method, Object[] args) {
+                        String name = method.getName();
+                        if ("address".equals(name)) {
+                            return addr;
+                        }
+                        if ("name".equals(name)) {
+                            return typeName;
+                        }
+                        if ("host".equals(name)) {
+                            return hostObj;
+                        }
+                        if ("canBeSeenFrom".equals(name)) {
+                            return Boolean.TRUE;
+                        }
+                        if ("network".equals(name)) {
+                            return network;
+                        }
+                        return defaultReturn(method.getReturnType());
+                    }
+                });
+            componentTypes.put(addr, typeName);
+            componentsByAddr.put(addr, comp);
+        }
+
         private void registerFsComponent(final String addr, final FileSystem fs, final String label) {
             final FsEnvHost envHost = new FsEnvHost(fs);
             Component comp = (Component) Proxy.newProxyInstance(
@@ -1276,6 +1670,27 @@ public class VmSnapshotTest {
     }
 
     /** Minimal OC Environment host exposing {@code fileSystem()} (matching OC FileSystem component). */
+    public static final class SnapOpticalDrive extends TileEntityOpticalDrive {
+
+        private final File isoFile;
+        private final String mountedFsAddr;
+
+        SnapOpticalDrive(File isoFile, String mountedFsAddr) {
+            this.isoFile = isoFile;
+            this.mountedFsAddr = mountedFsAddr;
+        }
+
+        @Override
+        public File getInsertedIsoFile() {
+            return isoFile;
+        }
+
+        @Override
+        public Object[] getFilesystemAddress(Context context, Arguments args) {
+            return new Object[] { mountedFsAddr };
+        }
+    }
+
     public static final class FsEnvHost implements Environment {
 
         private final FileSystem fs;

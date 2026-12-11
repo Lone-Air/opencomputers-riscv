@@ -52,28 +52,45 @@ public class PacketScreenT4SyncRequest implements IMessage {
 
         @Override
         public IMessage onMessage(PacketScreenT4SyncRequest message, MessageContext ctx) {
-            EntityPlayerMP player = ctx.getServerHandler().playerEntity;
-            if (player == null || player.worldObj == null) {
+            if (message == null || ctx == null || ctx.getServerHandler() == null) {
                 return null;
             }
-            if (!player.worldObj.blockExists(message.x, message.y, message.z)) {
+            final EntityPlayerMP player = ctx.getServerHandler().playerEntity;
+            if (player == null || !message.fullSync) {
                 return null;
             }
-            TileEntity te = player.worldObj.getTileEntity(message.x, message.y, message.z);
+            final int tx = message.x;
+            final int ty = message.y;
+            final int tz = message.z;
+            ScreenT4Packets.enqueueServerTask(new Runnable() {
+
+                @Override
+                public void run() {
+                    handleOnServerThread(player, tx, ty, tz);
+                }
+            });
+            return null;
+        }
+
+        static void handleOnServerThread(EntityPlayerMP player, int x, int y, int z) {
+            if (player == null || player.worldObj == null || player.worldObj.isRemote || player.isDead) {
+                return;
+            }
+            if (!player.worldObj.blockExists(x, y, z)) {
+                return;
+            }
+            TileEntity te = player.worldObj.getTileEntity(x, y, z);
             if (!(te instanceof TileEntityScreenT4)) {
-                return null;
+                return;
             }
             TileEntityScreenT4 origin = ((TileEntityScreenT4) te).getOrigin();
-            if (origin == null || origin.isInvalid()) {
-                return null;
+            if (origin == null || origin.isUnloadedOrInvalid()) {
+                return;
             }
             if (origin.getDistanceSqToMultiBlock(player.posX, player.posY, player.posZ) > MAX_SYNC_DIST_SQ) {
-                return null;
+                return;
             }
-            if (message.fullSync) {
-                origin.requestPlayerFullSync(player);
-            }
-            return null;
+            origin.requestPlayerFullSync(player);
         }
     }
 }

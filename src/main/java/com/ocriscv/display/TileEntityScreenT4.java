@@ -10,6 +10,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 
 import net.minecraft.block.Block;
 import net.minecraft.entity.player.EntityPlayer;
@@ -69,8 +70,12 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private static final String NBT_MB_HEIGHT = "t4MbH";
     private static final String NBT_IS_ORIGIN = "t4IsOrigin";
 
-    /** In-world live view radius squared (48 blocks). */
-    private static final double VIEW_RANGE_SQ = 48.0D * 48.0D;
+    /**
+     * In-world live view radius squared (64 blocks, aligned with {@link PacketScreenT4SyncRequest#MAX_SYNC_DIST_SQ}).
+     */
+    public static final double VIEW_RANGE_SQ = PacketScreenT4SyncRequest.MAX_SYNC_DIST_SQ;
+    /** Client-side timeout (ms) before retrying an unacknowledged initial full-sync request. */
+    public static final long CLIENT_SYNC_RETRY_MS = 2000L;
     /** Maximum dirty-tile delta packets broadcast per server tick (idle / GUI open). */
     public static final int MAX_LIVE_PACKETS_PER_TICK_IDLE = 2;
     public static final int MAX_LIVE_PACKETS_PER_TICK_GUI = 4;
@@ -103,6 +108,30 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         void onMouseScroll(int delta, int px, int py, int screenWidth, int screenHeight, int keyMods);
     }
 
+    /**
+     * Optional extended {@link InputListener} receiving GUI close/disconnect notifications so host
+     * input backends can release any held keys cleanly.
+     */
+    public interface GuiLifecycleInputListener extends InputListener {
+
+        void onGuiClosed(UUID playerId);
+    }
+
+    private static final class PendingControl {
+
+        final EntityPlayerMP player;
+        final byte action;
+        final int arg0;
+        final int arg1;
+
+        PendingControl(EntityPlayerMP player, byte action, int arg0, int arg1) {
+            this.player = player;
+            this.action = action;
+            this.arg0 = arg0;
+            this.arg1 = arg1;
+        }
+    }
+
     private static final class PlayerSyncCursor {
 
         int[] tileOrder;
@@ -123,28 +152,33 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private Visibility effectiveVisibility = Visibility.Network;
 
     // Allocated ONLY on origin; null on slave blocks (zero wasted slave VRAM).
-    private ScreenT4Buffer buffer;
+    private volatile ScreenT4Buffer buffer;
 
     // Multiblock topology state (origin = bottom-left (0, 0) in (right, up) screen plane).
-    private TileEntityScreenT4 origin = this;
-    private int mbWidth = 1;
-    private int mbHeight = 1;
-    private int localX = 0;
-    private int localY = 0;
+    private final Object topologyLock = new Object();
+    private volatile TileEntityScreenT4 origin = this;
+    private volatile int mbWidth = 1;
+    private volatile int mbHeight = 1;
+    private volatile int localX = 0;
+    private volatile int localY = 0;
     private final Set<TileEntityScreenT4> screens = new HashSet<TileEntityScreenT4>();
     private int orientationMeta = BlockScreenT4.DEFAULT_FACING;
     private boolean orientationLoadedFromNbt;
-    private boolean shouldCheckMultiBlock = true;
+    private volatile boolean shouldCheckMultiBlock = true;
     private boolean autoResolution = true;
     private transient boolean breaking;
+    private volatile boolean chunkUnloaded;
 
     private boolean addedToNetwork;
     /** Dedicated leaf lock guarding Netty-thread vs server-tick concurrent access to player sync/GUI maps. */
     private final Object syncStateLock = new Object();
     private final Set<UUID> guiOpenPlayers = new HashSet<UUID>();
+    private final Set<UUID> activeViewers = new HashSet<UUID>();
+    private final Set<UUID> knownSyncedViewers = new HashSet<UUID>();
     private final Map<UUID, PlayerSyncCursor> fullSyncQueues = new HashMap<UUID, PlayerSyncCursor>();
     private final Map<UUID, Long> lastFullSyncTick = new HashMap<UUID, Long>();
     private final Map<UUID, Integer> lastFullSyncResGen = new HashMap<UUID, Integer>();
+    private final ConcurrentLinkedQueue<PendingControl> pendingControls = new ConcurrentLinkedQueue<PendingControl>();
 
     // Optional host attachments (used by RiscVArchitecture)
     private volatile InputListener inputListener;
@@ -154,8 +188,10 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private volatile String lastWriterNodeAddress;
 
     // Client-side tracking (plain primitives; zero client-only class fields!)
-    private int clientLastSeq;
-    private boolean clientSyncRequested;
+    private volatile int clientLastSeq;
+    private volatile boolean clientSyncRequested;
+    private volatile boolean clientHasReceivedTile;
+    private volatile long clientLastSyncRequestMs;
 
     public TileEntityScreenT4() {
         this.screens.add(this);
@@ -219,16 +255,44 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         return this.origin == this;
     }
 
+    /**
+     * Returns true if this TileEntity has been invalidated (broken/removed) OR unloaded via
+     * {@link #onChunkUnload()} (where Minecraft 1.7.10 intentionally keeps {@link #isInvalid()}
+     * false so chunk-save does not delete the TileEntity).
+     */
+    public boolean isUnloadedOrInvalid() {
+        return isInvalid() || chunkUnloaded;
+    }
+
     public TileEntityScreenT4 getOrigin() {
         TileEntityScreenT4 cur = this.origin;
-        if (cur == null || cur.isInvalid()) {
-            this.origin = this;
-            ensureBufferAllocated();
-            return this;
+        if (cur == null || cur.isUnloadedOrInvalid()) {
+            synchronized (topologyLock) {
+                cur = this.origin;
+                if (cur == null || cur.isUnloadedOrInvalid()) {
+                    this.origin = this;
+                    this.mbWidth = 1;
+                    this.mbHeight = 1;
+                    this.localX = 0;
+                    this.localY = 0;
+                    this.screens.clear();
+                    this.screens.add(this);
+                    this.shouldCheckMultiBlock = true;
+                    this.clientSyncRequested = false;
+                    this.clientHasReceivedTile = false;
+                    this.clientLastSyncRequestMs = 0L;
+                    this.clientLastSeq = 0;
+                    ensureBufferAllocated();
+                    return this;
+                }
+            }
         }
-        if (cur != this && cur.origin != cur && cur.origin != null && !cur.origin.isInvalid()) {
-            cur = cur.origin;
-            this.origin = cur;
+        if (cur != this) {
+            TileEntityScreenT4 next = cur.origin;
+            if (next != cur && next != null && !next.isUnloadedOrInvalid()) {
+                cur = next;
+                this.origin = cur;
+            }
         }
         return cur;
     }
@@ -250,7 +314,16 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     }
 
     public int getScreenCount() {
-        return getOrigin().screens.size();
+        TileEntityScreenT4 orig = getOrigin();
+        synchronized (orig.topologyLock) {
+            return orig.screens.size();
+        }
+    }
+
+    private List<TileEntityScreenT4> snapshotScreens() {
+        synchronized (topologyLock) {
+            return new ArrayList<TileEntityScreenT4>(screens);
+        }
     }
 
     public Visibility getEffectiveVisibility() {
@@ -276,12 +349,19 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     }
 
     private ScreenT4Buffer ensureBufferAllocated() {
-        if (this.buffer == null) {
-            int[] res = ScreenT4Buffer
-                .computeAutoResolution(this.mbWidth, this.mbHeight, OcRiscVConfig.t4PixelsPerBlock);
-            this.buffer = new ScreenT4Buffer(res[0], res[1]);
+        ScreenT4Buffer b = this.buffer;
+        if (b == null) {
+            synchronized (topologyLock) {
+                b = this.buffer;
+                if (b == null) {
+                    int[] res = ScreenT4Buffer
+                        .computeAutoResolution(this.mbWidth, this.mbHeight, OcRiscVConfig.t4PixelsPerBlock);
+                    b = new ScreenT4Buffer(res[0], res[1]);
+                    this.buffer = b;
+                }
+            }
         }
-        return this.buffer;
+        return b;
     }
 
     public ScreenT4Buffer getBuffer() {
@@ -404,7 +484,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
      */
     protected TileEntityScreenT4 getScreenAt(int x, int y, int z) {
         TileEntity te = getTileEntityAt(x, y, z);
-        if (te instanceof TileEntityScreenT4 && !te.isInvalid()) {
+        if (te instanceof TileEntityScreenT4 && !((TileEntityScreenT4) te).isUnloadedOrInvalid()) {
             return (TileEntityScreenT4) te;
         }
         return null;
@@ -445,14 +525,16 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
      */
     public boolean hasKeyboard() {
         TileEntityScreenT4 orig = getOrigin();
-        if (orig == null || orig.isInvalid()) {
+        if (orig == null || orig.isUnloadedOrInvalid()) {
             return false;
         }
-        if (orig.screens.isEmpty()) {
+        List<TileEntityScreenT4> members = orig.snapshotScreens();
+        if (members.isEmpty()) {
             return hasKeyboardAdjacentToBlock(orig);
         }
-        for (TileEntityScreenT4 member : orig.screens) {
-            if (member != null && !member.isInvalid() && hasKeyboardAdjacentToBlock(member)) {
+        for (int i = 0; i < members.size(); i++) {
+            TileEntityScreenT4 member = members.get(i);
+            if (member != null && !member.isUnloadedOrInvalid() && hasKeyboardAdjacentToBlock(member)) {
                 return true;
             }
         }
@@ -477,15 +559,17 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
      */
     public List<String> getAttachedKeyboardAddresses() {
         TileEntityScreenT4 orig = getOrigin();
-        if (orig == null || orig.isInvalid()) {
+        if (orig == null || orig.isUnloadedOrInvalid()) {
             return Collections.emptyList();
         }
         Set<String> addresses = new LinkedHashSet<String>();
-        if (orig.screens.isEmpty()) {
+        List<TileEntityScreenT4> members = orig.snapshotScreens();
+        if (members.isEmpty()) {
             collectAdjacentKeyboardAddresses(orig, addresses);
         } else {
-            for (TileEntityScreenT4 member : orig.screens) {
-                if (member != null && !member.isInvalid()) {
+            for (int i = 0; i < members.size(); i++) {
+                TileEntityScreenT4 member = members.get(i);
+                if (member != null && !member.isUnloadedOrInvalid()) {
                     collectAdjacentKeyboardAddresses(member, addresses);
                 }
             }
@@ -516,14 +600,14 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int ny = baseOrigin.yCoord + offsetR * right.offsetY + offsetU * up.offsetY;
         int nz = baseOrigin.zCoord + offsetR * right.offsetZ + offsetU * up.offsetZ;
         TileEntityScreenT4 neighbor = getScreenAt(nx, ny, nz);
-        if (neighbor == null || neighbor.isInvalid() || neighbor.breaking) {
+        if (neighbor == null || neighbor.isUnloadedOrInvalid() || neighbor.breaking) {
             return null;
         }
         if (neighbor.getOrientationMeta() != baseOrigin.getOrientationMeta()) {
             return null;
         }
         TileEntityScreenT4 other = neighbor.getOrigin();
-        if (other == null || other.isInvalid() || other.breaking || other == baseOrigin) {
+        if (other == null || other.isUnloadedOrInvalid() || other.breaking || other == baseOrigin) {
             return null;
         }
         if (other.getOrientationMeta() != baseOrigin.getOrientationMeta()) {
@@ -543,14 +627,111 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     }
 
     /**
+     * Checks whether this origin's tracked {@link #screens} match {@code mbWidth * mbHeight} valid
+     * loaded members; if any member unloaded or became invalid, detaches remaining valid members
+     * back to standalone {@code 1x1} blocks (preserving origin state) so {@link #checkMultiBlock()}
+     * rebuilds clean rectangles without phantom/overlapping screens.
+     */
+    private boolean repairInvalidMultiBlockIfNeeded() {
+        TileEntityScreenT4 orig = getOrigin();
+        List<TileEntityScreenT4> members = orig.snapshotScreens();
+        int expected = Math.max(1, orig.mbWidth) * Math.max(1, orig.mbHeight);
+        boolean corrupt = (members.size() != expected);
+        if (!corrupt) {
+            for (int i = 0; i < members.size(); i++) {
+                TileEntityScreenT4 m = members.get(i);
+                if (m == null || m.isUnloadedOrInvalid() || m.origin != orig) {
+                    corrupt = true;
+                    break;
+                }
+            }
+        }
+        if (!corrupt) {
+            return false;
+        }
+        orig.detachRemainingMembersForRebuild(null, false);
+        return true;
+    }
+
+    /**
+     * Detaches all surviving valid members of {@code this} origin back to standalone {@code 1x1}
+     * tiles marked {@code shouldCheckMultiBlock = true}, keeping {@code this} origin's buffer,
+     * listeners, and settings intact if {@code this} is not excluded.
+     */
+    private void detachRemainingMembersForRebuild(TileEntityScreenT4 excluded, boolean unloadingOrigin) {
+        List<TileEntityScreenT4> oldMembers;
+        synchronized (topologyLock) {
+            oldMembers = new ArrayList<TileEntityScreenT4>(this.screens);
+            this.screens.clear();
+            if (!unloadingOrigin && !this.isUnloadedOrInvalid() && this != excluded) {
+                this.screens.add(this);
+            }
+        }
+        boolean savedAutoRes = this.autoResolution;
+        ScreenT4Buffer origBuf = this.buffer;
+        int savedMode = (origBuf != null) ? origBuf.getDisplayMode() : ScreenT4Buffer.MODE_AUTO;
+        int savedW = (origBuf != null) ? origBuf.getWidth() : ScreenT4Buffer.DEFAULT_WIDTH;
+        int savedH = (origBuf != null) ? origBuf.getHeight() : ScreenT4Buffer.DEFAULT_HEIGHT;
+
+        if (!unloadingOrigin && !this.isUnloadedOrInvalid() && this != excluded) {
+            this.origin = this;
+            this.mbWidth = 1;
+            this.mbHeight = 1;
+            this.localX = 0;
+            this.localY = 0;
+            this.shouldCheckMultiBlock = true;
+            this.clientSyncRequested = false;
+            this.clientHasReceivedTile = false;
+            this.clientLastSyncRequestMs = 0L;
+        } else {
+            this.origin = this;
+            this.mbWidth = 1;
+            this.mbHeight = 1;
+            this.localX = 0;
+            this.localY = 0;
+        }
+
+        for (int i = 0; i < oldMembers.size(); i++) {
+            TileEntityScreenT4 m = oldMembers.get(i);
+            if (m == null || m == this || m == excluded || m.isUnloadedOrInvalid()) {
+                continue;
+            }
+            synchronized (m.topologyLock) {
+                m.origin = m;
+                m.mbWidth = 1;
+                m.mbHeight = 1;
+                m.localX = 0;
+                m.localY = 0;
+                m.screens.clear();
+                m.screens.add(m);
+            }
+            m.autoResolution = savedAutoRes;
+            if (!savedAutoRes || savedMode != ScreenT4Buffer.MODE_AUTO) {
+                ScreenT4Buffer mbuf = m.ensureBufferAllocated();
+                mbuf.setDisplayMode(savedMode);
+                if (!savedAutoRes) {
+                    mbuf.setResolution(savedW, savedH);
+                }
+            }
+            m.setEffectiveVisibility(Visibility.Network);
+            m.shouldCheckMultiBlock = true;
+            m.clientSyncRequested = false;
+            m.clientHasReceivedTile = false;
+            m.clientLastSyncRequestMs = 0L;
+            m.clientLastSeq = 0;
+        }
+    }
+
+    /**
      * Greedily merges this multiblock with any aligned, same-orientation rectangular neighbors in
      * its display plane up to {@code OcRiscVConfig.t4ScreenMaxWidth x t4ScreenMaxHeight}.
      */
     public void checkMultiBlock() {
         this.shouldCheckMultiBlock = false;
-        if (isInvalid()) {
+        if (isUnloadedOrInvalid()) {
             return;
         }
+        boolean repaired = repairInvalidMultiBlockIfNeeded();
         boolean mergedAny = false;
         int safety = 0;
         while (safety++ < 128 && tryMerge()) {
@@ -558,7 +739,10 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         }
         TileEntityScreenT4 orig = getOrigin();
         orig.updateMultiBlockVisibilityAndBuffers();
-        if (mergedAny) {
+        if (mergedAny || repaired) {
+            if (worldObj != null && worldObj.isRemote) {
+                orig.resetClientSyncState();
+            }
             orig.applyAutoResolutionIfEnabled();
             orig.markDirty();
             orig.notifyMultiBlockUpdate();
@@ -628,40 +812,78 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
      */
     private static void mergeRectangles(TileEntityScreenT4 keeper, TileEntityScreenT4 absorbed, int shiftX, int shiftY,
         int newW, int newH) {
+        if (keeper == null || absorbed == null
+            || keeper == absorbed
+            || keeper.isUnloadedOrInvalid()
+            || absorbed.isUnloadedOrInvalid()) {
+            return;
+        }
         keeper.adoptStateFrom(absorbed);
 
-        List<TileEntityScreenT4> absorbedMembers = new ArrayList<TileEntityScreenT4>(absorbed.screens);
-        for (int i = 0; i < absorbedMembers.size(); i++) {
-            TileEntityScreenT4 member = absorbedMembers.get(i);
-            if (member == null || member.isInvalid()) {
+        ForgeDirection right = keeper.getRightDirection();
+        ForgeDirection up = keeper.getUpDirection();
+
+        Set<TileEntityScreenT4> absorbedMembers = new LinkedHashSet<TileEntityScreenT4>();
+        synchronized (absorbed.topologyLock) {
+            absorbedMembers.addAll(absorbed.screens);
+            absorbed.screens.clear();
+        }
+        absorbedMembers.add(absorbed);
+
+        List<TileEntityScreenT4> validAbsorbed = new ArrayList<TileEntityScreenT4>(absorbedMembers.size());
+        for (TileEntityScreenT4 member : absorbedMembers) {
+            if (member == null || member == keeper || member.isUnloadedOrInvalid()) {
                 continue;
             }
-            member.origin = keeper;
-            member.localX += shiftX;
-            member.localY += shiftY;
-            member.mbWidth = 1;
-            member.mbHeight = 1;
-            member.screens.clear();
-            member.buffer = null; // Zero wasted slave VRAM!
+            int dx = member.xCoord - keeper.xCoord;
+            int dy = member.yCoord - keeper.yCoord;
+            int dz = member.zCoord - keeper.zCoord;
+            int lx = dx * right.offsetX + dy * right.offsetY + dz * right.offsetZ;
+            int ly = dx * up.offsetX + dy * up.offsetY + dz * up.offsetZ;
+            synchronized (member.topologyLock) {
+                member.origin = keeper;
+                member.localX = lx;
+                member.localY = ly;
+                member.mbWidth = 1;
+                member.mbHeight = 1;
+                member.screens.clear();
+                member.buffer = null; // Zero wasted slave VRAM!
+            }
             member.setEffectiveVisibility(Visibility.None);
             member.shouldCheckMultiBlock = false;
-            keeper.screens.add(member);
+            member.clientSyncRequested = false;
+            member.clientHasReceivedTile = false;
+            member.clientLastSyncRequestMs = 0L;
+            member.clientLastSeq = 0;
+            validAbsorbed.add(member);
         }
 
-        keeper.origin = keeper;
-        keeper.localX = 0;
-        keeper.localY = 0;
-        keeper.mbWidth = newW;
-        keeper.mbHeight = newH;
-        keeper.screens.add(keeper);
+        synchronized (keeper.topologyLock) {
+            Set<TileEntityScreenT4> rebuilt = new HashSet<TileEntityScreenT4>();
+            for (TileEntityScreenT4 existing : keeper.screens) {
+                if (existing != null && !existing.isUnloadedOrInvalid()) {
+                    rebuilt.add(existing);
+                }
+            }
+            rebuilt.add(keeper);
+            rebuilt.addAll(validAbsorbed);
+            keeper.screens.clear();
+            keeper.screens.addAll(rebuilt);
+            keeper.origin = keeper;
+            keeper.localX = 0;
+            keeper.localY = 0;
+            keeper.mbWidth = newW;
+            keeper.mbHeight = newH;
+        }
         keeper.ensureBufferAllocated();
         keeper.setEffectiveVisibility(Visibility.Network);
         keeper.shouldCheckMultiBlock = false;
     }
 
     /**
-     * Transfers active VM listeners, GUI sessions, display mode, and auto-resolution preference
-     * from {@code donor} onto {@code this} (the surviving origin) during an origin shift.
+     * Transfers active VM listeners, Turbo streaming state, GUI sessions, display mode, non-VM
+     * buffer contents, and auto-resolution preference from {@code donor} onto {@code this} (the
+     * surviving origin) during an origin shift.
      */
     private void adoptStateFrom(TileEntityScreenT4 donor) {
         if (donor == null || donor == this) {
@@ -671,21 +893,51 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             || (donor.attachedUart != null);
         boolean keeperHasVm = (this.inputListener != null) || (this.attachedVirtioInput != null)
             || (this.attachedUart != null);
+        boolean donorTurbo = donor.turboStreamingEnabled;
+        ScreenT4Buffer donorBuf = donor.buffer;
+        ScreenT4Buffer keeperBuf = this.buffer;
 
         if (donorHasVm && !keeperHasVm) {
             this.inputListener = donor.inputListener;
             this.attachedVirtioInput = donor.attachedVirtioInput;
             this.attachedUart = donor.attachedUart;
-            if (donor.buffer != null) {
-                this.buffer = donor.buffer;
+            this.turboStreamingEnabled = donorTurbo;
+            if (donorBuf != null) {
+                this.buffer = donorBuf;
             }
             this.autoResolution = donor.autoResolution;
-        } else if (this.buffer == null && donor.buffer != null) {
-            this.buffer = donor.buffer;
+        } else if (keeperBuf == null && donorBuf != null) {
+            this.buffer = donorBuf;
             this.autoResolution = donor.autoResolution;
-        } else if (!keeperHasVm && donor.buffer != null && !donor.autoResolution && this.autoResolution) {
-            this.buffer = donor.buffer;
-            this.autoResolution = false;
+            if (donorTurbo) {
+                this.turboStreamingEnabled = true;
+            }
+        } else if (!keeperHasVm && donorBuf != null) {
+            boolean donorCustomMode = donorBuf.getDisplayMode() != ScreenT4Buffer.MODE_AUTO;
+            boolean keeperCustomMode = keeperBuf.getDisplayMode() != ScreenT4Buffer.MODE_AUTO;
+            boolean donorHasNonVmState = !donor.autoResolution || donorCustomMode
+                || donorBuf.hasDrawnContent()
+                || donor.lastWriterNodeAddress != null
+                || donorTurbo;
+            boolean keeperHasNonVmState = !this.autoResolution || keeperCustomMode
+                || keeperBuf.hasDrawnContent()
+                || this.lastWriterNodeAddress != null
+                || this.turboStreamingEnabled;
+
+            if (!donor.autoResolution && this.autoResolution) {
+                this.buffer = donorBuf;
+                this.autoResolution = false;
+            } else if (donorHasNonVmState && !keeperHasNonVmState) {
+                this.buffer = donorBuf;
+                this.autoResolution = donor.autoResolution;
+            } else if (donorCustomMode && !keeperCustomMode) {
+                keeperBuf.setDisplayMode(donorBuf.getDisplayMode());
+            }
+            if (donorTurbo) {
+                this.turboStreamingEnabled = true;
+            }
+        } else if (donorTurbo) {
+            this.turboStreamingEnabled = true;
         }
 
         Set<UUID> donorGuiPlayers = null;
@@ -694,6 +946,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 donorGuiPlayers = new HashSet<UUID>(donor.guiOpenPlayers);
                 donor.guiOpenPlayers.clear();
             }
+            donor.activeViewers.clear();
+            donor.knownSyncedViewers.clear();
             donor.fullSyncQueues.clear();
             donor.lastFullSyncTick.clear();
             donor.lastFullSyncResGen.clear();
@@ -709,6 +963,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         donor.inputListener = null;
         donor.attachedVirtioInput = null;
         donor.attachedUart = null;
+        donor.turboStreamingEnabled = false;
         donor.lastWriterNodeAddress = null;
         donor.buffer = null;
     }
@@ -728,7 +983,9 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         }
         ensureBufferAllocated();
         setEffectiveVisibility(Visibility.Network);
-        for (TileEntityScreenT4 member : screens) {
+        List<TileEntityScreenT4> members = snapshotScreens();
+        for (int i = 0; i < members.size(); i++) {
+            TileEntityScreenT4 member = members.get(i);
             if (member != null && member != this) {
                 member.origin = this;
                 member.buffer = null;
@@ -775,8 +1032,10 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         }
 
         List<TileEntityScreenT4> survivors = new ArrayList<TileEntityScreenT4>();
-        for (TileEntityScreenT4 member : new ArrayList<TileEntityScreenT4>(oldOrig.screens)) {
-            if (member != null && member != excluded && !member.isInvalid()) {
+        List<TileEntityScreenT4> oldMembers = oldOrig.snapshotScreens();
+        for (int i = 0; i < oldMembers.size(); i++) {
+            TileEntityScreenT4 member = oldMembers.get(i);
+            if (member != null && member != excluded && !member.isUnloadedOrInvalid()) {
                 survivors.add(member);
             }
         }
@@ -784,13 +1043,15 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         // Reset excluded block cleanly and mark breaking so survivors never re-merge into it while
         // Block.breakBlock is still running before TileEntity removal.
         excluded.breaking = true;
-        excluded.origin = excluded;
-        excluded.mbWidth = 1;
-        excluded.mbHeight = 1;
-        excluded.localX = 0;
-        excluded.localY = 0;
-        excluded.screens.clear();
-        excluded.screens.add(excluded);
+        synchronized (excluded.topologyLock) {
+            excluded.origin = excluded;
+            excluded.mbWidth = 1;
+            excluded.mbHeight = 1;
+            excluded.localX = 0;
+            excluded.localY = 0;
+            excluded.screens.clear();
+            excluded.screens.add(excluded);
+        }
         excluded.inputListener = null;
         excluded.attachedVirtioInput = null;
         excluded.attachedUart = null;
@@ -798,6 +1059,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         excluded.lastWriterNodeAddress = null;
         synchronized (excluded.syncStateLock) {
             excluded.guiOpenPlayers.clear();
+            excluded.activeViewers.clear();
+            excluded.knownSyncedViewers.clear();
             excluded.fullSyncQueues.clear();
             excluded.lastFullSyncTick.clear();
             excluded.lastFullSyncResGen.clear();
@@ -806,13 +1069,15 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         // Reset all survivors to standalone 1x1 origins first
         for (int i = 0; i < survivors.size(); i++) {
             TileEntityScreenT4 s = survivors.get(i);
-            s.origin = s;
-            s.mbWidth = 1;
-            s.mbHeight = 1;
-            s.localX = 0;
-            s.localY = 0;
-            s.screens.clear();
-            s.screens.add(s);
+            synchronized (s.topologyLock) {
+                s.origin = s;
+                s.mbWidth = 1;
+                s.mbHeight = 1;
+                s.localX = 0;
+                s.localY = 0;
+                s.screens.clear();
+                s.screens.add(s);
+            }
             s.inputListener = null;
             s.attachedVirtioInput = null;
             s.attachedUart = null;
@@ -820,6 +1085,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             s.lastWriterNodeAddress = null;
             synchronized (s.syncStateLock) {
                 s.guiOpenPlayers.clear();
+                s.activeViewers.clear();
+                s.knownSyncedViewers.clear();
                 s.fullSyncQueues.clear();
                 s.lastFullSyncTick.clear();
                 s.lastFullSyncResGen.clear();
@@ -858,7 +1125,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         // (preferring oldOrig if it survived, otherwise the largest surviving multiblock).
         TileEntityScreenT4 primarySurvivor = null;
         if (!survivors.isEmpty()) {
-            if (oldOrig != excluded && !oldOrig.isInvalid()) {
+            if (oldOrig != excluded && !oldOrig.isUnloadedOrInvalid()) {
                 primarySurvivor = oldOrig.getOrigin();
             } else {
                 int bestArea = -1;
@@ -906,6 +1173,9 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             excluded.autoResolution = savedAutoRes;
             excluded.ensureBufferAllocated();
             excluded.buffer.setDisplayMode(savedMode);
+            if (!savedAutoRes) {
+                excluded.buffer.setResolution(savedW, savedH);
+            }
             excluded.setEffectiveVisibility(Visibility.Network);
             if (primarySurvivor == null) {
                 excluded.inputListener = savedListener;
@@ -942,6 +1212,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
     private void onResolutionChanged(int newWidth, int newHeight) {
         synchronized (syncStateLock) {
+            knownSyncedViewers.addAll(activeViewers);
+            activeViewers.clear();
             fullSyncQueues.clear();
             lastFullSyncTick.clear();
             lastFullSyncResGen.clear();
@@ -960,8 +1232,10 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         if (worldObj == null || worldObj.isRemote) {
             return;
         }
-        for (TileEntityScreenT4 member : screens) {
-            if (member != null && !member.isInvalid()) {
+        List<TileEntityScreenT4> members = snapshotScreens();
+        for (int i = 0; i < members.size(); i++) {
+            TileEntityScreenT4 member = members.get(i);
+            if (member != null && !member.isUnloadedOrInvalid()) {
                 worldObj.markBlockForUpdate(member.xCoord, member.yCoord, member.zCoord);
             }
         }
@@ -979,8 +1253,39 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         return getOrigin().clientSyncRequested;
     }
 
+    public boolean hasClientReceivedTile() {
+        return getOrigin().clientHasReceivedTile;
+    }
+
+    /**
+     * Returns whether the client should (re-)request a full sync from the server: true initially,
+     * after leaving/re-entering view range, after multiblock topology/resolution changes, or if
+     * the previous request timed out after {@link #CLIENT_SYNC_RETRY_MS} without receiving any tile.
+     */
+    public boolean shouldRequestClientSync(long nowMs) {
+        TileEntityScreenT4 orig = getOrigin();
+        if (!orig.clientSyncRequested) {
+            return true;
+        }
+        return !orig.clientHasReceivedTile && (nowMs - orig.clientLastSyncRequestMs) >= CLIENT_SYNC_RETRY_MS;
+    }
+
     public void markClientSyncRequested() {
-        getOrigin().clientSyncRequested = true;
+        markClientSyncRequested(System.currentTimeMillis());
+    }
+
+    public void markClientSyncRequested(long nowMs) {
+        TileEntityScreenT4 orig = getOrigin();
+        orig.clientSyncRequested = true;
+        orig.clientLastSyncRequestMs = nowMs;
+    }
+
+    public void resetClientSyncState() {
+        TileEntityScreenT4 orig = getOrigin();
+        orig.clientSyncRequested = false;
+        orig.clientHasReceivedTile = false;
+        orig.clientLastSyncRequestMs = 0L;
+        orig.clientLastSeq = 0;
     }
 
     /**
@@ -989,8 +1294,27 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     public void applyClientTilePacket(int width, int height, int seq, byte[] payload) {
         TileEntityScreenT4 orig = getOrigin();
         orig.clientLastSeq = seq;
+        orig.clientHasReceivedTile = true;
         orig.ensureBufferAllocated()
             .decodeAndApplyPacket(width, height, payload, null);
+    }
+
+    /**
+     * Enqueues a player control action for execution on the server tick thread inside
+     * {@link #updateEntity()}.
+     */
+    public void enqueuePlayerControl(EntityPlayerMP player, byte action, int arg0, int arg1) {
+        TileEntityScreenT4 orig = getOrigin();
+        if (orig != null && !orig.isUnloadedOrInvalid()) {
+            orig.pendingControls.add(new PendingControl(player, action, arg0, arg1));
+        }
+    }
+
+    private void drainPendingControls() {
+        PendingControl ctrl;
+        while ((ctrl = pendingControls.poll()) != null) {
+            handlePlayerControl(ctrl.player, ctrl.action, ctrl.arg0, ctrl.arg1);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1001,6 +1325,23 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     public void updateEntity() {
         if (worldObj == null) {
             return;
+        }
+        if (!worldObj.isRemote && !pendingControls.isEmpty()) {
+            drainPendingControls();
+        }
+        if (!shouldCheckMultiBlock && isOrigin()) {
+            List<TileEntityScreenT4> members = snapshotScreens();
+            if (members.size() != Math.max(1, mbWidth) * Math.max(1, mbHeight)) {
+                shouldCheckMultiBlock = true;
+            } else {
+                for (int i = 0; i < members.size(); i++) {
+                    TileEntityScreenT4 m = members.get(i);
+                    if (m == null || m.isUnloadedOrInvalid()) {
+                        shouldCheckMultiBlock = true;
+                        break;
+                    }
+                }
+            }
         }
         if (shouldCheckMultiBlock) {
             checkMultiBlock();
@@ -1019,8 +1360,15 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
         List<EntityPlayerMP> recipients = collectNearbyRecipients();
         if (recipients.isEmpty()) {
-            // Nobody watching: prune stale sync cursors and avoid burning CPU on Deflate.
+            // Nobody watching: record departed viewers so re-entry auto-resyncs, prune stale sync
+            // cursors, and avoid burning CPU on Deflate.
             synchronized (syncStateLock) {
+                if (!activeViewers.isEmpty()) {
+                    if (knownSyncedViewers.size() < 256) {
+                        knownSyncedViewers.addAll(activeViewers);
+                    }
+                    activeViewers.clear();
+                }
                 if (!fullSyncQueues.isEmpty()) {
                     fullSyncQueues.clear();
                 }
@@ -1030,6 +1378,37 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 }
             }
             return;
+        }
+
+        // Automatically enqueue a fresh progressive full sync for any previously-known viewer who
+        // left >64 blocks (or saw a resolution change) and just re-entered live view range so
+        // in-world screens never stay stale with broken COPY_TILE deltas.
+        Set<UUID> currentViewerIds = new HashSet<UUID>(recipients.size() * 2);
+        List<EntityPlayerMP> reenteredViewers = null;
+        synchronized (syncStateLock) {
+            for (int i = 0; i < recipients.size(); i++) {
+                EntityPlayerMP mp = recipients.get(i);
+                UUID id = mp.getUniqueID();
+                currentViewerIds.add(id);
+                if (knownSyncedViewers.contains(id) && !activeViewers.contains(id)) {
+                    if (reenteredViewers == null) {
+                        reenteredViewers = new ArrayList<EntityPlayerMP>(2);
+                    }
+                    reenteredViewers.add(mp);
+                }
+            }
+            for (UUID prevId : activeViewers) {
+                if (!currentViewerIds.contains(prevId) && knownSyncedViewers.size() < 256) {
+                    knownSyncedViewers.add(prevId);
+                }
+            }
+            activeViewers.clear();
+            activeViewers.addAll(currentViewerIds);
+        }
+        if (reenteredViewers != null) {
+            for (int i = 0; i < reenteredViewers.size(); i++) {
+                requestPlayerFullSync(reenteredViewers.get(i));
+            }
         }
 
         ScreenT4Buffer buf = ensureBufferAllocated();
@@ -1198,15 +1577,37 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             }
         }
         if (guiSnapshot != null) {
+            List<UUID> prunedGuiPlayers = null;
             synchronized (syncStateLock) {
                 for (UUID snapId : guiSnapshot) {
                     if (!seenGui.contains(snapId)) {
-                        guiOpenPlayers.remove(snapId);
+                        if (guiOpenPlayers.remove(snapId)) {
+                            if (prunedGuiPlayers == null) {
+                                prunedGuiPlayers = new ArrayList<UUID>(2);
+                            }
+                            prunedGuiPlayers.add(snapId);
+                        }
                     }
+                }
+            }
+            if (prunedGuiPlayers != null) {
+                for (int i = 0; i < prunedGuiPlayers.size(); i++) {
+                    notifyGuiClosedToInputBackends(prunedGuiPlayers.get(i));
                 }
             }
         }
         return out;
+    }
+
+    private void notifyGuiClosedToInputBackends(UUID playerId) {
+        InputListener listener = this.inputListener;
+        if (listener instanceof GuiLifecycleInputListener) {
+            ((GuiLifecycleInputListener) listener).onGuiClosed(playerId);
+        }
+        VirtioInputDevice virtio = this.attachedVirtioInput;
+        if (virtio != null) {
+            virtio.releaseAllPressedKeys();
+        }
     }
 
     /**
@@ -1244,6 +1645,9 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             lastFullSyncTick.put(id, Long.valueOf(nowTick));
             lastFullSyncResGen.put(id, Integer.valueOf(resGen));
             fullSyncQueues.put(id, new PlayerSyncCursor(totalTiles, resGen));
+            if (knownSyncedViewers.size() < 256) {
+                knownSyncedViewers.add(id);
+            }
         }
     }
 
@@ -1324,6 +1728,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             synchronized (syncStateLock) {
                 guiOpenPlayers.remove(playerId);
             }
+            notifyGuiClosedToInputBackends(playerId);
             return;
         }
 
@@ -1456,11 +1861,15 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             return;
         }
         boolean ctrl = (modifiers & PacketScreenT4Input.MOD_CTRL) != 0;
+        boolean alt = (modifiers & PacketScreenT4Input.MOD_ALT) != 0;
         switch (lwjglKey) {
             case 1: // ESC
                 uart.pushRxByte(0x1B);
                 return;
             case 14: // BACKSPACE
+                if (alt) {
+                    uart.pushRxByte(0x1B);
+                }
                 uart.pushRxByte(0x7F);
                 return;
             case 15: // TAB
@@ -1539,15 +1948,147 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             default:
                 break;
         }
-        if (ctrl && typedChar >= 1 && typedChar <= 26) {
-            uart.pushRxByte(typedChar & 0xFF);
-            return;
+        if (ctrl) {
+            int ctrlByte = resolveCtrlByte(lwjglKey, typedChar);
+            if (ctrlByte >= 0) {
+                if (alt) {
+                    uart.pushRxByte(0x1B);
+                }
+                uart.pushRxByte(ctrlByte & 0xFF);
+                return;
+            }
         }
         if (typedChar >= 0x20 && typedChar <= 0x7E) {
-            if ((modifiers & PacketScreenT4Input.MOD_ALT) != 0) {
+            if (alt) {
                 uart.pushRxByte(0x1B);
             }
             uart.pushRxByte(typedChar & 0xFF);
+        } else if (alt && !ctrl) {
+            int altAscii = lwjglKeyToLowerAsciiLetter(lwjglKey);
+            if (altAscii > 0) {
+                uart.pushRxByte(0x1B);
+                uart.pushRxByte(altAscii);
+            }
+        }
+    }
+
+    /**
+     * Resolves an ASCII control character ({@code 0x00..0x1F}) when {@code Ctrl} is held, handling
+     * {@code Ctrl+A..Z}, {@code Ctrl+[@\^_]}, and {@code Ctrl+Space} ({@code 0x00}) reliably even
+     * under LWJGL3ify or non-US X11 layouts where {@code typedChar} is {@code '\0'}, unshifted
+     * ASCII, or non-Latin. Returns {@code -1} if the key does not map to a control byte.
+     */
+    public static int resolveCtrlByte(int lwjglKey, char typedChar) {
+        if (typedChar >= 1 && typedChar <= 31) {
+            return typedChar;
+        }
+        if (typedChar >= 'a' && typedChar <= 'z') {
+            return typedChar - 'a' + 1;
+        }
+        if (typedChar >= 'A' && typedChar <= 'Z') {
+            return typedChar - 'A' + 1;
+        }
+        if (typedChar == ' ' || typedChar == '@') {
+            return 0x00;
+        }
+        if (typedChar == '[') {
+            return 0x1B;
+        }
+        if (typedChar == '\\') {
+            return 0x1C;
+        }
+        if (typedChar == ']') {
+            return 0x1D;
+        }
+        if (typedChar == '^') {
+            return 0x1E;
+        }
+        if (typedChar == '_') {
+            return 0x1F;
+        }
+        int letter = lwjglKeyToLowerAsciiLetter(lwjglKey);
+        if (letter >= 'a' && letter <= 'z') {
+            return letter - 'a' + 1;
+        }
+        switch (lwjglKey) {
+            case 57: // KEY_SPACE -> NUL (0x00)
+            case 3: // KEY_2 (Ctrl+2 / Ctrl+@) -> NUL (0x00)
+                return 0x00;
+            case 26: // KEY_LBRACKET -> ESC (0x1B)
+                return 0x1B;
+            case 43: // KEY_BACKSLASH -> FS (0x1C)
+                return 0x1C;
+            case 27: // KEY_RBRACKET -> GS (0x1D)
+                return 0x1D;
+            case 7: // KEY_6 (Ctrl+6 / Ctrl+^) -> RS (0x1E)
+                return 0x1E;
+            case 12: // KEY_MINUS (Ctrl+- / Ctrl+_) -> US (0x1F)
+                return 0x1F;
+            default:
+                return -1;
+        }
+    }
+
+    /**
+     * Maps LWJGL 2 letter scancodes ({@code KEY_A..KEY_Z}) to lowercase ASCII {@code 'a'..'z'},
+     * or {@code -1} if not a letter scancode. Dedicated-server safe (zero LWJGL imports).
+     */
+    public static int lwjglKeyToLowerAsciiLetter(int lwjglKey) {
+        switch (lwjglKey) {
+            case 30:
+                return 'a';
+            case 48:
+                return 'b';
+            case 46:
+                return 'c';
+            case 32:
+                return 'd';
+            case 18:
+                return 'e';
+            case 33:
+                return 'f';
+            case 34:
+                return 'g';
+            case 35:
+                return 'h';
+            case 23:
+                return 'i';
+            case 36:
+                return 'j';
+            case 37:
+                return 'k';
+            case 38:
+                return 'l';
+            case 50:
+                return 'm';
+            case 49:
+                return 'n';
+            case 24:
+                return 'o';
+            case 25:
+                return 'p';
+            case 16:
+                return 'q';
+            case 19:
+                return 'r';
+            case 31:
+                return 's';
+            case 20:
+                return 't';
+            case 22:
+                return 'u';
+            case 47:
+                return 'v';
+            case 17:
+                return 'w';
+            case 45:
+                return 'x';
+            case 21:
+                return 'y';
+            case 44:
+                return 'z';
+            default:
+                return -1;
         }
     }
 
@@ -1562,10 +2103,41 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     // -------------------------------------------------------------------------
 
     @Override
+    public void validate() {
+        super.validate();
+        this.chunkUnloaded = false;
+    }
+
+    @Override
     public void onChunkUnload() {
         super.onChunkUnload();
-        // Do NOT destructively split multiblock on chunk unload; deferred checkMultiBlock
-        // re-links cleanly after chunks reload.
+        this.chunkUnloaded = true;
+        // Cleanly detach surviving loaded multiblock members across chunk boundaries without
+        // touching unloaded chunks or leaving dangling references to this unloading TileEntity;
+        // deferred shouldCheckMultiBlock re-links loaded neighbors on their next tick.
+        TileEntityScreenT4 rawOrig = this.origin;
+        if (rawOrig == this) {
+            detachRemainingMembersForRebuild(this, true);
+        } else if (rawOrig != null && !rawOrig.isUnloadedOrInvalid()) {
+            rawOrig.detachRemainingMembersForRebuild(this, false);
+            synchronized (this.topologyLock) {
+                this.screens.clear();
+                this.origin = this;
+                this.mbWidth = 1;
+                this.mbHeight = 1;
+                this.localX = 0;
+                this.localY = 0;
+            }
+        } else {
+            synchronized (this.topologyLock) {
+                this.screens.clear();
+                this.origin = this;
+                this.mbWidth = 1;
+                this.mbHeight = 1;
+                this.localX = 0;
+                this.localY = 0;
+            }
+        }
         teardown();
     }
 
@@ -1583,8 +2155,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             screenNode.remove();
         }
         addedToNetwork = false;
+        pendingControls.clear();
         synchronized (syncStateLock) {
             guiOpenPlayers.clear();
+            activeViewers.clear();
+            knownSyncedViewers.clear();
             fullSyncQueues.clear();
             lastFullSyncTick.clear();
             lastFullSyncResGen.clear();
@@ -1673,6 +2248,23 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     @Override
     public void readFromNBT(NBTTagCompound nbt) {
         super.readFromNBT(nbt);
+        this.chunkUnloaded = false;
+        // Reset stale multiblock topology fields cleanly so chunks reloading independently always
+        // start as valid standalone 1x1 origins and merge cleanly on their first tick.
+        synchronized (topologyLock) {
+            this.origin = this;
+            this.mbWidth = 1;
+            this.mbHeight = 1;
+            this.localX = 0;
+            this.localY = 0;
+            this.screens.clear();
+            this.screens.add(this);
+        }
+        this.clientSyncRequested = false;
+        this.clientHasReceivedTile = false;
+        this.clientLastSyncRequestMs = 0L;
+        this.clientLastSeq = 0;
+
         if (nbt.hasKey(NBT_PITCH) && nbt.hasKey(NBT_YAW)) {
             ForgeDirection pitch = ForgeDirection.getOrientation(nbt.getByte(NBT_PITCH) & 0xFF);
             ForgeDirection yaw = ForgeDirection.getOrientation(nbt.getByte(NBT_YAW) & 0xFF);
@@ -1691,6 +2283,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             if (nbt.hasKey(NBT_MODE)) {
                 buf.setDisplayMode(nbt.getInteger(NBT_MODE));
             }
+        } else {
+            ensureBufferAllocated();
         }
         this.shouldCheckMultiBlock = true;
         if (screenNode != null && screenNode.host() == this && nbt.hasKey(NBT_NODE, 10)) {
@@ -1759,7 +2353,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         boolean originRoleChanged = (serverIsOrigin != prevIsOrigin);
         boolean sizeChanged = serverIsOrigin
             && ((serverMbW > 0 && serverMbW != prevMbW) || (serverMbH > 0 && serverMbH != prevMbH));
-        boolean oldOriginInvalid = (rawOldOrig == null || rawOldOrig.isInvalid());
+        boolean oldOriginInvalid = (rawOldOrig == null || rawOldOrig.isUnloadedOrInvalid());
         boolean topologyChanged = orientationChanged || originRoleChanged || sizeChanged || oldOriginInvalid;
 
         AxisAlignedBB staleRenderBounds = null;
@@ -1779,7 +2373,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             int w = tag.getInteger(NBT_WIDTH);
             int h = tag.getInteger(NBT_HEIGHT);
             if (ScreenT4Buffer.isValidResolution(w, h)) {
+                boolean resChanged = (buf.getWidth() != w || buf.getHeight() != h);
                 buf.setResolution(w, h);
+                if (resChanged) {
+                    resetClientSyncState();
+                }
             }
             buf.setDisplayMode(tag.getInteger(NBT_MODE));
         }
@@ -1801,30 +2399,37 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
     /**
      * Resets all members of a stale client-side multiblock back to standalone {@code 1x1} tiles
-     * with {@code shouldCheckMultiBlock = true} so the client cleanly re-merges only the surviving
-     * blocks on the next tick after a break, split, or wrench rotation.
+     * with {@code shouldCheckMultiBlock = true} and cleared client sync state so the client
+     * cleanly re-merges only the surviving blocks and requests a fresh sync on the next tick after
+     * a break, split, or wrench rotation.
      */
     private void detachClientMultiBlock(TileEntityScreenT4 oldOrig) {
         List<TileEntityScreenT4> toReset = new ArrayList<TileEntityScreenT4>();
         if (oldOrig != null) {
-            toReset.addAll(oldOrig.screens);
+            toReset.addAll(oldOrig.snapshotScreens());
             toReset.add(oldOrig);
         }
-        toReset.addAll(this.screens);
+        toReset.addAll(this.snapshotScreens());
         toReset.add(this);
         for (int i = 0; i < toReset.size(); i++) {
             TileEntityScreenT4 member = toReset.get(i);
             if (member == null) {
                 continue;
             }
-            member.origin = member;
-            member.mbWidth = 1;
-            member.mbHeight = 1;
-            member.localX = 0;
-            member.localY = 0;
-            member.screens.clear();
-            member.screens.add(member);
+            synchronized (member.topologyLock) {
+                member.origin = member;
+                member.mbWidth = 1;
+                member.mbHeight = 1;
+                member.localX = 0;
+                member.localY = 0;
+                member.screens.clear();
+                member.screens.add(member);
+            }
             member.shouldCheckMultiBlock = true;
+            member.clientSyncRequested = false;
+            member.clientHasReceivedTile = false;
+            member.clientLastSyncRequestMs = 0L;
+            member.clientLastSeq = 0;
         }
     }
 

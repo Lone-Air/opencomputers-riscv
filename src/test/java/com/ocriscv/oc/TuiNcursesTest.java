@@ -888,4 +888,146 @@ public class TuiNcursesTest {
             return sb.toString();
         }
     }
+
+    // -------------------------------------------------------------------------
+    // v0.14.2 Stage 3 Regression Tests (#25, #26)
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testUartLargeAnsiUtf8BurstNeverDropsOrSlicesSequences() {
+        assertTrue("Uart TX ring must be enlarged (>= 128 KiB)", Uart16550Device.TX_BUFFER_SIZE >= 131072);
+
+        // 1. Standalone Uart16550Device without listener holds > 64 KiB cleanly!
+        Uart16550Device standalone = new Uart16550Device();
+        byte[] burst64k = new byte[65536];
+        for (int i = 0; i < burst64k.length; i++) {
+            burst64k[i] = (byte) ('A' + (i % 26));
+            standalone.write8(Uart16550Device.REG_RBR_THR_DLL, burst64k[i] & 0xFF);
+        }
+        assertEquals(65536, standalone.getTxCount());
+        assertEquals(65536, standalone.drainTxBytes().length);
+
+        // 2. With txQueryListener wired (matching RiscVArchitecture.wireConsoleAndUart), a 200 KiB
+        // single-batch TrueColor ANSI + UTF-8 burst drains incrementally at TX_HIGH_WATER_MARK with
+        // ZERO dropped bytes and ZERO severed ANSI/UTF-8 garbage!
+        final Uart16550Device uart = new Uart16550Device();
+        final OcConsoleBridge bridge = new OcConsoleBridge(80, 25);
+        final int[] totalDrainedBytes = new int[1];
+        final int[] drainCalls = new int[1];
+        uart.setTxQueryListener(new Runnable() {
+
+            @Override
+            public void run() {
+                byte[] tx = uart.drainTxBytes();
+                if (tx.length > 0) {
+                    drainCalls[0]++;
+                    totalDrainedBytes[0] += tx.length;
+                    bridge.feedOutput(tx, uart);
+                }
+            }
+        });
+
+        StringBuilder payload = new StringBuilder(220_000);
+        for (int line = 0; line < 3500; line++) {
+            payload.append("\033[38;2;")
+                .append((line * 7) & 0xFF)
+                .append(';')
+                .append((line * 13) & 0xFF)
+                .append(";200m")
+                .append("┌─ LINE ")
+                .append(line)
+                .append(" ─┐ \033[0m\r\n");
+        }
+        payload.append("\033[H\033[2J\033[38;2;0;255;128mFINAL-BURST-OK─│\033[0m");
+        byte[] raw = payload.toString()
+            .getBytes(StandardCharsets.UTF_8);
+        assertTrue("Burst must exceed 128 KiB TX ring size", raw.length > 131_072);
+
+        for (int i = 0; i < raw.length; i++) {
+            uart.write8(Uart16550Device.REG_RBR_THR_DLL, raw[i] & 0xFF);
+        }
+        byte[] tail = uart.drainTxBytes();
+        totalDrainedBytes[0] += tail.length;
+        if (tail.length > 0) {
+            bridge.feedOutput(tail, uart);
+        }
+
+        assertTrue("High-water mark drain must fire multiple times during 100+ KiB burst", drainCalls[0] >= 5);
+        assertEquals(
+            "ZERO bytes may be dropped during huge single-batch UART TX burst",
+            raw.length,
+            totalDrainedBytes[0]);
+        String topRow = bridge.getRowText(0)
+            .trim();
+        assertEquals("FINAL-BURST-OK─│", topRow);
+        assertEquals(0x00FF80, bridge.getFgColor(0, 0));
+    }
+
+    @Test
+    public void testOcConsoleBridgeSaveLoadPreservesAllTerminalModesAndAltScreen() {
+        OcConsoleBridge orig = new OcConsoleBridge(40, 10);
+        orig.feedOutput("MAIN-SHELL-LINE-0\r\nMAIN-SHELL-LINE-1");
+        orig.feedOutput("\033[?1h"); // DECCKM application cursor keys
+        orig.feedOutput("\033[?2004h"); // Bracketed paste
+        orig.feedOutput("\033[?7l"); // Auto-wrap disabled
+        orig.feedOutput("\033[?6h"); // Saved DECOM on primary screen before ?1049h
+        orig.feedOutput("\033(0"); // G0 DEC Special Graphics line-drawing
+        orig.feedOutput("\033)0\u000E"); // G1 DEC Special Graphics + Shift-Out
+        orig.feedOutput("\033[?1049h\033[HALT-VIM-VIEW");
+        // Set scroll region + DECOM on alt-screen as well (per xterm spec ?1049h resets alt originMode)
+        orig.feedOutput("\033[2;8r\033[?6h");
+
+        assertTrue(orig.isApplicationCursorKeys());
+        assertTrue(orig.isBracketedPaste());
+        assertTrue(orig.isOriginMode());
+        assertFalse(orig.isAutoWrap());
+        assertTrue(orig.isG0LineDrawing());
+        assertTrue(orig.isG1LineDrawing());
+        assertTrue(orig.isShiftOut());
+        assertTrue(orig.isUsingAltScreen());
+
+        NBTTagCompound tag = new NBTTagCompound();
+        orig.save(tag);
+
+        OcConsoleBridge restored = new OcConsoleBridge(80, 25);
+        restored.load(tag);
+        assertEquals(40, restored.getWidth());
+        assertEquals(10, restored.getHeight());
+        assertTrue("?1h applicationCursorKeys must persist across save/load", restored.isApplicationCursorKeys());
+        assertTrue("?2004h bracketedPaste must persist across save/load", restored.isBracketedPaste());
+        assertTrue("?6h originMode must persist across save/load", restored.isOriginMode());
+        assertFalse("?7l autoWrap=false must persist across save/load", restored.isAutoWrap());
+        assertTrue("ESC(0 g0LineDrawing must persist across save/load", restored.isG0LineDrawing());
+        assertTrue("ESC)0 g1LineDrawing must persist across save/load", restored.isG1LineDrawing());
+        assertTrue("SO shiftOut must persist across save/load", restored.isShiftOut());
+        assertTrue("?1049h usingAltScreen must persist across save/load", restored.isUsingAltScreen());
+
+        // With DECOM (?6h) + scroll region 2..8 (scrollTop=1), ESC[3;1H maps to row 1 + (3-1) = 3,
+        // and DEC Special Graphics line drawing renders 'q' -> '─' immediately after reload!
+        restored.feedOutput("\033[3;1Hq");
+        assertEquals('\u2500', restored.getChar(0, 3));
+
+        // Exiting alt-screen via ESC[?1049l after reload MUST restore saved primary screen buffer & saved DECOM!
+        restored.feedOutput("\033[?1049l");
+        assertFalse(restored.isUsingAltScreen());
+        assertTrue("Saved DECOM on primary screen must survive snapshot reload", restored.isOriginMode());
+        assertTrue(
+            "Saved primary screen buffer must survive snapshot reload",
+            restored.getRowText(0)
+                .startsWith("MAIN-SHELL-LINE-0"));
+        assertTrue(
+            restored.getRowText(1)
+                .startsWith("MAIN-SHELL-LINE-1"));
+
+        // Backward compatibility: older NBT without new mode keys MUST default autoWrap=true!
+        NBTTagCompound legacyTag = new NBTTagCompound();
+        legacyTag.setInteger("width", 40);
+        legacyTag.setInteger("height", 10);
+        OcConsoleBridge fromLegacy = new OcConsoleBridge(40, 10);
+        fromLegacy.load(legacyTag);
+        assertTrue("Legacy NBT without autoWrap key must default autoWrap=true", fromLegacy.isAutoWrap());
+        assertFalse(fromLegacy.isUsingAltScreen());
+        assertFalse(fromLegacy.isApplicationCursorKeys());
+        assertFalse(fromLegacy.isBracketedPaste());
+    }
 }

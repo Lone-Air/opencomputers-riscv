@@ -1491,4 +1491,326 @@ public class TtyInputAndMouseTest {
                 });
         }
     }
+
+    // -------------------------------------------------------------------------
+    // v0.14.2 Stage 3 Regression Tests (#23, #24, #27, #37)
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testStuckKeysReleasedOnGuiCloseAndPixelToTextModeSwitch() throws Exception {
+        RamMemory ram = new RamMemory(2 * 1024 * 1024);
+        PlicDevice plic = new PlicDevice();
+        VirtioInputDevice kbd = new VirtioInputDevice(ram, plic, VirtioInputDevice.DeviceRole.KEYBOARD);
+
+        // 1. VirtioInputDevice tracks pressed keys and releases ALL held keys cleanly on releaseAllPressedKeys()
+        kbd.pushKey(29, true); // KEY_LEFTCTRL
+        kbd.pushKey(42, true); // KEY_LEFTSHIFT
+        kbd.pushKey(17, true); // KEY_W
+        assertEquals(3, kbd.getPressedKeyCount());
+        assertTrue(kbd.isKeyPressed(29));
+        assertTrue(kbd.isKeyPressed(42));
+        assertTrue(kbd.isKeyPressed(17));
+
+        int released = kbd.releaseAllPressedKeys();
+        assertEquals(3, released);
+        assertEquals(0, kbd.getPressedKeyCount());
+        assertFalse(kbd.isKeyPressed(29));
+        assertFalse(kbd.isKeyPressed(42));
+        assertFalse(kbd.isKeyPressed(17));
+        // 3 press frames (6 events) + 3 release frames (6 events) = 12 events
+        assertEquals(12, kbd.getPendingEventCount());
+
+        // 2. TileEntityScreenT4 TYPE_GUI_CLOSE releases held keys on attached VirtioInputDevice AND notifies listener
+        Map<String, TileEntity> grid = new HashMap<String, TileEntity>();
+        GridWorldScreenT4 screen = new GridWorldScreenT4(grid, 0, 0, 0, BlockScreenT4.META_WALL_SOUTH);
+        screen.checkMultiBlock();
+        grid.put(GridWorldScreenT4.key(0, 0, 1), new MockOcKeyboardTe("kb-close", ForgeDirection.SOUTH));
+        World fakeWorld = allocateUninitialized(DummyServerWorld.class);
+        fakeWorld.isRemote = false;
+        screen.setWorldObj(fakeWorld);
+        EntityPlayerMP fakePlayer = allocateUninitialized(DummyPlayerMP.class);
+
+        kbd.reset();
+        screen.attachVirtioInput(kbd);
+        final boolean[] guiClosedNotified = new boolean[1];
+        screen.setInputListener(new TileEntityScreenT4.GuiLifecycleInputListener() {
+
+            @Override
+            public void onKeyEvent(int lwjglKeyCode, int linuxKeyCode, char typedChar, boolean pressed,
+                int modifiers) {}
+
+            @Override
+            public void onMouseMove(int px, int py, int screenWidth, int screenHeight, int heldButton, int keyMods) {}
+
+            @Override
+            public void onMouseButton(int button, boolean pressed, int px, int py, int screenWidth, int screenHeight,
+                int keyMods) {}
+
+            @Override
+            public void onMouseScroll(int delta, int px, int py, int screenWidth, int screenHeight, int keyMods) {}
+
+            @Override
+            public void onGuiClosed(UUID playerId) {
+                guiClosedNotified[0] = true;
+            }
+        });
+        screen.handlePlayerInput(fakePlayer, PacketScreenT4Input.TYPE_KEY_DOWN, 29, 0, '\0', (byte) 0);
+        screen.handlePlayerInput(fakePlayer, PacketScreenT4Input.TYPE_KEY_DOWN, 42, 0, '\0', (byte) 0);
+        assertEquals(2, kbd.getPressedKeyCount());
+
+        // Simulate Ctrl+Shift+ESC close sending TYPE_GUI_CLOSE
+        screen.handlePlayerInput(fakePlayer, PacketScreenT4Input.TYPE_GUI_CLOSE, 0, 0, '\0', (byte) 0);
+        assertTrue("GuiLifecycleInputListener.onGuiClosed must fire on TYPE_GUI_CLOSE", guiClosedNotified[0]);
+        assertEquals("TYPE_GUI_CLOSE must release all held VirtIO keys", 0, kbd.getPressedKeyCount());
+
+        // 3. RiscVArchitecture pixel -> text mode switch MUST release all held VirtIO keys!
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            GridWorldScreenT4 vmScreen = new GridWorldScreenT4(
+                new HashMap<String, TileEntity>(),
+                0,
+                0,
+                0,
+                BlockScreenT4.META_WALL_SOUTH);
+            vmScreen.checkMultiBlock();
+            vmScreen.getBuffer()
+                .setResolution(256, 256);
+            vmScreen.getBuffer()
+                .setDisplayMode(ScreenT4Buffer.MODE_PIXEL);
+            MultiTtyEnv env = new MultiTtyEnv(buildMinimalWfiLinuxImage(), vmScreen, false, 160, 50);
+            RiscVArchitecture arch = env.createArch(32 * 1024 * 1024);
+            assertTrue(arch.initialize());
+            try {
+                bootToLinuxMode(arch);
+                arch.flushPendingConsoleOnServerThread();
+                arch.syncT4DisplayOnServerThread(); // Enters pixel mode (screenT4WasPixelMode = true)
+                VirtioInputDevice vmKbd = arch.getVirtioInput();
+                assertNotNull(vmKbd);
+                vmKbd.pushKey(17, true); // Hold W while in pixel mode
+                assertEquals(1, vmKbd.getPressedKeyCount());
+
+                // Switch T4 screen from MODE_PIXEL -> MODE_TEXT!
+                vmScreen.getBuffer()
+                    .setDisplayMode(ScreenT4Buffer.MODE_TEXT);
+                arch.syncT4DisplayOnServerThread();
+                assertEquals(
+                    "Switching pixel -> text mode MUST release all held VirtIO keys",
+                    0,
+                    vmKbd.getPressedKeyCount());
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    @Test
+    public void testCtrlAndCtrlAltAndCtrlSpaceSynthesisUnderLwjgl3ifyAndNonUsLayouts() {
+        int ctrl = PacketScreenT4Input.MOD_CTRL;
+        int ctrlAlt = PacketScreenT4Input.MOD_CTRL | PacketScreenT4Input.MOD_ALT;
+
+        // LWJGL3ify: typedChar == '\0' with physical LWJGL keycodes!
+        assertArrayEquals(new byte[] { 0x03 }, RiscVArchitecture.encodeKeyForConsole(46, '\0', ctrl, false)); // Ctrl+C
+        assertArrayEquals(new byte[] { 0x04 }, RiscVArchitecture.encodeKeyForConsole(32, '\0', ctrl, false)); // Ctrl+D
+        assertArrayEquals(new byte[] { 0x1A }, RiscVArchitecture.encodeKeyForConsole(44, '\0', ctrl, false)); // Ctrl+Z
+        assertArrayEquals(new byte[] { 0x0C }, RiscVArchitecture.encodeKeyForConsole(38, '\0', ctrl, false)); // Ctrl+L
+        assertArrayEquals(new byte[] { 0x02 }, RiscVArchitecture.encodeKeyForConsole(48, '\0', ctrl, false)); // Ctrl+B
+
+        // Unshifted ASCII or non-Latin (Cyrillic) typedChar under X11 layouts!
+        assertArrayEquals(new byte[] { 0x03 }, RiscVArchitecture.encodeKeyForConsole(46, 'c', ctrl, false));
+        assertArrayEquals(new byte[] { 0x03 }, RiscVArchitecture.encodeKeyForConsole(46, 'C', ctrl, false));
+        assertArrayEquals(new byte[] { 0x03 }, RiscVArchitecture.encodeKeyForConsole(46, '\u0441', ctrl, false));
+
+        // Ctrl+Space -> NUL (0x00), Ctrl+[@\^_] -> 0x1B..0x1F
+        assertArrayEquals(new byte[] { 0x00 }, RiscVArchitecture.encodeKeyForConsole(57, '\0', ctrl, false));
+        assertArrayEquals(new byte[] { 0x00 }, RiscVArchitecture.encodeKeyForConsole(57, ' ', ctrl, false));
+        assertArrayEquals(new byte[] { 0x1B }, RiscVArchitecture.encodeKeyForConsole(26, '\0', ctrl, false)); // Ctrl+[
+        assertArrayEquals(new byte[] { 0x1C }, RiscVArchitecture.encodeKeyForConsole(43, '\0', ctrl, false)); // Ctrl+\
+        assertArrayEquals(new byte[] { 0x1D }, RiscVArchitecture.encodeKeyForConsole(27, '\0', ctrl, false)); // Ctrl+]
+        assertArrayEquals(new byte[] { 0x1E }, RiscVArchitecture.encodeKeyForConsole(7, '\0', ctrl, false)); // Ctrl+6/^
+        assertArrayEquals(new byte[] { 0x1F }, RiscVArchitecture.encodeKeyForConsole(12, '\0', ctrl, false)); // Ctrl+-/_
+
+        // Ctrl+Alt+<key> -> ESC + ctrlByte!
+        assertArrayEquals(new byte[] { 0x1B, 0x03 }, RiscVArchitecture.encodeKeyForConsole(46, '\0', ctrlAlt, false));
+        assertArrayEquals(new byte[] { 0x1B, 0x00 }, RiscVArchitecture.encodeKeyForConsole(57, '\0', ctrlAlt, false));
+
+        // Verify TileEntityScreenT4.forwardKeyToUart matches identically!
+        Uart16550Device uart = new Uart16550Device();
+        TileEntityScreenT4.forwardKeyToUart(uart, 46, '\0', ctrl);
+        TileEntityScreenT4.forwardKeyToUart(uart, 57, '\0', ctrl);
+        TileEntityScreenT4.forwardKeyToUart(uart, 46, 'c', ctrlAlt);
+        assertEquals(0x03, uart.pollRxByte());
+        assertEquals(0x00, uart.pollRxByte());
+        assertEquals(0x1B, uart.pollRxByte());
+        assertEquals(0x03, uart.pollRxByte());
+        assertEquals(-1, uart.pollRxByte());
+    }
+
+    @Test
+    public void testBracketedPasteNeverDropsEndMarkerOnLargePastes() {
+        OcConsoleBridge bridge = new OcConsoleBridge(80, 25);
+        bridge.feedOutput("\033[?2004h");
+        assertTrue(bridge.isBracketedPaste());
+
+        // 1. Paste larger than RX_BUFFER_SIZE (24 KiB ASCII) -> MUST still end with ESC[201~!
+        Uart16550Device uart = new Uart16550Device();
+        StringBuilder hugeAscii = new StringBuilder(24 * 1024);
+        for (int i = 0; i < 24 * 1024; i++) {
+            hugeAscii.append((char) ('a' + (i % 26)));
+        }
+        bridge.feedClipboard(uart, hugeAscii.toString());
+        String receivedAscii = drainUartRxAscii(uart);
+        assertTrue("Paste must begin with bracketed paste start ESC[200~", receivedAscii.startsWith("\033[200~"));
+        assertTrue("Paste must ALWAYS end with bracketed paste end ESC[201~", receivedAscii.endsWith("\033[201~"));
+        assertEquals(Uart16550Device.RX_BUFFER_SIZE, receivedAscii.length());
+
+        // 2. Large multi-byte UTF-8 paste (Japanese + box-drawing) -> MUST end with ESC[201~ AND never split UTF-8!
+        StringBuilder hugeUtf8 = new StringBuilder();
+        for (int i = 0; i < 8000; i++) {
+            hugeUtf8.append("日─");
+        }
+        bridge.feedClipboard(uart, hugeUtf8.toString());
+        byte[] rawUtf8 = drainUartRxBytes(uart);
+        String decoded = new String(rawUtf8, StandardCharsets.UTF_8);
+        assertTrue(decoded.startsWith("\033[200~"));
+        assertTrue("Multi-byte UTF-8 paste MUST end cleanly with ESC[201~", decoded.endsWith("\033[201~"));
+        assertEquals("UTF-8 truncation must never leave broken replacement chars", -1, decoded.indexOf('\uFFFD'));
+
+        // 3. When remaining RX space < 12 bytes (cannot fit ESC[200~ + ESC[201~]), MUST emit nothing!
+        for (int i = 0; i < Uart16550Device.RX_BUFFER_SIZE - 8; i++) {
+            uart.pushRxByte('x');
+        }
+        int before = uart.getRxCount();
+        bridge.feedClipboard(uart, "hello");
+        assertEquals(
+            "Must NOT emit unclosed ESC[200~ when remaining RX space cannot fit both markers",
+            before,
+            uart.getRxCount());
+    }
+
+    @Test
+    public void testVirtioInputOverflowNeverSplitsEvSynFramesAndLetterboxPointerMapping() throws Exception {
+        // 1. VirtioInputDevice overflow: push 500 mixed 3-event mouse moves & 2-event keys (> 1200 > 1024)
+        RamMemory ram = new RamMemory(2 * 1024 * 1024);
+        PlicDevice plic = new PlicDevice();
+        VirtioInputDevice dev = new VirtioInputDevice(ram, plic, VirtioInputDevice.DeviceRole.POINTER_TABLET);
+
+        for (int i = 0; i < 500; i++) {
+            dev.pushMouseMove((i * 50) & 0x7FFF, (i * 30) & 0x7FFF);
+            if ((i & 3) == 0) {
+                dev.pushMouseButton(0, (i & 4) == 0);
+            }
+        }
+        assertTrue(dev.getPendingEventCount() <= 1024);
+
+        // Drain ALL pending events through a real VirtIO eventq and verify ZERO split EV_SYN frames!
+        long qBase = RamMemory.RAM_BASE + 0x10_0000L;
+        long descAddr = qBase;
+        long availAddr = qBase + 0x1000L;
+        long usedAddr = qBase + 0x2000L;
+        long dataBase = qBase + 0x3000L;
+        int qNum = 64;
+
+        dev.write32(VirtioInputDevice.REG_STATUS, VirtioInputDevice.VIRTIO_CONFIG_S_ACKNOWLEDGE);
+        dev.write32(VirtioInputDevice.REG_QUEUE_SEL, VirtioInputDevice.QUEUE_EVENT);
+        dev.write32(VirtioInputDevice.REG_QUEUE_NUM, qNum);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DESC_LOW, (int) descAddr);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DESC_HIGH, (int) (descAddr >>> 32));
+        dev.write32(VirtioInputDevice.REG_QUEUE_DRIVER_LOW, (int) availAddr);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DRIVER_HIGH, (int) (availAddr >>> 32));
+        dev.write32(VirtioInputDevice.REG_QUEUE_DEVICE_LOW, (int) usedAddr);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DEVICE_HIGH, (int) (usedAddr >>> 32));
+        dev.write32(VirtioInputDevice.REG_QUEUE_READY, 1);
+        dev.write32(VirtioInputDevice.REG_STATUS, VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER_OK);
+
+        List<int[]> allEvents = new ArrayList<int[]>();
+        int availIdx = 0;
+        int usedRead = 0;
+        while (dev.getPendingEventCount() > 0) {
+            for (int i = 0; i < qNum; i++) {
+                long dPtr = descAddr + (long) i * 16L;
+                ram.write64(dPtr, dataBase + (long) i * 8L);
+                ram.write32(dPtr + 8L, 8);
+                ram.write16(dPtr + 12L, VirtioInputDevice.VRING_DESC_F_WRITE);
+                ram.write16(dPtr + 14L, 0);
+                ram.write16(availAddr + 4L + (long) ((availIdx + i) % qNum) * 2L, i);
+            }
+            availIdx = (availIdx + qNum) & 0xFFFF;
+            ram.write16(availAddr + 2L, availIdx);
+            dev.flushPendingEvents();
+            int curUsed = ram.read16(usedAddr + 2L) & 0xFFFF;
+            while (usedRead != curUsed) {
+                int slot = usedRead % qNum;
+                int descIdx = ram.read32(usedAddr + 4L + (long) slot * 8L);
+                long evAddr = dataBase + (long) descIdx * 8L;
+                int type = ram.read16(evAddr) & 0xFFFF;
+                int code = ram.read16(evAddr + 2L) & 0xFFFF;
+                int val = ram.read32(evAddr + 4L);
+                allEvents.add(new int[] { type, code, val });
+                usedRead = (usedRead + 1) & 0xFFFF;
+            }
+        }
+
+        assertFalse(allEvents.isEmpty());
+        // Walk every SYN-delimited packet: MUST be either (ABS_X, ABS_Y, SYN) or (EV_KEY, SYN) — ZERO splits!
+        int idx = 0;
+        int lastAbsX = -1;
+        int lastAbsY = -1;
+        while (idx < allEvents.size()) {
+            int[] first = allEvents.get(idx);
+            if (first[0] == VirtioInputDevice.EV_ABS) {
+                assertEquals(
+                    "EV_ABS frame must begin with ABS_X (never split ABS_Y)",
+                    VirtioInputDevice.ABS_X,
+                    first[1]);
+                assertTrue("EV_ABS frame must have 3 events", idx + 2 < allEvents.size());
+                int[] second = allEvents.get(idx + 1);
+                int[] syn = allEvents.get(idx + 2);
+                assertEquals(VirtioInputDevice.EV_ABS, second[0]);
+                assertEquals(VirtioInputDevice.ABS_Y, second[1]);
+                assertEquals(VirtioInputDevice.EV_SYN, syn[0]);
+                assertEquals(VirtioInputDevice.SYN_REPORT, syn[1]);
+                lastAbsX = first[2];
+                lastAbsY = second[2];
+                idx += 3;
+            } else if (first[0] == VirtioInputDevice.EV_KEY) {
+                assertTrue("EV_KEY frame must have 2 events", idx + 1 < allEvents.size());
+                int[] syn = allEvents.get(idx + 1);
+                assertEquals(VirtioInputDevice.EV_SYN, syn[0]);
+                assertEquals(VirtioInputDevice.SYN_REPORT, syn[1]);
+                idx += 2;
+            } else {
+                throw new AssertionError(
+                    "Unexpected orphan event at packet head: type=" + first[0] + " code=" + first[1]);
+            }
+        }
+        assertEquals("Latest pointer X must be preserved", (499 * 50) & 0x7FFF, lastAbsX);
+        assertEquals("Latest pointer Y must be preserved", (499 * 30) & 0x7FFF, lastAbsY);
+
+        // 2. Letterbox / pillarbox inverse pointer coordinate mapping (640x480 scanout on 1600x800 T4 screen)
+        int[] vp = ScreenT4Buffer.computeLetterboxViewport(640, 480, 1600, 800);
+        int offX = vp[0];
+        int outW = vp[2];
+        assertEquals(266, offX);
+        assertEquals(1067, outW);
+
+        int[] leftEdge = ScreenT4Buffer.mapPointerThroughLetterbox(offX, 400, 1600, 800, 640, 480);
+        assertEquals("Left edge of pillarboxed scanout must map to 0", 0, leftEdge[0]);
+        assertEquals(outW, leftEdge[2]);
+
+        int[] rightEdge = ScreenT4Buffer.mapPointerThroughLetterbox(offX + outW - 1, 400, 1600, 800, 640, 480);
+        assertEquals("Right edge of pillarboxed scanout must map to outW-1", outW - 1, rightEdge[0]);
+
+        int[] inBlackBar = ScreenT4Buffer.mapPointerThroughLetterbox(10, 400, 1600, 800, 640, 480);
+        assertEquals("Clicks in left black bar must clamp cleanly to 0", 0, inBlackBar[0]);
+
+        // Vertical letterbox: 1600x600 scanout on 800x600 T4 screen -> outW=800, outH=300, offY=150
+        int[] topEdge = ScreenT4Buffer.mapPointerThroughLetterbox(400, 150, 800, 600, 1600, 600);
+        assertEquals(0, topEdge[1]);
+        assertEquals(300, topEdge[3]);
+        int[] botEdge = ScreenT4Buffer.mapPointerThroughLetterbox(400, 449, 800, 600, 1600, 600);
+        assertEquals(299, botEdge[1]);
+    }
 }

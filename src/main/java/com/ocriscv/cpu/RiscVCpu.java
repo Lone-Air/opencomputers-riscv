@@ -416,40 +416,40 @@ public final class RiscVCpu {
 
     private void memWrite8(long va, int val) throws TrapException {
         long pa = needsDataTranslation() ? mmu.translate(va, Mmu.AccessType.STORE, privilege, csrs, bus) : va;
-        invalidateReservationIfOverlaps(pa);
+        invalidateReservationIfOverlaps(pa, 1);
         bus.write8(pa, val);
     }
 
     private void memWrite16(long va, int val) throws TrapException {
         if (!needsDataTranslation()) {
-            invalidateReservationIfOverlaps(va);
+            invalidateReservationIfOverlaps(va, 2);
             bus.write16(va, val);
             return;
         }
         if ((va & 0xFFFL) <= 0xFFEL) {
             long pa = mmu.translate(va, Mmu.AccessType.STORE, privilege, csrs, bus);
-            invalidateReservationIfOverlaps(pa);
+            invalidateReservationIfOverlaps(pa, 2);
             bus.write16(pa, val);
             return;
         }
         // Translate both pages before mutating memory so a second-page fault is clean.
         long pa0 = mmu.translate(va, Mmu.AccessType.STORE, privilege, csrs, bus);
         long pa1 = mmu.translate(va + 1L, Mmu.AccessType.STORE, privilege, csrs, bus);
-        invalidateReservationIfOverlaps(pa0);
-        invalidateReservationIfOverlaps(pa1);
+        invalidateReservationIfOverlaps(pa0, 1);
+        invalidateReservationIfOverlaps(pa1, 1);
         bus.write8(pa0, val & 0xFF);
         bus.write8(pa1, (val >>> 8) & 0xFF);
     }
 
     private void memWrite32(long va, int val) throws TrapException {
         if (!needsDataTranslation()) {
-            invalidateReservationIfOverlaps(va);
+            invalidateReservationIfOverlaps(va, 4);
             bus.write32(va, val);
             return;
         }
         if ((va & 0xFFFL) <= 0xFFCL) {
             long pa = mmu.translate(va, Mmu.AccessType.STORE, privilege, csrs, bus);
-            invalidateReservationIfOverlaps(pa);
+            invalidateReservationIfOverlaps(pa, 4);
             bus.write32(pa, val);
             return;
         }
@@ -458,20 +458,20 @@ public final class RiscVCpu {
             pas[i] = mmu.translate(va + i, Mmu.AccessType.STORE, privilege, csrs, bus);
         }
         for (int i = 0; i < 4; i++) {
-            invalidateReservationIfOverlaps(pas[i]);
+            invalidateReservationIfOverlaps(pas[i], 1);
             bus.write8(pas[i], (val >>> (i * 8)) & 0xFF);
         }
     }
 
     private void memWrite64(long va, long val) throws TrapException {
         if (!needsDataTranslation()) {
-            invalidateReservationIfOverlaps(va);
+            invalidateReservationIfOverlaps(va, 8);
             bus.write64(va, val);
             return;
         }
         if ((va & 0xFFFL) <= 0xFF8L) {
             long pa = mmu.translate(va, Mmu.AccessType.STORE, privilege, csrs, bus);
-            invalidateReservationIfOverlaps(pa);
+            invalidateReservationIfOverlaps(pa, 8);
             bus.write64(pa, val);
             return;
         }
@@ -480,7 +480,7 @@ public final class RiscVCpu {
             pas[i] = mmu.translate(va + i, Mmu.AccessType.STORE, privilege, csrs, bus);
         }
         for (int i = 0; i < 8; i++) {
-            invalidateReservationIfOverlaps(pas[i]);
+            invalidateReservationIfOverlaps(pas[i], 1);
             bus.write8(pas[i], (int) ((val >>> (i * 8)) & 0xFFL));
         }
     }
@@ -1000,18 +1000,40 @@ public final class RiscVCpu {
 
     private void executeAtomic(int insn, int rd, int funct3, int rs1, int rs2) throws TrapException {
         int funct5 = (insn >>> 27) & 0x1F;
+
+        // Validate RV64A encoding before alignment/translation (RISC-V Priv Spec trap priority).
+        if (funct3 != 2 && funct3 != 3) {
+            throw illegal(insn);
+        }
+        boolean isLr = (funct5 == 0x02);
+        boolean isSc = (funct5 == 0x03);
+        if (isLr) {
+            if (rs2 != 0) {
+                throw illegal(insn);
+            }
+        } else if (!isSc && funct5 != 0x01
+            && funct5 != 0x00
+            && funct5 != 0x04
+            && funct5 != 0x0C
+            && funct5 != 0x08
+            && funct5 != 0x10
+            && funct5 != 0x14
+            && funct5 != 0x18
+            && funct5 != 0x1C) {
+                throw illegal(insn);
+            }
+
         long addr = regs[rs1];
         boolean translate = needsDataTranslation();
 
         if (funct3 == 2) { // 32-bit .W
             if ((addr & 3L) != 0L) {
                 throw new TrapException(
-                    TrapException.CAUSE_STORE_MISALIGNED,
+                    isLr ? TrapException.CAUSE_LOAD_MISALIGNED : TrapException.CAUSE_STORE_MISALIGNED,
                     addr,
                     String.format("Misaligned 32-bit AMO/LR/SC at 0x%016x", addr));
             }
-            if (funct5 == 0x02) { // LR.W
-                if (rs2 != 0) throw illegal(insn);
+            if (isLr) { // LR.W
                 long pa = translate ? mmu.translate(addr, Mmu.AccessType.LOAD, privilege, csrs, bus) : addr;
                 int val = bus.read32(pa);
                 reservationValid = true;
@@ -1019,7 +1041,7 @@ public final class RiscVCpu {
                 setReg(rd, (long) val);
                 return;
             }
-            if (funct5 == 0x03) { // SC.W
+            if (isSc) { // SC.W
                 long pa = translate ? mmu.translate(addr, Mmu.AccessType.STORE, privilege, csrs, bus) : addr;
                 boolean ok = reservationValid && reservationAddr == pa;
                 reservationValid = false;
@@ -1032,7 +1054,15 @@ public final class RiscVCpu {
                 return;
             }
             long pa = translate ? mmu.translate(addr, Mmu.AccessType.STORE, privilege, csrs, bus) : addr;
-            int oldVal = bus.read32(pa);
+            int oldVal;
+            try {
+                oldVal = bus.read32(pa);
+            } catch (TrapException e) {
+                if (e.getCauseCode() == TrapException.CAUSE_LOAD_ACCESS_FAULT) {
+                    throw new TrapException(TrapException.CAUSE_STORE_ACCESS_FAULT, e.getTval(), e.getMessage());
+                }
+                throw e;
+            }
             int src = (int) regs[rs2];
             int newVal;
             switch (funct5) {
@@ -1066,18 +1096,17 @@ public final class RiscVCpu {
                 default:
                     throw illegal(insn);
             }
-            invalidateReservationIfOverlaps(pa);
+            invalidateReservationIfOverlaps(pa, 4);
             bus.write32(pa, newVal);
             setReg(rd, (long) oldVal);
-        } else if (funct3 == 3) { // 64-bit .D
+        } else { // 64-bit .D
             if ((addr & 7L) != 0L) {
                 throw new TrapException(
-                    TrapException.CAUSE_STORE_MISALIGNED,
+                    isLr ? TrapException.CAUSE_LOAD_MISALIGNED : TrapException.CAUSE_STORE_MISALIGNED,
                     addr,
                     String.format("Misaligned 64-bit AMO/LR/SC at 0x%016x", addr));
             }
-            if (funct5 == 0x02) { // LR.D
-                if (rs2 != 0) throw illegal(insn);
+            if (isLr) { // LR.D
                 long pa = translate ? mmu.translate(addr, Mmu.AccessType.LOAD, privilege, csrs, bus) : addr;
                 long val = bus.read64(pa);
                 reservationValid = true;
@@ -1085,7 +1114,7 @@ public final class RiscVCpu {
                 setReg(rd, val);
                 return;
             }
-            if (funct5 == 0x03) { // SC.D
+            if (isSc) { // SC.D
                 long pa = translate ? mmu.translate(addr, Mmu.AccessType.STORE, privilege, csrs, bus) : addr;
                 boolean ok = reservationValid && reservationAddr == pa;
                 reservationValid = false;
@@ -1098,7 +1127,15 @@ public final class RiscVCpu {
                 return;
             }
             long pa = translate ? mmu.translate(addr, Mmu.AccessType.STORE, privilege, csrs, bus) : addr;
-            long oldVal = bus.read64(pa);
+            long oldVal;
+            try {
+                oldVal = bus.read64(pa);
+            } catch (TrapException e) {
+                if (e.getCauseCode() == TrapException.CAUSE_LOAD_ACCESS_FAULT) {
+                    throw new TrapException(TrapException.CAUSE_STORE_ACCESS_FAULT, e.getTval(), e.getMessage());
+                }
+                throw e;
+            }
             long src = regs[rs2];
             long newVal;
             switch (funct5) {
@@ -1132,11 +1169,9 @@ public final class RiscVCpu {
                 default:
                     throw illegal(insn);
             }
-            invalidateReservationIfOverlaps(pa);
+            invalidateReservationIfOverlaps(pa, 8);
             bus.write64(pa, newVal);
             setReg(rd, oldVal);
-        } else {
-            throw illegal(insn);
         }
     }
 
@@ -1208,9 +1243,14 @@ public final class RiscVCpu {
         }
     }
 
-    private void invalidateReservationIfOverlaps(long physAddr) {
-        if (reservationValid && (physAddr & ~7L) == (reservationAddr & ~7L)) {
-            reservationValid = false;
+    private void invalidateReservationIfOverlaps(long physAddr, int width) {
+        if (reservationValid && width > 0) {
+            long resGranule = reservationAddr & ~7L;
+            long firstGranule = physAddr & ~7L;
+            long lastGranule = (physAddr + (long) width - 1L) & ~7L;
+            if (resGranule == firstGranule || resGranule == lastGranule) {
+                reservationValid = false;
+            }
         }
     }
 

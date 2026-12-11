@@ -72,36 +72,61 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
         return turboMode;
     }
 
+    /**
+     * Dynamically resolves the live multiblock origin of {@link #boundScreenT4}, transparently
+     * following origin shifts and ignoring invalidated TileEntities.
+     */
+    private TileEntityScreenT4 resolveLiveScreenT4() {
+        TileEntityScreenT4 screen = this.boundScreenT4;
+        if (screen == null || screen.isUnloadedOrInvalid()) {
+            return null;
+        }
+        TileEntityScreenT4 orig = screen.getOrigin();
+        if (orig != null && !orig.isUnloadedOrInvalid()) {
+            if (orig != screen) {
+                this.boundScreenT4 = orig;
+            }
+            return orig;
+        }
+        return screen;
+    }
+
+    public TileEntityScreenT4 getBoundScreenT4() {
+        return resolveLiveScreenT4();
+    }
+
     public void setTurboModeInternal(boolean enabled) {
         this.turboMode = enabled;
         GfxAccelDevice accel = this.boundAccelerator;
         if (accel != null) {
             accel.setTurboMode(enabled);
         }
-        TileEntityScreenT4 screen = this.boundScreenT4;
-        if (screen != null && !screen.isInvalid()) {
+        TileEntityScreenT4 screen = resolveLiveScreenT4();
+        if (screen != null && !screen.isUnloadedOrInvalid()) {
             screen.setTurboStreamingEnabled(enabled);
         }
     }
 
     public void bindRuntimeDevices(GfxAccelDevice accel, VirtioGfxChannelDevice channel, TileEntityScreenT4 screenT4) {
+        TileEntityScreenT4 resolvedScreen = (screenT4 != null && !screenT4.isUnloadedOrInvalid()) ? screenT4.getOrigin()
+            : null;
         this.boundAccelerator = accel;
         this.boundChannel = channel;
-        this.boundScreenT4 = screenT4;
+        this.boundScreenT4 = resolvedScreen;
         if (accel != null) {
             accel.setTurboMode(this.turboMode);
         }
-        if (screenT4 != null && !screenT4.isInvalid()) {
-            screenT4.setTurboStreamingEnabled(this.turboMode);
+        if (resolvedScreen != null && !resolvedScreen.isUnloadedOrInvalid()) {
+            resolvedScreen.setTurboStreamingEnabled(this.turboMode);
         }
     }
 
     public void unbindRuntimeDevices() {
-        TileEntityScreenT4 prevScreen = this.boundScreenT4;
+        TileEntityScreenT4 prevScreen = resolveLiveScreenT4();
         this.boundAccelerator = null;
         this.boundChannel = null;
         this.boundScreenT4 = null;
-        if (prevScreen != null && !prevScreen.isInvalid()) {
+        if (prevScreen != null && !prevScreen.isUnloadedOrInvalid()) {
             prevScreen.setTurboStreamingEnabled(false);
         }
     }
@@ -134,7 +159,7 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
         Map<String, Object> stats = new LinkedHashMap<String, Object>();
         GfxAccelDevice accel = this.boundAccelerator;
         VirtioGfxChannelDevice chan = this.boundChannel;
-        TileEntityScreenT4 screen = this.boundScreenT4;
+        TileEntityScreenT4 screen = resolveLiveScreenT4();
         stats.put("turboMode", Boolean.valueOf(this.turboMode));
         stats.put("active", Boolean.valueOf(accel != null && accel.hasPresentedFrame()));
         stats.put("framesPresented", Long.valueOf(accel != null ? accel.getFrameCount() : 0L));
@@ -145,10 +170,10 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
         stats.put("channelConnected", Boolean.valueOf(chan != null && chan.isGuestPortOpen()));
         stats.put("channelFrames", Long.valueOf(chan != null ? chan.getFramesReceived() : 0L));
         int w = (accel != null) ? accel.getWidth()
-            : ((screen != null && !screen.isInvalid()) ? screen.getBuffer()
+            : ((screen != null && !screen.isUnloadedOrInvalid()) ? screen.getBuffer()
                 .getWidth() : ScreenT4Buffer.DEFAULT_WIDTH);
         int h = (accel != null) ? accel.getHeight()
-            : ((screen != null && !screen.isInvalid()) ? screen.getBuffer()
+            : ((screen != null && !screen.isUnloadedOrInvalid()) ? screen.getBuffer()
                 .getHeight() : ScreenT4Buffer.DEFAULT_HEIGHT);
         stats.put("width", Integer.valueOf(w));
         stats.put("height", Integer.valueOf(h));
@@ -194,8 +219,8 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
         if (accel != null) {
             return new Object[] { Integer.valueOf(accel.getWidth()), Integer.valueOf(accel.getHeight()) };
         }
-        TileEntityScreenT4 screen = this.boundScreenT4;
-        if (screen != null && !screen.isInvalid()) {
+        TileEntityScreenT4 screen = resolveLiveScreenT4();
+        if (screen != null && !screen.isUnloadedOrInvalid()) {
             ScreenT4Buffer buf = screen.getBuffer();
             return new Object[] { Integer.valueOf(buf.getWidth()), Integer.valueOf(buf.getHeight()) };
         }

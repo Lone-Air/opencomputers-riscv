@@ -142,35 +142,54 @@ public class PacketScreenT4Input implements IMessage {
 
         @Override
         public IMessage onMessage(PacketScreenT4Input message, MessageContext ctx) {
-            EntityPlayerMP player = ctx.getServerHandler().playerEntity;
-            if (player == null || player.worldObj == null) {
+            if (message == null || ctx == null || ctx.getServerHandler() == null) {
                 return null;
             }
-            if (!player.worldObj.blockExists(message.x, message.y, message.z)) {
+            final EntityPlayerMP player = ctx.getServerHandler().playerEntity;
+            if (player == null) {
                 return null;
             }
-            TileEntity te = player.worldObj.getTileEntity(message.x, message.y, message.z);
+            final int tx = message.x;
+            final int ty = message.y;
+            final int tz = message.z;
+            final byte evType = message.eventType;
+            final int a0 = message.arg0;
+            final int a1 = message.arg1;
+            final char ch = message.typedChar;
+            final byte mods = message.modifiers;
+            ScreenT4Packets.enqueueServerTask(new Runnable() {
+
+                @Override
+                public void run() {
+                    handleOnServerThread(player, tx, ty, tz, evType, a0, a1, ch, mods);
+                }
+            });
+            return null;
+        }
+
+        static void handleOnServerThread(EntityPlayerMP player, int x, int y, int z, byte eventType, int arg0, int arg1,
+            char typedChar, byte modifiers) {
+            if (player == null || player.worldObj == null || player.worldObj.isRemote) {
+                return;
+            }
+            if (!player.worldObj.blockExists(x, y, z)) {
+                return;
+            }
+            TileEntity te = player.worldObj.getTileEntity(x, y, z);
             if (!(te instanceof TileEntityScreenT4)) {
-                return null;
+                return;
             }
             TileEntityScreenT4 origin = ((TileEntityScreenT4) te).getOrigin();
-            if (origin == null || origin.isInvalid()) {
-                return null;
+            if (origin == null || origin.isUnloadedOrInvalid()) {
+                return;
             }
             // Always allow GUI_CLOSE even if player teleported away; enforce 16-block reach against full multiblock
             // AABB.
-            if (message.eventType != TYPE_GUI_CLOSE
+            if (eventType != TYPE_GUI_CLOSE
                 && origin.getDistanceSqToMultiBlock(player.posX, player.posY, player.posZ) > MAX_INPUT_DIST_SQ) {
-                return null;
+                return;
             }
-            origin.handlePlayerInput(
-                player,
-                message.eventType,
-                message.arg0,
-                message.arg1,
-                message.typedChar,
-                message.modifiers);
-            return null;
+            origin.handlePlayerInput(player, eventType, arg0, arg1, typedChar, modifiers);
         }
     }
 }

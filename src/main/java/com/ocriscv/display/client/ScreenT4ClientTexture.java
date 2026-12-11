@@ -1,6 +1,5 @@
 package com.ocriscv.display.client;
 
-import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
 import java.util.List;
 
@@ -38,6 +37,7 @@ public final class ScreenT4ClientTexture {
     private final ByteBuffer tileUploadBuf = BufferUtils
         .createByteBuffer(ScreenT4Buffer.TILE_SIZE * ScreenT4Buffer.TILE_SIZE * 4);
     private final int[] tileRectScratch = new int[4];
+    private final int[] fullMetaScratch = new int[3];
     private final AngelicaRenderCompat.PixelUnpackGuard unpackGuard = new AngelicaRenderCompat.PixelUnpackGuard();
 
     private ByteBuffer fullUploadBuf;
@@ -266,19 +266,19 @@ public final class ScreenT4ClientTexture {
 
     private void uploadFullSubImage(ScreenT4Buffer buffer, int w, int h) {
         ByteBuffer fullBuf = ensureFullUploadBuffer(w, h);
-        try {
-            buffer.copyFullFrameRgba(fullBuf);
-        } catch (BufferOverflowException e) {
-            // Concurrent resolution increase on the network thread; reallocate on current dimensions.
-            reallocateTexture(buffer, buffer.getWidth(), buffer.getHeight(), buffer.getResolutionGeneration());
+        if (!buffer.copyFullFrameRgbaAndClearDirty(fullBuf, fullMetaScratch)) {
+            // Concurrent resolution increase; reallocate cleanly on current dimensions without dropping dirty bits.
+            reallocateTexture(buffer, fullMetaScratch[0], fullMetaScratch[1], fullMetaScratch[2]);
             return;
         }
+        int copiedW = fullMetaScratch[0];
+        int copiedH = fullMetaScratch[1];
+        int copiedGen = fullMetaScratch[2];
         int expectedBytes = w * h * 4;
-        if (buffer.getResolutionGeneration() != lastResGen || fullBuf.remaining() != expectedBytes) {
-            reallocateTexture(buffer, buffer.getWidth(), buffer.getHeight(), buffer.getResolutionGeneration());
+        if (copiedGen != lastResGen || copiedW != w || copiedH != h || fullBuf.remaining() != expectedBytes) {
+            reallocateTexture(buffer, copiedW, copiedH, copiedGen);
             return;
         }
-        buffer.drainDirtyTileIndices(buffer.getTotalTiles());
 
         unpackGuard.begin();
         try {
@@ -289,42 +289,38 @@ public final class ScreenT4ClientTexture {
     }
 
     private void reallocateTexture(ScreenT4Buffer buffer, int w, int h, int resGen) {
-        if (glTexId == 0) {
-            glTexId = TextureUtil.glGenTextures();
-        }
-
         int curW = w;
         int curH = h;
         int curGen = resGen;
         ByteBuffer fullBuf = null;
+        boolean copied = false;
         for (int attempt = 0; attempt < 3; attempt++) {
             fullBuf = ensureFullUploadBuffer(curW, curH);
-            try {
-                buffer.copyFullFrameRgba(fullBuf);
-            } catch (BufferOverflowException e) {
-                curW = buffer.getWidth();
-                curH = buffer.getHeight();
-                curGen = buffer.getResolutionGeneration();
-                continue;
+            if (buffer.copyFullFrameRgbaAndClearDirty(fullBuf, fullMetaScratch)) {
+                curW = fullMetaScratch[0];
+                curH = fullMetaScratch[1];
+                curGen = fullMetaScratch[2];
+                if (curW > 0 && curH > 0 && fullBuf.remaining() == curW * curH * 4) {
+                    copied = true;
+                    break;
+                }
             }
-            if (fullBuf.remaining() == curW * curH * 4) {
-                break;
-            }
-            curW = buffer.getWidth();
-            curH = buffer.getHeight();
-            curGen = buffer.getResolutionGeneration();
+            curW = Math.max(ScreenT4Buffer.MIN_WIDTH, fullMetaScratch[0]);
+            curH = Math.max(ScreenT4Buffer.MIN_HEIGHT, fullMetaScratch[1]);
+            curGen = fullMetaScratch[2];
         }
-        if (fullBuf == null || fullBuf.remaining() != curW * curH * 4) {
+        if (!copied || fullBuf == null || fullBuf.remaining() != curW * curH * 4) {
             return;
         }
 
-        texWidth = curW;
-        texHeight = curH;
-        lastResGen = curGen;
-        // Drain all dirty tiles since the full texture is freshly uploaded.
-        buffer.drainDirtyTileIndices(buffer.getTotalTiles());
+        boolean createdNewTex = false;
+        int targetTexId = glTexId;
+        if (targetTexId == 0) {
+            targetTexId = TextureUtil.glGenTextures();
+            createdNewTex = true;
+        }
 
-        GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTexId);
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, targetTexId);
         // Set BASE_LEVEL=0 and MAX_LEVEL=0 BEFORE glTexImage2D so Vulkan allocates exactly 1 mip
         // level and never reports mipmap incompleteness.
         applyBaseTextureParams();
@@ -341,6 +337,17 @@ public final class ScreenT4ClientTexture {
                 GL11.GL_RGBA,
                 GL11.GL_UNSIGNED_BYTE,
                 fullBuf);
+            glTexId = targetTexId;
+            texWidth = curW;
+            texHeight = curH;
+            lastResGen = curGen;
+        } catch (RuntimeException e) {
+            if (createdNewTex && targetTexId != 0 && AngelicaRenderCompat.isRenderContextCurrent()) {
+                TextureUtil.deleteTexture(targetTexId);
+            } else if (!createdNewTex) {
+                dispose();
+            }
+            throw e;
         } finally {
             unpackGuard.end();
         }

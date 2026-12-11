@@ -469,6 +469,45 @@ public class OpticalDiscArchiveTest {
         assertNull(ItemOpticalDisc.openArchive(alpine, null));
     }
 
+    @Test
+    public void testDiskBackedCaseOnlySameFileRenamePreservesSourceData() throws Exception {
+        this.tempStorageDir = Files.createTempDirectory("ocriscv_disc_case_rename_test")
+            .toFile();
+        OpticalDiscArchive.setStorageRootOverride(this.tempStorageDir);
+
+        ItemStack cdrw = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_CDRW);
+        OpticalDiscArchive archive = new OpticalDiscArchive(cdrw, null);
+        byte[] payload = "CASE_ONLY_RENAME_MUST_NEVER_DESTROY_SOURCE_NTFS_APFS".getBytes(StandardCharsets.UTF_8);
+        assertTrue(archive.burnFile("/foo.txt", payload));
+        assertEquals(payload.length, archive.spaceUsed());
+
+        String uuid = ItemOpticalDisc.getUuid(cdrw);
+        assertNotNull(uuid);
+        File discDir = new File(new File(this.tempStorageDir, "ocriscv_discs"), uuid);
+        File lowerFile = new File(discDir, "foo.txt");
+        File upperFile = new File(discDir, "FOO.TXT");
+        assertTrue(lowerFile.isFile());
+
+        // Simulate NTFS/APFS same-inode behavior on POSIX Linux via a hard link so Files.isSameFile(src, dst) == true!
+        Files.createLink(upperFile.toPath(), lowerFile.toPath());
+        assertTrue(Files.isSameFile(lowerFile.toPath(), upperFile.toPath()));
+
+        assertTrue(
+            "Case-only same-file rename must succeed without deleting source",
+            archive.rename("/foo.txt", "/FOO.TXT"));
+        assertTrue("Renamed target /FOO.TXT must exist", archive.exists("/FOO.TXT"));
+        assertArrayEquals("Source bytes must survive case-only rename intact", payload, readAll(archive, "/FOO.TXT"));
+        assertEquals("usedBytes must remain unchanged on case-only rename", payload.length, archive.spaceUsed());
+
+        // Also test two-step directory rename helper directly.
+        File subDir = new File(discDir, "mydir");
+        File subDirUpper = new File(discDir, "MYDIR");
+        assertTrue(subDir.mkdir());
+        assertTrue(OpticalDiscArchive.renameTwoStepSameEntry(subDir, subDirUpper, true));
+        assertTrue(subDirUpper.isDirectory());
+        assertFalse(subDir.exists());
+    }
+
     private static byte[] readAll(FileSystem fs, String path) throws IOException {
         int fd = fs.open(path, Mode.Read);
         Handle handle = fs.getHandle(fd);

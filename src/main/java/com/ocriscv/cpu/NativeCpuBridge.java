@@ -87,6 +87,8 @@ public final class NativeCpuBridge {
 
     public static native void flushTlb(long handle);
 
+    public static native void flushJitCache(long handle);
+
     // Direct physical RAM access
     public static native int readRamByte(long handle, long physAddr);
 

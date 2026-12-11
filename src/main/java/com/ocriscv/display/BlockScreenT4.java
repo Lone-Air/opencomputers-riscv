@@ -411,7 +411,7 @@ public class BlockScreenT4 extends BlockContainer {
             return false;
         }
         TileEntityScreenT4 origin = ((TileEntityScreenT4) te).getOrigin();
-        if (origin == null || origin.isInvalid()) {
+        if (origin == null || origin.isUnloadedOrInvalid()) {
             return false;
         }
         if (world.isRemote && OcRiscVMod.instance != null) {

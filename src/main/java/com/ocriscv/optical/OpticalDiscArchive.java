@@ -9,6 +9,8 @@ import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -16,6 +18,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.UUID;
 import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
 import java.util.zip.Inflater;
@@ -438,6 +441,14 @@ public class OpticalDiscArchive implements FileSystem {
                 throw new FileNotFoundException(from != null ? from : "");
             }
             if (src.isDirectory()) {
+                boolean sameEntry = dst.exists() && isSameDiskFile(src, dst);
+                if (sameEntry) {
+                    if (!renameTwoStepSameEntry(src, dst, true)) {
+                        return false;
+                    }
+                    flushToStack();
+                    return true;
+                }
                 if (dst.exists() || normTo.startsWith(normFrom + "/")) {
                     return false;
                 }
@@ -450,14 +461,25 @@ public class OpticalDiscArchive implements FileSystem {
             if (dst.isDirectory()) {
                 return false;
             }
+            boolean sameEntry = dst.exists() && isSameDiskFile(src, dst);
+            if (sameEntry) {
+                // Case-only rename on case-insensitive host filesystems (NTFS/APFS): never delete dst
+                // (which IS src!); perform a safe two-step temp rename without mutating usedBytes.
+                if (!renameTwoStepSameEntry(src, dst, false)) {
+                    return false;
+                }
+                flushToStack();
+                return true;
+            }
             long overwrittenLen = 0L;
             if (dst.isFile()) {
                 overwrittenLen = dst.length();
-                if (!dst.delete()) {
+                try {
+                    Files.move(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException e) {
                     return false;
                 }
-            }
-            if (!src.renameTo(dst)) {
+            } else if (!src.renameTo(dst)) {
                 return false;
             }
             this.usedBytes = Math.max(0L, this.usedBytes - overwrittenLen);
@@ -527,6 +549,51 @@ public class OpticalDiscArchive implements FileSystem {
         }
 
         return false;
+    }
+
+    private static boolean isSameDiskFile(File a, File b) {
+        if (a == null || b == null) {
+            return false;
+        }
+        try {
+            return Files.isSameFile(a.toPath(), b.toPath());
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    static boolean renameTwoStepSameEntry(File src, File dst, boolean isDirectory) {
+        File parent = src.getParentFile();
+        if (parent == null) {
+            return false;
+        }
+        File tmp = null;
+        for (int attempt = 0; attempt < 8; attempt++) {
+            File candidate = new File(parent, ".ocrename-" + UUID.randomUUID());
+            if (!candidate.exists()) {
+                tmp = candidate;
+                break;
+            }
+        }
+        if (tmp == null || !src.renameTo(tmp)) {
+            return false;
+        }
+        boolean moved;
+        if (isDirectory) {
+            moved = tmp.renameTo(dst);
+        } else {
+            try {
+                Files.move(tmp.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                moved = true;
+            } catch (IOException e) {
+                moved = tmp.renameTo(dst);
+            }
+        }
+        if (!moved) {
+            tmp.renameTo(src);
+            return false;
+        }
+        return true;
     }
 
     @Override

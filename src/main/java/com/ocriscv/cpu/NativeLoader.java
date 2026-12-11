@@ -21,10 +21,93 @@ public final class NativeLoader {
     private static final String FALLBACK_INFO = "pure-java fallback";
     private static final int COPY_BUFFER_SIZE = 8192;
 
-    private static volatile boolean attempted;
-    private static volatile boolean loaded;
-    private static volatile String loadedLibraryInfo = FALLBACK_INFO;
-    private static volatile String lastError;
+    /**
+     * Thread-safe one-shot native loader state machine.
+     *
+     * <p>
+     * Package-private so concurrency unit tests can deterministically exercise concurrent
+     * {@link #isAvailable()} callers racing an in-flight {@link #tryLoad()} without mutating
+     * the global JVM native-library state.
+     */
+    static final class LoaderState {
+
+        interface LoadAction {
+
+            /**
+             * Attempts to load the native library, returning the human-readable platform label
+             * on success or throwing on failure. Returning {@code null} indicates an unsupported
+             * platform without an exception.
+             */
+            String load() throws Throwable;
+        }
+
+        private volatile boolean attempted;
+        private volatile boolean loaded;
+        private volatile String loadedLibraryInfo = FALLBACK_INFO;
+        private volatile String lastError;
+
+        synchronized boolean tryLoad(LoadAction action) {
+            if (attempted) {
+                return loaded;
+            }
+            boolean ok = false;
+            String info = FALLBACK_INFO;
+            String err = null;
+            try {
+                String label = action.load();
+                if (label != null) {
+                    ok = true;
+                    info = label;
+                    err = null;
+                } else {
+                    ok = false;
+                    info = FALLBACK_INFO;
+                    err = lastError != null ? lastError : "unavailable";
+                }
+            } catch (Throwable t) {
+                ok = false;
+                info = FALLBACK_INFO;
+                err = t.toString();
+            } finally {
+                // Publish outcome fields strictly BEFORE setting volatile attempted = true so any
+                // lock-free reader observing attempted == true is guaranteed to see the final state.
+                this.loaded = ok;
+                this.loadedLibraryInfo = info;
+                this.lastError = err;
+                this.attempted = true;
+            }
+            return ok;
+        }
+
+        void setFailureDetail(String detail) {
+            this.lastError = detail;
+        }
+
+        boolean isAvailable(LoadAction action) {
+            if (!attempted) {
+                return tryLoad(action);
+            }
+            return loaded;
+        }
+
+        String getLoadedLibraryInfo() {
+            return loadedLibraryInfo;
+        }
+
+        String getLastError() {
+            return lastError;
+        }
+    }
+
+    private static final LoaderState STATE = new LoaderState();
+
+    private static final LoaderState.LoadAction DEFAULT_LOAD_ACTION = new LoaderState.LoadAction() {
+
+        @Override
+        public String load() {
+            return loadDefaultNativeLibrary();
+        }
+    };
 
     private NativeLoader() {}
 
@@ -35,12 +118,11 @@ public final class NativeLoader {
      * The load attempt is cached so it only runs once per JVM lifetime. This method never throws;
      * on any error or unsupported platform it logs cleanly and returns {@code false}.
      */
-    public static synchronized boolean tryLoad() {
-        if (attempted) {
-            return loaded;
-        }
-        attempted = true;
+    public static boolean tryLoad() {
+        return STATE.tryLoad(DEFAULT_LOAD_ACTION);
+    }
 
+    private static String loadDefaultNativeLibrary() {
         String osName = System.getProperty("os.name", "")
             .toLowerCase(Locale.ROOT);
         String osArch = System.getProperty("os.arch", "")
@@ -60,12 +142,10 @@ public final class NativeLoader {
             resourcePath = WINDOWS_X86_64_RESOURCE;
             suffix = ".dll";
         } else {
-            loaded = false;
-            loadedLibraryInfo = FALLBACK_INFO;
-            lastError = "unsupported platform (" + osName + " / " + osArch + ")";
+            STATE.setFailureDetail("unsupported platform (" + osName + " / " + osArch + ")");
             OcRiscVMod.LOG
                 .info("No native RV64GC JNI binary for platform ({} / {}); using pure-Java fallback", osName, osArch);
-            return false;
+            return null;
         }
 
         File tempLib = null;
@@ -74,12 +154,10 @@ public final class NativeLoader {
         try {
             in = NativeLoader.class.getResourceAsStream(resourcePath);
             if (in == null) {
-                loaded = false;
-                loadedLibraryInfo = FALLBACK_INFO;
-                lastError = "native resource missing (" + resourcePath + ")";
+                STATE.setFailureDetail("native resource missing (" + resourcePath + ")");
                 OcRiscVMod.LOG
                     .warn("Native RV64GC JNI library resource not found ({}); using pure-Java fallback", resourcePath);
-                return false;
+                return null;
             }
 
             tempLib = File.createTempFile("ocriscv_native_", suffix);
@@ -100,15 +178,11 @@ public final class NativeLoader {
             in = null;
 
             System.load(tempLib.getAbsolutePath());
-            loaded = true;
-            loadedLibraryInfo = platformLabel + " (JNI)";
-            lastError = null;
-            OcRiscVMod.LOG.info("Loaded native RV64GC JNI accelerator: {}", loadedLibraryInfo);
-            return true;
+            String info = platformLabel + " (JNI)";
+            OcRiscVMod.LOG.info("Loaded native RV64GC JNI accelerator: {}", info);
+            return info;
         } catch (Throwable t) {
-            loaded = false;
-            loadedLibraryInfo = FALLBACK_INFO;
-            lastError = t.toString();
+            STATE.setFailureDetail(t.toString());
             OcRiscVMod.LOG.warn(
                 "Failed to load native RV64GC JNI library ({}); using pure-Java fallback: {}",
                 resourcePath,
@@ -116,7 +190,7 @@ public final class NativeLoader {
             if (tempLib != null) {
                 tempLib.delete();
             }
-            return false;
+            return null;
         } finally {
             closeQuietly(out);
             closeQuietly(in);
@@ -128,10 +202,7 @@ public final class NativeLoader {
      * triggering {@link #tryLoad()} if loading has not yet been attempted.
      */
     public static boolean isAvailable() {
-        if (!attempted) {
-            return tryLoad();
-        }
-        return loaded;
+        return STATE.isAvailable(DEFAULT_LOAD_ACTION);
     }
 
     /**
@@ -139,7 +210,7 @@ public final class NativeLoader {
      * (for example, {@code "linux-x86_64 (JNI)"}, {@code "windows-x86_64 (JNI)"}, or {@code "pure-java fallback"}).
      */
     public static String getLoadedLibraryInfo() {
-        return loadedLibraryInfo;
+        return STATE.getLoadedLibraryInfo();
     }
 
     /**
@@ -147,7 +218,7 @@ public final class NativeLoader {
      * or {@code null} if loading succeeded or has not yet been attempted.
      */
     public static String getLastError() {
-        return lastError;
+        return STATE.getLastError();
     }
 
     private static void closeQuietly(Closeable closeable) {

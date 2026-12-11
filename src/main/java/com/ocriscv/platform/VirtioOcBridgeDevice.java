@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTBase;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.nbt.NBTTagList;
 
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.cpu.RamMemory;
@@ -218,6 +219,18 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
     private static final String NBT_ERR_TOTAL = "ocbErrTotal";
     private static final String NBT_SIG_DROPPED = "ocbSigDropped";
     private static final String NBT_SIG_PUSHED = "ocbSigPushed";
+    private static final String NBT_HDR_POS = "ocbHdrPos";
+    private static final String NBT_HDR_BUF = "ocbHdrBuf";
+    private static final String NBT_READING_PAY = "ocbReadPay";
+    private static final String NBT_CUR_VER = "ocbCurVer";
+    private static final String NBT_CUR_OP = "ocbCurOp";
+    private static final String NBT_CUR_REQ_ID = "ocbCurReqId";
+    private static final String NBT_CUR_PAY_LEN = "ocbCurPayLen";
+    private static final String NBT_PAY_POS = "ocbPayPos";
+    private static final String NBT_PAY_DATA = "ocbPayData";
+    private static final String NBT_SIG_WAITS = "ocbSigWaits";
+    private static final String NBT_PENDING_CALLS = "ocbPendCalls";
+    private static final String NBT_DEFERRED_RX = "ocbDefRx";
 
     /** Host runtime hooks bridging into the owning {@code RiscVArchitecture} / OC {@link Machine}. */
     public interface BridgeHost {
@@ -278,6 +291,43 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         }
     }
 
+    /** Refcounted lifecycle guard preventing concurrent Value.dispose() vs active invocations. */
+    private static final class ValueEntry {
+
+        final int handleId;
+        final Value value;
+        int activeRefs;
+        boolean disposePending;
+        boolean disposed;
+
+        ValueEntry(int handleId, Value value) {
+            this.handleId = handleId;
+            this.value = value;
+        }
+    }
+
+    private static final class DisposeResult {
+
+        final ValueEntry entry;
+        final boolean disposeNow;
+
+        DisposeResult(ValueEntry entry, boolean disposeNow) {
+            this.entry = entry;
+            this.disposeNow = disposeNow;
+        }
+    }
+
+    private static final class DeferredReply {
+
+        final long sessionGen;
+        final byte[] frame;
+
+        DeferredReply(long sessionGen, byte[] frame) {
+            this.sessionGen = sessionGen;
+            this.frame = frame;
+        }
+    }
+
     private static final class PendingServerCall {
 
         enum Kind {
@@ -296,7 +346,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         final int reqId;
         final long sessionGen;
         final String address;
-        final Value value;
+        final ValueEntry valueEntry;
         final String method;
         final Object[] args;
         final short beepFreq;
@@ -305,14 +355,15 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         final boolean reboot;
         int serverLimitRetries;
 
-        private PendingServerCall(Kind kind, int opcode, int reqId, long sessionGen, String address, Value value,
-            String method, Object[] args, short beepFreq, short beepDuration, String beepPattern, boolean reboot) {
+        private PendingServerCall(Kind kind, int opcode, int reqId, long sessionGen, String address,
+            ValueEntry valueEntry, String method, Object[] args, short beepFreq, short beepDuration, String beepPattern,
+            boolean reboot) {
             this.kind = kind;
             this.opcode = opcode;
             this.reqId = reqId;
             this.sessionGen = sessionGen;
             this.address = address;
-            this.value = value;
+            this.valueEntry = valueEntry;
             this.method = method;
             this.args = args;
             this.beepFreq = beepFreq;
@@ -338,14 +389,15 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 false);
         }
 
-        static PendingServerCall valueInvoke(int reqId, long sessionGen, Value value, String method, Object[] args) {
+        static PendingServerCall valueInvoke(int reqId, long sessionGen, ValueEntry valueEntry, String method,
+            Object[] args) {
             return new PendingServerCall(
                 Kind.VALUE_INVOKE,
                 OP_VALUE_INVOKE,
                 reqId,
                 sessionGen,
                 null,
-                value,
+                valueEntry,
                 method,
                 args,
                 (short) 0,
@@ -354,14 +406,14 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 false);
         }
 
-        static PendingServerCall valueCall(int reqId, long sessionGen, Value value, Object[] args) {
+        static PendingServerCall valueCall(int reqId, long sessionGen, ValueEntry valueEntry, Object[] args) {
             return new PendingServerCall(
                 Kind.VALUE_CALL,
                 OP_VALUE_CALL,
                 reqId,
                 sessionGen,
                 null,
-                value,
+                valueEntry,
                 null,
                 args,
                 (short) 0,
@@ -370,14 +422,14 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 false);
         }
 
-        static PendingServerCall valueApply(int reqId, long sessionGen, Value value, Object[] args) {
+        static PendingServerCall valueApply(int reqId, long sessionGen, ValueEntry valueEntry, Object[] args) {
             return new PendingServerCall(
                 Kind.VALUE_APPLY,
                 OP_VALUE_APPLY,
                 reqId,
                 sessionGen,
                 null,
-                value,
+                valueEntry,
                 null,
                 args,
                 (short) 0,
@@ -386,14 +438,14 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 false);
         }
 
-        static PendingServerCall valueUnapply(int reqId, long sessionGen, Value value, Object[] args) {
+        static PendingServerCall valueUnapply(int reqId, long sessionGen, ValueEntry valueEntry, Object[] args) {
             return new PendingServerCall(
                 Kind.VALUE_UNAPPLY,
                 OP_VALUE_UNAPPLY,
                 reqId,
                 sessionGen,
                 null,
-                value,
+                valueEntry,
                 null,
                 args,
                 (short) 0,
@@ -465,10 +517,13 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
     private byte[] payloadBuf = new byte[4096];
     private int payloadPos;
 
-    // Bounded bridge-scoped OC Value handle registry (disposed on PORT_OPEN=0 / reset)
+    // Bounded bridge-scoped OC Value handle registry (leaf lock; disposed safely via refcounting)
     private final Object handleLock = new Object();
-    private final Map<Integer, Value> valueHandles = new HashMap<Integer, Value>();
+    private final Map<Integer, ValueEntry> valueHandles = new HashMap<Integer, ValueEntry>();
     private int nextValueHandleId = 1;
+
+    // Bounded FIFO backpressure buffer for RPC replies when port RX queue is saturated (guarded by synchronized (this))
+    private final Deque<DeferredReply> deferredReplies = new ArrayDeque<DeferredReply>(MAX_SERVER_CALL_QUEUE);
 
     // Signal teeing ring (cap 256), pending SIGNAL_PULL waits, and async subscription state
     private final Object signalLock = new Object();
@@ -570,6 +625,16 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         }
     }
 
+    public int getPendingPayloadBytes() {
+        synchronized (parserLock) {
+            return readingPayload ? payloadPos : 0;
+        }
+    }
+
+    public synchronized int getDeferredReplyCount() {
+        return deferredReplies.size();
+    }
+
     // -------------------------------------------------------------------------
     // Session Lifecycle & ValueHandleRegistry
     // -------------------------------------------------------------------------
@@ -589,24 +654,41 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         }
     }
 
+    private void disposeValueQuietly(Value val, Machine machine) {
+        if (val == null) {
+            return;
+        }
+        Context ctx = (machine != null) ? new BridgeContext(machine, false) : null;
+        try {
+            val.dispose(ctx);
+        } catch (Throwable ignored) {}
+    }
+
     private void disposeAllBridgeValues() {
-        List<Value> toDispose;
+        List<Value> toDispose = null;
         synchronized (handleLock) {
             if (valueHandles.isEmpty()) {
                 nextValueHandleId = 1;
                 return;
             }
-            toDispose = new ArrayList<Value>(valueHandles.values());
+            for (ValueEntry entry : valueHandles.values()) {
+                entry.disposePending = true;
+                if (entry.activeRefs == 0 && !entry.disposed) {
+                    entry.disposed = true;
+                    if (toDispose == null) {
+                        toDispose = new ArrayList<Value>(valueHandles.size());
+                    }
+                    toDispose.add(entry.value);
+                }
+            }
             valueHandles.clear();
             nextValueHandleId = 1;
         }
-        Machine m = host.getMachine();
-        Context ctx = (m != null) ? new BridgeContext(m, false) : null;
-        for (int i = 0; i < toDispose.size(); i++) {
-            try {
-                toDispose.get(i)
-                    .dispose(ctx);
-            } catch (Throwable ignored) {}
+        if (toDispose != null) {
+            Machine m = host.getMachine();
+            for (int i = 0; i < toDispose.size(); i++) {
+                disposeValueQuietly(toDispose.get(i), m);
+            }
         }
     }
 
@@ -616,8 +698,14 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         }
     }
 
-    private void resetClientSession(boolean clearSignalRing) {
-        sessionGeneration.incrementAndGet();
+    private void resetClientSession(boolean clearSignalRing, boolean clearPortRx) {
+        synchronized (this) {
+            sessionGeneration.incrementAndGet();
+            deferredReplies.clear();
+            if (clearPortRx) {
+                clearPendingPortRx();
+            }
+        }
         resetParserState();
         synchronized (signalLock) {
             signalSubscribed = false;
@@ -632,8 +720,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
 
     /** Disposes all bridge resources cleanly when detaching from an architecture. */
     public void closeBridge() {
-        resetClientSession(true);
-        clearPendingPortRx();
+        resetClientSession(true, true);
     }
 
     @Override
@@ -642,14 +729,56 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
     }
 
     @Override
+    protected void onGuestPortCloseLocked() {
+        sessionGeneration.incrementAndGet();
+        deferredReplies.clear();
+    }
+
+    @Override
     protected void onGuestPortClose() {
-        resetClientSession(false);
-        clearPendingPortRx();
+        resetClientSession(false, true);
+    }
+
+    @Override
+    protected void onDeviceResetLocked() {
+        sessionGeneration.incrementAndGet();
+        deferredReplies.clear();
     }
 
     @Override
     protected void onDeviceReset() {
-        resetClientSession(true);
+        // Transport reset already cleared portRxQueue on real reset(); during load(), super.load()
+        // restored portRxQueue before invoking onDeviceReset(), so preserve loaded RX frames here.
+        resetClientSession(true, false);
+    }
+
+    @Override
+    protected boolean onPortRxSpaceAvailableLocked() {
+        if (deferredReplies.isEmpty()) {
+            return false;
+        }
+        boolean promotedAny = false;
+        long curGen = sessionGeneration.get();
+        while (!deferredReplies.isEmpty()) {
+            DeferredReply head = deferredReplies.peekFirst();
+            if (head.sessionGen != curGen) {
+                deferredReplies.pollFirst();
+                continue;
+            }
+            if (getPendingPortRxBytes() + head.frame.length > getMaxRxQueueBytes()) {
+                int evicted = evictDroppablePortRxLocked(head.frame.length);
+                if (evicted > 0) {
+                    signalsDropped.addAndGet(evicted);
+                }
+            }
+            if (sendPortRxBytesLocked(head.frame, false, false)) {
+                deferredReplies.pollFirst();
+                promotedAny = true;
+            } else {
+                break;
+            }
+        }
+        return promotedAny;
     }
 
     @Override
@@ -672,7 +801,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                     nextValueHandleId = 1;
                 }
             }
-            valueHandles.put(Integer.valueOf(id), value);
+            valueHandles.put(Integer.valueOf(id), new ValueEntry(id, value));
             return id;
         }
     }
@@ -680,38 +809,103 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
     @Override
     public Value resolveValue(int handleId) {
         synchronized (handleLock) {
-            return valueHandles.get(Integer.valueOf(handleId));
+            ValueEntry entry = valueHandles.get(Integer.valueOf(handleId));
+            return (entry != null && !entry.disposePending && !entry.disposed) ? entry.value : null;
         }
     }
 
-    private Value resolveValueArg(Object raw) {
-        if (raw instanceof Value) {
-            return (Value) raw;
-        }
+    private ValueEntry findValueEntryLocked(Object raw) {
         if (raw instanceof Number) {
-            return resolveValue(((Number) raw).intValue());
+            return valueHandles.get(Integer.valueOf(((Number) raw).intValue()));
         }
-        return null;
-    }
-
-    private Value removeValueArg(Object raw) {
-        synchronized (handleLock) {
-            if (raw instanceof Number) {
-                return valueHandles.remove(Integer.valueOf(((Number) raw).intValue()));
-            }
-            if (raw instanceof Value) {
-                Iterator<Map.Entry<Integer, Value>> it = valueHandles.entrySet()
-                    .iterator();
-                while (it.hasNext()) {
-                    Map.Entry<Integer, Value> entry = it.next();
-                    if (entry.getValue() == raw) {
-                        it.remove();
-                        return entry.getValue();
-                    }
+        if (raw instanceof Value) {
+            for (ValueEntry entry : valueHandles.values()) {
+                if (entry.value == raw) {
+                    return entry;
                 }
             }
         }
         return null;
+    }
+
+    private ValueEntry lookupLiveValueEntry(Object raw) {
+        synchronized (handleLock) {
+            ValueEntry entry = findValueEntryLocked(raw);
+            return (entry != null && !entry.disposePending && !entry.disposed) ? entry : null;
+        }
+    }
+
+    private ValueEntry acquireValueEntry(Object raw) {
+        synchronized (handleLock) {
+            ValueEntry entry = findValueEntryLocked(raw);
+            if (entry == null || entry.disposePending || entry.disposed) {
+                return null;
+            }
+            entry.activeRefs++;
+            return entry;
+        }
+    }
+
+    private boolean tryAcquireEntry(ValueEntry entry) {
+        if (entry == null) {
+            return false;
+        }
+        synchronized (handleLock) {
+            if (entry.disposePending || entry.disposed) {
+                return false;
+            }
+            entry.activeRefs++;
+            return true;
+        }
+    }
+
+    private void releaseValueEntry(ValueEntry entry, Machine machine) {
+        if (entry == null) {
+            return;
+        }
+        boolean shouldDispose = false;
+        synchronized (handleLock) {
+            if (entry.activeRefs > 0) {
+                entry.activeRefs--;
+            }
+            if (entry.activeRefs == 0 && entry.disposePending && !entry.disposed) {
+                entry.disposed = true;
+                shouldDispose = true;
+            }
+        }
+        if (shouldDispose) {
+            disposeValueQuietly(entry.value, machine);
+        }
+    }
+
+    private DisposeResult requestDisposeValueArg(Object raw) {
+        synchronized (handleLock) {
+            ValueEntry removed = null;
+            if (raw instanceof Number) {
+                removed = valueHandles.remove(Integer.valueOf(((Number) raw).intValue()));
+            } else if (raw instanceof Value) {
+                Iterator<Map.Entry<Integer, ValueEntry>> it = valueHandles.entrySet()
+                    .iterator();
+                while (it.hasNext()) {
+                    Map.Entry<Integer, ValueEntry> e = it.next();
+                    if (e.getValue().value == raw) {
+                        removed = e.getValue();
+                        it.remove();
+                        break;
+                    }
+                }
+            }
+            if (removed == null) {
+                return null;
+            }
+            removed.disposePending = true;
+            boolean disposeNow = false;
+            if (removed.activeRefs == 0 && !removed.disposed) {
+                removed.disposed = true;
+                disposeNow = true;
+            }
+            return new DisposeResult(removed, disposeNow);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -807,10 +1001,11 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         }
 
         if (completed != null) {
+            long curGen = sessionGeneration.get();
             for (int i = 0; i < completed.size(); i++) {
                 ParsedFrame f = completed.get(i);
                 if (f.version < 0) {
-                    sendErrorReply(f.opcode, f.reqId, "payload exceeds 1 MiB limit");
+                    sendErrorReply(curGen, f.opcode, f.reqId, "payload exceeds 1 MiB limit");
                 } else {
                     dispatchFrame(f.version, f.opcode, f.reqId, f.payload);
                 }
@@ -824,9 +1019,10 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
 
     private void dispatchFrame(int version, int opcode, int reqId, byte[] payload) {
         requestsTotal.incrementAndGet();
+        long curGen = sessionGeneration.get();
         if (version != PROTOCOL_VERSION) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(opcode, reqId, "unsupported OCB1 protocol version: " + version);
+            sendErrorReply(curGen, opcode, reqId, "unsupported OCB1 protocol version: " + version);
             return;
         }
 
@@ -835,25 +1031,23 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             args = (payload == null || payload.length == 0) ? new Object[0] : OcValueCodec.decodeTuple(payload, this);
         } catch (IllegalArgumentException e) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(opcode, reqId, "invalid request payload: " + errorMessage(e));
+            sendErrorReply(curGen, opcode, reqId, "invalid request payload: " + errorMessage(e));
             return;
         }
 
         Machine machine = host.getMachine();
         if (machine == null && opcode != OP_PING) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(opcode, reqId, "machine unavailable");
+            sendErrorReply(curGen, opcode, reqId, "machine unavailable");
             return;
         }
 
-        long curGen = sessionGeneration.get();
-
         switch (opcode) {
             case OP_PING:
-                sendOkReply(OP_PING, reqId, "pong");
+                sendOkReply(curGen, OP_PING, reqId, "pong");
                 return;
             case OP_COMPUTER_INFO:
-                handleComputerInfo(reqId, machine);
+                handleComputerInfo(reqId, curGen, machine);
                 return;
             case OP_COMPUTER_BEEP:
                 handleComputerBeep(reqId, curGen, args);
@@ -862,19 +1056,19 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 handleComputerPower(reqId, curGen, args);
                 return;
             case OP_COMPONENT_LIST:
-                handleComponentList(reqId, machine, args);
+                handleComponentList(reqId, curGen, machine, args);
                 return;
             case OP_COMPONENT_TYPE:
-                handleComponentType(reqId, machine, args);
+                handleComponentType(reqId, curGen, machine, args);
                 return;
             case OP_COMPONENT_SLOT:
-                handleComponentSlot(reqId, machine, args);
+                handleComponentSlot(reqId, curGen, machine, args);
                 return;
             case OP_COMPONENT_METHODS:
-                handleComponentMethods(reqId, machine, args);
+                handleComponentMethods(reqId, curGen, machine, args);
                 return;
             case OP_COMPONENT_DOC:
-                handleComponentDoc(reqId, machine, args);
+                handleComponentDoc(reqId, curGen, machine, args);
                 return;
             case OP_COMPONENT_INVOKE:
                 handleComponentInvoke(reqId, curGen, machine, args);
@@ -883,10 +1077,10 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 handleValueInvoke(reqId, curGen, machine, args);
                 return;
             case OP_VALUE_METHODS:
-                handleValueMethods(reqId, machine, args);
+                handleValueMethods(reqId, curGen, machine, args);
                 return;
             case OP_VALUE_DISPOSE:
-                handleValueDispose(reqId, machine, args);
+                handleValueDispose(reqId, curGen, machine, args);
                 return;
             case OP_VALUE_CALL:
                 handleValueCall(reqId, curGen, args);
@@ -898,24 +1092,24 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 handleValueUnapply(reqId, curGen, args);
                 return;
             case OP_VALUE_DOC:
-                handleValueDoc(reqId, machine, args);
+                handleValueDoc(reqId, curGen, machine, args);
                 return;
             case OP_SIGNAL_PULL:
                 handleSignalPull(reqId, curGen, args);
                 return;
             case OP_SIGNAL_PUSH:
-                handleSignalPush(reqId, machine, args);
+                handleSignalPush(reqId, curGen, machine, args);
                 return;
             case OP_SIGNAL_SUBSCRIBE:
-                handleSignalSubscribe(reqId, args);
+                handleSignalSubscribe(reqId, curGen, args);
                 return;
             default:
                 errorsTotal.incrementAndGet();
-                sendErrorReply(opcode, reqId, "unknown opcode: 0x" + Integer.toHexString(opcode));
+                sendErrorReply(curGen, opcode, reqId, "unknown opcode: 0x" + Integer.toHexString(opcode));
         }
     }
 
-    private void handleComputerInfo(int reqId, Machine machine) {
+    private void handleComputerInfo(int reqId, long sessionGen, Machine machine) {
         Map<String, Object> info = new LinkedHashMap<String, Object>();
         Node node = machine.node();
         info.put("address", (node != null) ? node.address() : null);
@@ -934,7 +1128,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         info.put("freeMemory", Long.valueOf(host.getFreeMemoryBytes()));
         String[] users = machine.users();
         info.put("users", (users != null) ? users : new String[0]);
-        sendOkReply(OP_COMPUTER_INFO, reqId, info);
+        sendOkReply(sessionGen, OP_COMPUTER_INFO, reqId, info);
     }
 
     private void handleComputerBeep(int reqId, long sessionGen, Object[] args) {
@@ -969,7 +1163,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         enqueueServerCall(PendingServerCall.power(reqId, sessionGen, reboot));
     }
 
-    private void handleComponentList(int reqId, Machine machine, Object[] args) {
+    private void handleComponentList(int reqId, long sessionGen, Machine machine, Object[] args) {
         String filter = (args.length >= 1 && args[0] instanceof String && !((String) args[0]).isEmpty())
             ? (String) args[0]
             : null;
@@ -986,13 +1180,13 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 }
             }
         }
-        sendOkReply(OP_COMPONENT_LIST, reqId, filtered);
+        sendOkReply(sessionGen, OP_COMPONENT_LIST, reqId, filtered);
     }
 
-    private void handleComponentType(int reqId, Machine machine, Object[] args) {
+    private void handleComponentType(int reqId, long sessionGen, Machine machine, Object[] args) {
         if (args.length < 1 || !(args[0] instanceof String)) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_COMPONENT_TYPE, reqId, "expected component address string");
+            sendErrorReply(sessionGen, OP_COMPONENT_TYPE, reqId, "expected component address string");
             return;
         }
         String addr = (String) args[0];
@@ -1003,13 +1197,13 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 type = components.get(addr);
             }
         }
-        sendOkReply(OP_COMPONENT_TYPE, reqId, type);
+        sendOkReply(sessionGen, OP_COMPONENT_TYPE, reqId, type);
     }
 
-    private void handleComponentSlot(int reqId, Machine machine, Object[] args) {
+    private void handleComponentSlot(int reqId, long sessionGen, Machine machine, Object[] args) {
         if (args.length < 1 || !(args[0] instanceof String)) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_COMPONENT_SLOT, reqId, "expected component address string");
+            sendErrorReply(sessionGen, OP_COMPONENT_SLOT, reqId, "expected component address string");
             return;
         }
         String addr = (String) args[0];
@@ -1022,35 +1216,35 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         }
         if (!exists) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_COMPONENT_SLOT, reqId, "no such component");
+            sendErrorReply(sessionGen, OP_COMPONENT_SLOT, reqId, "no such component");
             return;
         }
         MachineHost mh = machine.host();
         int slot = (mh != null) ? mh.componentSlot(addr) : -1;
-        sendOkReply(OP_COMPONENT_SLOT, reqId, Integer.valueOf(slot));
+        sendOkReply(sessionGen, OP_COMPONENT_SLOT, reqId, Integer.valueOf(slot));
     }
 
-    private void handleComponentMethods(int reqId, Machine machine, Object[] args) {
+    private void handleComponentMethods(int reqId, long sessionGen, Machine machine, Object[] args) {
         if (args.length < 1 || !(args[0] instanceof String)) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_COMPONENT_METHODS, reqId, "expected component address string");
+            sendErrorReply(sessionGen, OP_COMPONENT_METHODS, reqId, "expected component address string");
             return;
         }
         String addr = (String) args[0];
         Component comp = host.findVisibleComponent(addr);
         if (comp == null) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_COMPONENT_METHODS, reqId, "no such component");
+            sendErrorReply(sessionGen, OP_COMPONENT_METHODS, reqId, "no such component");
             return;
         }
         Map<String, Callback> methods = machine.methods(comp.host());
-        sendOkReply(OP_COMPONENT_METHODS, reqId, buildMethodsInfoMap(methods));
+        sendOkReply(sessionGen, OP_COMPONENT_METHODS, reqId, buildMethodsInfoMap(methods));
     }
 
-    private void handleComponentDoc(int reqId, Machine machine, Object[] args) {
+    private void handleComponentDoc(int reqId, long sessionGen, Machine machine, Object[] args) {
         if (args.length < 2 || !(args[0] instanceof String) || !(args[1] instanceof String)) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_COMPONENT_DOC, reqId, "expected (address, method) strings");
+            sendErrorReply(sessionGen, OP_COMPONENT_DOC, reqId, "expected (address, method) strings");
             return;
         }
         String addr = (String) args[0];
@@ -1058,19 +1252,19 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         Component comp = host.findVisibleComponent(addr);
         if (comp == null) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_COMPONENT_DOC, reqId, "no such component");
+            sendErrorReply(sessionGen, OP_COMPONENT_DOC, reqId, "no such component");
             return;
         }
         Map<String, Callback> methods = machine.methods(comp.host());
         Callback cb = (methods != null) ? methods.get(method) : null;
         String doc = (cb != null) ? cb.doc() : null;
-        sendOkReply(OP_COMPONENT_DOC, reqId, doc);
+        sendOkReply(sessionGen, OP_COMPONENT_DOC, reqId, doc);
     }
 
     private void handleComponentInvoke(int reqId, long sessionGen, Machine machine, Object[] args) {
         if (args.length < 2 || !(args[0] instanceof String) || !(args[1] instanceof String)) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_COMPONENT_INVOKE, reqId, "expected (address, method, [args])");
+            sendErrorReply(sessionGen, OP_COMPONENT_INVOKE, reqId, "expected (address, method, [args])");
             return;
         }
         String addr = (String) args[0];
@@ -1080,14 +1274,14 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         Component comp = host.findVisibleComponent(addr);
         if (comp == null) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_COMPONENT_INVOKE, reqId, "no such component");
+            sendErrorReply(sessionGen, OP_COMPONENT_INVOKE, reqId, "no such component");
             return;
         }
         Map<String, Callback> methods = machine.methods(comp.host());
         Callback cb = (methods != null) ? methods.get(method) : null;
         if (cb == null) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_COMPONENT_INVOKE, reqId, "no such method: " + method);
+            sendErrorReply(sessionGen, OP_COMPONENT_INVOKE, reqId, "no such method: " + method);
             return;
         }
 
@@ -1095,7 +1289,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             try {
                 Object[] result = invokeComponentDirect(machine, comp, addr, method, cb, invokeArgs);
                 directCalls.incrementAndGet();
-                sendOkInvokeReply(OP_COMPONENT_INVOKE, reqId, result);
+                sendOkInvokeReply(sessionGen, OP_COMPONENT_INVOKE, reqId, result);
                 return;
             } catch (Throwable t) {
                 if (unwrapException(t) instanceof LimitReachedException) {
@@ -1103,7 +1297,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                     // Fall through cleanly to server-thread queue!
                 } else {
                     errorsTotal.incrementAndGet();
-                    sendErrorReply(OP_COMPONENT_INVOKE, reqId, errorMessage(t));
+                    sendErrorReply(sessionGen, OP_COMPONENT_INVOKE, reqId, errorMessage(t));
                     return;
                 }
             }
@@ -1115,146 +1309,183 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
     private void handleValueInvoke(int reqId, long sessionGen, Machine machine, Object[] args) {
         if (args.length < 2 || !(args[1] instanceof String)) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_INVOKE, reqId, "expected (handle, method, [args])");
+            sendErrorReply(sessionGen, OP_VALUE_INVOKE, reqId, "expected (handle, method, [args])");
             return;
         }
-        Value val = resolveValueArg(args[0]);
-        if (val == null) {
+        ValueEntry entry = acquireValueEntry(args[0]);
+        if (entry == null) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_INVOKE, reqId, "invalid value handle");
+            sendErrorReply(sessionGen, OP_VALUE_INVOKE, reqId, "invalid value handle");
             return;
         }
         String method = (String) args[1];
         Object[] invokeArgs = normalizeForOcArguments(extractTupleArg(args, 2));
-
-        Map<String, Callback> methods = machine.methods(val);
-        Callback cb = (methods != null) ? methods.get(method) : null;
-        if (cb == null) {
-            errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_INVOKE, reqId, "no such method: " + method);
-            return;
-        }
-
-        if (cb.direct()) {
-            try {
-                Object[] result = invokeValueMethod(machine, val, method, invokeArgs, true, true);
-                directCalls.incrementAndGet();
-                sendOkInvokeReply(OP_VALUE_INVOKE, reqId, result);
+        boolean enqueueOnServer = false;
+        try {
+            Map<String, Callback> methods = machine.methods(entry.value);
+            Callback cb = (methods != null) ? methods.get(method) : null;
+            if (cb == null) {
+                errorsTotal.incrementAndGet();
+                sendErrorReply(sessionGen, OP_VALUE_INVOKE, reqId, "no such method: " + method);
                 return;
-            } catch (Throwable t) {
-                if (unwrapException(t) instanceof LimitReachedException) {
-                    limitRetries.incrementAndGet();
-                    // Fall through cleanly to server-thread queue!
-                } else {
-                    errorsTotal.incrementAndGet();
-                    sendErrorReply(OP_VALUE_INVOKE, reqId, errorMessage(t));
-                    return;
-                }
             }
+
+            if (cb.direct()) {
+                try {
+                    Object[] result = invokeValueMethod(machine, entry.value, method, invokeArgs, true, true);
+                    directCalls.incrementAndGet();
+                    sendOkInvokeReply(sessionGen, OP_VALUE_INVOKE, reqId, result);
+                    return;
+                } catch (Throwable t) {
+                    if (unwrapException(t) instanceof LimitReachedException) {
+                        limitRetries.incrementAndGet();
+                        enqueueOnServer = true;
+                    } else {
+                        errorsTotal.incrementAndGet();
+                        sendErrorReply(sessionGen, OP_VALUE_INVOKE, reqId, errorMessage(t));
+                        return;
+                    }
+                }
+            } else {
+                enqueueOnServer = true;
+            }
+        } finally {
+            releaseValueEntry(entry, machine);
         }
 
-        enqueueServerCall(PendingServerCall.valueInvoke(reqId, sessionGen, val, method, invokeArgs));
+        if (enqueueOnServer) {
+            enqueueServerCall(PendingServerCall.valueInvoke(reqId, sessionGen, entry, method, invokeArgs));
+        }
     }
 
-    private void handleValueMethods(int reqId, Machine machine, Object[] args) {
+    private void handleValueMethods(int reqId, long sessionGen, Machine machine, Object[] args) {
         if (args.length < 1) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_METHODS, reqId, "expected value handle");
+            sendErrorReply(sessionGen, OP_VALUE_METHODS, reqId, "expected value handle");
             return;
         }
-        Value val = resolveValueArg(args[0]);
-        if (val == null) {
+        ValueEntry entry = acquireValueEntry(args[0]);
+        if (entry == null) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_METHODS, reqId, "invalid value handle");
-            return;
-        }
-        Map<String, Callback> methods = machine.methods(val);
-        sendOkReply(OP_VALUE_METHODS, reqId, buildMethodsInfoMap(methods));
-    }
-
-    private void handleValueDispose(int reqId, Machine machine, Object[] args) {
-        if (args.length < 1) {
-            errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_DISPOSE, reqId, "expected value handle");
-            return;
-        }
-        Value removed = removeValueArg(args[0]);
-        if (removed == null) {
-            errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_DISPOSE, reqId, "invalid value handle");
+            sendErrorReply(sessionGen, OP_VALUE_METHODS, reqId, "invalid value handle");
             return;
         }
         try {
-            removed.dispose(new BridgeContext(machine, false));
-        } catch (Throwable ignored) {}
-        sendOkReply(OP_VALUE_DISPOSE, reqId);
+            Map<String, Callback> methods = machine.methods(entry.value);
+            sendOkReply(sessionGen, OP_VALUE_METHODS, reqId, buildMethodsInfoMap(methods));
+        } finally {
+            releaseValueEntry(entry, machine);
+        }
+    }
+
+    private void handleValueDispose(int reqId, long sessionGen, Machine machine, Object[] args) {
+        if (args.length < 1) {
+            errorsTotal.incrementAndGet();
+            sendErrorReply(sessionGen, OP_VALUE_DISPOSE, reqId, "expected value handle");
+            return;
+        }
+        DisposeResult dr = requestDisposeValueArg(args[0]);
+        if (dr == null) {
+            errorsTotal.incrementAndGet();
+            sendErrorReply(sessionGen, OP_VALUE_DISPOSE, reqId, "invalid value handle");
+            return;
+        }
+        List<PendingServerCall> cancelled = null;
+        synchronized (serverCallQueueLock) {
+            Iterator<PendingServerCall> it = pendingServerCalls.iterator();
+            while (it.hasNext()) {
+                PendingServerCall c = it.next();
+                if (c.valueEntry == dr.entry) {
+                    it.remove();
+                    if (cancelled == null) {
+                        cancelled = new ArrayList<PendingServerCall>(2);
+                    }
+                    cancelled.add(c);
+                }
+            }
+        }
+        if (cancelled != null) {
+            for (int i = 0; i < cancelled.size(); i++) {
+                PendingServerCall c = cancelled.get(i);
+                errorsTotal.incrementAndGet();
+                sendErrorReply(c.sessionGen, c.opcode, c.reqId, "value handle disposed", true);
+            }
+        }
+        if (dr.disposeNow) {
+            disposeValueQuietly(dr.entry.value, machine);
+        }
+        sendOkReply(sessionGen, OP_VALUE_DISPOSE, reqId);
     }
 
     private void handleValueCall(int reqId, long sessionGen, Object[] args) {
         if (args.length < 1) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_CALL, reqId, "expected (handle, [args])");
+            sendErrorReply(sessionGen, OP_VALUE_CALL, reqId, "expected (handle, [args])");
             return;
         }
-        Value val = resolveValueArg(args[0]);
-        if (val == null) {
+        ValueEntry entry = lookupLiveValueEntry(args[0]);
+        if (entry == null) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_CALL, reqId, "invalid value handle");
+            sendErrorReply(sessionGen, OP_VALUE_CALL, reqId, "invalid value handle");
             return;
         }
         Object[] callArgs = normalizeForOcArguments(extractTupleArg(args, 1));
-        enqueueServerCall(PendingServerCall.valueCall(reqId, sessionGen, val, callArgs));
+        enqueueServerCall(PendingServerCall.valueCall(reqId, sessionGen, entry, callArgs));
     }
 
     private void handleValueApply(int reqId, long sessionGen, Object[] args) {
         if (args.length < 1) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_APPLY, reqId, "expected (handle, [args])");
+            sendErrorReply(sessionGen, OP_VALUE_APPLY, reqId, "expected (handle, [args])");
             return;
         }
-        Value val = resolveValueArg(args[0]);
-        if (val == null) {
+        ValueEntry entry = lookupLiveValueEntry(args[0]);
+        if (entry == null) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_APPLY, reqId, "invalid value handle");
+            sendErrorReply(sessionGen, OP_VALUE_APPLY, reqId, "invalid value handle");
             return;
         }
         Object[] applyArgs = normalizeForOcArguments(extractTupleArg(args, 1));
-        enqueueServerCall(PendingServerCall.valueApply(reqId, sessionGen, val, applyArgs));
+        enqueueServerCall(PendingServerCall.valueApply(reqId, sessionGen, entry, applyArgs));
     }
 
     private void handleValueUnapply(int reqId, long sessionGen, Object[] args) {
         if (args.length < 1) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_UNAPPLY, reqId, "expected (handle, [args])");
+            sendErrorReply(sessionGen, OP_VALUE_UNAPPLY, reqId, "expected (handle, [args])");
             return;
         }
-        Value val = resolveValueArg(args[0]);
-        if (val == null) {
+        ValueEntry entry = lookupLiveValueEntry(args[0]);
+        if (entry == null) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_UNAPPLY, reqId, "invalid value handle");
+            sendErrorReply(sessionGen, OP_VALUE_UNAPPLY, reqId, "invalid value handle");
             return;
         }
         Object[] unapplyArgs = normalizeForOcArguments(extractTupleArg(args, 1));
-        enqueueServerCall(PendingServerCall.valueUnapply(reqId, sessionGen, val, unapplyArgs));
+        enqueueServerCall(PendingServerCall.valueUnapply(reqId, sessionGen, entry, unapplyArgs));
     }
 
-    private void handleValueDoc(int reqId, Machine machine, Object[] args) {
+    private void handleValueDoc(int reqId, long sessionGen, Machine machine, Object[] args) {
         if (args.length < 2 || !(args[1] instanceof String)) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_DOC, reqId, "expected (handle, method)");
+            sendErrorReply(sessionGen, OP_VALUE_DOC, reqId, "expected (handle, method)");
             return;
         }
-        Value val = resolveValueArg(args[0]);
-        if (val == null) {
+        ValueEntry entry = acquireValueEntry(args[0]);
+        if (entry == null) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_VALUE_DOC, reqId, "invalid value handle");
+            sendErrorReply(sessionGen, OP_VALUE_DOC, reqId, "invalid value handle");
             return;
         }
-        String method = (String) args[1];
-        Map<String, Callback> methods = machine.methods(val);
-        Callback cb = (methods != null) ? methods.get(method) : null;
-        String doc = (cb != null) ? cb.doc() : null;
-        sendOkReply(OP_VALUE_DOC, reqId, doc);
+        try {
+            String method = (String) args[1];
+            Map<String, Callback> methods = machine.methods(entry.value);
+            Callback cb = (methods != null) ? methods.get(method) : null;
+            String doc = (cb != null) ? cb.doc() : null;
+            sendOkReply(sessionGen, OP_VALUE_DOC, reqId, doc);
+        } finally {
+            releaseValueEntry(entry, machine);
+        }
     }
 
     private void handleSignalPull(int reqId, long sessionGen, Object[] args) {
@@ -1289,35 +1520,35 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             }
         }
 
-        if (evictedWait != null && evictedWait.sessionGen == sessionGeneration.get()) {
-            sendOkReply(OP_SIGNAL_PULL, evictedWait.reqId, Boolean.FALSE, null, new Object[0]);
+        if (evictedWait != null) {
+            sendOkReply(evictedWait.sessionGen, OP_SIGNAL_PULL, evictedWait.reqId, Boolean.FALSE, null, new Object[0]);
         }
 
         if (matched != null) {
-            sendOkReply(OP_SIGNAL_PULL, reqId, Boolean.TRUE, matched.name, matched.args);
+            sendOkReply(sessionGen, OP_SIGNAL_PULL, reqId, Boolean.TRUE, matched.name, matched.args);
         } else if (timeoutMs <= 0L) {
-            sendOkReply(OP_SIGNAL_PULL, reqId, Boolean.FALSE, null, new Object[0]);
+            sendOkReply(sessionGen, OP_SIGNAL_PULL, reqId, Boolean.FALSE, null, new Object[0]);
         }
     }
 
-    private void handleSignalPush(int reqId, Machine machine, Object[] args) {
+    private void handleSignalPush(int reqId, long sessionGen, Machine machine, Object[] args) {
         if (args.length < 1 || !(args[0] instanceof String) || ((String) args[0]).isEmpty()) {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_SIGNAL_PUSH, reqId, "expected non-empty signal name");
+            sendErrorReply(sessionGen, OP_SIGNAL_PUSH, reqId, "expected non-empty signal name");
             return;
         }
         String name = (String) args[0];
         Object[] sigArgs = normalizeForOcArguments(extractTupleArg(args, 1));
         boolean ok = machine.signal(name, sigArgs);
         if (ok) {
-            sendOkReply(OP_SIGNAL_PUSH, reqId);
+            sendOkReply(sessionGen, OP_SIGNAL_PUSH, reqId);
         } else {
             errorsTotal.incrementAndGet();
-            sendErrorReply(OP_SIGNAL_PUSH, reqId, "signal queue full");
+            sendErrorReply(sessionGen, OP_SIGNAL_PUSH, reqId, "signal queue full");
         }
     }
 
-    private void handleSignalSubscribe(int reqId, Object[] args) {
+    private void handleSignalSubscribe(int reqId, long sessionGen, Object[] args) {
         boolean enable = true;
         if (args.length >= 1 && args[0] instanceof Boolean) {
             enable = ((Boolean) args[0]).booleanValue();
@@ -1327,10 +1558,14 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         synchronized (signalLock) {
             signalSubscribed = enable;
         }
-        sendOkReply(OP_SIGNAL_SUBSCRIBE, reqId, Boolean.valueOf(enable));
+        sendOkReply(sessionGen, OP_SIGNAL_SUBSCRIBE, reqId, Boolean.valueOf(enable));
     }
 
     private void enqueueServerCall(PendingServerCall call) {
+        enqueueServerCall(call, true);
+    }
+
+    private void enqueueServerCall(PendingServerCall call, boolean flushRxNow) {
         boolean accepted;
         synchronized (serverCallQueueLock) {
             if (pendingServerCalls.size() >= MAX_SERVER_CALL_QUEUE) {
@@ -1343,9 +1578,11 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         if (!accepted) {
             errorsTotal.incrementAndGet();
             sendErrorReply(
+                call.sessionGen,
                 call.opcode,
                 call.reqId,
-                "bridge server call queue full (cap " + MAX_SERVER_CALL_QUEUE + ")");
+                "bridge server call queue full (cap " + MAX_SERVER_CALL_QUEUE + ")",
+                flushRxNow);
         }
     }
 
@@ -1361,12 +1598,21 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
      * @return {@code true} if an RX frame was emitted (so caller can update PLIC CSRs).
      */
     public boolean offerOcSignal(String name, Object[] rawArgs) {
+        return offerOcSignal(name, rawArgs, true);
+    }
+
+    /**
+     * Tees a copy of an OpenComputers signal into the bridge's bounded 256-entry ring, deferring
+     * guest-RAM virtqueue RX flushing to {@link #poll()} when {@code flushRxNow} is {@code false}.
+     */
+    public boolean offerOcSignal(String name, Object[] rawArgs, boolean flushRxNow) {
         if (name == null || name.isEmpty()) {
             return false;
         }
         TeedSignal sig = new TeedSignal(name, convertSignalArgs(rawArgs));
         PendingSignalWait matchedWait = null;
         boolean pushAsync = false;
+        long asyncGen = 0L;
 
         synchronized (signalLock) {
             for (int i = 0; i < pendingSignalWaits.size(); i++) {
@@ -1379,6 +1625,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             if (matchedWait == null) {
                 if (signalSubscribed) {
                     pushAsync = true;
+                    asyncGen = sessionGeneration.get();
                 } else {
                     while (signalRing.size() >= MAX_SIGNAL_RING) {
                         signalRing.pollFirst();
@@ -1390,23 +1637,33 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         }
 
         if (matchedWait != null) {
-            if (matchedWait.sessionGen == sessionGeneration.get()) {
-                sendOkReply(OP_SIGNAL_PULL, matchedWait.reqId, Boolean.TRUE, sig.name, sig.args);
-                return true;
-            }
-            return false;
+            return sendOkReplyWithFlush(
+                matchedWait.sessionGen,
+                OP_SIGNAL_PULL,
+                matchedWait.reqId,
+                flushRxNow,
+                Boolean.TRUE,
+                sig.name,
+                sig.args);
         }
         if (pushAsync) {
-            byte[] payload = OcValueCodec.encodeTuple(new Object[] { sig.name, sig.args }, this);
+            if (asyncGen != sessionGeneration.get()) {
+                disposeValuesInObject(sig.args, host.getMachine(), 0);
+                return false;
+            }
+            TrackingValueHandleRegistry tracker = new TrackingValueHandleRegistry();
+            byte[] payload = OcValueCodec.encodeTuple(new Object[] { sig.name, sig.args }, tracker);
             if (payload.length > MAX_PAYLOAD_BYTES) {
+                tracker.rollbackAndDispose();
                 signalsDropped.incrementAndGet();
                 return false;
             }
             byte[] frame = buildFrame(OP_SIGNAL_EVENT, 0, payload);
-            if (sendPortRxBytes(frame)) {
+            if (sendSessionPortRxBytes(asyncGen, frame, flushRxNow, true)) {
                 signalsPushedAsync.incrementAndGet();
                 return true;
             }
+            tracker.rollbackAndDispose();
             signalsDropped.incrementAndGet();
             return false;
         }
@@ -1419,6 +1676,15 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
      * @return {@code true} if one or more timeout replies were emitted.
      */
     public boolean pollExpiredSignalWaits() {
+        return pollExpiredSignalWaits(true);
+    }
+
+    /**
+     * Completes any expired pending {@code SIGNAL_PULL} waits with {@code hasSignal=false},
+     * deferring guest-RAM virtqueue RX flushing to {@link #poll()} when {@code flushRxNow} is
+     * {@code false}.
+     */
+    public boolean pollExpiredSignalWaits(boolean flushRxNow) {
         long now = System.nanoTime();
         List<PendingSignalWait> expired = null;
         synchronized (signalLock) {
@@ -1441,11 +1707,16 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             return false;
         }
         boolean sent = false;
-        long curGen = sessionGeneration.get();
         for (int i = 0; i < expired.size(); i++) {
             PendingSignalWait w = expired.get(i);
-            if (w.sessionGen == curGen) {
-                sendOkReply(OP_SIGNAL_PULL, w.reqId, Boolean.FALSE, null, new Object[0]);
+            if (sendOkReplyWithFlush(
+                w.sessionGen,
+                OP_SIGNAL_PULL,
+                w.reqId,
+                flushRxNow,
+                Boolean.FALSE,
+                null,
+                new Object[0])) {
                 sent = true;
             }
         }
@@ -1464,12 +1735,20 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
      * @return number of bridge replies/events emitted during this tick.
      */
     public int drainServerThreadCalls() {
-        return drainServerThreadCalls(DEFAULT_MAX_CALLS_PER_TICK, DEFAULT_MAX_NANOS_PER_TICK);
+        return drainServerThreadCalls(DEFAULT_MAX_CALLS_PER_TICK, DEFAULT_MAX_NANOS_PER_TICK, true);
     }
 
     public int drainServerThreadCalls(int maxCalls, long maxWallNanos) {
+        return drainServerThreadCalls(maxCalls, maxWallNanos, true);
+    }
+
+    /**
+     * Drains queued indirect calls and expired signal waits, deferring guest-RAM virtqueue RX
+     * flushing to {@link #poll()} on the VM worker thread when {@code flushRxNow} is {@code false}.
+     */
+    public int drainServerThreadCalls(int maxCalls, long maxWallNanos, boolean flushRxNow) {
         int emitted = 0;
-        if (pollExpiredSignalWaits()) {
+        if (pollExpiredSignalWaits(flushRxNow)) {
             emitted++;
         }
 
@@ -1496,8 +1775,9 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
 
             if (machine == null) {
                 errorsTotal.incrementAndGet();
-                sendErrorReply(call.opcode, call.reqId, "machine unavailable");
-                emitted++;
+                if (sendErrorReply(call.sessionGen, call.opcode, call.reqId, "machine unavailable", flushRxNow)) {
+                    emitted++;
+                }
                 executed++;
                 continue;
             }
@@ -1507,12 +1787,20 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                     try {
                         machine.beep(call.beepFreq, call.beepDuration);
                         serverThreadCalls.incrementAndGet();
-                        sendOkReply(OP_COMPUTER_BEEP, call.reqId);
+                        if (sendOkReplyWithFlush(call.sessionGen, OP_COMPUTER_BEEP, call.reqId, flushRxNow)) {
+                            emitted++;
+                        }
                     } catch (Throwable t) {
                         errorsTotal.incrementAndGet();
-                        sendErrorReply(OP_COMPUTER_BEEP, call.reqId, errorMessage(t));
+                        if (sendErrorReply(
+                            call.sessionGen,
+                            OP_COMPUTER_BEEP,
+                            call.reqId,
+                            errorMessage(t),
+                            flushRxNow)) {
+                            emitted++;
+                        }
                     }
-                    emitted++;
                     executed++;
                     break;
 
@@ -1520,23 +1808,32 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                     try {
                         machine.beep(call.beepPattern);
                         serverThreadCalls.incrementAndGet();
-                        sendOkReply(OP_COMPUTER_BEEP, call.reqId);
+                        if (sendOkReplyWithFlush(call.sessionGen, OP_COMPUTER_BEEP, call.reqId, flushRxNow)) {
+                            emitted++;
+                        }
                     } catch (Throwable t) {
                         errorsTotal.incrementAndGet();
-                        sendErrorReply(OP_COMPUTER_BEEP, call.reqId, errorMessage(t));
+                        if (sendErrorReply(
+                            call.sessionGen,
+                            OP_COMPUTER_BEEP,
+                            call.reqId,
+                            errorMessage(t),
+                            flushRxNow)) {
+                            emitted++;
+                        }
                     }
-                    emitted++;
                     executed++;
                     break;
 
                 case POWER:
-                    serverThreadCalls.incrementAndGet();
-                    // Send ack first so guest client receives a clean reply before host shutdown/reboot.
-                    sendOkReply(OP_COMPUTER_POWER, call.reqId);
-                    try {
-                        host.requestPower(call.reboot);
-                    } catch (Throwable ignored) {}
-                    emitted++;
+                    // Send ack first (gated atomically by sessionGen) so guest receives a clean reply before power op.
+                    if (sendOkReplyWithFlush(call.sessionGen, OP_COMPUTER_POWER, call.reqId, flushRxNow)) {
+                        serverThreadCalls.incrementAndGet();
+                        try {
+                            host.requestPower(call.reboot);
+                        } catch (Throwable ignored) {}
+                        emitted++;
+                    }
                     executed++;
                     break;
 
@@ -1544,8 +1841,9 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                     try {
                         Object[] res = invokeComponentOnServer(machine, call.address, call.method, call.args, true);
                         serverThreadCalls.incrementAndGet();
-                        sendOkInvokeReply(OP_COMPONENT_INVOKE, call.reqId, res);
-                        emitted++;
+                        if (sendOkInvokeReply(call.sessionGen, OP_COMPONENT_INVOKE, call.reqId, res, flushRxNow)) {
+                            emitted++;
+                        }
                     } catch (Throwable t) {
                         if (unwrapException(t) instanceof LimitReachedException) {
                             if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
@@ -1565,28 +1863,67 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                                         call.args,
                                         false);
                                     serverThreadCalls.incrementAndGet();
-                                    sendOkInvokeReply(OP_COMPONENT_INVOKE, call.reqId, res);
+                                    if (sendOkInvokeReply(
+                                        call.sessionGen,
+                                        OP_COMPONENT_INVOKE,
+                                        call.reqId,
+                                        res,
+                                        flushRxNow)) {
+                                        emitted++;
+                                    }
                                 } catch (Throwable retryErr) {
                                     errorsTotal.incrementAndGet();
-                                    sendErrorReply(OP_COMPONENT_INVOKE, call.reqId, errorMessage(retryErr));
+                                    if (sendErrorReply(
+                                        call.sessionGen,
+                                        OP_COMPONENT_INVOKE,
+                                        call.reqId,
+                                        errorMessage(retryErr),
+                                        flushRxNow)) {
+                                        emitted++;
+                                    }
                                 }
-                                emitted++;
                             }
                         } else {
                             errorsTotal.incrementAndGet();
-                            sendErrorReply(OP_COMPONENT_INVOKE, call.reqId, errorMessage(t));
-                            emitted++;
+                            if (sendErrorReply(
+                                call.sessionGen,
+                                OP_COMPONENT_INVOKE,
+                                call.reqId,
+                                errorMessage(t),
+                                flushRxNow)) {
+                                emitted++;
+                            }
                         }
                     }
                     executed++;
                     break;
 
                 case VALUE_INVOKE:
+                    if (!tryAcquireEntry(call.valueEntry)) {
+                        errorsTotal.incrementAndGet();
+                        if (sendErrorReply(
+                            call.sessionGen,
+                            OP_VALUE_INVOKE,
+                            call.reqId,
+                            "value handle disposed",
+                            flushRxNow)) {
+                            emitted++;
+                        }
+                        executed++;
+                        break;
+                    }
                     try {
-                        Object[] res = invokeValueMethod(machine, call.value, call.method, call.args, false, true);
+                        Object[] res = invokeValueMethod(
+                            machine,
+                            call.valueEntry.value,
+                            call.method,
+                            call.args,
+                            false,
+                            true);
                         serverThreadCalls.incrementAndGet();
-                        sendOkInvokeReply(OP_VALUE_INVOKE, call.reqId, res);
-                        emitted++;
+                        if (sendOkInvokeReply(call.sessionGen, OP_VALUE_INVOKE, call.reqId, res, flushRxNow)) {
+                            emitted++;
+                        }
                     } catch (Throwable t) {
                         if (unwrapException(t) instanceof LimitReachedException) {
                             if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
@@ -1601,35 +1938,71 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                                 try {
                                     Object[] res = invokeValueMethod(
                                         machine,
-                                        call.value,
+                                        call.valueEntry.value,
                                         call.method,
                                         call.args,
                                         false,
                                         false);
                                     serverThreadCalls.incrementAndGet();
-                                    sendOkInvokeReply(OP_VALUE_INVOKE, call.reqId, res);
+                                    if (sendOkInvokeReply(
+                                        call.sessionGen,
+                                        OP_VALUE_INVOKE,
+                                        call.reqId,
+                                        res,
+                                        flushRxNow)) {
+                                        emitted++;
+                                    }
                                 } catch (Throwable retryErr) {
                                     errorsTotal.incrementAndGet();
-                                    sendErrorReply(OP_VALUE_INVOKE, call.reqId, errorMessage(retryErr));
+                                    if (sendErrorReply(
+                                        call.sessionGen,
+                                        OP_VALUE_INVOKE,
+                                        call.reqId,
+                                        errorMessage(retryErr),
+                                        flushRxNow)) {
+                                        emitted++;
+                                    }
                                 }
-                                emitted++;
                             }
                         } else {
                             errorsTotal.incrementAndGet();
-                            sendErrorReply(OP_VALUE_INVOKE, call.reqId, errorMessage(t));
-                            emitted++;
+                            if (sendErrorReply(
+                                call.sessionGen,
+                                OP_VALUE_INVOKE,
+                                call.reqId,
+                                errorMessage(t),
+                                flushRxNow)) {
+                                emitted++;
+                            }
                         }
+                    } finally {
+                        releaseValueEntry(call.valueEntry, machine);
                     }
                     executed++;
                     break;
 
                 case VALUE_CALL:
+                    if (!tryAcquireEntry(call.valueEntry)) {
+                        errorsTotal.incrementAndGet();
+                        if (sendErrorReply(
+                            call.sessionGen,
+                            OP_VALUE_CALL,
+                            call.reqId,
+                            "value handle disposed",
+                            flushRxNow)) {
+                            emitted++;
+                        }
+                        executed++;
+                        break;
+                    }
                     try {
-                        Object[] raw = call.value.call(new BridgeContext(machine, true), createOcArguments(call.args));
+                        Object[] raw = call.valueEntry.value
+                            .call(new BridgeContext(machine, true), createOcArguments(call.args));
                         Object[] converted = (raw != null) ? convertWithOcRegistry(raw) : new Object[0];
                         serverThreadCalls.incrementAndGet();
-                        sendOkInvokeReply(OP_VALUE_CALL, call.reqId, converted);
-                        emitted++;
+                        if (sendOkInvokeReply(call.sessionGen, OP_VALUE_CALL, call.reqId, converted, flushRxNow)) {
+                            emitted++;
+                        }
                     } catch (Throwable t) {
                         if (unwrapException(t) instanceof LimitReachedException) {
                             if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
@@ -1641,33 +2014,69 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                                 deferredNextTick.add(call);
                             } else {
                                 try {
-                                    Object[] raw = call.value
+                                    Object[] raw = call.valueEntry.value
                                         .call(new BridgeContext(machine, false), createOcArguments(call.args));
                                     Object[] converted = (raw != null) ? convertWithOcRegistry(raw) : new Object[0];
                                     serverThreadCalls.incrementAndGet();
-                                    sendOkInvokeReply(OP_VALUE_CALL, call.reqId, converted);
+                                    if (sendOkInvokeReply(
+                                        call.sessionGen,
+                                        OP_VALUE_CALL,
+                                        call.reqId,
+                                        converted,
+                                        flushRxNow)) {
+                                        emitted++;
+                                    }
                                 } catch (Throwable retryErr) {
                                     errorsTotal.incrementAndGet();
-                                    sendErrorReply(OP_VALUE_CALL, call.reqId, errorMessage(retryErr));
+                                    if (sendErrorReply(
+                                        call.sessionGen,
+                                        OP_VALUE_CALL,
+                                        call.reqId,
+                                        errorMessage(retryErr),
+                                        flushRxNow)) {
+                                        emitted++;
+                                    }
                                 }
-                                emitted++;
                             }
                         } else {
                             errorsTotal.incrementAndGet();
-                            sendErrorReply(OP_VALUE_CALL, call.reqId, errorMessage(t));
-                            emitted++;
+                            if (sendErrorReply(
+                                call.sessionGen,
+                                OP_VALUE_CALL,
+                                call.reqId,
+                                errorMessage(t),
+                                flushRxNow)) {
+                                emitted++;
+                            }
                         }
+                    } finally {
+                        releaseValueEntry(call.valueEntry, machine);
                     }
                     executed++;
                     break;
 
                 case VALUE_APPLY:
+                    if (!tryAcquireEntry(call.valueEntry)) {
+                        errorsTotal.incrementAndGet();
+                        if (sendErrorReply(
+                            call.sessionGen,
+                            OP_VALUE_APPLY,
+                            call.reqId,
+                            "value handle disposed",
+                            flushRxNow)) {
+                            emitted++;
+                        }
+                        executed++;
+                        break;
+                    }
                     try {
-                        Object raw = call.value.apply(new BridgeContext(machine, true), createOcArguments(call.args));
+                        Object raw = call.valueEntry.value
+                            .apply(new BridgeContext(machine, true), createOcArguments(call.args));
                         Object converted = convertSingleWithOcRegistry(raw);
                         serverThreadCalls.incrementAndGet();
-                        sendOkReply(OP_VALUE_APPLY, call.reqId, converted);
-                        emitted++;
+                        if (sendOkReplyWithFlush(call.sessionGen, OP_VALUE_APPLY, call.reqId, flushRxNow, converted)) {
+                            emitted++;
+                        }
                     } catch (Throwable t) {
                         if (unwrapException(t) instanceof LimitReachedException) {
                             if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
@@ -1679,32 +2088,67 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                                 deferredNextTick.add(call);
                             } else {
                                 try {
-                                    Object raw = call.value
+                                    Object raw = call.valueEntry.value
                                         .apply(new BridgeContext(machine, false), createOcArguments(call.args));
                                     Object converted = convertSingleWithOcRegistry(raw);
                                     serverThreadCalls.incrementAndGet();
-                                    sendOkReply(OP_VALUE_APPLY, call.reqId, converted);
+                                    if (sendOkReplyWithFlush(
+                                        call.sessionGen,
+                                        OP_VALUE_APPLY,
+                                        call.reqId,
+                                        flushRxNow,
+                                        converted)) {
+                                        emitted++;
+                                    }
                                 } catch (Throwable retryErr) {
                                     errorsTotal.incrementAndGet();
-                                    sendErrorReply(OP_VALUE_APPLY, call.reqId, errorMessage(retryErr));
+                                    if (sendErrorReply(
+                                        call.sessionGen,
+                                        OP_VALUE_APPLY,
+                                        call.reqId,
+                                        errorMessage(retryErr),
+                                        flushRxNow)) {
+                                        emitted++;
+                                    }
                                 }
-                                emitted++;
                             }
                         } else {
                             errorsTotal.incrementAndGet();
-                            sendErrorReply(OP_VALUE_APPLY, call.reqId, errorMessage(t));
-                            emitted++;
+                            if (sendErrorReply(
+                                call.sessionGen,
+                                OP_VALUE_APPLY,
+                                call.reqId,
+                                errorMessage(t),
+                                flushRxNow)) {
+                                emitted++;
+                            }
                         }
+                    } finally {
+                        releaseValueEntry(call.valueEntry, machine);
                     }
                     executed++;
                     break;
 
                 case VALUE_UNAPPLY:
+                    if (!tryAcquireEntry(call.valueEntry)) {
+                        errorsTotal.incrementAndGet();
+                        if (sendErrorReply(
+                            call.sessionGen,
+                            OP_VALUE_UNAPPLY,
+                            call.reqId,
+                            "value handle disposed",
+                            flushRxNow)) {
+                            emitted++;
+                        }
+                        executed++;
+                        break;
+                    }
                     try {
-                        call.value.unapply(new BridgeContext(machine, true), createOcArguments(call.args));
+                        call.valueEntry.value.unapply(new BridgeContext(machine, true), createOcArguments(call.args));
                         serverThreadCalls.incrementAndGet();
-                        sendOkReply(OP_VALUE_UNAPPLY, call.reqId);
-                        emitted++;
+                        if (sendOkReplyWithFlush(call.sessionGen, OP_VALUE_UNAPPLY, call.reqId, flushRxNow)) {
+                            emitted++;
+                        }
                     } catch (Throwable t) {
                         if (unwrapException(t) instanceof LimitReachedException) {
                             if (call.serverLimitRetries < MAX_SERVER_LIMIT_RETRIES) {
@@ -1716,20 +2160,41 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                                 deferredNextTick.add(call);
                             } else {
                                 try {
-                                    call.value.unapply(new BridgeContext(machine, false), createOcArguments(call.args));
+                                    call.valueEntry.value
+                                        .unapply(new BridgeContext(machine, false), createOcArguments(call.args));
                                     serverThreadCalls.incrementAndGet();
-                                    sendOkReply(OP_VALUE_UNAPPLY, call.reqId);
+                                    if (sendOkReplyWithFlush(
+                                        call.sessionGen,
+                                        OP_VALUE_UNAPPLY,
+                                        call.reqId,
+                                        flushRxNow)) {
+                                        emitted++;
+                                    }
                                 } catch (Throwable retryErr) {
                                     errorsTotal.incrementAndGet();
-                                    sendErrorReply(OP_VALUE_UNAPPLY, call.reqId, errorMessage(retryErr));
+                                    if (sendErrorReply(
+                                        call.sessionGen,
+                                        OP_VALUE_UNAPPLY,
+                                        call.reqId,
+                                        errorMessage(retryErr),
+                                        flushRxNow)) {
+                                        emitted++;
+                                    }
                                 }
-                                emitted++;
                             }
                         } else {
                             errorsTotal.incrementAndGet();
-                            sendErrorReply(OP_VALUE_UNAPPLY, call.reqId, errorMessage(t));
-                            emitted++;
+                            if (sendErrorReply(
+                                call.sessionGen,
+                                OP_VALUE_UNAPPLY,
+                                call.reqId,
+                                errorMessage(t),
+                                flushRxNow)) {
+                                emitted++;
+                            }
                         }
+                    } finally {
+                        releaseValueEntry(call.valueEntry, machine);
                     }
                     executed++;
                     break;
@@ -1741,7 +2206,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             for (int i = 0; i < deferredNextTick.size(); i++) {
                 PendingServerCall deferred = deferredNextTick.get(i);
                 if (deferred.sessionGen == curGen) {
-                    enqueueServerCall(deferred);
+                    enqueueServerCall(deferred, flushRxNow);
                 }
             }
         }
@@ -1749,32 +2214,189 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
     }
 
     // -------------------------------------------------------------------------
-    // Wire Framing Helpers
+    // Wire Framing Helpers (Atomic Session-Gen Gating, RX Backpressure & Value Rollback)
     // -------------------------------------------------------------------------
 
-    private void sendOkInvokeReply(int opcode, int reqId, Object[] results) {
-        sendOkReply(opcode, reqId, (Object) ((results != null) ? results : new Object[0]));
+    private final class TrackingValueHandleRegistry implements OcValueCodec.ValueHandleRegistry {
+
+        private List<Integer> registeredIds;
+
+        @Override
+        public int registerValue(Value value) {
+            int id = VirtioOcBridgeDevice.this.registerValue(value);
+            if (id > 0) {
+                if (registeredIds == null) {
+                    registeredIds = new ArrayList<Integer>(2);
+                }
+                registeredIds.add(Integer.valueOf(id));
+            }
+            return id;
+        }
+
+        @Override
+        public Value resolveValue(int handleId) {
+            return VirtioOcBridgeDevice.this.resolveValue(handleId);
+        }
+
+        void rollbackAndDispose() {
+            if (registeredIds == null || registeredIds.isEmpty()) {
+                return;
+            }
+            List<Value> toDispose = null;
+            synchronized (handleLock) {
+                for (int i = 0; i < registeredIds.size(); i++) {
+                    ValueEntry entry = valueHandles.remove(registeredIds.get(i));
+                    if (entry != null) {
+                        entry.disposePending = true;
+                        if (entry.activeRefs == 0 && !entry.disposed) {
+                            entry.disposed = true;
+                            if (toDispose == null) {
+                                toDispose = new ArrayList<Value>(registeredIds.size());
+                            }
+                            toDispose.add(entry.value);
+                        }
+                    }
+                }
+            }
+            if (toDispose != null) {
+                Machine m = host.getMachine();
+                for (int i = 0; i < toDispose.size(); i++) {
+                    disposeValueQuietly(toDispose.get(i), m);
+                }
+            }
+            registeredIds.clear();
+        }
     }
 
-    private void sendOkReply(int opcode, int reqId, Object... values) {
+    /**
+     * Enqueues a framed OCB1 response or async event strictly verifying {@code expectedSessionGen}
+     * while holding {@code synchronized (this)} (the same monitor that {@code PORT_OPEN=0} and
+     * {@code resetClientSession()} hold when bumping {@code sessionGeneration} and clearing RX).
+     * Non-droppable RPC replies flush available guest RX descriptors first, evict unsent async
+     * {@code 0x8022} signals if needed, and fall back to bounded {@link #deferredReplies}
+     * backpressure so synchronous RPC clients never hang forever on RX saturation.
+     */
+    private synchronized boolean sendSessionPortRxBytes(long expectedSessionGen, byte[] frame, boolean flushNow,
+        boolean isAsyncSignal) {
+        if (frame == null || frame.length == 0) {
+            return true;
+        }
+        if (expectedSessionGen != sessionGeneration.get()) {
+            return false;
+        }
+        if (flushNow) {
+            flushPortRxDirectLocked();
+        }
+        if (isAsyncSignal) {
+            if (!deferredReplies.isEmpty()) {
+                return false;
+            }
+            return sendPortRxBytesLocked(frame, flushNow, true);
+        }
+        if (deferredReplies.isEmpty()) {
+            if (sendPortRxBytesLocked(frame, flushNow, false)) {
+                return true;
+            }
+            int evicted = evictDroppablePortRxLocked(frame.length);
+            if (evicted > 0) {
+                signalsDropped.addAndGet(evicted);
+            }
+            if (sendPortRxBytesLocked(frame, flushNow, false)) {
+                return true;
+            }
+        }
+        if (deferredReplies.size() < MAX_SERVER_CALL_QUEUE) {
+            deferredReplies.addLast(new DeferredReply(expectedSessionGen, frame));
+            return true;
+        }
+        framesDropped.incrementAndGet();
+        return false;
+    }
+
+    private boolean sendOkInvokeReply(long sessionGen, int opcode, int reqId, Object[] results) {
+        return sendOkInvokeReply(sessionGen, opcode, reqId, results, true);
+    }
+
+    private boolean sendOkInvokeReply(long sessionGen, int opcode, int reqId, Object[] results, boolean flushRxNow) {
+        return sendOkReplyWithFlush(
+            sessionGen,
+            opcode,
+            reqId,
+            flushRxNow,
+            (Object) ((results != null) ? results : new Object[0]));
+    }
+
+    private boolean sendOkReply(long sessionGen, int opcode, int reqId, Object... values) {
+        return sendOkReplyWithFlush(sessionGen, opcode, reqId, true, values);
+    }
+
+    private void disposeValuesInObject(Object obj, Machine machine, int depth) {
+        if (obj == null || depth >= 16) {
+            return;
+        }
+        if (obj instanceof Value) {
+            disposeValueQuietly((Value) obj, machine);
+            return;
+        }
+        if (obj instanceof Object[]) {
+            Object[] arr = (Object[]) obj;
+            for (int i = 0; i < arr.length; i++) {
+                disposeValuesInObject(arr[i], machine, depth + 1);
+            }
+            return;
+        }
+        if (obj instanceof Map) {
+            Map<?, ?> map = (Map<?, ?>) obj;
+            for (Map.Entry<?, ?> e : map.entrySet()) {
+                disposeValuesInObject(e.getKey(), machine, depth + 1);
+                disposeValuesInObject(e.getValue(), machine, depth + 1);
+            }
+            return;
+        }
+        if (obj instanceof java.util.Collection) {
+            for (Object elem : (java.util.Collection<?>) obj) {
+                disposeValuesInObject(elem, machine, depth + 1);
+            }
+        }
+    }
+
+    private boolean sendOkReplyWithFlush(long sessionGen, int opcode, int reqId, boolean flushRxNow, Object... values) {
+        if (sessionGen != sessionGeneration.get()) {
+            disposeValuesInObject(values, host.getMachine(), 0);
+            return false;
+        }
         Object[] tuple = new Object[1 + (values != null ? values.length : 0)];
         tuple[0] = Boolean.TRUE;
         if (values != null && values.length > 0) {
             System.arraycopy(values, 0, tuple, 1, values.length);
         }
-        byte[] payload = OcValueCodec.encodeTuple(tuple, this);
+        TrackingValueHandleRegistry tracker = new TrackingValueHandleRegistry();
+        byte[] payload = OcValueCodec.encodeTuple(tuple, tracker);
         if (payload.length > MAX_PAYLOAD_BYTES) {
+            tracker.rollbackAndDispose();
             errorsTotal.incrementAndGet();
-            sendErrorReply(opcode, reqId, "response exceeds 1 MiB limit");
-            return;
+            return sendErrorReply(sessionGen, opcode, reqId, "response exceeds 1 MiB limit", flushRxNow);
         }
-        sendPortRxBytes(buildFrame((opcode & OPCODE_MASK) | FLAG_REPLY, reqId, payload));
+        byte[] frame = buildFrame((opcode & OPCODE_MASK) | FLAG_REPLY, reqId, payload);
+        if (!sendSessionPortRxBytes(sessionGen, frame, flushRxNow, false)) {
+            tracker.rollbackAndDispose();
+            return false;
+        }
+        return true;
     }
 
-    private void sendErrorReply(int opcode, int reqId, String message) {
+    private boolean sendErrorReply(long sessionGen, int opcode, int reqId, String message) {
+        return sendErrorReply(sessionGen, opcode, reqId, message, true);
+    }
+
+    private boolean sendErrorReply(long sessionGen, int opcode, int reqId, String message, boolean flushRxNow) {
+        if (sessionGen != sessionGeneration.get()) {
+            return false;
+        }
         String safe = (message != null && !message.isEmpty()) ? message : "bridge error";
         byte[] payload = OcValueCodec.encodeTuple(new Object[] { Boolean.FALSE, safe }, this);
-        sendPortRxBytes(buildFrame((opcode & OPCODE_MASK) | FLAG_REPLY, reqId, payload));
+        byte[] frame = buildFrame((opcode & OPCODE_MASK) | FLAG_REPLY, reqId, payload);
+        return sendSessionPortRxBytes(sessionGen, frame, flushRxNow, false);
     }
 
     /** Helper to build an {@code OCB1} request frame (useful for tests and host tooling). */
@@ -2321,9 +2943,95 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
     // -------------------------------------------------------------------------
 
     @Override
-    public synchronized void save(NBTTagCompound nbt) {
-        super.save(nbt);
-        nbt.setBoolean(NBT_SUBSCRIBED, signalSubscribed);
+    public void save(NBTTagCompound nbt) {
+        // Lock hierarchy: parserLock -> super (this); signalLock and serverCallQueueLock acquired independently.
+        synchronized (parserLock) {
+            super.save(nbt);
+            if (nbt == null) {
+                return;
+            }
+            nbt.setInteger(NBT_HDR_POS, headerPos);
+            if (headerPos > 0 && headerPos < HEADER_BYTES) {
+                nbt.setByteArray(NBT_HDR_BUF, Arrays.copyOf(headerBuf, headerPos));
+            }
+            nbt.setBoolean(NBT_READING_PAY, readingPayload);
+            if (readingPayload && curPayloadLen > 0 && curPayloadLen <= MAX_PAYLOAD_BYTES) {
+                nbt.setInteger(NBT_CUR_VER, curVersion);
+                nbt.setInteger(NBT_CUR_OP, curOpcode);
+                nbt.setInteger(NBT_CUR_REQ_ID, curReqId);
+                nbt.setInteger(NBT_CUR_PAY_LEN, curPayloadLen);
+                int clampedPos = Math.max(0, Math.min(payloadPos, curPayloadLen));
+                nbt.setInteger(NBT_PAY_POS, clampedPos);
+                if (clampedPos > 0) {
+                    nbt.setByteArray(NBT_PAY_DATA, Arrays.copyOf(payloadBuf, clampedPos));
+                }
+            }
+        }
+
+        long curGen = sessionGeneration.get();
+
+        synchronized (this) {
+            if (!deferredReplies.isEmpty()) {
+                NBTTagList defList = new NBTTagList();
+                for (DeferredReply dr : deferredReplies) {
+                    if (dr.sessionGen == curGen && dr.frame != null && dr.frame.length > 0) {
+                        NBTTagCompound dt = new NBTTagCompound();
+                        dt.setByteArray("d", dr.frame);
+                        defList.appendTag(dt);
+                    }
+                }
+                if (defList.tagCount() > 0) {
+                    nbt.setTag(NBT_DEFERRED_RX, defList);
+                }
+            }
+        }
+
+        synchronized (signalLock) {
+            nbt.setBoolean(NBT_SUBSCRIBED, signalSubscribed);
+            if (!pendingSignalWaits.isEmpty()) {
+                long now = System.nanoTime();
+                NBTTagList waitList = new NBTTagList();
+                for (int i = 0; i < pendingSignalWaits.size(); i++) {
+                    PendingSignalWait w = pendingSignalWaits.get(i);
+                    if (w.sessionGen != curGen) {
+                        continue;
+                    }
+                    NBTTagCompound wt = new NBTTagCompound();
+                    wt.setInteger("reqId", w.reqId);
+                    if (w.filter != null && !w.filter.isEmpty()) {
+                        wt.setString("filter", w.filter);
+                    }
+                    long remNanos = w.deadlineNanos - now;
+                    long remMs = (remNanos > 0L)
+                        ? Math.min(MAX_SIGNAL_PULL_TIMEOUT_MS, (remNanos + 999_999L) / 1_000_000L)
+                        : 0L;
+                    wt.setLong("remMs", remMs);
+                    waitList.appendTag(wt);
+                }
+                if (waitList.tagCount() > 0) {
+                    nbt.setTag(NBT_SIG_WAITS, waitList);
+                }
+            }
+        }
+
+        synchronized (serverCallQueueLock) {
+            if (!pendingServerCalls.isEmpty()) {
+                NBTTagList callList = new NBTTagList();
+                for (PendingServerCall c : pendingServerCalls) {
+                    if (c.sessionGen != curGen) {
+                        continue;
+                    }
+                    NBTTagCompound ct = new NBTTagCompound();
+                    ct.setInteger("op", c.opcode & OPCODE_MASK);
+                    ct.setInteger("reqId", c.reqId);
+                    callList.appendTag(ct);
+                }
+                if (callList.tagCount() > 0) {
+                    nbt.setTag(NBT_PENDING_CALLS, callList);
+                }
+            }
+        }
+
         nbt.setLong(NBT_REQ_TOTAL, requestsTotal.get());
         nbt.setLong(NBT_DIRECT_CALLS, directCalls.get());
         nbt.setLong(NBT_SERVER_CALLS, serverThreadCalls.get());
@@ -2335,19 +3043,99 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
 
     @Override
     public void load(NBTTagCompound nbt) {
-        resetClientSession(true);
+        // super.load(nbt) restores transport state (including guestPortOpen and portRxQueue) and invokes
+        // onDeviceReset() -> resetClientSession(true, false), bumping sessionGeneration while preserving portRxQueue.
         super.load(nbt);
-        if (nbt != null) {
-            synchronized (signalLock) {
-                signalSubscribed = nbt.getBoolean(NBT_SUBSCRIBED);
+        if (nbt == null) {
+            return;
+        }
+        long restoredGen = sessionGeneration.get();
+
+        synchronized (parserLock) {
+            int savedHdrPos = nbt.getInteger(NBT_HDR_POS);
+            if (savedHdrPos > 0 && savedHdrPos < HEADER_BYTES && nbt.hasKey(NBT_HDR_BUF)) {
+                byte[] savedHdr = nbt.getByteArray(NBT_HDR_BUF);
+                if (savedHdr != null && savedHdr.length >= savedHdrPos) {
+                    System.arraycopy(savedHdr, 0, headerBuf, 0, savedHdrPos);
+                    headerPos = savedHdrPos;
+                }
             }
-            requestsTotal.set(nbt.getLong(NBT_REQ_TOTAL));
-            directCalls.set(nbt.getLong(NBT_DIRECT_CALLS));
-            serverThreadCalls.set(nbt.getLong(NBT_SERVER_CALLS));
-            limitRetries.set(nbt.getLong(NBT_LIMIT_RETRIES));
-            errorsTotal.set(nbt.getLong(NBT_ERR_TOTAL));
-            signalsDropped.set(nbt.getLong(NBT_SIG_DROPPED));
-            signalsPushedAsync.set(nbt.getLong(NBT_SIG_PUSHED));
+
+            if (nbt.getBoolean(NBT_READING_PAY)) {
+                int pLen = nbt.getInteger(NBT_CUR_PAY_LEN);
+                int pPos = nbt.getInteger(NBT_PAY_POS);
+                if (pLen > 0 && pLen <= MAX_PAYLOAD_BYTES && pPos >= 0 && pPos < pLen) {
+                    byte[] savedPay = (pPos > 0 && nbt.hasKey(NBT_PAY_DATA)) ? nbt.getByteArray(NBT_PAY_DATA) : null;
+                    if (pPos == 0 || (savedPay != null && savedPay.length >= pPos)) {
+                        if (payloadBuf.length < pLen) {
+                            payloadBuf = new byte[pLen];
+                        }
+                        if (pPos > 0) {
+                            System.arraycopy(savedPay, 0, payloadBuf, 0, pPos);
+                        }
+                        curVersion = nbt.getInteger(NBT_CUR_VER);
+                        curOpcode = nbt.getInteger(NBT_CUR_OP);
+                        curReqId = nbt.getInteger(NBT_CUR_REQ_ID);
+                        curPayloadLen = pLen;
+                        payloadPos = pPos;
+                        readingPayload = true;
+                        headerPos = 0;
+                    }
+                }
+            }
+        }
+
+        synchronized (this) {
+            if (nbt.hasKey(NBT_DEFERRED_RX)) {
+                NBTTagList defList = nbt.getTagList(NBT_DEFERRED_RX, 10);
+                for (int i = 0; i < defList.tagCount() && deferredReplies.size() < MAX_SERVER_CALL_QUEUE; i++) {
+                    byte[] d = defList.getCompoundTagAt(i)
+                        .getByteArray("d");
+                    if (d != null && d.length > 0 && d.length <= MAX_TX_FRAME_BYTES) {
+                        deferredReplies.addLast(new DeferredReply(restoredGen, d));
+                    }
+                }
+            }
+        }
+
+        synchronized (signalLock) {
+            signalSubscribed = nbt.getBoolean(NBT_SUBSCRIBED);
+            if (nbt.hasKey(NBT_SIG_WAITS)) {
+                long now = System.nanoTime();
+                NBTTagList waitList = nbt.getTagList(NBT_SIG_WAITS, 10);
+                for (int i = 0; i < waitList.tagCount() && pendingSignalWaits.size() < MAX_PENDING_SIGNAL_WAITS; i++) {
+                    NBTTagCompound wt = waitList.getCompoundTagAt(i);
+                    int wReqId = wt.getInteger("reqId");
+                    String wFilter = wt.hasKey("filter") ? wt.getString("filter") : null;
+                    if (wFilter != null && wFilter.isEmpty()) {
+                        wFilter = null;
+                    }
+                    long remMs = Math.max(0L, Math.min(MAX_SIGNAL_PULL_TIMEOUT_MS, wt.getLong("remMs")));
+                    pendingSignalWaits
+                        .add(new PendingSignalWait(wReqId, restoredGen, wFilter, now + remMs * 1_000_000L));
+                }
+            }
+        }
+
+        requestsTotal.set(nbt.getLong(NBT_REQ_TOTAL));
+        directCalls.set(nbt.getLong(NBT_DIRECT_CALLS));
+        serverThreadCalls.set(nbt.getLong(NBT_SERVER_CALLS));
+        limitRetries.set(nbt.getLong(NBT_LIMIT_RETRIES));
+        errorsTotal.set(nbt.getLong(NBT_ERR_TOTAL));
+        signalsDropped.set(nbt.getLong(NBT_SIG_DROPPED));
+        signalsPushedAsync.set(nbt.getLong(NBT_SIG_PUSHED));
+
+        // Emit clean retryable error replies (enqueue-only, zero guest RAM touch during load) for any
+        // server-thread RPCs interrupted by snapshot capture so restored clients never hang forever.
+        if (isGuestPortOpen() && nbt.hasKey(NBT_PENDING_CALLS)) {
+            NBTTagList callList = nbt.getTagList(NBT_PENDING_CALLS, 10);
+            int limit = Math.min(callList.tagCount(), MAX_SERVER_CALL_QUEUE);
+            for (int i = 0; i < limit; i++) {
+                NBTTagCompound ct = callList.getCompoundTagAt(i);
+                int op = ct.getInteger("op") & OPCODE_MASK;
+                int cReqId = ct.getInteger("reqId");
+                sendErrorReply(restoredGen, op, cReqId, "snapshot restored; retry", false);
+            }
         }
     }
 }

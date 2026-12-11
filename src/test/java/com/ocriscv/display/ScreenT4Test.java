@@ -40,6 +40,7 @@ import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.network.play.server.S35PacketUpdateTileEntity;
+import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.world.World;
 import net.minecraftforge.common.util.ForgeDirection;
@@ -63,6 +64,7 @@ import com.ocriscv.oc.VmSnapshotStore;
 import com.ocriscv.platform.ClintDevice;
 import com.ocriscv.platform.DeviceTreeBuilder;
 import com.ocriscv.platform.FramebufferDevice;
+import com.ocriscv.platform.GfxAccelDevice;
 import com.ocriscv.platform.PhysicalBus;
 import com.ocriscv.platform.PlicDevice;
 import com.ocriscv.platform.SbiHandler;
@@ -71,9 +73,11 @@ import com.ocriscv.platform.SysconDevice;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
 import com.ocriscv.platform.VirtioConsoleDevice;
+import com.ocriscv.platform.VirtioGfxChannelDevice;
 import com.ocriscv.platform.VirtioGpuDevice;
 import com.ocriscv.platform.VirtioInputDevice;
 
+import cpw.mods.fml.common.registry.GameRegistry;
 import li.cil.oc.api.machine.Arguments;
 import li.cil.oc.api.machine.Context;
 import li.cil.oc.api.machine.ExecutionResult;
@@ -5386,5 +5390,541 @@ public class ScreenT4Test {
             }
         }
         return true;
+    }
+
+    // -------------------------------------------------------------------------
+    // v0.14.2 Stage 3 Regression Tests (#4, #20, #21, #35, #36)
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testMultiblockChunkBoundaryUnloadAndReloadNeverOrphansOrDuplicatesScreens() throws Exception {
+        // Wall facing SOUTH: right = +X (EAST), up = +Y.
+        // Place 2x1 multiblock straddling chunk boundary x=15 (chunk 0) and x=16 (chunk 1).
+        final Map<String, TileEntity> teGrid = new HashMap<String, TileEntity>();
+        final class ChunkGridScreen extends TileEntityScreenT4 {
+
+            ChunkGridScreen(int x, int y, int z, int meta) {
+                super();
+                this.xCoord = x;
+                this.yCoord = y;
+                this.zCoord = z;
+                setOrientationMeta(meta);
+                teGrid.put(x + "," + y + "," + z, this);
+            }
+
+            @Override
+            protected TileEntity getTileEntityAt(int x, int y, int z) {
+                TileEntity te = teGrid.get(x + "," + y + "," + z);
+                return (te != null && !te.isInvalid()) ? te : null;
+            }
+        }
+        try {
+            GameRegistry.registerTileEntity(ChunkGridScreen.class, "ocriscv:test_chunk_grid_screen_t4");
+        } catch (IllegalArgumentException ignored) {
+            // Already registered in this JVM.
+        }
+
+        ChunkGridScreen a = new ChunkGridScreen(15, 64, 0, BlockScreenT4.META_WALL_SOUTH);
+        ChunkGridScreen b = new ChunkGridScreen(16, 64, 0, BlockScreenT4.META_WALL_SOUTH);
+        a.checkMultiBlock();
+        b.checkMultiBlock();
+        assertEquals(2, a.getMbWidth());
+        assertEquals(2, a.getScreenCount());
+        assertEquals(a, b.getOrigin());
+        assertEquals(1, b.getLocalX());
+        assertFalse("Slave must hold zero pixel buffer", b.hasAllocatedBuffer());
+
+        NBTTagCompound aNbt = new NBTTagCompound();
+        NBTTagCompound bNbt = new NBTTagCompound();
+        a.writeToNBT(aNbt);
+        b.writeToNBT(bNbt);
+
+        // (a) Origin chunk (chunk 0) unloads while slave chunk (chunk 1) stays loaded!
+        teGrid.remove("15,64,0");
+        a.onChunkUnload();
+        assertTrue(a.isUnloadedOrInvalid());
+        assertFalse("onChunkUnload must not corrupt vanilla tileEntityInvalid", a.isInvalid());
+        assertEquals("Surviving slave must cleanly become standalone 1x1 origin", b, b.getOrigin());
+        assertEquals(1, b.getMbWidth());
+        assertEquals(1, b.getScreenCount());
+        assertEquals(0, b.getLocalX());
+        b.checkMultiBlock();
+        assertTrue("Surviving standalone origin must have allocated buffer", b.hasAllocatedBuffer());
+
+        // Reload origin chunk (chunk 0) from NBT -> must merge cleanly with surviving B into 2x1!
+        ChunkGridScreen aReloaded = new ChunkGridScreen(15, 64, 0, BlockScreenT4.META_WALL_SOUTH);
+        aReloaded.readFromNBT(aNbt);
+        aReloaded.checkMultiBlock();
+        assertEquals("Reloaded origin must absorb surviving slave cleanly", 2, aReloaded.getMbWidth());
+        assertEquals(2, aReloaded.getScreenCount());
+        assertEquals(aReloaded, b.getOrigin());
+        assertEquals(1, b.getLocalX());
+        assertFalse("Re-absorbed slave must not stay orphaned with its own buffer", b.hasAllocatedBuffer());
+
+        // (b) Slave chunk (chunk 1) unloads while origin chunk (chunk 0) stays loaded!
+        teGrid.remove("16,64,0");
+        b.onChunkUnload();
+        assertTrue(b.isUnloadedOrInvalid());
+        assertFalse("onChunkUnload must not corrupt vanilla tileEntityInvalid", b.isInvalid());
+        assertEquals("Origin must detach unloaded slave immediately (no stale mbWidth=2)", 1, aReloaded.getMbWidth());
+        assertEquals("Origin screens must not leak unloaded slave", 1, aReloaded.getScreenCount());
+        aReloaded.checkMultiBlock();
+        assertEquals(1, aReloaded.getMbWidth());
+        assertEquals(1, aReloaded.getScreenCount());
+
+        // Reload slave chunk (chunk 1) from NBT + attach OC Keyboard adjacent to reloaded slave!
+        ChunkGridScreen bReloaded = new ChunkGridScreen(16, 64, 0, BlockScreenT4.META_WALL_SOUTH);
+        bReloaded.readFromNBT(bNbt);
+        assertEquals("Freshly loaded slave starts as clean 1x1 before merge", 1, bReloaded.getScreenCount());
+        bReloaded.checkMultiBlock();
+        assertEquals(
+            "Reloaded slave must merge cleanly into loaded origin (no phantom 1x1!)",
+            aReloaded,
+            bReloaded.getOrigin());
+        assertEquals(2, aReloaded.getMbWidth());
+        assertEquals(2, aReloaded.getScreenCount());
+        assertEquals(1, bReloaded.getLocalX());
+        assertFalse(bReloaded.hasAllocatedBuffer());
+
+        // Keyboard placed next to reloaded slave B' MUST be visible via origin A'.hasKeyboard()!
+        final class DummyKeyboardTe extends TileEntity
+            implements li.cil.oc.api.network.Environment, li.cil.oc.api.network.SidedEnvironment {
+
+            private final li.cil.oc.api.network.Component comp = (li.cil.oc.api.network.Component) Proxy
+                .newProxyInstance(
+                    li.cil.oc.api.network.Component.class.getClassLoader(),
+                    new Class<?>[] { li.cil.oc.api.network.Component.class },
+                    new InvocationHandler() {
+
+                        @Override
+                        public Object invoke(Object p, Method m, Object[] args) {
+                            if ("name".equals(m.getName())) return "keyboard";
+                            if ("address".equals(m.getName())) return "kb-reloaded-chunk";
+                            return defaultReturn(m.getReturnType());
+                        }
+                    });
+
+            @Override
+            public li.cil.oc.api.network.Node node() {
+                return comp;
+            }
+
+            @Override
+            public void onConnect(li.cil.oc.api.network.Node node) {}
+
+            @Override
+            public void onDisconnect(li.cil.oc.api.network.Node node) {}
+
+            @Override
+            public void onMessage(Message message) {}
+
+            @Override
+            public li.cil.oc.api.network.Node sidedNode(ForgeDirection side) {
+                return comp;
+            }
+
+            @Override
+            public boolean canConnect(ForgeDirection side) {
+                return true;
+            }
+        }
+        teGrid.put("16,64,1", new DummyKeyboardTe());
+        assertTrue("Origin must detect keyboard attached to reloaded slave block", aReloaded.hasKeyboard());
+
+        // (c) Direct origin invalidate() without onChunkUnload(): slave.getOrigin() must still recover cleanly!
+        aReloaded.invalidate();
+        assertEquals(bReloaded, bReloaded.getOrigin());
+        assertEquals(1, bReloaded.getMbWidth());
+        assertEquals(1, bReloaded.getScreenCount());
+        assertEquals(0, bReloaded.getLocalX());
+        assertTrue(bReloaded.hasAllocatedBuffer());
+    }
+
+    @Test
+    public void testViewRangeAligned64BlocksAndClientSyncRetryAndReentryResync() throws Exception {
+        assertEquals(
+            "Server VIEW_RANGE_SQ must align with PacketScreenT4SyncRequest.MAX_SYNC_DIST_SQ (64^2)",
+            PacketScreenT4SyncRequest.MAX_SYNC_DIST_SQ,
+            TileEntityScreenT4.VIEW_RANGE_SQ,
+            0.001D);
+
+        final List<PacketScreenT4Tile> sent = new ArrayList<PacketScreenT4Tile>();
+        TileEntityScreenT4 screen = new TileEntityScreenT4() {
+
+            @Override
+            public void markDirty() {}
+
+            @Override
+            protected void sendTilePacketToPlayer(PacketScreenT4Tile pkt, EntityPlayerMP player) {
+                sent.add(pkt);
+            }
+        };
+        screen.xCoord = 0;
+        screen.yCoord = 64;
+        screen.zCoord = 0;
+        screen.setOrientationMeta(BlockScreenT4.META_WALL_SOUTH);
+        screen.getBuffer()
+            .setResolution(128, 128);
+        screen.getBuffer()
+            .fillRect(0, 0, 64, 64, 0x0022_88FF);
+        while (screen.getBuffer()
+            .hasDirtyTiles()) {
+            screen.getBuffer()
+                .encodeDirtyBatch(64, ScreenT4Buffer.MAX_PACKET_PAYLOAD_BYTES, true, false);
+        }
+
+        DummyStressServerWorld fakeWorld = allocateUninitializedForTest(DummyStressServerWorld.class);
+        fakeWorld.isRemote = false;
+        DummyStressPlayerMP player = allocateUninitializedForTest(DummyStressPlayerMP.class);
+        player.worldObj = fakeWorld;
+        player.id = UUID.nameUUIDFromBytes("Viewer56".getBytes(StandardCharsets.UTF_8));
+        player.name = "Viewer56";
+        // Stand at 56 blocks away (previously dropped by 48-block VIEW_RANGE_SQ -> permanently black screen!)
+        player.posX = 0.5D;
+        player.posY = 64.5D;
+        player.posZ = 56.5D;
+        List<EntityPlayer> players = new ArrayList<EntityPlayer>();
+        players.add(player);
+        fakeWorld.playerEntities = players;
+        screen.setWorldObj(fakeWorld);
+        Field addedField = TileEntityScreenT4.class.getDeclaredField("addedToNetwork");
+        addedField.setAccessible(true);
+        addedField.setBoolean(screen, true);
+        Field mbField = TileEntityScreenT4.class.getDeclaredField("shouldCheckMultiBlock");
+        mbField.setAccessible(true);
+        mbField.setBoolean(screen, false);
+
+        // 1. Sync request from 56 blocks away MUST stream full-sync packets instead of being dropped!
+        fakeWorld.tick = 100L;
+        screen.requestPlayerFullSync(player);
+        screen.updateEntity();
+        assertTrue("Player at 56 blocks (<= 64) must receive progressive full-sync tiles", !sent.isEmpty());
+
+        // 2. Player walks out past 64 blocks (e.g. 72 blocks), then walks back within 64 blocks without re-requesting:
+        // server must automatically re-enqueue full sync on re-entry!
+        sent.clear();
+        player.posZ = 72.5D;
+        fakeWorld.tick = 200L;
+        screen.updateEntity();
+        assertTrue("Out-of-range player (>64 blocks) must not receive tiles", sent.isEmpty());
+
+        player.posZ = 20.5D;
+        fakeWorld.tick = 250L;
+        screen.updateEntity();
+        assertTrue("Re-entering player must automatically receive a fresh full-sync batch", !sent.isEmpty());
+
+        // 3. Client-side timeout retry & resolution/topology reset of clientSyncRequested
+        TileEntityScreenT4 clientTe = new TileEntityScreenT4();
+        clientTe.setOrientationMeta(BlockScreenT4.META_WALL_SOUTH);
+        assertTrue(clientTe.shouldRequestClientSync(1000L));
+        clientTe.markClientSyncRequested(1000L);
+        assertFalse("Must not spam before CLIENT_SYNC_RETRY_MS", clientTe.shouldRequestClientSync(1500L));
+        assertTrue(
+            "Must retry sync request after timeout if no tile packet arrived",
+            clientTe.shouldRequestClientSync(1000L + TileEntityScreenT4.CLIENT_SYNC_RETRY_MS));
+
+        PacketScreenT4Tile firstPkt = sent.get(0);
+        clientTe
+            .applyClientTilePacket(firstPkt.getWidth(), firstPkt.getHeight(), firstPkt.getSeq(), firstPkt.getPayload());
+        assertTrue(clientTe.hasClientReceivedTile());
+        assertFalse("Once tiles arrive, timeout retry must stop", clientTe.shouldRequestClientSync(10_000L));
+
+        // Resolution change via S35PacketUpdateTileEntity must reset clientSyncRequested!
+        NBTTagCompound resTag = new NBTTagCompound();
+        resTag.setByte("t4Pitch", (byte) ForgeDirection.NORTH.ordinal());
+        resTag.setByte("t4Yaw", (byte) ForgeDirection.SOUTH.ordinal());
+        resTag.setBoolean("t4IsOrigin", true);
+        resTag.setBoolean("t4AutoRes", false);
+        resTag.setInteger("t4Width", 256);
+        resTag.setInteger("t4Height", 256);
+        resTag.setInteger("t4Mode", ScreenT4Buffer.MODE_AUTO);
+        resTag.setInteger("t4MbW", 1);
+        resTag.setInteger("t4MbH", 1);
+        clientTe.onDataPacket(null, new S35PacketUpdateTileEntity(0, 64, 0, 1, resTag));
+        assertFalse(
+            "Resolution change in onDataPacket must reset clientSyncRequested",
+            clientTe.isClientSyncRequested());
+        assertTrue(clientTe.shouldRequestClientSync(10_000L));
+    }
+
+    @Test
+    public void testPacketScreenT4ControlMarshalsToServerTickAndJavaModeGuardsGuestRam() throws Exception {
+        ScreenT4Packets.clearServerTasks();
+        try {
+            final TileEntityScreenT4 screen = new TileEntityScreenT4() {
+
+                @Override
+                public void markDirty() {}
+            };
+            screen.xCoord = 10;
+            screen.yCoord = 64;
+            screen.zCoord = 20;
+            screen.setOrientationMeta(BlockScreenT4.META_WALL_SOUTH);
+            screen.getBuffer()
+                .setResolution(640, 480);
+
+            DummyStressServerWorld fakeWorld = allocateUninitializedForTest(DummyStressServerWorld.class);
+            fakeWorld.isRemote = false;
+            screen.setWorldObj(fakeWorld);
+
+            // 1. enqueuePlayerControl defers mutation until updateEntity() on the server tick thread!
+            screen.enqueuePlayerControl(null, PacketScreenT4Control.ACTION_SET_MODE, ScreenT4Buffer.MODE_PIXEL, 0);
+            assertEquals(
+                "Mode must not mutate before server tick drains pending controls",
+                ScreenT4Buffer.MODE_AUTO,
+                screen.getBuffer()
+                    .getDisplayMode());
+            Field mbField = TileEntityScreenT4.class.getDeclaredField("shouldCheckMultiBlock");
+            mbField.setAccessible(true);
+            mbField.setBoolean(screen, false);
+            Field addedField = TileEntityScreenT4.class.getDeclaredField("addedToNetwork");
+            addedField.setAccessible(true);
+            addedField.setBoolean(screen, true);
+            fakeWorld.playerEntities = new ArrayList<EntityPlayer>();
+            screen.updateEntity();
+            assertEquals(
+                ScreenT4Buffer.MODE_PIXEL,
+                screen.getBuffer()
+                    .getDisplayMode());
+
+            // 2. ScreenT4Packets server-tick task queue marshals Netty work onto server tick cleanly!
+            final AtomicInteger ranOnServerTick = new AtomicInteger();
+            assertTrue(ScreenT4Packets.enqueueServerTask(new Runnable() {
+
+                @Override
+                public void run() {
+                    ranOnServerTick.incrementAndGet();
+                }
+            }));
+            assertEquals(1, ScreenT4Packets.getPendingServerTaskCount());
+            assertEquals(1, ScreenT4Packets.drainServerTasks());
+            assertEquals(1, ranOnServerTick.get());
+            assertEquals(0, ScreenT4Packets.getPendingServerTaskCount());
+        } finally {
+            ScreenT4Packets.clearServerTasks();
+        }
+
+        // 3. Java-interpreter mode guard: when javaSliceExecLock is held by an active worker thread,
+        // off-thread VirtIO input MUST defer RAM flush (pendingVirtioInputFlush=true) instead of racing RamMemory!
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            TileEntityScreenT4 screen = new TileEntityScreenT4();
+            screen.getBuffer()
+                .setResolution(256, 256);
+            screen.getBuffer()
+                .setDisplayMode(ScreenT4Buffer.MODE_PIXEL);
+            MutableT4MachineEnv env = new MutableT4MachineEnv(screen, buildMinimalWfiLinuxImage(), true, false);
+            final RiscVArchitecture arch = env.createArch(32 * 1024 * 1024);
+            assertTrue(arch.initialize());
+            try {
+                bootT4ArchToLinux(arch);
+                arch.syncT4DisplayOnServerThread();
+                VirtioInputDevice kbd = arch.getVirtioInput();
+                assertNotNull(kbd);
+                setupVirtioInputQueueForTest(
+                    arch.getCpu()
+                        .getRam(),
+                    kbd,
+                    RamMemory.RAM_BASE + 0x10_0000L);
+                TileEntityScreenT4.InputListener listener = screen.getInputListener();
+                assertNotNull(listener);
+
+                // Hold javaSliceExecLock on a simulated worker thread -> input MUST defer without touching guest RAM!
+                Field lockField = RiscVArchitecture.class.getDeclaredField("javaSliceExecLock");
+                lockField.setAccessible(true);
+                final java.util.concurrent.locks.ReentrantLock execLock = (java.util.concurrent.locks.ReentrantLock) lockField
+                    .get(arch);
+                Field pendingField = RiscVArchitecture.class.getDeclaredField("pendingVirtioInputFlush");
+                pendingField.setAccessible(true);
+
+                final CountDownLatch locked = new CountDownLatch(1);
+                final CountDownLatch release = new CountDownLatch(1);
+                Thread fakeWorker = new Thread(new Runnable() {
+
+                    @Override
+                    public void run() {
+                        execLock.lock();
+                        try {
+                            locked.countDown();
+                            release.await();
+                        } catch (InterruptedException ignored) {} finally {
+                            execLock.unlock();
+                        }
+                    }
+                });
+                fakeWorker.start();
+                locked.await();
+                try {
+                    pendingField.setBoolean(arch, false);
+                    listener.onKeyEvent(30, 30, 'a', true, 0);
+                    assertTrue(
+                        "Off-thread input during Java slice MUST set pendingVirtioInputFlush instead of racing RamMemory",
+                        pendingField.getBoolean(arch));
+                    assertEquals(
+                        "Events must remain queued in VirtioInputDevice until worker thread polls",
+                        2,
+                        kbd.getPendingEventCount());
+                } finally {
+                    release.countDown();
+                    fakeWorker.join(5000L);
+                }
+
+                // Once worker lock is free, synchronous unit test input flushes immediately!
+                listener.onKeyEvent(30, 30, 'a', false, 0);
+                assertEquals(
+                    "When no worker slice runs, synchronous Java-mode flush delivers immediately",
+                    0,
+                    kbd.getPendingEventCount());
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    @Test
+    public void testScreenT4BufferAtomicCopyFullFrameAndClearDirtyAndTextureNoLeak() throws Exception {
+        final ScreenT4Buffer buf = new ScreenT4Buffer(128, 128);
+        buf.setPixel(0, 0, 0x112233);
+        assertTrue(buf.hasDirtyTiles());
+
+        // 1. Undersized buffer returns false WITHOUT clearing dirty bits!
+        ByteBuffer tooSmall = ByteBuffer.allocateDirect(64)
+            .order(ByteOrder.nativeOrder());
+        int[] meta = new int[3];
+        assertFalse(buf.copyFullFrameRgbaAndClearDirty(tooSmall, meta));
+        assertEquals(128, meta[0]);
+        assertEquals(128, meta[1]);
+        assertTrue("Failed copy must NOT clear dirty bits", buf.hasDirtyTiles());
+
+        // 2. Properly sized buffer atomically copies RGBA pixels AND clears dirty bits!
+        ByteBuffer full = ByteBuffer.allocateDirect(128 * 128 * 4)
+            .order(ByteOrder.nativeOrder());
+        assertTrue(buf.copyFullFrameRgbaAndClearDirty(full, meta));
+        assertEquals(128 * 128 * 4, full.remaining());
+        assertEquals(0x11, full.get(0) & 0xFF);
+        assertEquals(0x22, full.get(1) & 0xFF);
+        assertEquals(0x33, full.get(2) & 0xFF);
+        assertEquals(0xFF, full.get(3) & 0xFF);
+        assertFalse("Atomic full copy must clear dirty bits", buf.hasDirtyTiles());
+
+        // 3. Static Angelica OpenGL / Vulkan safety & glGenTextures ordering audit on ScreenT4ClientTexture.java
+        String texSrc = new String(
+            Files
+                .readAllBytes(new File("src/main/java/com/ocriscv/display/client/ScreenT4ClientTexture.java").toPath()),
+            StandardCharsets.UTF_8);
+        assertFalse("ScreenT4ClientTexture must never use glPushAttrib", texSrc.contains("glPushAttrib"));
+        assertFalse("ScreenT4ClientTexture must never use glBegin", texSrc.contains("glBegin"));
+        assertFalse("ScreenT4ClientTexture must never use GL_BGRA", texSrc.contains("GL_BGRA"));
+        assertTrue(
+            "ScreenT4ClientTexture must use atomic copyFullFrameRgbaAndClearDirty",
+            texSrc.contains("copyFullFrameRgbaAndClearDirty"));
+        int reallocateIdx = texSrc.indexOf("private void reallocateTexture(");
+        assertTrue(reallocateIdx > 0);
+        int copyIdx = texSrc.indexOf("copyFullFrameRgbaAndClearDirty", reallocateIdx);
+        int genIdx = texSrc.indexOf("TextureUtil.glGenTextures()", reallocateIdx);
+        assertTrue(
+            "glGenTextures() MUST be called strictly AFTER copyFullFrameRgbaAndClearDirty succeeds to prevent GL handle leaks",
+            copyIdx > reallocateIdx && genIdx > copyIdx);
+    }
+
+    @Test
+    public void testMultiblockOriginShiftAndRotationPreserveTurboModeNonVmBufferAndGfxAccelBinding() throws Exception {
+        Map<String, GridScreenT4> grid = new HashMap<String, GridScreenT4>();
+        // Existing non-VM 1x1 screen B at x=1 with autoResolution=true, MODE_PIXEL, drawn pixel, and Turbo enabled!
+        GridScreenT4 b = new GridScreenT4(grid, 1, 64, 0, BlockScreenT4.META_WALL_SOUTH);
+        b.checkMultiBlock();
+        b.getBuffer()
+            .setDisplayMode(ScreenT4Buffer.MODE_PIXEL);
+        b.getBuffer()
+            .setPixel(5, 5, 0x336699);
+        RamMemory ram = new RamMemory(1024 * 1024);
+        PlicDevice plic = new PlicDevice();
+        GfxAccelDevice accel = new GfxAccelDevice(ram, plic, 128, 128);
+        VirtioGfxChannelDevice chan = new VirtioGfxChannelDevice(ram, plic, accel);
+        GraphicsAcceleratorEnvironment gfxEnv = new GraphicsAcceleratorEnvironment(null);
+        gfxEnv.bindRuntimeDevices(accel, chan, b);
+        assertTrue("Turbo must be enabled on B before origin shift", b.isTurboStreamingEnabled());
+
+        // Place brand-new 1x1 screen A to the LEFT of B (x=0) -> shifts origin from B to A!
+        GridScreenT4 a = new GridScreenT4(grid, 0, 64, 0, BlockScreenT4.META_WALL_SOUTH);
+        a.checkMultiBlock();
+        assertEquals("Origin must shift to A", a, b.getOrigin());
+        assertEquals(2, a.getMbWidth());
+        assertTrue("Origin shift MUST preserve turboStreamingEnabled", a.isTurboStreamingEnabled());
+        assertEquals(
+            "Origin shift MUST preserve non-VM displayMode even when autoResolution==true",
+            ScreenT4Buffer.MODE_PIXEL,
+            a.getBuffer()
+                .getDisplayMode());
+        assertEquals(
+            "GraphicsAcceleratorEnvironment must dynamically follow origin shift to A",
+            a,
+            gfxEnv.getBoundScreenT4());
+        gfxEnv.setTurboModeInternal(false);
+        assertFalse("Toggling turbo via gfxEnv must update the shifted origin A", a.isTurboStreamingEnabled());
+
+        // Wrench rotation of a fixed-resolution screen must preserve !autoResolution and exact (W, H)!
+        Map<String, GridScreenT4> rotGrid = new HashMap<String, GridScreenT4>();
+        GridScreenT4 solo = new GridScreenT4(rotGrid, 5, 64, 5, BlockScreenT4.META_WALL_SOUTH);
+        solo.checkMultiBlock();
+        solo.setAutoResolution(false);
+        solo.getBuffer()
+            .setResolution(640, 480);
+        solo.getBuffer()
+            .setDisplayMode(ScreenT4Buffer.MODE_TEXT);
+        solo.onRotated(BlockScreenT4.META_WALL_EAST);
+        assertFalse("Wrench rotation must keep autoResolution=false", solo.isAutoResolution());
+        assertEquals(
+            640,
+            solo.getBuffer()
+                .getWidth());
+        assertEquals(
+            480,
+            solo.getBuffer()
+                .getHeight());
+        assertEquals(
+            ScreenT4Buffer.MODE_TEXT,
+            solo.getBuffer()
+                .getDisplayMode());
+    }
+
+    private static void setupVirtioInputQueueForTest(RamMemory ram, VirtioInputDevice dev, long base) throws Exception {
+        long descAddr = base;
+        long availAddr = base + 0x1000L;
+        long usedAddr = base + 0x2000L;
+        long dataBase = base + 0x3000L;
+        int qNum = 16;
+
+        dev.write32(VirtioInputDevice.REG_STATUS, 0);
+        dev.write32(VirtioInputDevice.REG_STATUS, VirtioInputDevice.VIRTIO_CONFIG_S_ACKNOWLEDGE);
+        dev.write32(
+            VirtioInputDevice.REG_STATUS,
+            VirtioInputDevice.VIRTIO_CONFIG_S_ACKNOWLEDGE | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER);
+        dev.write32(VirtioInputDevice.REG_QUEUE_SEL, VirtioInputDevice.QUEUE_EVENT);
+        dev.write32(VirtioInputDevice.REG_QUEUE_NUM, qNum);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DESC_LOW, (int) descAddr);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DESC_HIGH, (int) (descAddr >>> 32));
+        dev.write32(VirtioInputDevice.REG_QUEUE_DRIVER_LOW, (int) availAddr);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DRIVER_HIGH, (int) (availAddr >>> 32));
+        dev.write32(VirtioInputDevice.REG_QUEUE_DEVICE_LOW, (int) usedAddr);
+        dev.write32(VirtioInputDevice.REG_QUEUE_DEVICE_HIGH, (int) (usedAddr >>> 32));
+        for (int i = 0; i < qNum; i++) {
+            long dPtr = descAddr + (long) i * 16L;
+            ram.write64(dPtr, dataBase + (long) i * 16L);
+            ram.write32(dPtr + 8L, VirtioInputDevice.EVENT_STRUCT_SIZE);
+            ram.write16(dPtr + 12L, VirtioInputDevice.VRING_DESC_F_WRITE);
+            ram.write16(dPtr + 14L, 0);
+            ram.write16(availAddr + 4L + (long) i * 2L, i);
+        }
+        ram.write16(availAddr + 2L, qNum);
+        dev.write32(VirtioInputDevice.REG_QUEUE_READY, 1);
+        dev.write32(
+            VirtioInputDevice.REG_STATUS,
+            VirtioInputDevice.VIRTIO_CONFIG_S_ACKNOWLEDGE | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER
+                | VirtioInputDevice.VIRTIO_CONFIG_S_FEATURES_OK
+                | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER_OK);
     }
 }

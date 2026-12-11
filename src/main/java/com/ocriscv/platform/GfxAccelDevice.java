@@ -1,6 +1,10 @@
 package com.ocriscv.platform;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.zip.DataFormatException;
@@ -120,6 +124,9 @@ public final class GfxAccelDevice implements MmioDevice {
     public static final long REG_TILES_SKIPPED = 0x05CL;
 
     private static final int MAX_NBT_FRONT_ZLIB = 256 * 1024;
+    private static final int MAX_EXTERNAL_FRONT_ZLIB = 16 * 1024 * 1024;
+    private static final int SNAPSHOT_PIXELS_MAGIC = 0x4746_5850; // "GFXP"
+    private static final int SNAPSHOT_PIXELS_VERSION = 1;
 
     private static final String NBT_WIDTH = "gfxW";
     private static final String NBT_HEIGHT = "gfxH";
@@ -140,6 +147,8 @@ public final class GfxAccelDevice implements MmioDevice {
     private static final String NBT_CUR_HOT_Y = "gfxCurHotY";
     private static final String NBT_CUR_PIXELS = "gfxCurPixels";
     private static final String NBT_FRONT_ZLIB = "gfxFrontZlib";
+    private static final String NBT_BACK_ZLIB = "gfxBackZlib";
+    private static final String NBT_BACK_DIRTY = "gfxBackDirty";
 
     /** Summary returned by {@link #present(boolean)}. */
     public static final class PresentResult {
@@ -289,6 +298,36 @@ public final class GfxAccelDevice implements MmioDevice {
 
     public synchronized boolean hasPresentedFrame() {
         return hasPresentedFrame;
+    }
+
+    public synchronized boolean hasBackDirtyTiles() {
+        for (int i = 0; i < backDirtyTiles.length; i++) {
+            if (backDirtyTiles[i] != 0L) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Deactivates active presentation (for example, when a guest {@code org.ocriscv.gfx} app
+     * closes its channel port or exits) and clears the hardware cursor overlay so {@code MODE_AUTO}
+     * cleanly returns to the terminal console without wiping telemetry counters or resolution.
+     */
+    public synchronized void deactivatePresentation() {
+        this.hasPresentedFrame = false;
+        this.cursorVisible = false;
+        this.cursorX = 0;
+        this.cursorY = 0;
+        this.cursorW = 0;
+        this.cursorH = 0;
+        this.cursorHotX = 0;
+        this.cursorHotY = 0;
+        this.cursorPixels = null;
+        this.frontFullDirty = false;
+        Arrays.fill(this.frontDirtyTiles, 0L);
+        Arrays.fill(this.frontTileHashes, 0L);
+        Arrays.fill(this.frontTileHashValid, false);
     }
 
     public boolean isTurboMode() {
@@ -1378,8 +1417,13 @@ public final class GfxAccelDevice implements MmioDevice {
         updateIrqLocked();
     }
 
-    @Override
-    public synchronized void save(NBTTagCompound nbt) {
+    /**
+     * Saves only compact metadata (registers, cursor, dimensions, flags) without embedding
+     * compressed framebuffer pixel blobs in NBT; pair with {@link #exportSnapshotPixels()} /
+     * {@link #importSnapshotPixels(byte[])} for external {@code .ocsnap} snapshots so large
+     * detailed frames never drop pixels or bloat NBT.
+     */
+    public synchronized void saveMetadataOnly(NBTTagCompound nbt) {
         nbt.setInteger(NBT_WIDTH, width);
         nbt.setInteger(NBT_HEIGHT, height);
         nbt.setLong(NBT_FRAME_COUNT, frameCount);
@@ -1400,11 +1444,182 @@ public final class GfxAccelDevice implements MmioDevice {
         if (cursorPixels != null && cursorW > 0 && cursorH > 0) {
             nbt.setIntArray(NBT_CUR_PIXELS, Arrays.copyOf(cursorPixels, cursorW * cursorH));
         }
+    }
+
+    @Override
+    public synchronized void save(NBTTagCompound nbt) {
+        saveMetadataOnly(nbt);
         if (hasPresentedFrame) {
-            byte[] compressed = compressRgb24(frontBuffer);
+            byte[] compressed = compressRgb24(frontBuffer, MAX_NBT_FRONT_ZLIB);
             if (compressed != null && compressed.length <= MAX_NBT_FRONT_ZLIB) {
                 nbt.setByteArray(NBT_FRONT_ZLIB, compressed);
             }
+        }
+    }
+
+    /**
+     * Saves full state into an external-snapshot NBT tag using a large external compression cap
+     * ({@value #MAX_EXTERNAL_FRONT_ZLIB} bytes) including {@code backBuffer} if modified since the
+     * last {@link #present(boolean)}.
+     */
+    public synchronized void saveExternal(NBTTagCompound nbt) {
+        saveMetadataOnly(nbt);
+        if (hasPresentedFrame) {
+            byte[] compressedFront = compressRgb24(frontBuffer, MAX_EXTERNAL_FRONT_ZLIB);
+            if (compressedFront != null) {
+                nbt.setByteArray(NBT_FRONT_ZLIB, compressedFront);
+            }
+        }
+        if (hasBackDiffersFromFrontLocked()) {
+            byte[] compressedBack = compressRgb24(backBuffer, MAX_EXTERNAL_FRONT_ZLIB);
+            if (compressedBack != null) {
+                nbt.setByteArray(NBT_BACK_ZLIB, compressedBack);
+                nbt.setIntArray(NBT_BACK_DIRTY, packLongsToInts(backDirtyTiles));
+            }
+        }
+    }
+
+    private boolean hasBackDiffersFromFrontLocked() {
+        if (!hasPresentedFrame && !hasBackDirtyTiles()) {
+            return false;
+        }
+        return !Arrays.equals(backBuffer, frontBuffer);
+    }
+
+    /**
+     * Exports full RGB24 {@code frontBuffer} (and {@code backBuffer} + dirty tile bitset when
+     * differing from {@code frontBuffer}) for streaming inside an external {@code .ocsnap}
+     * Deflate-compressed payload without any 256 KiB cap.
+     */
+    public synchronized byte[] exportSnapshotPixels() throws IOException {
+        boolean saveFront = this.hasPresentedFrame;
+        boolean saveBack = hasBackDiffersFromFrontLocked();
+        int approx = 32 + (saveFront ? width * height * 3 : 0) + (saveBack ? width * height * 3 : 0);
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(approx, 65536));
+        DataOutputStream dos = new DataOutputStream(baos);
+        writeSnapshotPixels(dos);
+        dos.flush();
+        return baos.toByteArray();
+    }
+
+    /** Streams full RGB24 pixel buffers into an external {@code .ocsnap} payload stream. */
+    public synchronized void writeSnapshotPixels(DataOutputStream dos) throws IOException {
+        boolean saveFront = this.hasPresentedFrame;
+        boolean saveBack = hasBackDiffersFromFrontLocked();
+        dos.writeInt(SNAPSHOT_PIXELS_MAGIC);
+        dos.writeInt(SNAPSHOT_PIXELS_VERSION);
+        dos.writeInt(width);
+        dos.writeInt(height);
+        dos.writeBoolean(saveFront);
+        dos.writeBoolean(saveBack);
+        if (saveFront) {
+            writeRgb24Stream(dos, frontBuffer, width, height);
+        }
+        if (saveBack) {
+            writeRgb24Stream(dos, backBuffer, width, height);
+            dos.writeInt(backDirtyTiles.length);
+            for (int i = 0; i < backDirtyTiles.length; i++) {
+                dos.writeLong(backDirtyTiles[i]);
+            }
+        }
+    }
+
+    /** Restores full RGB24 pixel buffers from an external {@code .ocsnap} payload blob. */
+    public synchronized void importSnapshotPixels(byte[] data) throws IOException {
+        if (data == null || data.length == 0) {
+            return;
+        }
+        readSnapshotPixels(new DataInputStream(new ByteArrayInputStream(data)));
+    }
+
+    /** Restores full RGB24 pixel buffers from an external {@code .ocsnap} payload stream. */
+    public synchronized void readSnapshotPixels(DataInputStream dis) throws IOException {
+        int magic = dis.readInt();
+        int version = dis.readInt();
+        if (magic != SNAPSHOT_PIXELS_MAGIC || version != SNAPSHOT_PIXELS_VERSION) {
+            throw new IOException("Invalid GfxAccel snapshot pixel header");
+        }
+        int w = dis.readInt();
+        int h = dis.readInt();
+        boolean hasFront = dis.readBoolean();
+        boolean hasBack = dis.readBoolean();
+        if (!ScreenT4Buffer.isValidResolution(w, h)) {
+            throw new IOException("Invalid GfxAccel snapshot pixel dimensions: " + w + "x" + h);
+        }
+        if (w != this.width || h != this.height) {
+            allocateBuffersLocked(w, h);
+        }
+        if (hasFront) {
+            readRgb24Stream(dis, frontBuffer, w, h);
+            System.arraycopy(frontBuffer, 0, backBuffer, 0, frontBuffer.length);
+            Arrays.fill(frontTileHashValid, false);
+            this.hasPresentedFrame = true;
+            this.frontFullDirty = true;
+        }
+        if (hasBack) {
+            readRgb24Stream(dis, backBuffer, w, h);
+            int words = dis.readInt();
+            if (words < 0 || words > 4096) {
+                throw new IOException("Invalid GfxAccel snapshot backDirty word count: " + words);
+            }
+            Arrays.fill(backDirtyTiles, 0L);
+            for (int i = 0; i < words; i++) {
+                long word = dis.readLong();
+                if (i < backDirtyTiles.length) {
+                    backDirtyTiles[i] = word;
+                }
+            }
+        }
+    }
+
+    private static void writeRgb24Stream(DataOutputStream dos, int[] src, int w, int h) throws IOException {
+        byte[] rowBuf = new byte[w * 3];
+        for (int y = 0; y < h; y++) {
+            int rowBase = y * w;
+            for (int x = 0; x < w; x++) {
+                int p = src[rowBase + x];
+                int off = x * 3;
+                rowBuf[off] = (byte) ((p >>> 16) & 0xFF);
+                rowBuf[off + 1] = (byte) ((p >>> 8) & 0xFF);
+                rowBuf[off + 2] = (byte) (p & 0xFF);
+            }
+            dos.write(rowBuf);
+        }
+    }
+
+    private static void readRgb24Stream(DataInputStream dis, int[] dst, int w, int h) throws IOException {
+        byte[] rowBuf = new byte[w * 3];
+        for (int y = 0; y < h; y++) {
+            dis.readFully(rowBuf);
+            int rowBase = y * w;
+            for (int x = 0; x < w; x++) {
+                int off = x * 3;
+                int r = rowBuf[off] & 0xFF;
+                int g = rowBuf[off + 1] & 0xFF;
+                int b = rowBuf[off + 2] & 0xFF;
+                dst[rowBase + x] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
+    private static int[] packLongsToInts(long[] words) {
+        int[] out = new int[words.length * 2];
+        for (int i = 0; i < words.length; i++) {
+            out[i * 2] = (int) words[i];
+            out[i * 2 + 1] = (int) (words[i] >>> 32);
+        }
+        return out;
+    }
+
+    private static void unpackIntsToLongs(int[] packed, long[] dst) {
+        if (packed == null) {
+            return;
+        }
+        int pairs = Math.min(dst.length, packed.length / 2);
+        for (int i = 0; i < pairs; i++) {
+            long lo = packed[i * 2] & 0xFFFF_FFFFL;
+            long hi = packed[i * 2 + 1] & 0xFFFF_FFFFL;
+            dst[i] = lo | (hi << 32);
         }
     }
 
@@ -1452,10 +1667,17 @@ public final class GfxAccelDevice implements MmioDevice {
         } else if (hasPresentedFrame) {
             frontFullDirty = true;
         }
+        if (nbt.hasKey(NBT_BACK_ZLIB)) {
+            if (decompressRgb24(nbt.getByteArray(NBT_BACK_ZLIB), backBuffer)) {
+                if (nbt.hasKey(NBT_BACK_DIRTY)) {
+                    unpackIntsToLongs(nbt.getIntArray(NBT_BACK_DIRTY), backDirtyTiles);
+                }
+            }
+        }
         updateIrqLocked();
     }
 
-    private static byte[] compressRgb24(int[] src) {
+    private static byte[] compressRgb24(int[] src, int maxCompressedBytes) {
         byte[] raw = new byte[src.length * 3];
         for (int i = 0; i < src.length; i++) {
             int p = src[i];
@@ -1476,7 +1698,7 @@ public final class GfxAccelDevice implements MmioDevice {
                     break;
                 }
                 baos.write(buf, 0, n);
-                if (baos.size() > MAX_NBT_FRONT_ZLIB) {
+                if (baos.size() > maxCompressedBytes) {
                     return null;
                 }
             }

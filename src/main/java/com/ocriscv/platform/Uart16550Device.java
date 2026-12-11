@@ -17,8 +17,10 @@ public final class Uart16550Device implements MmioDevice {
     public static final long SIZE = 0x1000L;
     public static final int IRQ_NUM = 10;
 
-    public static final int RX_BUFFER_SIZE = 4096;
-    public static final int TX_BUFFER_SIZE = 16384;
+    public static final int RX_BUFFER_SIZE = 16384;
+    public static final int TX_BUFFER_SIZE = 131072;
+    /** TX ring high-water mark triggering an immediate host drain before ring saturation. */
+    public static final int TX_HIGH_WATER_MARK = 12288;
 
     public static final int REG_RBR_THR_DLL = 0;
     public static final int REG_IER_DLM = 1;
@@ -154,7 +156,8 @@ public final class Uart16550Device implements MmioDevice {
         txBuf[txTail] = (byte) b;
         txTail = (txTail + 1) % TX_BUFFER_SIZE;
         txCount++;
-        return trackTxQueryByteLocked(b);
+        boolean query = trackTxQueryByteLocked(b);
+        return query || txCount == TX_HIGH_WATER_MARK || txCount >= TX_BUFFER_SIZE - 1024;
     }
 
     private boolean trackTxQueryByteLocked(int b) {
@@ -272,8 +275,68 @@ public final class Uart16550Device implements MmioDevice {
         return txCount > 0;
     }
 
+    public synchronized int getTxCount() {
+        return txCount;
+    }
+
     public synchronized int getRxCount() {
         return rxCount;
+    }
+
+    public synchronized int getAvailableRxSpace() {
+        return RX_BUFFER_SIZE - rxCount;
+    }
+
+    /**
+     * Atomically enqueues a framed RX sequence ({@code prefix + payload + suffix}) such as
+     * bracketed paste ({@code ESC[200~ ... ESC[201~}), reserving space for {@code prefix} and
+     * {@code suffix} first and truncating {@code payload} on a valid UTF-8 boundary if needed so
+     * {@code suffix} is NEVER dropped.
+     *
+     * @return {@code true} if the framed sequence was enqueued; {@code false} if even
+     *         {@code prefix + suffix} could not fit in the remaining RX capacity
+     */
+    public synchronized boolean pushFramedRxBytes(byte[] prefix, byte[] payload, byte[] suffix) {
+        int preLen = (prefix != null) ? prefix.length : 0;
+        int sufLen = (suffix != null) ? suffix.length : 0;
+        int avail = RX_BUFFER_SIZE - rxCount;
+        if (avail < preLen + sufLen) {
+            return false;
+        }
+        int payLen = 0;
+        if (payload != null && payload.length > 0) {
+            int maxPay = Math.min(payload.length, avail - preLen - sufLen);
+            payLen = truncateUtf8Boundary(payload, maxPay);
+        }
+        for (int i = 0; i < preLen; i++) {
+            enqueueRxLocked(prefix[i] & 0xFF);
+        }
+        for (int i = 0; i < payLen; i++) {
+            enqueueRxLocked(payload[i] & 0xFF);
+        }
+        for (int i = 0; i < sufLen; i++) {
+            enqueueRxLocked(suffix[i] & 0xFF);
+        }
+        updateIrq();
+        return true;
+    }
+
+    /**
+     * Returns the largest byte count {@code <= maxLen} in valid UTF-8 array {@code utf8} that does
+     * not split a multi-byte UTF-8 sequence.
+     */
+    public static int truncateUtf8Boundary(byte[] utf8, int maxLen) {
+        if (utf8 == null || maxLen <= 0) {
+            return 0;
+        }
+        if (maxLen >= utf8.length) {
+            return utf8.length;
+        }
+        int end = maxLen;
+        while (end > 0 && (utf8[end] & 0xC0) == 0x80) {
+            end--;
+        }
+        return end;
     }
 
     public synchronized byte[] drainTxBytes() {

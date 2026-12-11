@@ -11,6 +11,8 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -863,6 +865,103 @@ public class HddCompatTest {
             nativeSession.close();
             isoBackend.close();
             hddBackend.close();
+        }
+    }
+
+    @Test
+    public void testVirtioBlockSegMaxLeavesTwoDescriptorsForHeaderAndStatus() throws Exception {
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, 2 * 1024 * 1024);
+        PlicDevice plic = new PlicDevice();
+        VirtioBlockDevice.MemoryBlockBackend backend = new VirtioBlockDevice.MemoryBlockBackend(64 * 1024, false);
+        VirtioBlockDevice vblk = new VirtioBlockDevice(0, ram, plic, backend);
+
+        int segMax = vblk.read32(VirtioBlockDevice.REG_CONFIG_BASE + 12L);
+        assertEquals("VirtIO-Blk seg_max must be QUEUE_NUM_MAX - 2 (126) without INDIRECT_DESC", 126, segMax);
+        assertTrue(
+            "seg_max + 2 (header + status) must not exceed QUEUE_NUM_MAX",
+            segMax + 2 <= VirtioBlockDevice.QUEUE_NUM_MAX);
+    }
+
+    @Test
+    public void testSparseDiskEvictionPreservesDirtyChunkOnWriteBackIoFailure() throws Exception {
+        File svhd = new File(this.tempDir, "evict_fail.svhd");
+        long capacity = 16L * 1024L * 1024L;
+        SparseDiskBlockBackend disk = new SparseDiskBlockBackend(svhd, capacity, false, 2);
+        try {
+            byte[] c0Init = new byte[512];
+            byte[] c1Init = new byte[512];
+            byte[] c2Init = new byte[512];
+            Arrays.fill(c0Init, (byte) 0x11);
+            Arrays.fill(c1Init, (byte) 0x22);
+            Arrays.fill(c2Init, (byte) 0x33);
+            long chunkStride = SparseDiskBlockBackend.DEFAULT_CHUNK_SIZE;
+            // Pre-allocate chunks 0, 1, 2 on disk and flush cleanly.
+            disk.write(0L, c0Init, 0, 512);
+            disk.write(chunkStride, c1Init, 0, 512);
+            disk.write(2L * chunkStride, c2Init, 0, 512);
+            disk.flush();
+
+            // Dirty chunk 0 (0xAA) and chunk 1 (0xBB) in the 2-entry cache so chunk 0 is eldest dirty.
+            byte[] c0Dirty = new byte[512];
+            byte[] c1Dirty = new byte[512];
+            Arrays.fill(c0Dirty, (byte) 0xAA);
+            Arrays.fill(c1Dirty, (byte) 0xBB);
+            disk.write(0L, c0Dirty, 0, 512);
+            disk.write(chunkStride, c1Dirty, 0, 512);
+            assertEquals(2, disk.getCachedChunkCount());
+
+            // Inject a RandomAccessFile wrapper that simulates host ENOSPC on write() only.
+            Field rafField = SparseDiskBlockBackend.class.getDeclaredField("raf");
+            rafField.setAccessible(true);
+            RandomAccessFile origRaf = (RandomAccessFile) rafField.get(disk);
+            final boolean[] failWrites = new boolean[] { true };
+            RandomAccessFile failingRaf = new RandomAccessFile(svhd, "rw") {
+
+                @Override
+                public void write(byte[] b, int off, int len) throws IOException {
+                    if (failWrites[0]) {
+                        throw new IOException("Simulated ENOSPC during dirty chunk write-back");
+                    }
+                    super.write(b, off, len);
+                }
+            };
+            rafField.set(disk, failingRaf);
+            origRaf.close();
+
+            // Reading chunk 2 loads it from disk and triggers evictOneIfFullLocked() on dirty chunk 0.
+            // writeBackChunkLocked(chunk 0) throws IOException BEFORE removing chunk 0 from chunkCache!
+            byte[] readBuf = new byte[512];
+            try {
+                disk.read(2L * chunkStride, readBuf, 0, 512);
+                fail("Expected IOException from simulated ENOSPC during dirty chunk eviction");
+            } catch (IOException expected) {
+                assertTrue(
+                    expected.getMessage()
+                        .contains("Simulated ENOSPC"));
+            }
+
+            // Chunk 0 MUST still be in chunkCache with its dirty 0xAA data preserved (NOT dropped!).
+            assertEquals("Dirty chunk must stay in cache after write-back failure", 2, disk.getCachedChunkCount());
+            failWrites[0] = false;
+            disk.read(0L, readBuf, 0, 512);
+            assertArrayEquals("Dirty chunk 0 data must survive failed eviction write-back!", c0Dirty, readBuf);
+
+            // Subsequent flush persists the recovered dirty data cleanly to disk.
+            disk.flush();
+        } finally {
+            disk.close();
+        }
+
+        // Reopen fresh from disk and verify 0xAA was durably written!
+        SparseDiskBlockBackend reopened = new SparseDiskBlockBackend(svhd, capacity, true);
+        try {
+            byte[] verify = new byte[512];
+            reopened.read(0L, verify, 0, 512);
+            byte[] expected = new byte[512];
+            Arrays.fill(expected, (byte) 0xAA);
+            assertArrayEquals(expected, verify);
+        } finally {
+            reopened.close();
         }
     }
 

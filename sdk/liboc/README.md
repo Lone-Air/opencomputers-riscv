@@ -70,7 +70,7 @@ sh /mnt/sdk/setup-console.sh
 reboot
 ```
 
-It updates `/etc/inittab` (`hvc0` getty with `xterm-256color`), adds `hvc0` to `/etc/securetty`, replaces `console=ttyS0*` with `console=hvc0` in `/etc/default/grub`, runs `grub-mkconfig -o /boot/grub/grub.cfg` when present, and installs `/etc/profile.d/oc-resize.sh` as a safe `/dev/ttyS0` fallback.
+It updates `/etc/inittab` (`hvc0` getty with `xterm-256color`), adds `hvc0` to `/etc/securetty`, configures `console=ttyS0 console=hvc0` (and ensures `virtio_console` in `modules=`) in `/etc/default/grub`, runs `grub-mkconfig -o /boot/grub/grub.cfg` when present, and installs `/etc/profile.d/oc-resize.sh` as a safe `/dev/ttyS0` fallback.
 
 - **T4 Mouse Mode Note**: Use **T4 `Auto` or `Text` mode** for terminal mouse (`tmux` with `set -g mouse on`, `nano -m`, `htop`). **T4 `Pixel` mode** routes pointer events directly to Linux `evdev` `/dev/input/event1` (for Xorg `xf86-input-libinput` + `eudev`, Wayland, SDL2, or `gpm -t evdev -m /dev/input/event1`), which kernel `fbcon` (`tty1`) does not consume.
 

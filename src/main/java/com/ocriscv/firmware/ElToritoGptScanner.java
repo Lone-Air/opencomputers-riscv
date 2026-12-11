@@ -369,7 +369,7 @@ public final class ElToritoGptScanner {
                             byteLen = Math.min(totalBytes - byteOff, 64L * 1024L * 1024L);
                         }
                     }
-                    if (byteOff + byteLen > totalBytes) {
+                    if (byteLen > totalBytes - byteOff) {
                         byteLen = totalBytes - byteOff;
                     }
                     long lbaCount2048 = (byteLen + SECTOR_2048 - 1L) / SECTOR_2048;

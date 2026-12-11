@@ -85,6 +85,17 @@ public final class OcConsoleBridge {
         void pushRxBytes(byte[] bytes);
     }
 
+    /**
+     * Optional capacity-aware {@link ReplySink} exposing remaining RX capacity and atomic framed
+     * paste insertion so bracketed paste end markers ({@code ESC[201~}) are never truncated off.
+     */
+    public interface BoundedReplySink extends ReplySink {
+
+        int getAvailableRxBytes();
+
+        boolean pushFramedRxBytes(byte[] prefix, byte[] payload, byte[] suffix);
+    }
+
     private static final byte[] SEQ_UP = new byte[] { 0x1B, '[', 'A' };
     private static final byte[] SEQ_DOWN = new byte[] { 0x1B, '[', 'B' };
     private static final byte[] SEQ_RIGHT = new byte[] { 0x1B, '[', 'C' };
@@ -476,6 +487,42 @@ public final class OcConsoleBridge {
     public boolean isApplicationCursorKeys() {
         synchronized (gridLock) {
             return applicationCursorKeys;
+        }
+    }
+
+    public boolean isBracketedPaste() {
+        synchronized (gridLock) {
+            return bracketedPaste;
+        }
+    }
+
+    public boolean isOriginMode() {
+        synchronized (gridLock) {
+            return originMode;
+        }
+    }
+
+    public boolean isAutoWrap() {
+        synchronized (gridLock) {
+            return autoWrap;
+        }
+    }
+
+    public boolean isG0LineDrawing() {
+        synchronized (gridLock) {
+            return g0LineDrawing;
+        }
+    }
+
+    public boolean isG1LineDrawing() {
+        synchronized (gridLock) {
+            return g1LineDrawing;
+        }
+    }
+
+    public boolean isShiftOut() {
+        synchronized (gridLock) {
+            return shiftOut;
         }
     }
 
@@ -2709,24 +2756,22 @@ public final class OcConsoleBridge {
     }
 
     /**
-     * Feeds pasted clipboard text into the Linux UART RX buffer as UTF-8 bytes.
+     * Feeds pasted clipboard text into the Linux UART RX buffer as UTF-8 bytes, atomically
+     * reserving space for {@code ESC[201~} when bracketed paste mode ({@code ESC[?2004h}) is
+     * active so the guest is never trapped in paste mode on large pastes.
      */
     public void feedClipboard(final Uart16550Device uart, String text) {
         if (uart == null) {
             return;
         }
-        feedClipboard(new ReplySink() {
-
-            @Override
-            public void pushRxBytes(byte[] bytes) {
-                uart.pushRxBytes(bytes);
-            }
-        }, text);
+        feedClipboard(wrapUartSink(uart), text);
     }
 
     /**
      * Feeds pasted clipboard text into a terminal RX sink as UTF-8 bytes (wrapping in bracketed
-     * paste markers when {@code ESC[?2004h} is active).
+     * paste markers when {@code ESC[?2004h} is active). When the sink is capacity-bounded,
+     * reserves space for {@code ESC[201~} BEFORE the payload and truncates payload cleanly on a
+     * UTF-8 boundary so the closing {@code ESC[201~} marker is never dropped.
      */
     public void feedClipboard(ReplySink sink, String text) {
         if (sink == null || text == null || text.isEmpty()) {
@@ -2736,10 +2781,31 @@ public final class OcConsoleBridge {
         synchronized (gridLock) {
             wrapPaste = this.bracketedPaste;
         }
+        byte[] payload = text.getBytes(StandardCharsets.UTF_8);
+        if (sink instanceof BoundedReplySink) {
+            BoundedReplySink bounded = (BoundedReplySink) sink;
+            if (wrapPaste) {
+                bounded.pushFramedRxBytes(SEQ_PASTE_START, payload, SEQ_PASTE_END);
+            } else {
+                int avail = bounded.getAvailableRxBytes();
+                if (avail <= 0) {
+                    return;
+                }
+                if (payload.length <= avail) {
+                    bounded.pushRxBytes(payload);
+                } else {
+                    int take = Uart16550Device.truncateUtf8Boundary(payload, avail);
+                    if (take > 0) {
+                        bounded.pushRxBytes(Arrays.copyOf(payload, take));
+                    }
+                }
+            }
+            return;
+        }
         if (wrapPaste) {
             sink.pushRxBytes(SEQ_PASTE_START);
         }
-        sink.pushRxBytes(text.getBytes(StandardCharsets.UTF_8));
+        sink.pushRxBytes(payload);
         if (wrapPaste) {
             sink.pushRxBytes(SEQ_PASTE_END);
         }
@@ -2785,11 +2851,21 @@ public final class OcConsoleBridge {
         if (uart == null) {
             return null;
         }
-        return new ReplySink() {
+        return new BoundedReplySink() {
 
             @Override
             public void pushRxBytes(byte[] bytes) {
                 uart.pushRxBytes(bytes);
+            }
+
+            @Override
+            public int getAvailableRxBytes() {
+                return uart.getAvailableRxSpace();
+            }
+
+            @Override
+            public boolean pushFramedRxBytes(byte[] prefix, byte[] payload, byte[] suffix) {
+                return uart.pushFramedRxBytes(prefix, payload, suffix);
             }
         };
     }
@@ -2989,6 +3065,11 @@ public final class OcConsoleBridge {
                 nbt.setInteger("savedFgIdx", savedFgPaletteIdx);
                 nbt.setBoolean("savedBold", savedBold);
                 nbt.setBoolean("savedReverse", savedReverse);
+                nbt.setBoolean("savedOriginMode", savedOriginMode);
+                nbt.setBoolean("savedAutoWrap", savedAutoWrap);
+                nbt.setBoolean("savedG0LineDrawing", savedG0LineDrawing);
+                nbt.setBoolean("savedG1LineDrawing", savedG1LineDrawing);
+                nbt.setBoolean("savedShiftOut", savedShiftOut);
                 nbt.setInteger("scrollTop", scrollTop);
                 nbt.setInteger("scrollBottom", scrollBottom);
                 nbt.setInteger("currentFg", currentFg);
@@ -2996,10 +3077,18 @@ public final class OcConsoleBridge {
                 nbt.setInteger("currentFgIdx", currentFgPaletteIdx);
                 nbt.setBoolean("bold", bold);
                 nbt.setBoolean("reverse", reverse);
+                nbt.setBoolean("originMode", originMode);
+                nbt.setBoolean("autoWrap", autoWrap);
+                nbt.setBoolean("applicationCursorKeys", applicationCursorKeys);
+                nbt.setBoolean("bracketedPaste", bracketedPaste);
+                nbt.setBoolean("g0LineDrawing", g0LineDrawing);
+                nbt.setBoolean("g1LineDrawing", g1LineDrawing);
+                nbt.setBoolean("shiftOut", shiftOut);
                 nbt.setBoolean("cursorVisible", cursorVisible);
                 nbt.setBoolean("bellPending", bellPending);
                 nbt.setInteger("mouseTrackingMode", mouseTrackingMode);
                 nbt.setInteger("mouseEncodingMode", mouseEncodingMode);
+                nbt.setBoolean("usingAltScreen", usingAltScreen);
 
                 int total = width * height;
                 StringBuilder flatChars = new StringBuilder(total);
@@ -3018,6 +3107,32 @@ public final class OcConsoleBridge {
                         .getBytes(StandardCharsets.UTF_8));
                 nbt.setIntArray("fgColors", flatFg);
                 nbt.setIntArray("bgColors", flatBg);
+
+                if (usingAltScreen && savedMainCells != null
+                    && savedMainFgColors != null
+                    && savedMainBgColors != null
+                    && savedMainWidth > 0
+                    && savedMainHeight > 0) {
+                    int mTotal = savedMainWidth * savedMainHeight;
+                    StringBuilder mainChars = new StringBuilder(mTotal);
+                    int[] mainFg = new int[mTotal];
+                    int[] mainBg = new int[mTotal];
+                    int mIdx = 0;
+                    for (int y = 0; y < savedMainHeight; y++) {
+                        mainChars.append(savedMainCells[y], 0, savedMainWidth);
+                        System.arraycopy(savedMainFgColors[y], 0, mainFg, mIdx, savedMainWidth);
+                        System.arraycopy(savedMainBgColors[y], 0, mainBg, mIdx, savedMainWidth);
+                        mIdx += savedMainWidth;
+                    }
+                    nbt.setInteger("savedMainWidth", savedMainWidth);
+                    nbt.setInteger("savedMainHeight", savedMainHeight);
+                    nbt.setByteArray(
+                        "savedMainCellsUtf8",
+                        mainChars.toString()
+                            .getBytes(StandardCharsets.UTF_8));
+                    nbt.setIntArray("savedMainFgColors", mainFg);
+                    nbt.setIntArray("savedMainBgColors", mainBg);
+                }
             }
         }
     }
@@ -3055,6 +3170,11 @@ public final class OcConsoleBridge {
                 savedFgPaletteIdx = nbt.hasKey("savedFgIdx") ? nbt.getInteger("savedFgIdx") : -1;
                 savedBold = nbt.getBoolean("savedBold");
                 savedReverse = nbt.getBoolean("savedReverse");
+                savedOriginMode = nbt.getBoolean("savedOriginMode");
+                savedAutoWrap = !nbt.hasKey("savedAutoWrap") || nbt.getBoolean("savedAutoWrap");
+                savedG0LineDrawing = nbt.getBoolean("savedG0LineDrawing");
+                savedG1LineDrawing = nbt.getBoolean("savedG1LineDrawing");
+                savedShiftOut = nbt.getBoolean("savedShiftOut");
 
                 int sTop = clamp(nbt.getInteger("scrollTop"), 0, height - 1);
                 int sBot = nbt.hasKey("scrollBottom") ? clamp(nbt.getInteger("scrollBottom"), 0, height - 1)
@@ -3072,10 +3192,18 @@ public final class OcConsoleBridge {
                 currentFgPaletteIdx = nbt.hasKey("currentFgIdx") ? nbt.getInteger("currentFgIdx") : -1;
                 bold = nbt.getBoolean("bold");
                 reverse = nbt.getBoolean("reverse");
+                originMode = nbt.getBoolean("originMode");
+                autoWrap = !nbt.hasKey("autoWrap") || nbt.getBoolean("autoWrap");
+                applicationCursorKeys = nbt.getBoolean("applicationCursorKeys");
+                bracketedPaste = nbt.getBoolean("bracketedPaste");
+                g0LineDrawing = nbt.getBoolean("g0LineDrawing");
+                g1LineDrawing = nbt.getBoolean("g1LineDrawing");
+                shiftOut = nbt.getBoolean("shiftOut");
                 cursorVisible = !nbt.hasKey("cursorVisible") || nbt.getBoolean("cursorVisible");
                 bellPending = nbt.getBoolean("bellPending");
                 mouseTrackingMode = nbt.getInteger("mouseTrackingMode");
                 mouseEncodingMode = nbt.getInteger("mouseEncodingMode");
+                usingAltScreen = nbt.getBoolean("usingAltScreen");
 
                 prevRenderedCursorX = -1;
                 prevRenderedCursorY = -1;
@@ -3101,6 +3229,42 @@ public final class OcConsoleBridge {
                     int len = Math.min(flatBg.length, total);
                     for (int i = 0; i < len; i++) {
                         bgColors[i / width][i % width] = flatBg[i];
+                    }
+                }
+                if (usingAltScreen && nbt.hasKey("savedMainWidth") && nbt.hasKey("savedMainHeight")) {
+                    int mw = clamp(nbt.getInteger("savedMainWidth"), 1, MAX_WIDTH);
+                    int mh = clamp(nbt.getInteger("savedMainHeight"), 1, MAX_HEIGHT);
+                    savedMainWidth = mw;
+                    savedMainHeight = mh;
+                    savedMainCells = new char[mh][mw];
+                    savedMainFgColors = new int[mh][mw];
+                    savedMainBgColors = new int[mh][mw];
+                    for (int y = 0; y < mh; y++) {
+                        Arrays.fill(savedMainCells[y], ' ');
+                        Arrays.fill(savedMainFgColors[y], DEFAULT_FG);
+                        Arrays.fill(savedMainBgColors[y], DEFAULT_BG);
+                    }
+                    int mTotal = mw * mh;
+                    if (nbt.hasKey("savedMainCellsUtf8")) {
+                        String decoded = new String(nbt.getByteArray("savedMainCellsUtf8"), StandardCharsets.UTF_8);
+                        int len = Math.min(decoded.length(), mTotal);
+                        for (int i = 0; i < len; i++) {
+                            savedMainCells[i / mw][i % mw] = decoded.charAt(i);
+                        }
+                    }
+                    if (nbt.hasKey("savedMainFgColors")) {
+                        int[] flatFg = nbt.getIntArray("savedMainFgColors");
+                        int len = Math.min(flatFg.length, mTotal);
+                        for (int i = 0; i < len; i++) {
+                            savedMainFgColors[i / mw][i % mw] = flatFg[i];
+                        }
+                    }
+                    if (nbt.hasKey("savedMainBgColors")) {
+                        int[] flatBg = nbt.getIntArray("savedMainBgColors");
+                        int len = Math.min(flatBg.length, mTotal);
+                        for (int i = 0; i < len; i++) {
+                            savedMainBgColors[i / mw][i % mw] = flatBg[i];
+                        }
                     }
                 }
                 markAllDirtyLocked();

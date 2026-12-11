@@ -15,10 +15,15 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet6Address;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.StandardProtocolFamily;
 import java.net.UnknownHostException;
+import java.nio.ByteBuffer;
+import java.nio.channels.DatagramChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -30,6 +35,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import net.minecraft.item.ItemStack;
@@ -93,7 +100,7 @@ public class VirtioNetStackTest {
         };
     }
 
-    private static final class RecordingBackend implements VirtioNetDevice.NetBackend {
+    private static class RecordingBackend implements VirtioNetDevice.NetBackend {
 
         final List<byte[]> txFrames = new ArrayList<byte[]>();
         final Deque<byte[]> rxQueue = new ArrayDeque<byte[]>();
@@ -750,11 +757,13 @@ public class VirtioNetStackTest {
             assertNotNull("Expected DNS REFUSED reply", refusedReply);
             assertEquals(5, NetPacketUtil.getU16(refusedReply, dnsOff + 2) & 0x0F);
 
-            // 5. Resolved private LAN IP -> filtered out -> REFUSED (rcode 5)
+            // 5. Resolved private LAN IP -> uniform NXDOMAIN (rcode 3, matching nonexistent host so
+            // internal LAN DNS records cannot be enumerated via REFUSED vs NXDOMAIN oracle).
             stack.onGuestTxFrame(buildDnsQueryFrame(0x5555, "lan.corp", 1));
-            byte[] lanRefused = waitForRxFrame(stack, 2000L);
-            assertNotNull("Expected DNS REFUSED for private IP", lanRefused);
-            assertEquals(5, NetPacketUtil.getU16(lanRefused, dnsOff + 2) & 0x0F);
+            byte[] lanBlocked = waitForRxFrame(stack, 2000L);
+            assertNotNull("Expected DNS NXDOMAIN for blocked private IP", lanBlocked);
+            assertEquals(3, NetPacketUtil.getU16(lanBlocked, dnsOff + 2) & 0x0F);
+            assertEquals(0, NetPacketUtil.getU16(lanBlocked, dnsOff + 6));
         } finally {
             stack.close();
         }
@@ -1718,6 +1727,1010 @@ public class VirtioNetStackTest {
             "DTB MUST advertise virtio-net at 0x10009000 when enabled",
             asciiWith.contains("virtio_mmio@10009000"));
         assertTrue("DTB with virtio-net should be larger", dtbWithNet.length > dtbWithoutNet.length);
+    }
+
+    /**
+     * Regression for v0.14.2 #15 & #16: signed 32-bit descriptor length overflow in
+     * {@link VirtioNetDevice#processTxQueue()} must never allocate 2 GiB or crash, and runtime
+     * exceptions thrown by malformed frames in the backend must be isolated cleanly.
+     */
+    @Test
+    public void testVirtioNetTxDescriptorLengthOverflowAndRuntimeGuard() throws Exception {
+        RamMemory ram = new RamMemory(65536);
+        PlicDevice plic = new PlicDevice();
+        final AtomicBoolean throwOnTx = new AtomicBoolean(false);
+        RecordingBackend backend = new RecordingBackend() {
+
+            @Override
+            public void onGuestTxFrame(byte[] frame) {
+                if (throwOnTx.get()) {
+                    throw new IllegalStateException("simulated malformed frame crash");
+                }
+                super.onGuestTxFrame(frame);
+            }
+        };
+        VirtioNetDevice dev = new VirtioNetDevice(ram, plic, backend, TEST_GUEST_MAC);
+        try {
+            long base = ram.getBaseAddress();
+            long txDesc = base + 0x3000L;
+            long txAvail = base + 0x4000L;
+            long txUsed = base + 0x4400L;
+            setupVirtQueue(dev, VirtioNetDevice.QUEUE_TX, 8, txDesc, txAvail, txUsed);
+
+            // 1. Signed 32-bit overflow chain: 100 + Integer.MAX_VALUE + Integer.MAX_VALUE == 98 in int!
+            writeDescriptor(ram, txDesc, 0, base + 0x5000L, 100, VirtioNetDevice.VRING_DESC_F_NEXT, 1);
+            writeDescriptor(ram, txDesc, 1, base + 0x5100L, Integer.MAX_VALUE, VirtioNetDevice.VRING_DESC_F_NEXT, 2);
+            writeDescriptor(ram, txDesc, 2, base + 0x5200L, Integer.MAX_VALUE, 0, 0);
+            ram.write16(txAvail + 4L, 0);
+            ram.write16(txAvail + 2L, 1);
+
+            dev.write32(VirtioNetDevice.REG_QUEUE_NOTIFY, VirtioNetDevice.QUEUE_TX);
+            assertEquals("Overflowing TX chain must be dropped without OOM", 0, backend.txFrames.size());
+            assertEquals("Used ring must still advance for rejected chain", 1, ram.read16(txUsed + 2L) & 0xFFFF);
+
+            // 2. Signed-negative (unsigned >= 2 GiB) descriptor length must also be rejected as oversized
+            writeDescriptor(ram, txDesc, 3, base + 0x5000L, 64, VirtioNetDevice.VRING_DESC_F_NEXT, 4);
+            writeDescriptor(ram, txDesc, 4, base + 0x5100L, 0x8000_0000, 0, 0);
+            ram.write16(txAvail + 6L, 3);
+            ram.write16(txAvail + 2L, 2);
+
+            dev.write32(VirtioNetDevice.REG_QUEUE_NOTIFY, VirtioNetDevice.QUEUE_TX);
+            assertEquals("Unsigned >= 2 GiB descriptor must be dropped", 0, backend.txFrames.size());
+            assertEquals(2, ram.read16(txUsed + 2L) & 0xFFFF);
+
+            // 3. Backend RuntimeException must not escape processTxQueue() and ring must remain healthy
+            throwOnTx.set(true);
+            byte[] validPkt = new byte[VirtioNetDevice.VIRTIO_NET_HDR_SIZE + 42];
+            ram.writeBytes(base + 0x6000L, validPkt, 0, validPkt.length);
+            writeDescriptor(ram, txDesc, 5, base + 0x6000L, validPkt.length, 0, 0);
+            ram.write16(txAvail + 8L, 5);
+            ram.write16(txAvail + 2L, 3);
+
+            dev.write32(VirtioNetDevice.REG_QUEUE_NOTIFY, VirtioNetDevice.QUEUE_TX);
+            assertEquals(
+                "Used ring must still advance after isolated backend error",
+                3,
+                ram.read16(txUsed + 2L) & 0xFFFF);
+        } finally {
+            dev.close();
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 #16 & #41: TCP sequence delta {@code Integer.MIN_VALUE} must never
+     * throw AIOOBE on negation, and RFC 1122 0-byte / 1-byte TCP keepalive probes must receive
+     * standard ACK replies so idle {@code SO_KEEPALIVE} sockets do not time out.
+     */
+    @Test
+    public void testTcpIntegerMinValueSeqDeltaAndKeepaliveProbes() throws Exception {
+        final ServerSocket server = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        final int serverPort = server.getLocalPort();
+        final AtomicReference<String> serverGot = new AtomicReference<String>("");
+        final CountDownLatch serverDone = new CountDownLatch(1);
+
+        Thread srvThread = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                try (Socket s = server.accept()) {
+                    s.setSoTimeout(3000);
+                    InputStream in = s.getInputStream();
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[256];
+                    int n;
+                    while ((n = in.read(buf)) >= 0) {
+                        baos.write(buf, 0, n);
+                    }
+                    serverGot.set(new String(baos.toByteArray(), StandardCharsets.US_ASCII));
+                } catch (Exception ignored) {
+                    // Verified below
+                } finally {
+                    serverDone.countDown();
+                }
+            }
+        }, "test-tcp-seq-keepalive");
+        srvThread.setDaemon(true);
+        srvThread.start();
+
+        UserModeNetStack stack = new UserModeNetStack(allowAllPolicy(), TEST_GUEST_MAC);
+        try {
+            int guestPort = 41234;
+            int guestSeq = 0x1000_0000;
+            // Handshake
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    serverPort,
+                    1,
+                    guestSeq,
+                    0,
+                    NetPacketUtil.TCP_SYN,
+                    65535,
+                    null,
+                    null,
+                    0,
+                    0));
+            byte[] synAck = waitForRxFrame(stack, 2000L);
+            assertNotNull("Expected SYN|ACK", synAck);
+            int hostSeq = NetPacketUtil.getU32(synAck, 34 + 4) + 1;
+            guestSeq += 1;
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    serverPort,
+                    2,
+                    guestSeq,
+                    hostSeq,
+                    NetPacketUtil.TCP_ACK,
+                    65535,
+                    null,
+                    null,
+                    0,
+                    0));
+
+            // 1. Crafted segment with guestSeq == guestNextSeq + Integer.MIN_VALUE (0x8000_0000) and payload > 0
+            byte[] craftedPayload = "ABCD".getBytes(StandardCharsets.US_ASCII);
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    serverPort,
+                    3,
+                    guestSeq + Integer.MIN_VALUE,
+                    hostSeq,
+                    NetPacketUtil.TCP_ACK,
+                    65535,
+                    null,
+                    craftedPayload,
+                    0,
+                    craftedPayload.length));
+            byte[] minValAck = stack.pollRxFrame();
+            assertNotNull("Integer.MIN_VALUE delta segment must reply with dup ACK without throwing", minValAck);
+            assertEquals(NetPacketUtil.TCP_ACK, minValAck[34 + 13] & 0x3F);
+            assertEquals(guestSeq, NetPacketUtil.getU32(minValAck, 34 + 8));
+
+            // 2. RFC 1122 0-byte TCP keepalive probe (seq == guestNextSeq - 1, payloadLen == 0)
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    serverPort,
+                    4,
+                    guestSeq - 1,
+                    hostSeq,
+                    NetPacketUtil.TCP_ACK,
+                    65535,
+                    null,
+                    null,
+                    0,
+                    0));
+            byte[] ka0Ack = stack.pollRxFrame();
+            assertNotNull("Expected ACK reply to RFC 1122 0-byte TCP keepalive probe", ka0Ack);
+            assertEquals(NetPacketUtil.TCP_ACK, ka0Ack[34 + 13] & 0x3F);
+            assertEquals(hostSeq, NetPacketUtil.getU32(ka0Ack, 34 + 4));
+            assertEquals(guestSeq, NetPacketUtil.getU32(ka0Ack, 34 + 8));
+
+            // 3. 1-byte TCP keepalive probe (seq == guestNextSeq - 1, payloadLen == 1)
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    serverPort,
+                    5,
+                    guestSeq - 1,
+                    hostSeq,
+                    NetPacketUtil.TCP_ACK,
+                    65535,
+                    null,
+                    new byte[] { 0x00 },
+                    0,
+                    1));
+            byte[] ka1Ack = stack.pollRxFrame();
+            assertNotNull("Expected ACK reply to 1-byte TCP keepalive probe", ka1Ack);
+            assertEquals(NetPacketUtil.TCP_ACK, ka1Ack[34 + 13] & 0x3F);
+            assertEquals(guestSeq, NetPacketUtil.getU32(ka1Ack, 34 + 8));
+
+            // 4. Subsequent normal data + FIN must deliver cleanly with zero corruption from probes
+            byte[] realData = "KEEPALIVE-OK".getBytes(StandardCharsets.US_ASCII);
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    serverPort,
+                    6,
+                    guestSeq,
+                    hostSeq,
+                    NetPacketUtil.TCP_ACK | NetPacketUtil.TCP_PSH | NetPacketUtil.TCP_FIN,
+                    65535,
+                    null,
+                    realData,
+                    0,
+                    realData.length));
+            assertTrue("Server should finish cleanly", serverDone.await(3L, TimeUnit.SECONDS));
+            assertEquals("KEEPALIVE-OK", serverGot.get());
+        } finally {
+            stack.close();
+            server.close();
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 #17: inbound UDP datagrams must be validated against contacted peers
+     * and {@link NetAccessPolicy}, and removing the OC Internet Card / revoking access must close
+     * all open TCP/UDP channels and suppress in-flight ICMP completions.
+     */
+    @Test
+    public void testUdpInboundPolicyFilteringUnsolicitedRejectionAndInternetCardRemovalTeardown() throws Exception {
+        final DatagramSocket allowedServer = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        final DatagramSocket rogueSender = new DatagramSocket(0, InetAddress.getByName("127.0.0.1"));
+        final ServerSocket tcpServer = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        final int udpPort = allowedServer.getLocalPort();
+        final int tcpPort = tcpServer.getLocalPort();
+        final AtomicReference<InetSocketAddress> natAddrRef = new AtomicReference<InetSocketAddress>();
+        final CountDownLatch gotNatAddr = new CountDownLatch(1);
+        final CountDownLatch icmpGate = new CountDownLatch(1);
+        final AtomicBoolean allowNetwork = new AtomicBoolean(true);
+        final AtomicBoolean allowUdpPeer = new AtomicBoolean(true);
+
+        Thread udpSrvThread = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                try {
+                    allowedServer.setSoTimeout(3000);
+                    byte[] buf = new byte[256];
+                    DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                    allowedServer.receive(pkt);
+                    InetSocketAddress natSrc = (InetSocketAddress) pkt.getSocketAddress();
+                    natAddrRef.set(natSrc);
+                    gotNatAddr.countDown();
+                    // Send a legitimate reply after brief pause
+                    byte[] ok = "LEGIT-REPLY".getBytes(StandardCharsets.US_ASCII);
+                    allowedServer.send(new DatagramPacket(ok, ok.length, natSrc));
+                } catch (Exception ignored) {
+                    gotNatAddr.countDown();
+                }
+            }
+        }, "test-udp-filter-srv");
+        udpSrvThread.setDaemon(true);
+        udpSrvThread.start();
+
+        NetAccessPolicy dynamicPolicy = new NetAccessPolicy() {
+
+            @Override
+            public boolean isNetworkingEnabled() {
+                return allowNetwork.get();
+            }
+
+            @Override
+            public boolean isTcpAllowed(InetAddress addr, int port) {
+                return allowNetwork.get() && addr.isLoopbackAddress() && port == tcpPort;
+            }
+
+            @Override
+            public boolean isUdpAllowed(InetAddress addr, int port) {
+                return allowNetwork.get() && allowUdpPeer.get() && addr.isLoopbackAddress() && port == udpPort;
+            }
+
+            @Override
+            public boolean isDnsAllowed(String hostname) {
+                return allowNetwork.get();
+            }
+
+            @Override
+            public boolean isIcmpAllowed(InetAddress addr, String hostname) {
+                return allowNetwork.get();
+            }
+        };
+
+        UserModeNetStack.IcmpProber gatedIcmp = new UserModeNetStack.IcmpProber() {
+
+            @Override
+            public boolean isReachable(InetAddress addr, int timeoutMs) {
+                try {
+                    icmpGate.await(2L, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread()
+                        .interrupt();
+                }
+                return true;
+            }
+        };
+
+        UserModeNetStack stack = new UserModeNetStack(dynamicPolicy, TEST_GUEST_MAC, null, gatedIcmp);
+        try {
+            // 1. Open UDP NAT binding to allowedServer
+            byte[] probe = "HELLO".getBytes(StandardCharsets.US_ASCII);
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildUdpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    51234,
+                    LOOPBACK_IP,
+                    udpPort,
+                    1,
+                    probe,
+                    0,
+                    probe.length));
+            assertTrue("Expected allowedServer to receive guest UDP probe", gotNatAddr.await(2L, TimeUnit.SECONDS));
+            assertNotNull(natAddrRef.get());
+            assertEquals(1, stack.getActiveUdpCount());
+
+            // Inject an unsolicited UDP packet from rogueSender directly to the NAT socket!
+            byte[] spoof = "ROGUE-INJECT".getBytes(StandardCharsets.US_ASCII);
+            rogueSender.send(new DatagramPacket(spoof, spoof.length, natAddrRef.get()));
+
+            // Collect replies: ONLY allowedServer's LEGIT-REPLY may be delivered; rogue packet MUST be dropped!
+            byte[] rx = waitForRxFrame(stack, 2000L);
+            assertNotNull("Expected legitimate UDP reply", rx);
+            assertEquals(udpPort, NetPacketUtil.getU16(rx, 34));
+            int udpLen = NetPacketUtil.getU16(rx, 38);
+            assertEquals("LEGIT-REPLY", new String(rx, 42, udpLen - 8, StandardCharsets.US_ASCII));
+            assertNull("Unsolicited rogue UDP packet must be dropped", waitForRxFrame(stack, 100L));
+
+            // 2. Dynamically deny allowedServer via policy -> inbound UDP from allowedServer must be dropped!
+            allowUdpPeer.set(false);
+            byte[] lateBlocked = "SHOULD-DROP".getBytes(StandardCharsets.US_ASCII);
+            allowedServer.send(new DatagramPacket(lateBlocked, lateBlocked.length, natAddrRef.get()));
+            assertNull("Policy-denied inbound UDP must be dropped", waitForRxFrame(stack, 150L));
+            allowUdpPeer.set(true);
+
+            // 3. Open an active TCP connection AND an in-flight ICMP probe
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    51235,
+                    LOOPBACK_IP,
+                    tcpPort,
+                    2,
+                    1000,
+                    0,
+                    NetPacketUtil.TCP_SYN,
+                    65535,
+                    null,
+                    null,
+                    0,
+                    0));
+            Socket accepted = tcpServer.accept();
+            byte[] synAck = waitForRxFrame(stack, 2000L);
+            assertNotNull(synAck);
+            assertEquals(1, stack.getActiveTcpCount());
+
+            stack.onGuestTxFrame(
+                buildIcmpEchoRequestFrame(
+                    NetPacketUtil.ipToInt(1, 1, 1, 1),
+                    0x7777,
+                    1,
+                    "revoked-ping".getBytes(StandardCharsets.US_ASCII),
+                    64));
+
+            // 4. Simulate OC Internet Card removal -> poll() must tear down ALL open UDP & TCP channels!
+            allowNetwork.set(false);
+            stack.poll();
+            assertEquals("All UDP bindings must close on Internet Card removal", 0, stack.getActiveUdpCount());
+            assertEquals("All TCP sockets must close on Internet Card removal", 0, stack.getActiveTcpCount());
+
+            // Guest should receive TCP RST|ACK for the torn-down TCP connection
+            byte[] rst = stack.pollRxFrame();
+            assertNotNull("Expected TCP RST|ACK on access revocation", rst);
+            assertEquals(NetPacketUtil.TCP_RST | NetPacketUtil.TCP_ACK, rst[34 + 13] & 0x3F);
+
+            // Release in-flight ICMP probe -> must drop reply because access was revoked!
+            icmpGate.countDown();
+            assertNull("In-flight ICMP reply must be dropped after Internet Card removal", waitForRxFrame(stack, 200L));
+            accepted.close();
+        } finally {
+            stack.close();
+            allowedServer.close();
+            rogueSender.close();
+            tcpServer.close();
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 #19: receiving guest {@code FIN} in {@code CLOSE_WAIT} must flush
+     * buffered TX bytes before shutting down output and closing, and simultaneous close must wait
+     * for the guest's final {@code ACK} without emitting a spurious {@code TCP_RST}.
+     */
+    @Test
+    public void testTcpCloseWaitFlushesBufferedTxAndSimultaneousCloseNoSpuriousRst() throws Exception {
+        // Part A: Simultaneous close (host FIN in flight before guest FIN arrives) -> ZERO spurious RST!
+        final ServerSocket simServer = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        final int simPort = simServer.getLocalPort();
+        UserModeNetStack stack = new UserModeNetStack(allowAllPolicy(), TEST_GUEST_MAC);
+        try {
+            int guestPort = 42001;
+            int guestSeq = 5000;
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    simPort,
+                    1,
+                    guestSeq,
+                    0,
+                    NetPacketUtil.TCP_SYN,
+                    65535,
+                    null,
+                    null,
+                    0,
+                    0));
+            Socket accepted = simServer.accept();
+            byte[] synAck = waitForRxFrame(stack, 2000L);
+            assertNotNull(synAck);
+            int hostSeqBeforeFin = NetPacketUtil.getU32(synAck, 34 + 4) + 1;
+            guestSeq += 1;
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    simPort,
+                    2,
+                    guestSeq,
+                    hostSeqBeforeFin,
+                    NetPacketUtil.TCP_ACK,
+                    65535,
+                    null,
+                    null,
+                    0,
+                    0));
+
+            // Server sends EOF first -> stack enters CLOSE_WAIT and sends FIN|ACK (hostSeq advances by 1)
+            accepted.shutdownOutput();
+            byte[] hostFin = waitForRxFrame(stack, 2000L);
+            assertNotNull("Expected host FIN|ACK", hostFin);
+            assertEquals(NetPacketUtil.TCP_FIN | NetPacketUtil.TCP_ACK, hostFin[34 + 13] & 0x3F);
+            int hostSeqAfterFin = hostSeqBeforeFin + 1;
+
+            // Simultaneous close: guest sends FIN|ACK with ack == hostSeqBeforeFin (NOT yet ACKing host FIN!)
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    simPort,
+                    3,
+                    guestSeq,
+                    hostSeqBeforeFin,
+                    NetPacketUtil.TCP_FIN | NetPacketUtil.TCP_ACK,
+                    65535,
+                    null,
+                    null,
+                    0,
+                    0));
+            guestSeq += 1;
+
+            byte[] ackOfGuestFin = stack.pollRxFrame();
+            assertNotNull("Expected ACK of guest FIN", ackOfGuestFin);
+            assertEquals(NetPacketUtil.TCP_ACK, ackOfGuestFin[34 + 13] & 0x3F);
+            assertEquals(guestSeq, NetPacketUtil.getU32(ackOfGuestFin, 34 + 8));
+            assertEquals("Connection must remain in LAST_ACK until guest ACKs host FIN", 1, stack.getActiveTcpCount());
+
+            // Guest now receives host FIN and sends final ACK (ack == hostSeqAfterFin) -> NO spurious RST!
+            stack.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    simPort,
+                    4,
+                    guestSeq,
+                    hostSeqAfterFin,
+                    NetPacketUtil.TCP_ACK,
+                    65535,
+                    null,
+                    null,
+                    0,
+                    0));
+            assertEquals("Connection must close cleanly on final ACK", 0, stack.getActiveTcpCount());
+            assertNull("Simultaneous close final ACK must NOT trigger spurious TCP_RST", stack.pollRxFrame());
+            accepted.close();
+        } finally {
+            stack.close();
+            simServer.close();
+        }
+
+        // Part B: CLOSE_WAIT with guest final data + FIN (must flush all TX bytes cleanly to peer before EOF)
+        final ServerSocket flushServer = new ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"));
+        final int flushPort = flushServer.getLocalPort();
+        final CountDownLatch allowServerRead = new CountDownLatch(1);
+        final AtomicReference<byte[]> receivedAll = new AtomicReference<byte[]>();
+        final CountDownLatch flushSrvDone = new CountDownLatch(1);
+        final CountDownLatch serverSentEof = new CountDownLatch(1);
+
+        Thread flushThread = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                try (Socket s = flushServer.accept()) {
+                    s.setReceiveBufferSize(8192);
+                    s.setSoTimeout(5000);
+                    // Close server->guest half first so guest enters CLOSE_WAIT!
+                    s.shutdownOutput();
+                    serverSentEof.countDown();
+                    allowServerRead.await(3L, TimeUnit.SECONDS);
+                    InputStream in = s.getInputStream();
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[4096];
+                    int n;
+                    while ((n = in.read(buf)) >= 0) {
+                        baos.write(buf, 0, n);
+                    }
+                    receivedAll.set(baos.toByteArray());
+                } catch (Exception ignored) {
+                    // Checked by assertions below
+                } finally {
+                    flushSrvDone.countDown();
+                }
+            }
+        }, "test-tcp-closewait-flush");
+        flushThread.setDaemon(true);
+        flushThread.start();
+
+        UserModeNetStack stack2 = new UserModeNetStack(allowAllPolicy(), TEST_GUEST_MAC);
+        try {
+            int guestPort = 42002;
+            int guestSeq = 9000;
+            stack2.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    flushPort,
+                    1,
+                    guestSeq,
+                    0,
+                    NetPacketUtil.TCP_SYN,
+                    65535,
+                    null,
+                    null,
+                    0,
+                    0));
+            byte[] synAck = waitForRxFrame(stack2, 2000L);
+            assertNotNull(synAck);
+            int hostSeq = NetPacketUtil.getU32(synAck, 34 + 4) + 1;
+            guestSeq += 1;
+            stack2.onGuestTxFrame(
+                NetPacketUtil.buildTcpFrame(
+                    UserModeNetStack.GATEWAY_MAC,
+                    TEST_GUEST_MAC,
+                    UserModeNetStack.GUEST_IP,
+                    guestPort,
+                    LOOPBACK_IP,
+                    flushPort,
+                    2,
+                    guestSeq,
+                    hostSeq,
+                    NetPacketUtil.TCP_ACK,
+                    65535,
+                    null,
+                    null,
+                    0,
+                    0));
+
+            assertTrue(serverSentEof.await(2L, TimeUnit.SECONDS));
+            byte[] hostFin = waitForRxFrame(stack2, 2000L);
+            assertNotNull("Expected host FIN|ACK putting connection into CLOSE_WAIT", hostFin);
+            hostSeq += 1;
+
+            // Send 192 KiB of guest data while server is paused, followed by FIN|ACK!
+            byte[] expectedTx = new byte[192 * 1024];
+            for (int i = 0; i < expectedTx.length; i++) {
+                expectedTx[i] = (byte) ((i * 31 + 7) & 0xFF);
+            }
+            int off = 0;
+            int ipId = 10;
+            while (off < expectedTx.length) {
+                int chunk = Math.min(1400, expectedTx.length - off);
+                boolean isLast = (off + chunk == expectedTx.length);
+                int flags = isLast ? (NetPacketUtil.TCP_ACK | NetPacketUtil.TCP_PSH | NetPacketUtil.TCP_FIN)
+                    : (NetPacketUtil.TCP_ACK | NetPacketUtil.TCP_PSH);
+                stack2.onGuestTxFrame(
+                    NetPacketUtil.buildTcpFrame(
+                        UserModeNetStack.GATEWAY_MAC,
+                        TEST_GUEST_MAC,
+                        UserModeNetStack.GUEST_IP,
+                        guestPort,
+                        LOOPBACK_IP,
+                        flushPort,
+                        ipId++,
+                        guestSeq,
+                        hostSeq,
+                        flags,
+                        65535,
+                        null,
+                        expectedTx,
+                        off,
+                        chunk));
+                guestSeq += chunk + (isLast ? 1 : 0);
+                off += chunk;
+                while (stack2.pollRxFrame() != null) {}
+            }
+
+            // Now let the server drain and pump poll() until LAST_ACK flushes everything and closes!
+            allowServerRead.countDown();
+            long deadline = System.currentTimeMillis() + 4000L;
+            while (stack2.getActiveTcpCount() > 0 && System.currentTimeMillis() < deadline) {
+                stack2.poll();
+                Thread.sleep(5L);
+            }
+            assertTrue("Flush server must finish receiving all bytes + EOF", flushSrvDone.await(3L, TimeUnit.SECONDS));
+            assertArrayEquals("CLOSE_WAIT guest FIN must NEVER drop buffered TX data", expectedTx, receivedAll.get());
+            assertEquals(
+                "Connection must close cleanly after TX drain + shutdownOutput",
+                0,
+                stack2.getActiveTcpCount());
+        } finally {
+            stack2.close();
+            flushServer.close();
+        }
+    }
+
+    private static InetAddress selectLoopbackForLargeUdp(int payloadSize) {
+        String[] candidates = new String[] { "127.0.0.1", "127.0.0.2" };
+        for (int i = 0; i < candidates.length; i++) {
+            DatagramChannel client = null;
+            DatagramSocket srv = null;
+            try {
+                InetAddress addr = InetAddress.getByName(candidates[i]);
+                srv = new DatagramSocket(0, addr);
+                srv.setSoTimeout(150);
+                client = DatagramChannel.open(StandardProtocolFamily.INET);
+                client.configureBlocking(false);
+                client.bind(null);
+                client.send(ByteBuffer.wrap(new byte[] { 1, 2, 3 }), srv.getLocalSocketAddress());
+                DatagramPacket req = new DatagramPacket(new byte[16], 16);
+                srv.receive(req);
+                byte[] big = new byte[payloadSize];
+                srv.send(new DatagramPacket(big, big.length, req.getSocketAddress()));
+                ByteBuffer rx = ByteBuffer.allocate(payloadSize + 64);
+                long deadline = System.currentTimeMillis() + 150L;
+                while (System.currentTimeMillis() < deadline) {
+                    rx.clear();
+                    if (client.receive(rx) != null) {
+                        rx.flip();
+                        if (rx.remaining() == payloadSize) {
+                            return addr;
+                        }
+                        break;
+                    }
+                    Thread.sleep(5L);
+                }
+            } catch (Exception ignored) {
+                // Host loopback proxy (e.g. WSL2 mirrored mode) may cap UDP to 127.0.0.1 at 1472B.
+            } finally {
+                if (client != null) {
+                    try {
+                        client.close();
+                    } catch (Exception ignored) {
+                        // Ignore
+                    }
+                }
+                if (srv != null) {
+                    srv.close();
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Regression for v0.14.2 #41: incoming UDP datagrams larger than 1472 bytes (e.g. EDNS0 / QUIC)
+     * must be delivered cleanly via RFC 791 IPv4 fragmentation with valid checksums instead of being
+     * silently truncated, and datagrams above 65507 bytes must be dropped cleanly.
+     */
+    @Test
+    public void testOversizedIncomingUdpIpv4FragmentationAndChecksums() throws Exception {
+        final byte[] bigReply = new byte[3000];
+        for (int i = 0; i < bigReply.length; i++) {
+            bigReply[i] = (byte) ((i * 17 + 3) & 0xFF);
+        }
+
+        InetAddress loopbackAddr = selectLoopbackForLargeUdp(bigReply.length);
+        int remoteIp = loopbackAddr != null ? NetPacketUtil.ipv4BytesToInt(loopbackAddr.getAddress()) : LOOPBACK_IP;
+        final DatagramSocket server = loopbackAddr != null ? new DatagramSocket(0, loopbackAddr) : null;
+        final int serverPort = server != null ? server.getLocalPort() : 5353;
+        final CountDownLatch serverDone = new CountDownLatch(1);
+        final AtomicReference<Throwable> serverErr = new AtomicReference<Throwable>();
+
+        if (server != null) {
+            Thread srvThread = new Thread(new Runnable() {
+
+                @Override
+                public void run() {
+                    try {
+                        server.setSoTimeout(3000);
+                        byte[] buf = new byte[64];
+                        DatagramPacket req = new DatagramPacket(buf, buf.length);
+                        server.receive(req);
+                        server.send(new DatagramPacket(bigReply, bigReply.length, req.getSocketAddress()));
+                    } catch (Throwable t) {
+                        serverErr.set(t);
+                    } finally {
+                        serverDone.countDown();
+                    }
+                }
+            }, "test-udp-big-frag");
+            srvThread.setDaemon(true);
+            srvThread.start();
+        }
+
+        UserModeNetStack stack = new UserModeNetStack(allowAllPolicy(), TEST_GUEST_MAC);
+        try {
+            List<byte[]> frags = new ArrayList<byte[]>();
+            if (server != null) {
+                byte[] probe = "EDNS0".getBytes(StandardCharsets.US_ASCII);
+                stack.onGuestTxFrame(
+                    NetPacketUtil.buildUdpFrame(
+                        UserModeNetStack.GATEWAY_MAC,
+                        TEST_GUEST_MAC,
+                        UserModeNetStack.GUEST_IP,
+                        53000,
+                        remoteIp,
+                        serverPort,
+                        1,
+                        probe,
+                        0,
+                        probe.length));
+                assertTrue(serverDone.await(3L, TimeUnit.SECONDS));
+                assertNull("UDP server threw: " + serverErr.get(), serverErr.get());
+                assertEquals("Expected 1 active UDP binding", 1, stack.getActiveUdpCount());
+
+                // Expect 3 RFC 791 IPv4 fragments: 1480 + 1480 + 48 = 3008 bytes (8-byte UDP hdr + 3000B payload)
+                long deadline = System.currentTimeMillis() + 2000L;
+                while (frags.size() < 3 && System.currentTimeMillis() < deadline) {
+                    byte[] f = waitForRxFrame(stack, 100L);
+                    if (f != null) {
+                        frags.add(f);
+                    }
+                }
+            } else {
+                assertTrue(
+                    stack.deliverIncomingUdpPayload(
+                        remoteIp,
+                        serverPort,
+                        UserModeNetStack.GUEST_IP,
+                        53000,
+                        bigReply,
+                        0,
+                        bigReply.length));
+                byte[] f;
+                while ((f = stack.pollRxFrame()) != null) {
+                    frags.add(f);
+                }
+            }
+            assertEquals("3000B UDP payload must split into 3 RFC 791 IPv4 fragments", 3, frags.size());
+
+            int sharedIpId = NetPacketUtil.getU16(frags.get(0), 14 + 4);
+            ByteArrayOutputStream reassembled = new ByteArrayOutputStream(3008);
+            int expectedFragOffsetBytes = 0;
+            for (int i = 0; i < frags.size(); i++) {
+                byte[] f = frags.get(i);
+                assertEquals(
+                    "Fragment #" + i + " IPv4 checksum must be valid",
+                    0,
+                    NetPacketUtil.internetChecksum(f, 14, 20));
+                assertEquals("All fragments must share IPv4 ID", sharedIpId, NetPacketUtil.getU16(f, 14 + 4));
+                int fragField = NetPacketUtil.getU16(f, 14 + 6);
+                assertEquals("DF bit must be 0 on fragments", 0, fragField & 0x4000);
+                boolean expectMore = (i < frags.size() - 1);
+                assertEquals("MF bit mismatch on fragment #" + i, expectMore, (fragField & 0x2000) != 0);
+                int fragOffBytes = (fragField & 0x1FFF) * 8;
+                assertEquals("Fragment offset mismatch on fragment #" + i, expectedFragOffsetBytes, fragOffBytes);
+                int totalIpLen = NetPacketUtil.getU16(f, 14 + 2);
+                assertTrue("Fragment total IP length must fit MTU 1500", totalIpLen <= NetPacketUtil.MTU);
+                int fragPayloadLen = totalIpLen - 20;
+                reassembled.write(f, 14 + 20, fragPayloadLen);
+                expectedFragOffsetBytes += fragPayloadLen;
+            }
+
+            byte[] fullUdp = reassembled.toByteArray();
+            assertEquals(8 + bigReply.length, fullUdp.length);
+            assertEquals(serverPort, NetPacketUtil.getU16(fullUdp, 0));
+            assertEquals(53000, NetPacketUtil.getU16(fullUdp, 2));
+            assertEquals(8 + bigReply.length, NetPacketUtil.getU16(fullUdp, 4));
+            assertEquals(
+                "Reassembled UDP checksum must be valid",
+                0,
+                NetPacketUtil.transportChecksum(
+                    remoteIp,
+                    UserModeNetStack.GUEST_IP,
+                    NetPacketUtil.IP_PROTO_UDP,
+                    fullUdp,
+                    0,
+                    fullUdp.length));
+            assertArrayEquals(
+                "Reassembled 3000B UDP payload must match bit-for-bit without truncation",
+                bigReply,
+                Arrays.copyOfRange(fullUdp, 8, fullUdp.length));
+
+            // Datagrams exceeding maximum IPv4 UDP payload (65507B) must be dropped cleanly, never truncated.
+            byte[] impossibleUdp = new byte[65508];
+            assertFalse(
+                "Datagrams > 65507B must be rejected instead of silently truncated",
+                stack.deliverIncomingUdpPayload(
+                    remoteIp,
+                    serverPort,
+                    UserModeNetStack.GUEST_IP,
+                    53000,
+                    impossibleUdp,
+                    0,
+                    impossibleUdp.length));
+            assertNull("Rejected oversized datagram must enqueue zero frames", stack.pollRxFrame());
+        } finally {
+            stack.close();
+            if (server != null) {
+                server.close();
+            }
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 #41: {@link OcInternetAccessPolicy} must reject IPv6-embedded-IPv4 /
+     * transition / reserved prefixes in {@link OcInternetAccessPolicy#isPublicUnicastAddress},
+     * block non-FQDN &amp; private-suffix hostnames + OC {@code internetFilteringRules} pre-DNS,
+     * and never invoke the host resolver for denied domains.
+     */
+    @Test
+    public void testOcInternetAccessPolicyIpv6EmbeddedIpv4AndDnsFilteringRules() throws Exception {
+        // 1. IPv6 embedded-IPv4 & special-purpose prefixes must ALL be rejected!
+        byte[][] blockedIpv6Raw = new byte[][] {
+            // ::127.0.0.1 (IPv4-compatible ::/96)
+            new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1 },
+            // ::ffff:127.0.0.1 (IPv4-mapped ::ffff:0:0/96 constructed explicitly as Inet6Address)
+            new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, (byte) 0xFF, (byte) 0xFF, 127, 0, 0, 1 },
+            // ::ffff:0:127.0.0.1 (IPv4-translated SIIT ::ffff:0:0:0/96)
+            new byte[] { 0, 0, 0, 0, 0, 0, 0, 0, (byte) 0xFF, (byte) 0xFF, 0, 0, 127, 0, 0, 1 },
+            // 64:ff9b::127.0.0.1 (NAT64 Well-Known Prefix 64:ff9b::/96)
+            new byte[] { 0, 0x64, (byte) 0xFF, (byte) 0x9B, 0, 0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1 },
+            // 64:ff9b:1::10.0.0.1 (NAT64 Local-Use Prefix 64:ff9b:1::/48)
+            new byte[] { 0, 0x64, (byte) 0xFF, (byte) 0x9B, 0, 1, 0, 0, 0, 0, 0, 0, 10, 0, 0, 1 },
+            // 2002:7f00:0001::1 (6to4 embedding 127.0.0.1)
+            new byte[] { 0x20, 0x02, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+            // 2002:c0a8:0101::1 (6to4 embedding 192.168.1.1)
+            new byte[] { 0x20, 0x02, (byte) 0xC0, (byte) 0xA8, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+            // 2001:0000:4136:e378:8000:63bf:3fff:fdd2 (Teredo 2001::/32)
+            new byte[] { 0x20, 0x01, 0, 0, 0x41, 0x36, (byte) 0xE3, 0x78, (byte) 0x80, 0, 0x63, (byte) 0xBF, 0x3F,
+                (byte) 0xFF, (byte) 0xFD, (byte) 0xD2 },
+            // 2001:db8::1 (Documentation 2001:db8::/32)
+            new byte[] { 0x20, 0x01, 0x0D, (byte) 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+            // 100::1 (Discard-Only 100::/64)
+            new byte[] { 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 },
+            // fd12:3456:789a::1 (ULA fc00::/7)
+            new byte[] { (byte) 0xFD, 0x12, 0x34, 0x56, 0x78, (byte) 0x9A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 } };
+        for (int i = 0; i < blockedIpv6Raw.length; i++) {
+            InetAddress addr = Inet6Address.getByAddress(null, blockedIpv6Raw[i], -1);
+            assertFalse(
+                "Special/embedded-IPv4 IPv6 case #" + i + " must be rejected",
+                OcInternetAccessPolicy.isPublicUnicastAddress(addr));
+        }
+
+        // Genuine public global unicast IPv6 addresses (2000::/3) must still be allowed
+        assertTrue(
+            OcInternetAccessPolicy.isPublicUnicastAddress(InetAddress.getByName("2606:2800:220:1:248:1893:25c8:1946")));
+        assertTrue(OcInternetAccessPolicy.isPublicUnicastAddress(InetAddress.getByName("2001:4860:4860::8888")));
+        assertTrue(OcInternetAccessPolicy.isPublicUnicastAddress(InetAddress.getByName("2606:4700:4700::1111")));
+
+        // 2. OC internetFilteringRules pre-DNS evaluation
+        String[] allowlist = new String[] { "allow domain:dl-cdn.alpinelinux.org", "deny all" };
+        assertTrue(OcInternetAccessPolicy.evaluateDnsFilteringRules(allowlist, "dl-cdn.alpinelinux.org"));
+        assertTrue(OcInternetAccessPolicy.evaluateDnsFilteringRules(allowlist, "DL-CDN.ALPINELINUX.ORG."));
+        assertFalse(OcInternetAccessPolicy.evaluateDnsFilteringRules(allowlist, "exfil.attacker.com"));
+
+        String[] denylist = new String[] { "deny domain:secret.example.com", "deny private", "deny bogon",
+            "allow default" };
+        assertFalse(OcInternetAccessPolicy.evaluateDnsFilteringRules(denylist, "secret.example.com"));
+        assertTrue(OcInternetAccessPolicy.evaluateDnsFilteringRules(denylist, "deb.debian.org"));
+
+        String[] ipOnly = new String[] { "allow ip:93.184.216.34", "deny all" };
+        assertFalse(OcInternetAccessPolicy.evaluateDnsFilteringRules(ipOnly, "exfil.attacker.com"));
+
+        // 3. Non-FQDN, private suffixes, and domain-allowlist rejection happen BEFORE host DNS lookup!
+        Machine cardMachine = mockMachine(Collections.singletonMap("inet-1", "internet"), true, true);
+        OcInternetAccessPolicy.OcSettingsBridge allowlistBridge = new OcInternetAccessPolicy.OcSettingsBridge() {
+
+            @Override
+            public boolean isAvailable() {
+                return true;
+            }
+
+            @Override
+            public boolean isInternetAccessAllowed() {
+                return true;
+            }
+
+            @Override
+            public boolean isTcpEnabled() {
+                return true;
+            }
+
+            @Override
+            public boolean isHttpEnabled() {
+                return true;
+            }
+
+            @Override
+            public boolean isRequestAllowed(InetAddress addr, String host) {
+                return "dl-cdn.alpinelinux.org".equalsIgnoreCase(host)
+                    && OcInternetAccessPolicy.isPublicUnicastAddress(addr);
+            }
+
+            @Override
+            public boolean isDnsHostnameAllowed(String host) {
+                return OcInternetAccessPolicy.evaluateDnsFilteringRules(allowlist, host);
+            }
+        };
+        OcInternetAccessPolicy policy = new OcInternetAccessPolicy(cardMachine, allowlistBridge);
+        assertFalse(policy.isDnsAllowed("router"));
+        assertFalse(policy.isDnsAllowed("nas"));
+        assertFalse(policy.isDnsAllowed("printer.local"));
+        assertFalse(policy.isDnsAllowed("db.internal"));
+        assertFalse(policy.isDnsAllowed("files.lan"));
+        assertFalse(policy.isDnsAllowed("app.corp"));
+        assertFalse(policy.isDnsAllowed("1.0.168.192.in-addr.arpa"));
+        assertFalse(policy.isDnsAllowed("exfil.attacker.com"));
+        assertTrue(policy.isDnsAllowed("dl-cdn.alpinelinux.org"));
+
+        final AtomicInteger resolverCalls = new AtomicInteger(0);
+        UserModeNetStack.DnsResolver countingResolver = new UserModeNetStack.DnsResolver() {
+
+            @Override
+            public InetAddress[] resolveAll(String hostname) throws UnknownHostException {
+                resolverCalls.incrementAndGet();
+                throw new UnknownHostException(hostname);
+            }
+        };
+        UserModeNetStack stack = new UserModeNetStack(policy, TEST_GUEST_MAC, countingResolver);
+        try {
+            stack.onGuestTxFrame(buildDnsQueryFrame(0x6101, "exfil.attacker.com", 1));
+            byte[] ref1 = waitForRxFrame(stack, 1000L);
+            assertNotNull(ref1);
+            assertEquals(5, NetPacketUtil.getU16(ref1, 42 + 2) & 0x0F); // REFUSED pre-lookup
+
+            stack.onGuestTxFrame(buildDnsQueryFrame(0x6102, "router", 1));
+            byte[] ref2 = waitForRxFrame(stack, 1000L);
+            assertNotNull(ref2);
+            assertEquals(5, NetPacketUtil.getU16(ref2, 42 + 2) & 0x0F); // REFUSED pre-lookup
+
+            assertEquals("Host DNS resolver must NEVER be invoked for policy-denied domains", 0, resolverCalls.get());
+        } finally {
+            stack.close();
+        }
     }
 
     private static OcInternetAccessPolicy.OcSettingsBridge fakeSettings(final boolean available,

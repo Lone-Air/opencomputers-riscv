@@ -36,7 +36,7 @@ Migrates an existing installed Alpine Linux /dev/ttyS0 disk to /dev/hvc0
 (VirtIO-Console) with hardware TIOCGWINSZ and live SIGWINCH resize support:
   1. Updates /etc/inittab (enables hvc0 getty with xterm-256color; disables ttyS0 getty)
   2. Ensures hvc0 is listed in /etc/securetty (if present)
-  3. Replaces console=ttyS0* with console=hvc0 in /etc/default/grub
+  3. Ensures console=ttyS0 console=hvc0 (and virtio_console in modules=) in /etc/default/grub
      and regenerates /boot/grub/grub.cfg via grub-mkconfig (if present)
   4. Installs /etc/profile.d/oc-resize.sh as a safe /dev/ttyS0 resize fallback
 
@@ -181,14 +181,18 @@ if [ -f "$SECURETTY" ]; then
     fi
 fi
 
-# 3. Update /etc/default/grub: replace console=ttyS0* with console=hvc0 (no duplicate tokens).
+# 3. Update /etc/default/grub: keep console=ttyS0 preceding console=hvc0 (built-in ttyS0
+# ensures /dev/console opens before virtio_console loads, while trailing console=hvc0
+# selects VirtIO-Console with TIOCGWINSZ/SIGWINCH) and ensure virtio_console in modules=.
 GRUB_DEFAULT="${ROOT}/etc/default/grub"
 GRUB_CHANGED=0
 if [ -f "$GRUB_DEFAULT" ]; then
     awk '
     BEGIN {
+        has_ttys0_any = 0
         has_hvc_any = 0
         default_idx = 0
+        linux_idx = 0
     }
     function parse_kv(src_line, out,    eq, key, rest, q, inner, tail, endq, k, ch, cpos) {
         eq = index(src_line, "=")
@@ -234,22 +238,75 @@ if [ -f "$GRUB_DEFAULT" ]; then
         out["tail"] = tail
         return 1
     }
-    function rebuild_inner(inner, want_add_hvc,    toks, nt, j, tok, res, has_hvc) {
+    function ensure_virtio_console_module(mod_tok,    raw, parts, np, mi, m, seen_vc, res_m) {
+        raw = substr(mod_tok, 9)
+        np = split(raw, parts, ",")
+        seen_vc = 0
+        res_m = ""
+        for (mi = 1; mi <= np; mi++) {
+            m = parts[mi]
+            if (m == "") continue
+            if (m == "virtio_console") seen_vc = 1
+            res_m = (res_m == "") ? m : (res_m "," m)
+        }
+        if (!seen_vc) {
+            res_m = (res_m == "") ? "virtio_console" : (res_m ",virtio_console")
+        }
+        return "modules=" res_m
+    }
+    function rebuild_inner(inner, want_add_ttys0, want_add_hvc,    toks, nt, j, tok, res, last_ttys0, first_hvc, need_reorder, seen_ttys0, seen_hvc, deferred_hvc) {
         nt = split(inner, toks, /[[:space:]]+/)
+        last_ttys0 = 0
+        first_hvc = 0
+        for (j = 1; j <= nt; j++) {
+            tok = toks[j]
+            if (tok ~ /^console=ttyS0(,.*)?$/) {
+                last_ttys0 = j
+            } else if (tok ~ /^console=hvc0(,.*)?$/) {
+                if (first_hvc == 0) first_hvc = j
+            }
+        }
+        need_reorder = (last_ttys0 > 0 && first_hvc > 0 && first_hvc < last_ttys0)
         res = ""
-        has_hvc = 0
+        seen_ttys0 = 0
+        seen_hvc = 0
+        deferred_hvc = ""
         for (j = 1; j <= nt; j++) {
             tok = toks[j]
             if (tok == "") continue
-            if (tok ~ /^console=ttyS0(,.*)?$/) continue
-            if (tok ~ /^console=hvc0(,.*)?$/) {
-                if (has_hvc) continue
-                has_hvc = 1
+            if (tok ~ /^modules=/) {
+                tok = ensure_virtio_console_module(tok)
             }
-            res = (res == "") ? tok : (res " " tok)
+            if (tok ~ /^console=ttyS0(,.*)?$/) {
+                if (seen_ttys0) continue
+                seen_ttys0 = 1
+                res = (res == "") ? tok : (res " " tok)
+            } else if (tok ~ /^console=hvc0(,.*)?$/) {
+                if (seen_hvc) continue
+                seen_hvc = 1
+                if (need_reorder) {
+                    deferred_hvc = tok
+                } else {
+                    if (want_add_ttys0 && !seen_ttys0) {
+                        res = (res == "") ? "console=ttyS0" : (res " console=ttyS0")
+                        seen_ttys0 = 1
+                    }
+                    res = (res == "") ? tok : (res " " tok)
+                }
+            } else {
+                res = (res == "") ? tok : (res " " tok)
+            }
         }
-        if (want_add_hvc && !has_hvc) {
+        if (need_reorder && deferred_hvc != "") {
+            res = (res == "") ? deferred_hvc : (res " " deferred_hvc)
+        } else if (want_add_hvc && !seen_hvc) {
+            if (want_add_ttys0 && !seen_ttys0) {
+                res = (res == "") ? "console=ttyS0" : (res " console=ttyS0")
+                seen_ttys0 = 1
+            }
             res = (res == "") ? "console=hvc0" : (res " console=hvc0")
+        } else if (want_add_ttys0 && !seen_ttys0) {
+            res = (res == "") ? "console=ttyS0" : (res " console=ttyS0")
         }
         return res
     }
@@ -258,35 +315,63 @@ if [ -f "$GRUB_DEFAULT" ]; then
         if (parse_kv($0, kv)) {
             if (kv["key"] ~ /GRUB_CMDLINE_LINUX_DEFAULT$/) {
                 default_idx = NR
+            } else if (kv["key"] ~ /GRUB_CMDLINE_LINUX$/) {
+                linux_idx = NR
             }
             tn = split(kv["inner"], t, /[[:space:]]+/)
             for (ti = 1; ti <= tn; ti++) {
-                if (t[ti] ~ /^console=hvc0(,.*)?$/) has_hvc_any = 1
-                if (t[ti] ~ /^console=ttyS0(,.*)?$/) had_ttys0[NR] = 1
+                if (t[ti] ~ /^console=hvc0(,.*)?$/) {
+                    has_hvc_any = 1
+                    had_hvc[NR] = 1
+                }
+                if (t[ti] ~ /^console=ttyS0(,.*)?$/) {
+                    has_ttys0_any = 1
+                    had_ttys0[NR] = 1
+                }
             }
         }
     }
     END {
+        added_ttys0 = has_ttys0_any
         added_hvc = has_hvc_any
+        target_idx = (default_idx > 0) ? default_idx : linux_idx
         for (idx = 1; idx <= NR; idx++) {
             cur_line = lines[idx]
             if (parse_kv(cur_line, kv)) {
-                want = 0
+                want_ttys0 = 0
+                want_hvc = 0
+                if ((idx in had_hvc) && !added_ttys0) {
+                    want_ttys0 = 1
+                    added_ttys0 = 1
+                }
                 if ((idx in had_ttys0) && !added_hvc) {
-                    want = 1
-                    added_hvc = 1
-                } else if (!added_hvc && idx == default_idx) {
-                    want = 1
+                    want_hvc = 1
                     added_hvc = 1
                 }
-                new_inner = rebuild_inner(kv["inner"], want)
+                if (idx == linux_idx && (idx in had_hvc) && !(idx in had_ttys0) && default_idx > 0 && (default_idx in had_ttys0)) {
+                    want_ttys0 = 1
+                }
+                if (idx == default_idx && (idx in had_ttys0) && !(idx in had_hvc) && linux_idx > 0 && (linux_idx in had_hvc)) {
+                    want_hvc = 1
+                }
+                if (idx == target_idx) {
+                    if (!added_ttys0) {
+                        want_ttys0 = 1
+                        added_ttys0 = 1
+                    }
+                    if (!added_hvc) {
+                        want_hvc = 1
+                        added_hvc = 1
+                    }
+                }
+                new_inner = rebuild_inner(kv["inner"], want_ttys0, want_hvc)
                 print kv["key"] "=" kv["q"] new_inner kv["q"] kv["tail"]
             } else {
                 print cur_line
             }
         }
-        if (!added_hvc) {
-            print "GRUB_CMDLINE_LINUX_DEFAULT=\"console=hvc0\""
+        if (!added_ttys0 || !added_hvc) {
+            print "GRUB_CMDLINE_LINUX_DEFAULT=\"console=ttyS0 console=hvc0\""
         }
     }
     ' "$GRUB_DEFAULT" > "$TMP_DIR/grub"
@@ -296,11 +381,11 @@ if [ -f "$GRUB_DEFAULT" ]; then
     fi
     if files_differ "$TMP_DIR/grub" "$GRUB_DEFAULT"; then
         atomic_install "$TMP_DIR/grub" "$GRUB_DEFAULT"
-        echo "[setup-console] Updated ${GRUB_DEFAULT} (console=hvc0)"
+        echo "[setup-console] Updated ${GRUB_DEFAULT} (console=ttyS0 console=hvc0)"
         GRUB_CHANGED=1
         CHANGED_ANY=1
     else
-        echo "[setup-console] ${GRUB_DEFAULT} already configured for console=hvc0"
+        echo "[setup-console] ${GRUB_DEFAULT} already configured for console=ttyS0 console=hvc0"
     fi
 
     if [ "$RUN_GRUB" -eq 1 ] && [ -z "$ROOT" ]; then

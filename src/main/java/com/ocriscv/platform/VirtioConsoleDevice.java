@@ -35,7 +35,7 @@ public final class VirtioConsoleDevice implements MmioDevice {
     public static final int NUM_QUEUES = 2;
     public static final int QUEUE_NUM_MAX = 256;
 
-    public static final int RX_BUFFER_SIZE = 4096;
+    public static final int RX_BUFFER_SIZE = 16384;
 
     // VirtIO-MMIO v2 register offsets
     public static final long REG_MAGIC_VALUE = 0x000L;
@@ -291,6 +291,43 @@ public final class VirtioConsoleDevice implements MmioDevice {
 
     public synchronized int getPendingRxCount() {
         return rxCount;
+    }
+
+    public synchronized int getAvailableRxSpace() {
+        return RX_BUFFER_SIZE - rxCount;
+    }
+
+    /**
+     * Atomically enqueues a framed RX sequence ({@code prefix + payload + suffix}), reserving
+     * space for {@code prefix + suffix} first and truncating {@code payload} cleanly on a valid
+     * UTF-8 boundary so {@code suffix} (such as bracketed paste end {@code ESC[201~}) is NEVER
+     * dropped.
+     */
+    public synchronized boolean pushFramedRxBytes(byte[] prefix, byte[] payload, byte[] suffix, boolean flushNow) {
+        int preLen = (prefix != null) ? prefix.length : 0;
+        int sufLen = (suffix != null) ? suffix.length : 0;
+        int avail = RX_BUFFER_SIZE - rxCount;
+        if (avail < preLen + sufLen) {
+            return false;
+        }
+        int payLen = 0;
+        if (payload != null && payload.length > 0) {
+            int maxPay = Math.min(payload.length, avail - preLen - sufLen);
+            payLen = Uart16550Device.truncateUtf8Boundary(payload, maxPay);
+        }
+        for (int i = 0; i < preLen; i++) {
+            enqueueRxLocked(prefix[i] & 0xFF);
+        }
+        for (int i = 0; i < payLen; i++) {
+            enqueueRxLocked(payload[i] & 0xFF);
+        }
+        for (int i = 0; i < sufLen; i++) {
+            enqueueRxLocked(suffix[i] & 0xFF);
+        }
+        if (flushNow) {
+            flushPendingRxLocked();
+        }
+        return true;
     }
 
     private void enqueueRxLocked(int b) {

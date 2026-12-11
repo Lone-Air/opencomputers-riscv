@@ -127,6 +127,7 @@ public final class ScreenT4Buffer {
     private int sequence;
     private int resolutionGeneration;
     private int displayMode = MODE_AUTO;
+    private boolean drawnContent;
 
     // Telemetry from most recent encoded batch
     private int lastBatchSolidCount;
@@ -311,6 +312,13 @@ public final class ScreenT4Buffer {
         }
         synchronized (lock) {
             this.displayMode = mode;
+        }
+    }
+
+    /** Returns whether any pixel/text/blit draw operation has written into this framebuffer. */
+    public boolean hasDrawnContent() {
+        synchronized (lock) {
+            return drawnContent;
         }
     }
 
@@ -514,6 +522,7 @@ public final class ScreenT4Buffer {
             int idx = y * width + x;
             if (pixels[idx] != argb) {
                 pixels[idx] = argb;
+                drawnContent = true;
                 markTileDirtyLocked(x >>> 5, y >>> 5);
             }
         }
@@ -539,6 +548,9 @@ public final class ScreenT4Buffer {
                 }
             }
             if (changed) {
+                if ((rgb24 & 0x00FF_FFFF) != 0) {
+                    drawnContent = true;
+                }
                 markAllDirtyLocked();
             }
         }
@@ -562,6 +574,7 @@ public final class ScreenT4Buffer {
                 for (int col = x0; col < x1; col++) {
                     if (pixels[base + col] != argb) {
                         pixels[base + col] = argb;
+                        drawnContent = true;
                         markTileDirtyLocked(col >>> 5, row >>> 5);
                     }
                 }
@@ -600,6 +613,7 @@ public final class ScreenT4Buffer {
                     int argb = 0xFF00_0000 | (r << 16) | (g << 8) | b;
                     if (pixels[dstBase + col] != argb) {
                         pixels[dstBase + col] = argb;
+                        drawnContent = true;
                         markTileDirtyLocked(col >>> 5, row >>> 5);
                     }
                 }
@@ -633,6 +647,7 @@ public final class ScreenT4Buffer {
                     int argb = 0xFF00_0000 | (xrgb32[(int) srcIdxL] & 0x00FF_FFFF);
                     if (pixels[dstBase + col] != argb) {
                         pixels[dstBase + col] = argb;
+                        drawnContent = true;
                         markTileDirtyLocked(col >>> 5, row >>> 5);
                     }
                 }
@@ -669,9 +684,63 @@ public final class ScreenT4Buffer {
                 }
             }
             if (changed) {
+                drawnContent = true;
                 markTileDirtyLocked(tileX, tileY);
             }
         }
+    }
+
+    /**
+     * Computes the aspect-preserving centered letterbox/pillarbox destination viewport
+     * {@code [offX, offY, outW, outH]} for blitting a {@code srcW x srcH} source image into a
+     * {@code dstW x dstH} framebuffer (matching {@link #blitScaledXrgb32}).
+     */
+    public static int[] computeLetterboxViewport(int srcW, int srcH, int dstW, int dstH) {
+        if (srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0) {
+            return new int[] { 0, 0, Math.max(1, dstW), Math.max(1, dstH) };
+        }
+        if (srcW == dstW && srcH == dstH) {
+            return new int[] { 0, 0, dstW, dstH };
+        }
+        int outW;
+        int outH;
+        if ((long) dstW * (long) srcH <= (long) dstH * (long) srcW) {
+            outW = dstW;
+            outH = Math.max(1, (int) Math.round((double) dstW * (double) srcH / (double) srcW));
+        } else {
+            outH = dstH;
+            outW = Math.max(1, (int) Math.round((double) dstH * (double) srcW / (double) srcH));
+        }
+        if (outW > dstW) {
+            outW = dstW;
+        }
+        if (outH > dstH) {
+            outH = dstH;
+        }
+        int offX = (dstW - outW) / 2;
+        int offY = (dstH - outH) / 2;
+        return new int[] { offX, offY, outW, outH };
+    }
+
+    /**
+     * Inverse-maps a {@code dstW x dstH} framebuffer pointer coordinate {@code (px, py)} through
+     * the active {@code srcW x srcH} letterbox/pillarbox viewport into
+     * {@code [mappedX, mappedY, mappedW, mappedH]} clamped cleanly to the content rectangle.
+     */
+    public static int[] mapPointerThroughLetterbox(int px, int py, int dstW, int dstH, int srcW, int srcH) {
+        if (srcW <= 0 || srcH <= 0 || (srcW == dstW && srcH == dstH)) {
+            int w = Math.max(1, dstW);
+            int h = Math.max(1, dstH);
+            return new int[] { Math.max(0, Math.min(w - 1, px)), Math.max(0, Math.min(h - 1, py)), w, h };
+        }
+        int[] vp = computeLetterboxViewport(srcW, srcH, dstW, dstH);
+        int offX = vp[0];
+        int offY = vp[1];
+        int outW = Math.max(1, vp[2]);
+        int outH = Math.max(1, vp[3]);
+        int relX = Math.max(0, Math.min(outW - 1, px - offX));
+        int relY = Math.max(0, Math.min(outH - 1, py - offY));
+        return new int[] { relX, relY, outW, outH };
     }
 
     /**
@@ -715,23 +784,11 @@ public final class ScreenT4Buffer {
             }
 
             // Compute aspect-preserving centered destination viewport inside dstW x dstH.
-            int outW;
-            int outH;
-            if ((long) dstW * (long) sh <= (long) dstH * (long) sw) {
-                outW = dstW;
-                outH = Math.max(1, (int) Math.round((double) dstW * (double) sh / (double) sw));
-            } else {
-                outH = dstH;
-                outW = Math.max(1, (int) Math.round((double) dstH * (double) sw / (double) sh));
-            }
-            if (outW > dstW) {
-                outW = dstW;
-            }
-            if (outH > dstH) {
-                outH = dstH;
-            }
-            int offX = (dstW - outW) / 2;
-            int offY = (dstH - outH) / 2;
+            int[] vp = computeLetterboxViewport(sw, sh, dstW, dstH);
+            int offX = vp[0];
+            int offY = vp[1];
+            int outW = vp[2];
+            int outH = vp[3];
 
             // Precompute nearest-neighbor X lookup table for fast inner scanline blit.
             int[] xMap = new int[outW];
@@ -889,6 +946,7 @@ public final class ScreenT4Buffer {
                 return;
             }
             if (BitmapFont8x16.renderGlyphDiff(pixels, width, width, height, px, py, ch, fgRgb24, bgRgb24)) {
+                drawnContent = true;
                 int x1 = Math.min(width, px + BitmapFont8x16.GLYPH_WIDTH);
                 int y1 = Math.min(height, py + BitmapFont8x16.GLYPH_HEIGHT);
                 markRectDirtyLocked(px, py, x1, y1);
@@ -921,6 +979,7 @@ public final class ScreenT4Buffer {
                 }
                 if (BitmapFont8x16
                     .renderGlyphDiff(pixels, width, width, height, px, py, text.charAt(i), fgRgb24, bgRgb24)) {
+                    drawnContent = true;
                     int xStart = Math.max(0, px);
                     int xEnd = Math.min(width, px + BitmapFont8x16.GLYPH_WIDTH);
                     if (xStart < xEnd) {
@@ -957,6 +1016,51 @@ public final class ScreenT4Buffer {
             }
             dst.position(0);
             dst.limit(count * 4);
+        }
+    }
+
+    /**
+     * Atomically copies the full framebuffer into {@code dst} (packed 32-bit RGBA) and clears all
+     * dirty tile bits under a single {@link #lock} acquisition so concurrent updates cannot lose
+     * dirty notifications between full-frame readback and dirty-bit clearing.
+     *
+     * <p>
+     * Writes {@code [width, height, resolutionGeneration]} into {@code outMeta3} if provided
+     * (length &gt;= 3). Returns {@code false} (without clearing dirty bits) if {@code dst} does
+     * not have enough capacity for the current dimensions.
+     */
+    public boolean copyFullFrameRgbaAndClearDirty(ByteBuffer dst, int[] outMeta3) {
+        if (dst == null) {
+            return false;
+        }
+        synchronized (lock) {
+            int count = pixels.length;
+            int requiredBytes = count * 4;
+            if (outMeta3 != null && outMeta3.length >= 3) {
+                outMeta3[0] = this.width;
+                outMeta3[1] = this.height;
+                outMeta3[2] = this.resolutionGeneration;
+            }
+            if (dst.capacity() < requiredBytes) {
+                return false;
+            }
+            dst.clear();
+            IntBuffer ib = dst.asIntBuffer();
+            if (dst.order() == ByteOrder.LITTLE_ENDIAN) {
+                for (int i = 0; i < count; i++) {
+                    int p = pixels[i];
+                    ib.put(0xFF00_0000 | ((p & 0xFF) << 16) | (p & 0x0000_FF00) | ((p >>> 16) & 0xFF));
+                }
+            } else {
+                for (int i = 0; i < count; i++) {
+                    int p = pixels[i];
+                    ib.put(((p & 0x00FF_FFFF) << 8) | 0xFF);
+                }
+            }
+            dst.position(0);
+            dst.limit(requiredBytes);
+            Arrays.fill(dirtyTiles, 0L);
+            return true;
         }
     }
 

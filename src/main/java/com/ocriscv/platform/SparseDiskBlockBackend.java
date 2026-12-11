@@ -804,8 +804,9 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
         if (it.hasNext()) {
             Map.Entry<Long, CachedChunk> eldest = it.next();
             CachedChunk chunk = eldest.getValue();
-            it.remove();
+            // Flush dirty chunk BEFORE removing from cache so I/O errors never silently drop dirty data.
             writeBackChunkLocked(chunk);
+            it.remove();
         }
     }
 

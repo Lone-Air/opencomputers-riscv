@@ -74,6 +74,7 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
 
     private final Map<String, byte[]> syncedFiles = new LinkedHashMap<String, byte[]>();
     private final Set<String> syncedDirs = new LinkedHashSet<String>();
+    private final Set<String> unprojectedPathsLower = new HashSet<String>();
     private boolean dirty;
     private boolean closed;
 
@@ -86,6 +87,9 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
         final long lastModified;
         final List<SourceNode> children;
         int startCluster;
+        boolean allocated;
+        boolean projected;
+        boolean hasUnwalkedChildren;
 
         SourceNode(String name, String relPath, boolean directory, byte[] data, long lastModified) {
             this.name = name;
@@ -169,6 +173,7 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
         long floppyCap = safeSpaceTotal(ocFs);
         FatGeometry geom = chooseGeometry(floppyCap, budget.totalDataBytes);
         this.image = synthesizeFat16Image(root, geom, this.volumeLabel);
+        collectProjectedAndUnprojected(root, true);
     }
 
     private OcFloppyBlockBackend(FileSystem ocFs, String volumeLabel, boolean readOnly, byte[] exactImage) {
@@ -183,10 +188,19 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
         this.volumeLabel = sanitizeVolumeLabel(volumeLabel);
         this.useLeadingSlash = detectLeadingSlashPreference(ocFs);
         this.image = exactImage;
-        // Re-walk the current OC filesystem baseline so subsequent guest writes diff accurately.
+        // Re-walk the current OC filesystem baseline and only track entries that are actually projected
+        // in the restored FAT16 image so unprojected host entries are never deleted on future flushes.
         SourceNode root = new SourceNode("", "", true, null, 0L);
         WalkBudget budget = new WalkBudget();
         walkOcDirectory(root, "", 0, budget);
+        ParsedTree existing = parseModifiedFat16Image(exactImage);
+        if (existing != null && !existing.corrupt) {
+            reconcileProjectedFromParsed(root, existing);
+        } else {
+            FatGeometry geom = chooseGeometry(safeSpaceTotal(ocFs), budget.totalDataBytes);
+            synthesizeFat16Image(root, geom, this.volumeLabel);
+            collectProjectedAndUnprojected(root, true);
+        }
     }
 
     /**
@@ -287,9 +301,6 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
     // -------------------------------------------------------------------------
 
     private void walkOcDirectory(SourceNode parent, String relDir, int depth, WalkBudget budget) {
-        if (depth >= MAX_DEPTH || budget.totalEntries >= MAX_FILES) {
-            return;
-        }
         String[] rawChildren = listOcDir(relDir);
         if (rawChildren == null || rawChildren.length == 0) {
             return;
@@ -305,37 +316,139 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
             // FAT filesystems are case-insensitive; avoid colliding sibling entries.
             if (seenLower.add(clean.toLowerCase(Locale.ROOT))) {
                 names.add(clean);
+            } else {
+                String skippedRel = relDir.isEmpty() ? clean : (relDir + "/" + clean);
+                unprojectedPathsLower.add(skippedRel.toLowerCase(Locale.ROOT));
             }
         }
         Collections.sort(names);
 
-        for (int i = 0; i < names.size() && budget.totalEntries < MAX_FILES; i++) {
+        if (depth >= MAX_DEPTH) {
+            if (!names.isEmpty()) {
+                parent.hasUnwalkedChildren = true;
+                for (int i = 0; i < names.size(); i++) {
+                    String childRel = relDir.isEmpty() ? names.get(i) : (relDir + "/" + names.get(i));
+                    unprojectedPathsLower.add(childRel.toLowerCase(Locale.ROOT));
+                }
+            }
+            return;
+        }
+
+        for (int i = 0; i < names.size(); i++) {
             String childName = names.get(i);
             String childRel = relDir.isEmpty() ? childName : (relDir + "/" + childName);
+            if (budget.totalEntries >= MAX_FILES) {
+                parent.hasUnwalkedChildren = true;
+                unprojectedPathsLower.add(childRel.toLowerCase(Locale.ROOT));
+                continue;
+            }
             boolean isDir = ocIsDirectory(childRel);
             long mtime = ocLastModified(childRel);
-            budget.totalEntries++;
 
             if (isDir) {
+                budget.totalEntries++;
                 SourceNode dirNode = new SourceNode(childName, childRel, true, null, mtime);
                 parent.children.add(dirNode);
-                syncedDirs.add(childRel);
                 walkOcDirectory(dirNode, childRel, depth + 1, budget);
             } else {
                 long remaining = MAX_SOURCE_BYTES - budget.totalDataBytes;
                 if (remaining < 0L) {
                     remaining = 0L;
                 }
-                byte[] fileData = readOcFile(childRel, (int) Math.min(remaining, (long) Integer.MAX_VALUE));
+                byte[] fileData = readOcFileWithinLimit(childRel, (int) Math.min(remaining, (long) Integer.MAX_VALUE));
                 if (fileData == null) {
+                    parent.hasUnwalkedChildren = true;
+                    unprojectedPathsLower.add(childRel.toLowerCase(Locale.ROOT));
                     continue;
                 }
+                budget.totalEntries++;
                 budget.totalDataBytes += fileData.length;
                 SourceNode fileNode = new SourceNode(childName, childRel, false, fileData, mtime);
                 parent.children.add(fileNode);
-                syncedFiles.put(childRel, fileData);
             }
         }
+    }
+
+    private void collectProjectedAndUnprojected(SourceNode dir, boolean parentProjected) {
+        for (int i = 0; i < dir.children.size(); i++) {
+            SourceNode child = dir.children.get(i);
+            boolean isProjected = parentProjected && child.allocated
+                && (dir.relPath.isEmpty() ? child.projected : true);
+            if (isProjected) {
+                if (child.directory) {
+                    if (child.hasUnwalkedChildren || hasUnprojectedChild(child)) {
+                        unprojectedPathsLower.add(child.relPath.toLowerCase(Locale.ROOT));
+                    } else {
+                        syncedDirs.add(child.relPath);
+                    }
+                    collectProjectedAndUnprojected(child, true);
+                } else {
+                    syncedFiles.put(child.relPath, child.data);
+                }
+            } else {
+                markSubtreeUnprojected(child);
+            }
+        }
+    }
+
+    private static boolean hasUnprojectedChild(SourceNode dir) {
+        for (int i = 0; i < dir.children.size(); i++) {
+            SourceNode c = dir.children.get(i);
+            if (!c.allocated || c.hasUnwalkedChildren) {
+                return true;
+            }
+            if (c.directory && hasUnprojectedChild(c)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void markSubtreeUnprojected(SourceNode node) {
+        if (!node.relPath.isEmpty()) {
+            unprojectedPathsLower.add(node.relPath.toLowerCase(Locale.ROOT));
+        }
+        for (int i = 0; i < node.children.size(); i++) {
+            markSubtreeUnprojected(node.children.get(i));
+        }
+    }
+
+    private void reconcileProjectedFromParsed(SourceNode dir, ParsedTree parsed) {
+        for (int i = 0; i < dir.children.size(); i++) {
+            SourceNode child = dir.children.get(i);
+            if (child.directory) {
+                if (parsed.dirs.contains(child.relPath)) {
+                    if (child.hasUnwalkedChildren || hasUnprojectedInParsed(child, parsed)) {
+                        unprojectedPathsLower.add(child.relPath.toLowerCase(Locale.ROOT));
+                    } else {
+                        syncedDirs.add(child.relPath);
+                    }
+                    reconcileProjectedFromParsed(child, parsed);
+                } else {
+                    markSubtreeUnprojected(child);
+                }
+            } else {
+                if (parsed.files.containsKey(child.relPath)) {
+                    syncedFiles.put(child.relPath, child.data);
+                } else {
+                    unprojectedPathsLower.add(child.relPath.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+    }
+
+    private static boolean hasUnprojectedInParsed(SourceNode dir, ParsedTree parsed) {
+        for (int i = 0; i < dir.children.size(); i++) {
+            SourceNode c = dir.children.get(i);
+            if (c.directory) {
+                if (!parsed.dirs.contains(c.relPath) || c.hasUnwalkedChildren || hasUnprojectedInParsed(c, parsed)) {
+                    return true;
+                }
+            } else if (!parsed.files.containsKey(c.relPath)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private String formatOcPath(String relPath) {
@@ -395,7 +508,7 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
         return primary;
     }
 
-    private byte[] readOcFile(String relPath, int maxBytes) {
+    private byte[] readOcFileWithinLimit(String relPath, int maxBytes) {
         String p = resolveExistingOcPath(relPath);
         int handleId = -1;
         Handle handle = null;
@@ -408,14 +521,17 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
             ByteArrayOutputStream baos = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
             int total = 0;
-            while (total < maxBytes) {
+            while (true) {
                 int n = handle.read(buf);
                 if (n <= 0) {
                     break;
                 }
-                int take = Math.min(n, maxBytes - total);
-                baos.write(buf, 0, take);
-                total += take;
+                if (n > maxBytes - total) {
+                    // File exceeds remaining projection budget; skip rather than projecting truncated bytes.
+                    return null;
+                }
+                baos.write(buf, 0, n);
+                total += n;
             }
             return baos.toByteArray();
         } catch (Throwable ignored) {
@@ -621,12 +737,16 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
         Set<String> usedSfns = new HashSet<String>();
         for (int i = 0; i < root.children.size(); i++) {
             SourceNode child = root.children.get(i);
+            if (!child.allocated) {
+                continue;
+            }
             byte[] entryBlock = encodeDirEntry(child, usedSfns);
             if (pos + entryBlock.length > limit) {
                 break;
             }
             System.arraycopy(entryBlock, 0, img, pos, entryBlock.length);
             pos += entryBlock.length;
+            child.projected = true;
         }
     }
 
@@ -634,13 +754,17 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
         if (!node.directory) {
             if (node.data == null || node.data.length == 0) {
                 node.startCluster = 0;
+                node.allocated = true;
                 return;
             }
             int clusters = (node.data.length + geom.clusterSizeBytes - 1) / geom.clusterSizeBytes;
             int first = alloc.allocateChain(clusters);
             if (first >= 2) {
                 node.startCluster = first;
+                node.allocated = true;
                 alloc.writeChainData(first, node.data);
+            } else {
+                node.allocated = false;
             }
             return;
         }
@@ -662,9 +786,11 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
         int clusters = Math.max(1, (dirBytes + geom.clusterSizeBytes - 1) / geom.clusterSizeBytes);
         int dirCluster = alloc.allocateChain(clusters);
         if (dirCluster < 2) {
+            node.allocated = false;
             return;
         }
         node.startCluster = dirCluster;
+        node.allocated = true;
 
         // Recursively lay out children before serializing this directory's entries.
         for (int i = 0; i < node.children.size(); i++) {
@@ -688,8 +814,13 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
 
         Set<String> usedSfns = new HashSet<String>();
         for (int i = 0; i < node.children.size(); i++) {
-            byte[] encoded = encodeDirEntry(node.children.get(i), usedSfns);
+            SourceNode child = node.children.get(i);
+            if (!child.allocated) {
+                continue;
+            }
+            byte[] encoded = encodeDirEntry(child, usedSfns);
             dirBuf.write(encoded, 0, encoded.length);
+            child.projected = true;
         }
         alloc.writeChainData(dirCluster, dirBuf.toByteArray());
     }
@@ -1036,13 +1167,17 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
 
     private static void parseFat16Directory(byte[] img, int fatOffset, int fatBytes, int dataOffset, int clusterSize,
         int clusterCount, byte[] dirBytes, String parentRelPath, int depth, ParsedTree tree) {
-        if (tree.corrupt || depth > MAX_DEPTH) {
+        if (tree.corrupt) {
+            return;
+        }
+        if (depth > MAX_DEPTH) {
+            tree.corrupt = true;
             return;
         }
         List<LfnChunk> lfnChunks = new ArrayList<LfnChunk>();
 
         for (int off = 0; off + 32 <= dirBytes.length; off += 32) {
-            if (tree.corrupt || tree.entryCount >= MAX_FILES) {
+            if (tree.corrupt) {
                 return;
             }
             int first = dirBytes[off] & 0xFF;
@@ -1087,6 +1222,12 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
                 continue;
             }
 
+            if (tree.entryCount >= MAX_FILES) {
+                // Truncating parse at MAX_FILES would treat unvisited entries as deleted; abort sync cleanly.
+                tree.corrupt = true;
+                return;
+            }
+
             boolean isDir = (attr & ATTR_DIRECTORY) != 0;
             int startCluster = readU16LE(dirBytes, off + 26);
             long fileSize = readU32LE(dirBytes, off + 28);
@@ -1095,30 +1236,33 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
 
             if (isDir) {
                 tree.dirs.add(relPath);
-                if (startCluster >= 2 && depth < MAX_DEPTH) {
-                    byte[] subDirBytes = readFat16Chain(
+                if (startCluster < 2 || depth >= MAX_DEPTH) {
+                    // Unallocated directory cluster or depth truncation would orphan descendants -> abort sync.
+                    tree.corrupt = true;
+                    return;
+                }
+                byte[] subDirBytes = readFat16Chain(
+                    img,
+                    fatOffset,
+                    fatBytes,
+                    dataOffset,
+                    clusterSize,
+                    clusterCount,
+                    startCluster,
+                    (int) MAX_SOURCE_BYTES,
+                    tree);
+                if (subDirBytes != null && !tree.corrupt) {
+                    parseFat16Directory(
                         img,
                         fatOffset,
                         fatBytes,
                         dataOffset,
                         clusterSize,
                         clusterCount,
-                        startCluster,
-                        (int) MAX_SOURCE_BYTES,
+                        subDirBytes,
+                        relPath,
+                        depth + 1,
                         tree);
-                    if (subDirBytes != null && !tree.corrupt) {
-                        parseFat16Directory(
-                            img,
-                            fatOffset,
-                            fatBytes,
-                            dataOffset,
-                            clusterSize,
-                            clusterCount,
-                            subDirBytes,
-                            relPath,
-                            depth + 1,
-                            tree);
-                    }
                 }
             } else {
                 if (fileSize > MAX_SOURCE_BYTES) {
@@ -1243,10 +1387,11 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
     }
 
     private void syncParsedTreeToOcFs(ParsedTree parsed) {
-        // 1. Delete files removed by guest (or replaced by a directory).
+        // 1. Delete files removed by guest (or replaced by a directory), never touching unprojected host files.
         List<String> toDeleteFiles = new ArrayList<String>();
         for (String oldFile : syncedFiles.keySet()) {
-            if (!parsed.files.containsKey(oldFile)) {
+            if (!parsed.files.containsKey(oldFile)
+                && !unprojectedPathsLower.contains(oldFile.toLowerCase(Locale.ROOT))) {
                 toDeleteFiles.add(oldFile);
             }
         }
@@ -1258,10 +1403,10 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
             syncedFiles.remove(rel);
         }
 
-        // 2. Delete directories removed by guest (deepest-first).
+        // 2. Delete directories removed by guest (deepest-first), never touching unprojected host dirs.
         List<String> toDeleteDirs = new ArrayList<String>();
         for (String oldDir : syncedDirs) {
-            if (!parsed.dirs.contains(oldDir)) {
+            if (!parsed.dirs.contains(oldDir) && !unprojectedPathsLower.contains(oldDir.toLowerCase(Locale.ROOT))) {
                 toDeleteDirs.add(oldDir);
             }
         }
@@ -1283,7 +1428,7 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
         // 3. Create newly added directories (shallowest-first).
         List<String> toCreateDirs = new ArrayList<String>();
         for (String newDir : parsed.dirs) {
-            if (!syncedDirs.contains(newDir)) {
+            if (!syncedDirs.contains(newDir) && !unprojectedPathsLower.contains(newDir.toLowerCase(Locale.ROOT))) {
                 toCreateDirs.add(newDir);
             }
         }
@@ -1307,11 +1452,14 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
             } catch (Throwable ignored) {}
         }
 
-        // 4. Write newly added or modified files (respecting OC floppy capacity).
+        // 4. Write newly added or modified files (respecting OC floppy capacity and unprojected host entries).
         long spaceTotal = safeSpaceTotal(ocFs);
         Map<String, byte[]> updatedFiles = new HashMap<String, byte[]>();
         for (Map.Entry<String, byte[]> entry : parsed.files.entrySet()) {
             String rel = entry.getKey();
+            if (unprojectedPathsLower.contains(rel.toLowerCase(Locale.ROOT))) {
+                continue;
+            }
             byte[] newData = entry.getValue();
             byte[] oldData = syncedFiles.get(rel);
             if (oldData != null && Arrays.equals(oldData, newData)) {
@@ -1347,7 +1495,8 @@ public final class OcFloppyBlockBackend implements VirtioBlockDevice.BlockBacken
                     if (!ocFs.exists(ocPath)) {
                         ocFs.makeDirectory(ocPath);
                     }
-                    if (ocFs.exists(ocPath) && ocFs.isDirectory(ocPath)) {
+                    if (ocFs.exists(ocPath) && ocFs.isDirectory(ocPath)
+                        && !unprojectedPathsLower.contains(dirRel.toLowerCase(Locale.ROOT))) {
                         syncedDirs.add(dirRel);
                     }
                 } catch (Throwable ignored) {}

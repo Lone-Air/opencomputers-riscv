@@ -55,6 +55,7 @@ public class GuiScreenT4 extends GuiScreen {
     private int lastSentPx = -1;
     private int lastSentPy = -1;
     private int heldButtonsMask;
+    private final boolean[] heldKeys = new boolean[256];
     private boolean captureEscape;
     private long showKeyboardMissingUntilMs;
 
@@ -78,7 +79,7 @@ public class GuiScreenT4 extends GuiScreen {
             return null;
         }
         TileEntityScreenT4 orig = this.screen.getOrigin();
-        if (orig != null && !orig.isInvalid() && orig != this.screen) {
+        if (orig != null && !orig.isUnloadedOrInvalid() && orig != this.screen) {
             this.screen = orig;
             this.clientTexture = ScreenT4ClientHandler.getOrCreateTexture(orig);
         }
@@ -128,10 +129,24 @@ public class GuiScreenT4 extends GuiScreen {
             .sendToServer(new PacketScreenT4SyncRequest(orig.xCoord, orig.yCoord, orig.zCoord, true));
     }
 
+    private void releaseAllHeldKeys(TileEntityScreenT4 orig) {
+        for (int key = 1; key < heldKeys.length; key++) {
+            if (heldKeys[key]) {
+                heldKeys[key] = false;
+                if (orig != null) {
+                    ScreenT4Packets.getChannel()
+                        .sendToServer(
+                            PacketScreenT4Input.keyEvent(orig.xCoord, orig.yCoord, orig.zCoord, false, key, '\0', 0));
+                }
+            }
+        }
+    }
+
     @Override
     public void onGuiClosed() {
         Keyboard.enableRepeatEvents(false);
         TileEntityScreenT4 orig = resolveOrigin();
+        releaseAllHeldKeys(orig);
         if (orig != null) {
             if (heldButtonsMask != 0) {
                 int rx = Math.max(0, lastSentPx);
@@ -158,7 +173,7 @@ public class GuiScreenT4 extends GuiScreen {
     public void updateScreen() {
         super.updateScreen();
         TileEntityScreenT4 orig = resolveOrigin();
-        if (orig == null || orig.isInvalid() || mc == null || mc.thePlayer == null) {
+        if (orig == null || orig.isUnloadedOrInvalid() || mc == null || mc.thePlayer == null) {
             if (mc != null) {
                 mc.displayGuiScreen(null);
             }
@@ -336,8 +351,17 @@ public class GuiScreenT4 extends GuiScreen {
             if (!hasKb) {
                 if (pressed) {
                     showKeyboardMissingUntilMs = System.currentTimeMillis() + 1500L;
+                } else if (key > 0 && key < heldKeys.length && heldKeys[key]) {
+                    heldKeys[key] = false;
+                    ScreenT4Packets.getChannel()
+                        .sendToServer(
+                            PacketScreenT4Input
+                                .keyEvent(orig.xCoord, orig.yCoord, orig.zCoord, false, key, '\0', mods));
                 }
             } else {
+                if (key > 0 && key < heldKeys.length) {
+                    heldKeys[key] = pressed;
+                }
                 ScreenT4Packets.getChannel()
                     .sendToServer(
                         PacketScreenT4Input.keyEvent(orig.xCoord, orig.yCoord, orig.zCoord, pressed, key, typed, mods));

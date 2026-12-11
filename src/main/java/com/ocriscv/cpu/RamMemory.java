@@ -48,6 +48,7 @@ public final class RamMemory {
     private long sizeBytes;
     private byte[][] pages;
     private volatile long nativeHandle;
+    private volatile NativeExecutionSession.HandleGuard nativeGuard;
 
     public RamMemory(int sizeBytes) {
         this(RAM_BASE, (long) sizeBytes);
@@ -117,11 +118,25 @@ public final class RamMemory {
     }
 
     public boolean isNativeBacked() {
-        return nativeHandle != 0L;
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        return guard != null && guard.handle != 0L;
     }
 
     public long getNativeHandle() {
-        return nativeHandle;
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        return guard != null ? guard.handle : 0L;
+    }
+
+    /**
+     * Attaches a {@link NativeExecutionSession} so all subsequent RAM accesses share its
+     * lifecycle lock and can never race {@link NativeExecutionSession#close()}.
+     */
+    public void attachNativeSession(NativeExecutionSession session) {
+        if (session == null || !session.isOpen()) {
+            detachNativeHandle();
+            return;
+        }
+        attachNativeGuard(session.getHandleGuard());
     }
 
     /**
@@ -133,22 +148,88 @@ public final class RamMemory {
             detachNativeHandle();
             return;
         }
-        for (int i = 0; i < pages.length; i++) {
-            byte[] page = pages[i];
-            if (page != null) {
-                long addr = baseAddress + (((long) i) << PAGE_SHIFT);
-                NativeCpuBridge.writeRamBytes(handle, addr, page, 0, page.length);
-                pages[i] = null;
-            }
+        NativeExecutionSession.HandleGuard guard = NativeExecutionSession.lookupGuard(handle);
+        if (guard == null) {
+            guard = new NativeExecutionSession.HandleGuard(handle);
         }
-        this.nativeHandle = handle;
+        attachNativeGuard(guard);
+    }
+
+    private void attachNativeGuard(NativeExecutionSession.HandleGuard guard) {
+        guard.lock.readLock()
+            .lock();
+        try {
+            long h = guard.handle;
+            if (h == 0L) {
+                detachNativeHandle();
+                return;
+            }
+            for (int i = 0; i < pages.length; i++) {
+                byte[] page = pages[i];
+                if (page != null) {
+                    long addr = baseAddress + (((long) i) << PAGE_SHIFT);
+                    NativeCpuBridge.writeRamBytes(h, addr, page, 0, page.length);
+                    pages[i] = null;
+                }
+            }
+            this.nativeHandle = h;
+            this.nativeGuard = guard;
+        } finally {
+            guard.lock.readLock()
+                .unlock();
+        }
     }
 
     /**
      * Detaches any attached native RAM handle, reverting to pure-Java sparse backing storage.
      */
     public void detachNativeHandle() {
+        this.nativeGuard = null;
         this.nativeHandle = 0L;
+    }
+
+    /**
+     * Flushes the native TLB / SoftMMU / JIT VA cache if this RAM is attached to an open native
+     * execution context. Safe against concurrent teardown.
+     */
+    public void flushNativeTlb() {
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard == null) {
+            return;
+        }
+        guard.lock.readLock()
+            .lock();
+        try {
+            long h = guard.handle;
+            if (h != 0L) {
+                NativeCpuBridge.flushTlb(h);
+            }
+        } finally {
+            guard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    /**
+     * Flushes the native JIT code cache (and VA jump cache) if this RAM is attached to an open
+     * native execution context. Safe against concurrent teardown.
+     */
+    public void flushNativeJitCache() {
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard == null) {
+            return;
+        }
+        guard.lock.readLock()
+            .lock();
+        try {
+            long h = guard.handle;
+            if (h != 0L) {
+                NativeCpuBridge.flushJitCache(h);
+            }
+        } finally {
+            guard.lock.readLock()
+                .unlock();
+        }
     }
 
     /**
@@ -186,23 +267,37 @@ public final class RamMemory {
         }
         int totalPages = pageCountForSize(sizeBytes);
         int written = 0;
-        if (nativeHandle != 0L) {
-            if (NativeCpuBridge.getAllocatedPageCount(nativeHandle) > 0) {
-                for (int i = 0; i < totalPages; i++) {
-                    int len = pageLength(i);
-                    long addr = baseAddress + (((long) i) << PAGE_SHIFT);
-                    if (!NativeCpuBridge.readRamBytes(nativeHandle, addr, scratch64k, 0, len)) {
-                        throw new IOException("Native RAM read failed while snapshotting page " + i);
-                    }
-                    if (hasNonZeroByte(scratch64k, len)) {
-                        dos.writeInt(i);
-                        dos.writeInt(len);
-                        dos.write(scratch64k, 0, len);
-                        written++;
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        boolean handledNative = false;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    handledNative = true;
+                    if (NativeCpuBridge.getAllocatedPageCount(h) > 0) {
+                        for (int i = 0; i < totalPages; i++) {
+                            int len = pageLength(i);
+                            long addr = baseAddress + (((long) i) << PAGE_SHIFT);
+                            if (!NativeCpuBridge.readRamBytes(h, addr, scratch64k, 0, len)) {
+                                throw new IOException("Native RAM read failed while snapshotting page " + i);
+                            }
+                            if (hasNonZeroByte(scratch64k, len)) {
+                                dos.writeInt(i);
+                                dos.writeInt(len);
+                                dos.write(scratch64k, 0, len);
+                                written++;
+                            }
+                        }
                     }
                 }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
             }
-        } else {
+        }
+        if (!handledNative) {
             for (int i = 0; i < pages.length; i++) {
                 byte[] page = pages[i];
                 if (page != null && hasNonZeroByte(page, page.length)) {
@@ -268,13 +363,27 @@ public final class RamMemory {
                         + expectedLen);
             }
             dis.readFully(scratch64k, 0, pageLen);
-            if (nativeHandle != 0L) {
-                long addr = baseAddress + (((long) pageIndex) << PAGE_SHIFT);
-                if (!NativeCpuBridge.writeRamBytes(nativeHandle, addr, scratch64k, 0, pageLen)) {
-                    clear();
-                    throw new IOException("Native RAM write failed while restoring page " + pageIndex);
+            NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+            boolean wroteNative = false;
+            if (guard != null) {
+                guard.lock.readLock()
+                    .lock();
+                try {
+                    long h = guard.handle;
+                    if (h != 0L) {
+                        long addr = baseAddress + (((long) pageIndex) << PAGE_SHIFT);
+                        if (!NativeCpuBridge.writeRamBytes(h, addr, scratch64k, 0, pageLen)) {
+                            clear();
+                            throw new IOException("Native RAM write failed while restoring page " + pageIndex);
+                        }
+                        wroteNative = true;
+                    }
+                } finally {
+                    guard.lock.readLock()
+                        .unlock();
                 }
-            } else {
+            }
+            if (!wroteNative) {
                 byte[] page = new byte[expectedLen];
                 System.arraycopy(scratch64k, 0, page, 0, pageLen);
                 pages[pageIndex] = page;
@@ -289,8 +398,19 @@ public final class RamMemory {
      * Returns the number of currently allocated 64 KiB backing pages.
      */
     public int getAllocatedPageCount() {
-        if (nativeHandle != 0L) {
-            return NativeCpuBridge.getAllocatedPageCount(nativeHandle);
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    return NativeCpuBridge.getAllocatedPageCount(h);
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         int count = 0;
         for (int i = 0; i < pages.length; i++) {
@@ -302,9 +422,20 @@ public final class RamMemory {
     }
 
     public void clear() {
-        if (nativeHandle != 0L) {
-            NativeCpuBridge.clearRam(nativeHandle);
-            return;
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    NativeCpuBridge.clearRam(h);
+                    return;
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         Arrays.fill(pages, null);
     }
@@ -327,11 +458,22 @@ public final class RamMemory {
         if (newSizeBytes == sizeBytes) {
             return;
         }
-        if (nativeHandle != 0L) {
-            NativeCpuBridge.resizeRam(nativeHandle, newSizeBytes);
-            sizeBytes = newSizeBytes;
-            pages = new byte[pageCountForSize(newSizeBytes)][];
-            return;
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    NativeCpuBridge.resizeRam(h, newSizeBytes);
+                    sizeBytes = newSizeBytes;
+                    pages = new byte[pageCountForSize(newSizeBytes)][];
+                    return;
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         long oldSize = sizeBytes;
         int newPageCount = pageCountForSize(newSizeBytes);
@@ -373,8 +515,19 @@ public final class RamMemory {
 
     public int fetch16(long addr) throws TrapException {
         long off = translate(addr, 2, TrapException.CAUSE_INSN_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            return NativeCpuBridge.readRam16(nativeHandle, addr) & 0xFFFF;
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    return NativeCpuBridge.readRam16(h, addr) & 0xFFFF;
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 2) {
@@ -389,8 +542,19 @@ public final class RamMemory {
 
     public byte read8(long addr) throws TrapException {
         long off = translate(addr, 1, TrapException.CAUSE_LOAD_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            return (byte) NativeCpuBridge.readRamByte(nativeHandle, addr);
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    return (byte) NativeCpuBridge.readRamByte(h, addr);
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         byte[] page = pages[(int) (off >>> PAGE_SHIFT)];
         return page == null ? 0 : page[(int) (off & PAGE_MASK)];
@@ -398,8 +562,19 @@ public final class RamMemory {
 
     public short read16(long addr) throws TrapException {
         long off = translate(addr, 2, TrapException.CAUSE_LOAD_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            return (short) NativeCpuBridge.readRam16(nativeHandle, addr);
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    return (short) NativeCpuBridge.readRam16(h, addr);
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 2) {
@@ -414,8 +589,19 @@ public final class RamMemory {
 
     public int read32(long addr) throws TrapException {
         long off = translate(addr, 4, TrapException.CAUSE_LOAD_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            return NativeCpuBridge.readRam32(nativeHandle, addr);
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    return NativeCpuBridge.readRam32(h, addr);
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 4) {
@@ -434,8 +620,19 @@ public final class RamMemory {
 
     public long read64(long addr) throws TrapException {
         long off = translate(addr, 8, TrapException.CAUSE_LOAD_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            return NativeCpuBridge.readRam64(nativeHandle, addr);
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    return NativeCpuBridge.readRam64(h, addr);
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 8) {
@@ -462,9 +659,20 @@ public final class RamMemory {
 
     public void write8(long addr, int value) throws TrapException {
         long off = translate(addr, 1, TrapException.CAUSE_STORE_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            NativeCpuBridge.writeRam8(nativeHandle, addr, value);
-            return;
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    NativeCpuBridge.writeRam8(h, addr, value);
+                    return;
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         byte[] page = getOrAllocPage((int) (off >>> PAGE_SHIFT));
         page[(int) (off & PAGE_MASK)] = (byte) value;
@@ -472,9 +680,20 @@ public final class RamMemory {
 
     public void write16(long addr, int value) throws TrapException {
         long off = translate(addr, 2, TrapException.CAUSE_STORE_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            NativeCpuBridge.writeRam16(nativeHandle, addr, value);
-            return;
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    NativeCpuBridge.writeRam16(h, addr, value);
+                    return;
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 2) {
@@ -489,9 +708,20 @@ public final class RamMemory {
 
     public void write32(long addr, int value) throws TrapException {
         long off = translate(addr, 4, TrapException.CAUSE_STORE_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            NativeCpuBridge.writeRam32(nativeHandle, addr, value);
-            return;
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    NativeCpuBridge.writeRam32(h, addr, value);
+                    return;
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 4) {
@@ -510,9 +740,20 @@ public final class RamMemory {
 
     public void write64(long addr, long value) throws TrapException {
         long off = translate(addr, 8, TrapException.CAUSE_STORE_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            NativeCpuBridge.writeRam64(nativeHandle, addr, value);
-            return;
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    NativeCpuBridge.writeRam64(h, addr, value);
+                    return;
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         int pageOff = (int) (off & PAGE_MASK);
         if (pageOff <= PAGE_SIZE - 8) {
@@ -539,6 +780,9 @@ public final class RamMemory {
         if (length == 0) {
             return new byte[0];
         }
+        // Validate physical address range BEFORE allocating new byte[length] so malformed lengths
+        // raise TrapException instead of exhausting JVM heap with OutOfMemoryError.
+        translate(addr, length, TrapException.CAUSE_LOAD_ACCESS_FAULT);
         byte[] out = new byte[length];
         readBytes(addr, out, 0, length);
         return out;
@@ -559,14 +803,25 @@ public final class RamMemory {
             throw new TrapException(TrapException.CAUSE_LOAD_ACCESS_FAULT, addr, "Invalid destination buffer range");
         }
         long off = translate(addr, length, TrapException.CAUSE_LOAD_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            if (!NativeCpuBridge.readRamBytes(nativeHandle, addr, dst, dstOff, length)) {
-                throw new TrapException(
-                    TrapException.CAUSE_LOAD_ACCESS_FAULT,
-                    addr,
-                    String.format("Native RAM read failed: addr=0x%016x length=%d", addr, length));
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    if (!NativeCpuBridge.readRamBytes(h, addr, dst, dstOff, length)) {
+                        throw new TrapException(
+                            TrapException.CAUSE_LOAD_ACCESS_FAULT,
+                            addr,
+                            String.format("Native RAM read failed: addr=0x%016x length=%d", addr, length));
+                    }
+                    return;
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
             }
-            return;
         }
         int remaining = length;
         int outPos = dstOff;
@@ -595,14 +850,25 @@ public final class RamMemory {
             return;
         }
         long off = translate(addr, length, TrapException.CAUSE_STORE_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            if (!NativeCpuBridge.writeRamBytes(nativeHandle, addr, src, srcOff, length)) {
-                throw new TrapException(
-                    TrapException.CAUSE_STORE_ACCESS_FAULT,
-                    addr,
-                    String.format("Native RAM write failed: addr=0x%016x length=%d", addr, length));
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    if (!NativeCpuBridge.writeRamBytes(h, addr, src, srcOff, length)) {
+                        throw new TrapException(
+                            TrapException.CAUSE_STORE_ACCESS_FAULT,
+                            addr,
+                            String.format("Native RAM write failed: addr=0x%016x length=%d", addr, length));
+                    }
+                    return;
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
             }
-            return;
         }
         int remaining = length;
         int curSrc = srcOff;
@@ -628,14 +894,25 @@ public final class RamMemory {
             return;
         }
         long off = translate(addr, length, TrapException.CAUSE_STORE_ACCESS_FAULT);
-        if (nativeHandle != 0L) {
-            if (!NativeCpuBridge.zeroRamBytes(nativeHandle, addr, length)) {
-                throw new TrapException(
-                    TrapException.CAUSE_STORE_ACCESS_FAULT,
-                    addr,
-                    String.format("Native RAM zero failed: addr=0x%016x length=%d", addr, length));
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    if (!NativeCpuBridge.zeroRamBytes(h, addr, length)) {
+                        throw new TrapException(
+                            TrapException.CAUSE_STORE_ACCESS_FAULT,
+                            addr,
+                            String.format("Native RAM zero failed: addr=0x%016x length=%d", addr, length));
+                    }
+                    return;
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
             }
-            return;
         }
         int remaining = length;
         long cur = off;
@@ -661,10 +938,27 @@ public final class RamMemory {
         nbt.setInteger(NBT_SIZE, (int) Math.min(sizeBytes, (long) Integer.MAX_VALUE));
         nbt.setLong(NBT_SIZE_LONG, sizeBytes);
         nbt.removeTag(NBT_LEGACY_DATA);
-        if (nativeHandle != 0L) {
-            byte[] rawSparse = NativeCpuBridge.exportRamSparse(nativeHandle);
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
+        byte[] rawSparse = null;
+        boolean exportedNative = false;
+        if (guard != null) {
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h != 0L) {
+                    exportedNative = true;
+                    rawSparse = NativeCpuBridge.exportRamSparse(h);
+                }
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
+        }
+        if (exportedNative) {
             if (rawSparse == null) {
-                rawSparse = new byte[] { 0, 0, 0, 0 };
+                throw new IllegalStateException(
+                    "Native sparse RAM export returned null (serialized size exceeds 2 GiB limit or OOM)");
             }
             Deflater deflater = new Deflater(Deflater.BEST_SPEED);
             try {
@@ -706,18 +1000,17 @@ public final class RamMemory {
     }
 
     public void load(NBTTagCompound nbt) {
+        NativeExecutionSession.HandleGuard guard = this.nativeGuard;
         if (nbt.hasKey(NBT_SPARSE_DATA)) {
-            if (nativeHandle != 0L) {
-                loadSparseNative(nbt);
-            } else {
-                loadSparse(nbt);
+            if (guard != null && loadSparseNative(nbt, guard)) {
+                return;
             }
+            loadSparse(nbt);
         } else if (nbt.hasKey(NBT_LEGACY_DATA)) {
-            if (nativeHandle != 0L) {
-                loadLegacyNative(nbt);
-            } else {
-                loadLegacy(nbt);
+            if (guard != null && loadLegacyNative(nbt, guard)) {
+                return;
             }
+            loadLegacy(nbt);
         }
     }
 
@@ -728,17 +1021,29 @@ public final class RamMemory {
         return (long) nbt.getInteger(NBT_SIZE);
     }
 
-    private void loadSparseNative(NBTTagCompound nbt) {
+    private boolean loadSparseNative(NBTTagCompound nbt, NativeExecutionSession.HandleGuard guard) {
         long savedSize = readSavedRamSize(nbt);
         if (savedSize == 0L) {
-            clear();
-            return;
+            guard.lock.readLock()
+                .lock();
+            try {
+                long h = guard.handle;
+                if (h == 0L) {
+                    return false;
+                }
+                NativeCpuBridge.clearRam(h);
+                return true;
+            } finally {
+                guard.lock.readLock()
+                    .unlock();
+            }
         }
         if (savedSize < 0L || savedSize > sizeBytes) {
-            return;
+            return guard.handle != 0L;
         }
         byte[] compressed = nbt.getByteArray(NBT_SPARSE_DATA);
         Inflater inflater = new Inflater();
+        byte[] decompressed = null;
         try {
             ByteArrayInputStream bais = new ByteArrayInputStream(compressed);
             InflaterInputStream infIn = new InflaterInputStream(bais, inflater);
@@ -750,55 +1055,84 @@ public final class RamMemory {
                     baos.write(buf, 0, n);
                 }
             }
-            NativeCpuBridge.importRamSparse(nativeHandle, baos.toByteArray());
+            decompressed = baos.toByteArray();
         } catch (IOException ignored) {
-            clear();
+            decompressed = null;
         } finally {
             inflater.end();
+        }
+        guard.lock.readLock()
+            .lock();
+        try {
+            long h = guard.handle;
+            if (h == 0L) {
+                return false;
+            }
+            if (decompressed != null) {
+                NativeCpuBridge.importRamSparse(h, decompressed);
+            } else {
+                NativeCpuBridge.clearRam(h);
+            }
+            return true;
+        } finally {
+            guard.lock.readLock()
+                .unlock();
         }
     }
 
-    private void loadLegacyNative(NBTTagCompound nbt) {
+    private boolean loadLegacyNative(NBTTagCompound nbt, NativeExecutionSession.HandleGuard guard) {
         int savedSize = nbt.getInteger(NBT_SIZE);
         if (savedSize <= 0 || savedSize > sizeBytes) {
-            return;
+            return guard.handle != 0L;
         }
         byte[] compressed = nbt.getByteArray(NBT_LEGACY_DATA);
-        Inflater inflater = new Inflater();
+        guard.lock.readLock()
+            .lock();
         try {
-            inflater.setInput(compressed);
-            clear();
-            byte[] pageBuf = new byte[PAGE_SIZE];
-            int totalRead = 0;
-            int pageIdx = 0;
-            while (totalRead < savedSize && !inflater.finished()) {
-                int want = Math.min(PAGE_SIZE, savedSize - totalRead);
-                int filled = 0;
-                while (filled < want && !inflater.finished()) {
-                    int n = inflater.inflate(pageBuf, filled, want - filled);
-                    if (n == 0) {
-                        if (inflater.needsInput() || inflater.needsDictionary()) {
-                            break;
-                        }
-                    }
-                    filled += n;
-                }
-                if (filled == 0) {
-                    break;
-                }
-                if (hasNonZeroByte(pageBuf, filled)) {
-                    int expectedLen = pageLength(pageIdx);
-                    int copyLen = Math.min(filled, expectedLen);
-                    long addr = baseAddress + (((long) pageIdx) << PAGE_SHIFT);
-                    NativeCpuBridge.writeRamBytes(nativeHandle, addr, pageBuf, 0, copyLen);
-                }
-                totalRead += filled;
-                pageIdx++;
+            long h = guard.handle;
+            if (h == 0L) {
+                return false;
             }
-        } catch (DataFormatException ignored) {
-            clear();
+            Inflater inflater = new Inflater();
+            try {
+                inflater.setInput(compressed);
+                NativeCpuBridge.clearRam(h);
+                byte[] pageBuf = new byte[PAGE_SIZE];
+                int totalRead = 0;
+                int pageIdx = 0;
+                while (totalRead < savedSize && !inflater.finished()) {
+                    int want = Math.min(PAGE_SIZE, savedSize - totalRead);
+                    int filled = 0;
+                    while (filled < want && !inflater.finished()) {
+                        int n = inflater.inflate(pageBuf, filled, want - filled);
+                        if (n == 0) {
+                            if (inflater.needsInput() || inflater.needsDictionary()) {
+                                break;
+                            }
+                        }
+                        filled += n;
+                    }
+                    if (filled == 0) {
+                        break;
+                    }
+                    if (hasNonZeroByte(pageBuf, filled)) {
+                        int expectedLen = pageLength(pageIdx);
+                        int copyLen = Math.min(filled, expectedLen);
+                        long addr = baseAddress + (((long) pageIdx) << PAGE_SHIFT);
+                        NativeCpuBridge.writeRamBytes(h, addr, pageBuf, 0, copyLen);
+                    }
+                    totalRead += filled;
+                    pageIdx++;
+                }
+            } catch (DataFormatException ignored) {
+                NativeCpuBridge.clearRam(h);
+            } finally {
+                inflater.end();
+            }
+            return true;
         } finally {
-            inflater.end();
+            guard.lock.readLock()
+                .unlock();
         }
     }
 

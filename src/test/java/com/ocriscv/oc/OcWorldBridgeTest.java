@@ -14,6 +14,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.lang.annotation.Annotation;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -36,6 +37,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
@@ -44,7 +46,9 @@ import net.minecraft.nbt.NBTTagString;
 
 import org.junit.Test;
 
+import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
+import com.ocriscv.cpu.NativeLoader;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.platform.DeviceTreeBuilder;
@@ -3072,5 +3076,840 @@ public class OcWorldBridgeTest {
         dst[off + 1] = (byte) ((val >>> 8) & 0xFF);
         dst[off + 2] = (byte) ((val >>> 16) & 0xFF);
         dst[off + 3] = (byte) ((val >>> 24) & 0xFF);
+    }
+
+    /**
+     * Regression for v0.14.2 #3: server-thread {@link VirtioOcBridgeDevice#drainServerThreadCalls}
+     * with {@code flushRxNow == false} must enqueue OCB1 replies without writing guest RAM or
+     * asserting PLIC IRQ until the OC worker thread calls {@link VirtioOcBridgeDevice#poll()}.
+     */
+    @Test
+    public void testDeferredServerThreadOcBridgeDrainDoesNotTouchGuestRamUntilWorkerPoll() throws Exception {
+        MockBridgeFixture fx = new MockBridgeFixture();
+        fx.doHandshakeAndOpen();
+        int rxUsedBefore = fx.rxUsedCount();
+        fx.sendReq(VirtioOcBridgeDevice.OP_COMPONENT_INVOKE, 77, "rs-0001", "slowOp", new Object[] { "deferred" });
+        assertEquals(rxUsedBefore, fx.rxUsedCount());
+        assertEquals(1, fx.dev.getPendingServerCallCount());
+        fx.clearIrq();
+
+        // Server-thread drain with flushRxNow=false: executes callback and queues RX bytes, ZERO guest RAM DMA!
+        int emitted = fx.dev.drainServerThreadCalls(16, 2_000_000L, false);
+        assertEquals(1, emitted);
+        assertEquals("Deferred server drain must NOT advance guest RAM RX used ring", rxUsedBefore, fx.rxUsedCount());
+        assertTrue("Deferred server drain must buffer reply in port RX queue", fx.dev.getPendingPortRxBytes() > 0);
+        assertFalse(
+            "Deferred server drain must NOT assert PLIC IRQ before worker poll()",
+            fx.plic.isIrqPending(VirtioOcBridgeDevice.IRQ_NUM));
+
+        // Worker thread poll(): flushes RX virtqueue into guest RAM and asserts PLIC IRQ 14!
+        fx.dev.poll();
+        assertEquals(0, fx.dev.getPendingPortRxBytes());
+        assertTrue("Worker poll() must advance guest RAM RX used ring", fx.rxUsedCount() > rxUsedBefore);
+        assertTrue("Worker poll() must assert PLIC IRQ 14", fx.plic.isIrqPending(VirtioOcBridgeDevice.IRQ_NUM));
+
+        Object[] reply = fx.readReply(77, VirtioOcBridgeDevice.OP_COMPONENT_INVOKE);
+        assertEquals(Boolean.TRUE, reply[0]);
+        assertArrayEquals(new Object[] { "slow:deferred" }, (Object[]) reply[1]);
+
+        // 2. End-to-end native-mode RiscVArchitecture deferral check
+        if (NativeLoader.isAvailable()) {
+            boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+            OcRiscVConfig.enableNativeAccelerator = true;
+            try {
+                byte[] tinyKernel = new byte[128];
+                putLe32(tinyKernel, 0x00, 0x0400_006F);
+                putLe32(tinyKernel, 0x08, 0x0020_0000);
+                putLe32(tinyKernel, 0x10, tinyKernel.length);
+                tinyKernel[0x30] = 'R';
+                tinyKernel[0x31] = 'I';
+                tinyKernel[0x32] = 'S';
+                tinyKernel[0x33] = 'C';
+                tinyKernel[0x34] = 'V';
+                putLe32(tinyKernel, 0x40, 0x1050_0073); // wfi
+                putLe32(tinyKernel, 0x44, 0xFFDFF06F); // j -4
+                String eepromAddr = "eep-def-01";
+                String fsAddr = "fs-def-01";
+                String bridgeAddr = "br-def-01";
+                OcBridgeEnvironment bridgeEnv = new OcBridgeEnvironment(null);
+                Map<String, String> comps = new LinkedHashMap<String, String>();
+                comps.put(eepromAddr, "eeprom");
+                comps.put(fsAddr, "filesystem");
+                comps.put(bridgeAddr, OcBridgeEnvironment.COMPONENT_NAME);
+                Map<String, Component> byAddr = new HashMap<String, Component>();
+                byAddr.put(bridgeAddr, mockComponent(bridgeAddr, OcBridgeEnvironment.COMPONENT_NAME, bridgeEnv));
+                Queue<Signal> sigQueue = new ArrayDeque<Signal>();
+
+                RiscVArchitecture arch = new RiscVArchitecture(
+                    mockBootableMachine(comps, byAddr, eepromAddr, fsAddr, tinyKernel, sigQueue)) {
+
+                    @Override
+                    protected long computeInstalledMemoryBytes(Iterable<ItemStack> c) {
+                        return 16L * 1024L * 1024L;
+                    }
+                };
+                try {
+                    assertTrue(arch.initialize());
+                    bootToLinux(arch);
+                    assertTrue(arch.isLinuxMode());
+                    assertNotNull("Expected native session active", arch.getNativeSession());
+                    VirtioOcBridgeDevice liveBridge = arch.getVirtioOcBridge();
+                    assertNotNull(liveBridge);
+                    RamMemory liveRam = arch.getCpu()
+                        .getRam();
+                    LargeBridgeHelper liveHelper = new LargeBridgeHelper(liveRam, liveBridge);
+                    liveHelper.handshakeAndOpen();
+                    int usedBefore = liveHelper.qPortRx.getUsedIdx(liveRam);
+
+                    // OP_COMPUTER_BEEP queues onto pendingServerCalls (server-thread execution!)
+                    liveHelper
+                        .sendReq(VirtioOcBridgeDevice.OP_COMPUTER_BEEP, 88, Integer.valueOf(440), Double.valueOf(0.1));
+                    assertEquals(1, liveBridge.getPendingServerCallCount());
+                    assertEquals(usedBefore, liveHelper.qPortRx.getUsedIdx(liveRam));
+
+                    int drained = arch.drainOcBridgeOnServerThread();
+                    assertEquals(1, drained);
+                    assertTrue(
+                        "Native-mode server-thread OC Bridge drain must set pendingVirtioInputFlush",
+                        arch.isPendingVirtioInputFlush());
+                    assertEquals(
+                        "Native-mode server-thread OC Bridge drain must NOT write guest RAM RX ring",
+                        usedBefore,
+                        liveHelper.qPortRx.getUsedIdx(liveRam));
+                    assertTrue(
+                        "Deferred OC Bridge reply must remain buffered for OC worker thread",
+                        liveBridge.getPendingPortRxBytes() > 0);
+
+                    arch.pollVirtioNet();
+                    assertFalse("pollVirtioNet() must clear pendingVirtioInputFlush", arch.isPendingVirtioInputFlush());
+                    assertEquals(0, liveBridge.getPendingPortRxBytes());
+                    assertTrue(
+                        "pollVirtioNet() must deliver deferred OC Bridge reply to guest RAM",
+                        liveHelper.qPortRx.getUsedIdx(liveRam) > usedBefore);
+                    Object[] liveReply = liveHelper.readReply(88, VirtioOcBridgeDevice.OP_COMPUTER_BEEP);
+                    assertEquals(Boolean.TRUE, liveReply[0]);
+                } finally {
+                    arch.close();
+                }
+            } finally {
+                OcRiscVConfig.enableNativeAccelerator = prevNative;
+            }
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 #18:
+     * (1) Cross-session OCB1 reply injection TOCTOU: an in-flight indirect RPC from Session A
+     * completing after {@code PORT_OPEN=0} + Session B {@code PORT_OPEN=1} must NEVER inject its
+     * reply or Value handles into Session B's stream.
+     * (2) Concurrent {@code OP_VALUE_DISPOSE} vs active server-thread {@code Value.call()} must
+     * defer {@code Value.dispose()} until the active invocation returns (zero concurrent
+     * dispose/call), while cancelling queued calls with {@code "value handle disposed"}.
+     */
+    @Test
+    public void testCrossSessionReplyInjectionPreventedAndConcurrentValueDisposeRaceSafe() throws Exception {
+        final CountDownLatch slowEntered = new CountDownLatch(1);
+        final CountDownLatch slowRelease = new CountDownLatch(1);
+        final AtomicInteger staleValueDisposed = new AtomicInteger(0);
+        final Value staleReturnedValue = new AbstractValue() {
+
+            @Override
+            public void dispose(Context context) {
+                staleValueDisposed.incrementAndGet();
+            }
+        };
+
+        final CountDownLatch valCallEntered = new CountDownLatch(1);
+        final CountDownLatch valCallRelease = new CountDownLatch(1);
+        final AtomicBoolean valInCall = new AtomicBoolean(false);
+        final AtomicBoolean disposedConcurrentlyDuringCall = new AtomicBoolean(false);
+        final AtomicInteger trackedValDisposed = new AtomicInteger(0);
+        final AtomicInteger trackedValCallCount = new AtomicInteger(0);
+        final Value guardedValue = new AbstractValue() {
+
+            @Override
+            public Object[] call(Context context, Arguments arguments) {
+                trackedValCallCount.incrementAndGet();
+                valInCall.set(true);
+                valCallEntered.countDown();
+                try {
+                    valCallRelease.await(3L, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread()
+                        .interrupt();
+                } finally {
+                    if (trackedValDisposed.get() > 0) {
+                        disposedConcurrentlyDuringCall.set(true);
+                    }
+                    valInCall.set(false);
+                }
+                return new Object[] { "call-finished" };
+            }
+
+            @Override
+            public void dispose(Context context) {
+                if (valInCall.get()) {
+                    disposedConcurrentlyDuringCall.set(true);
+                }
+                trackedValDisposed.incrementAndGet();
+            }
+        };
+
+        final Map<String, Callback> compMethods = new LinkedHashMap<String, Callback>();
+        compMethods.put("blockingSlow", mockCallback(false, false, false, "blocking slow"));
+        compMethods.put("getGuardedValue", mockCallback(true, false, false, "get guarded value"));
+        final Environment compHost = mockEnvironment();
+        final Component comp = new RealStyleComponent("comp-race", "test", compHost, compMethods) {
+
+            @Override
+            public Object[] invoke(String method, Context context, Object... args) throws Exception {
+                if ("blockingSlow".equals(method)) {
+                    slowEntered.countDown();
+                    slowRelease.await(3L, TimeUnit.SECONDS);
+                    return new Object[] { "from-session-A", staleReturnedValue };
+                }
+                if ("getGuardedValue".equals(method)) {
+                    return new Object[] { guardedValue };
+                }
+                throw new IllegalArgumentException("unknown method: " + method);
+            }
+        };
+        final Map<String, String> compTypes = Collections.singletonMap("comp-race", "test");
+        final Machine machine = (Machine) Proxy.newProxyInstance(
+            Machine.class.getClassLoader(),
+            new Class<?>[] { Machine.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String m = method.getName();
+                    if ("components".equals(m)) return compTypes;
+                    if ("isRunning".equals(m)) return Boolean.TRUE;
+                    if ("methods".equals(m) && args != null && args.length == 1) {
+                        if (args[0] == compHost) return compMethods;
+                        return Collections.emptyMap();
+                    }
+                    return null;
+                }
+            });
+
+        RamMemory ram = new RamMemory(8 * 1024 * 1024);
+        PlicDevice plic = new PlicDevice();
+        VirtioOcBridgeDevice dev = new VirtioOcBridgeDevice(ram, plic, new VirtioOcBridgeDevice.BridgeHost() {
+
+            @Override
+            public Machine getMachine() {
+                return machine;
+            }
+
+            @Override
+            public Component findVisibleComponent(String address) {
+                return "comp-race".equals(address) ? comp : null;
+            }
+
+            @Override
+            public long getTotalMemoryBytes() {
+                return 8L * 1024L * 1024L;
+            }
+
+            @Override
+            public long getFreeMemoryBytes() {
+                return 4L * 1024L * 1024L;
+            }
+
+            @Override
+            public void requestPower(boolean reboot) {}
+        });
+        LargeBridgeHelper h = new LargeBridgeHelper(ram, dev);
+        h.handshakeAndOpen();
+
+        // 1. Session A queues blocking indirect RPC with reqId=1; server thread starts executing it
+        h.sendReq(VirtioOcBridgeDevice.OP_COMPONENT_INVOKE, 1, "comp-race", "blockingSlow", new Object[0]);
+        final AtomicInteger drainAResult = new AtomicInteger(-1);
+        Thread srvThreadA = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                drainAResult.set(dev.drainServerThreadCalls());
+            }
+        }, "test-ocb-session-race");
+        srvThreadA.start();
+        assertTrue("Server thread must enter Session A callback", slowEntered.await(2L, TimeUnit.SECONDS));
+
+        // While Session A's callback is mid-flight, Process A closes port and Process B opens port!
+        sendCtrlTx(ram, dev, h.qCtrlTx, h.ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 6, 0, null));
+        sendCtrlTx(ram, dev, h.qCtrlTx, h.ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 6, 1, null));
+
+        // Release Session A's callback so it returns ("from-session-A", staleReturnedValue)
+        slowRelease.countDown();
+        srvThreadA.join(3000L);
+        assertFalse(srvThreadA.isAlive());
+        assertEquals("Stale Session A reply must NOT be emitted into Session B", 0, drainAResult.get());
+        assertEquals("Session B must have 0 leaked Value handles from Session A", 0, dev.getActiveValueHandleCount());
+        assertEquals("Stale Value returned after Session A close must be disposed", 1, staleValueDisposed.get());
+
+        // Process B sends OP_PING with reqId=1 -> MUST receive its own "pong" cleanly!
+        Object[] pingB = h.rpc(VirtioOcBridgeDevice.OP_PING, 1);
+        assertEquals(Boolean.TRUE, pingB[0]);
+        assertEquals("pong", pingB[1]);
+
+        // 2. Concurrent OP_VALUE_DISPOSE vs active server-thread Value.call() + queued call cancellation
+        Object[] gotVal = h
+            .rpc(VirtioOcBridgeDevice.OP_COMPONENT_INVOKE, 2, "comp-race", "getGuardedValue", new Object[0]);
+        assertEquals(Boolean.TRUE, gotVal[0]);
+        assertEquals(1, dev.getActiveValueHandleCount());
+
+        // Queue TWO OP_VALUE_CALL requests on handle 1 (reqId=10 enters Value.call(), reqId=11 waits in queue)
+        h.sendReq(VirtioOcBridgeDevice.OP_VALUE_CALL, 10, Integer.valueOf(1), new Object[0]);
+        h.sendReq(VirtioOcBridgeDevice.OP_VALUE_CALL, 11, Integer.valueOf(1), new Object[0]);
+        assertEquals(2, dev.getPendingServerCallCount());
+
+        Thread srvThreadVal = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                dev.drainServerThreadCalls(1, 0L, true);
+            }
+        }, "test-ocb-value-dispose-race");
+        srvThreadVal.start();
+        assertTrue("Server thread must enter Value.call()", valCallEntered.await(2L, TimeUnit.SECONDS));
+
+        // While reqId=10 is actively INSIDE Value.call(), worker thread sends OP_VALUE_DISPOSE(handle=1)!
+        h.sendReq(VirtioOcBridgeDevice.OP_VALUE_DISPOSE, 12, Integer.valueOf(1));
+
+        // Verify: queued reqId=11 cancelled with error, OP_VALUE_DISPOSE succeeded, handle removed,
+        // AND dispose() was DEFERRED (NOT invoked concurrently while Value.call() is active!)
+        Object[] cancelled11 = h.readReply(11, VirtioOcBridgeDevice.OP_VALUE_CALL);
+        assertEquals(Boolean.FALSE, cancelled11[0]);
+        assertTrue(
+            "Queued call for disposed handle must fail with value handle disposed",
+            String.valueOf(cancelled11[1])
+                .contains("disposed"));
+        Object[] disp12 = h.readReply(12, VirtioOcBridgeDevice.OP_VALUE_DISPOSE);
+        assertEquals(Boolean.TRUE, disp12[0]);
+        assertEquals(0, dev.getActiveValueHandleCount());
+        assertEquals("Value.dispose() MUST NOT run while Value.call() is still executing", 0, trackedValDisposed.get());
+
+        // Release reqId=10 so Value.call() exits -> Value.dispose() MUST execute exactly once immediately after!
+        valCallRelease.countDown();
+        srvThreadVal.join(3000L);
+        assertFalse(srvThreadVal.isAlive());
+        assertFalse("Value.dispose() must NEVER overlap active Value.call()", disposedConcurrentlyDuringCall.get());
+        assertEquals("Value.dispose() must run exactly once after active call returns", 1, trackedValDisposed.get());
+        assertEquals("Cancelled reqId=11 must NEVER execute on disposed Value", 1, trackedValCallCount.get());
+        Object[] call10 = h.readReply(10, VirtioOcBridgeDevice.OP_VALUE_CALL);
+        assertEquals(Boolean.TRUE, call10[0]);
+        assertArrayEquals(new Object[] { "call-finished" }, (Object[]) call10[1]);
+    }
+
+    /**
+     * Regression for v0.14.2 #40:
+     * (1) Snapshot {@code save()}/{@code load()} preserves partial TX parser state (mid-header &amp;
+     * mid-payload), {@code pendingSignalWaits}, and emits {@code "snapshot restored; retry"} for
+     * interrupted {@code pendingServerCalls}.
+     * (2) RX saturation prioritizes RPC replies over droppable async {@code 0x8022} signals and
+     * buffers overflow replies in {@code deferredReplies} instead of silently dropping them.
+     * (3) Encoding a {@code >1 MiB} reply rolls back and disposes newly-registered {@code Value} handles.
+     */
+    @Test
+    public void testOcBridgeSnapshotPersistenceRxSaturationBackpressureAndOversizedValueRollback() throws Exception {
+        // Part A: Snapshot save()/load() with mid-header split, pendingSignalWait, and pendingServerCall
+        MockBridgeFixture fx = new MockBridgeFixture();
+        fx.doHandshakeAndOpen();
+
+        // 1. Queue indirect server call (reqId=41)
+        fx.sendReq(VirtioOcBridgeDevice.OP_COMPONENT_INVOKE, 41, "rs-0001", "slowOp", new Object[] { "interrupted" });
+        assertEquals(1, fx.dev.getPendingServerCallCount());
+
+        // 2. Queue blocking SIGNAL_PULL wait (reqId=42)
+        fx.sendReq(VirtioOcBridgeDevice.OP_SIGNAL_PULL, 42, Integer.valueOf(5000), "snap_sig");
+        assertEquals(1, fx.dev.getPendingSignalWaitCount());
+
+        // 3. Feed first 10 bytes of a 16-byte OP_PING(reqId=43) frame header!
+        byte[] pingFrame = VirtioOcBridgeDevice.buildRequestFrame(VirtioOcBridgeDevice.OP_PING, 43, new byte[0]);
+        byte[] part1 = new byte[10];
+        byte[] part2 = new byte[pingFrame.length - 10];
+        System.arraycopy(pingFrame, 0, part1, 0, 10);
+        System.arraycopy(pingFrame, 10, part2, 0, part2.length);
+        fx.sendRawPortTx(part1);
+        assertEquals(10, fx.dev.getPendingHeaderBytes());
+
+        NBTTagCompound snapTag = new NBTTagCompound();
+        fx.dev.save(snapTag);
+
+        // Restore into a fresh VirtioOcBridgeDevice attached to the SAME RAM rings (simulating snapshot reload)
+        VirtioOcBridgeDevice restored = new VirtioOcBridgeDevice(
+            fx.ram,
+            fx.plic,
+            new VirtioOcBridgeDevice.BridgeHost() {
+
+                @Override
+                public Machine getMachine() {
+                    return fx.machine;
+                }
+
+                @Override
+                public Component findVisibleComponent(String address) {
+                    return fx.byAddr.get(address);
+                }
+
+                @Override
+                public long getTotalMemoryBytes() {
+                    return 64L * 1024L * 1024L;
+                }
+
+                @Override
+                public long getFreeMemoryBytes() {
+                    return 48L * 1024L * 1024L;
+                }
+
+                @Override
+                public void requestPower(boolean reboot) {}
+            });
+        restored.load(snapTag);
+
+        assertTrue(restored.isGuestPortOpen());
+        assertEquals("Restored bridge must preserve partial header bytes", 10, restored.getPendingHeaderBytes());
+        assertEquals("Restored bridge must preserve pendingSignalWaits", 1, restored.getPendingSignalWaitCount());
+        assertTrue(
+            "Interrupted pendingServerCall error reply must be queued without touching guest RAM yet",
+            restored.getPendingPortRxBytes() > 0);
+
+        // Poll delivers the interrupted pendingServerCall error reply!
+        restored.poll();
+        Object[] interruptedRep = fx.readReply(41, VirtioOcBridgeDevice.OP_COMPONENT_INVOKE);
+        assertEquals(Boolean.FALSE, interruptedRep[0]);
+        assertTrue(
+            String.valueOf(interruptedRep[1])
+                .contains("snapshot restored"));
+
+        // Matching signal wakes the restored SIGNAL_PULL wait (reqId=42)!
+        assertTrue(restored.offerOcSignal("snap_sig", new Object[] { "resumed" }));
+        assertEquals(0, restored.getPendingSignalWaitCount());
+        Object[] sigRep = fx.readReply(42, VirtioOcBridgeDevice.OP_SIGNAL_PULL);
+        assertEquals(Boolean.TRUE, sigRep[0]);
+        assertEquals(Boolean.TRUE, sigRep[1]);
+        assertEquals("snap_sig", sigRep[2]);
+
+        // Feed remaining 6 bytes of the split OP_PING(reqId=43) frame -> dispatches cleanly!
+        sendPortTx(fx.ram, restored, fx.qPortTx, fx.portTxBuf, part2);
+        Object[] splitPingRep = fx.readReply(43, VirtioOcBridgeDevice.OP_PING);
+        assertEquals(Boolean.TRUE, splitPingRep[0]);
+        assertEquals("pong", splitPingRep[1]);
+
+        // Also verify mid-payload split persistence across save()/load()
+        byte[] typePayload = OcValueCodec.encodeTuple(new Object[] { "rs-0001" }, null);
+        byte[] typeFrame = VirtioOcBridgeDevice
+            .buildRequestFrame(VirtioOcBridgeDevice.OP_COMPONENT_TYPE, 44, typePayload);
+        int splitAt = VirtioOcBridgeDevice.HEADER_BYTES + 4;
+        byte[] payPart1 = new byte[splitAt];
+        byte[] payPart2 = new byte[typeFrame.length - splitAt];
+        System.arraycopy(typeFrame, 0, payPart1, 0, splitAt);
+        System.arraycopy(typeFrame, splitAt, payPart2, 0, payPart2.length);
+        sendPortTx(fx.ram, restored, fx.qPortTx, fx.portTxBuf, payPart1);
+        assertEquals(4, restored.getPendingPayloadBytes());
+
+        NBTTagCompound snapTag2 = new NBTTagCompound();
+        restored.save(snapTag2);
+        restored.load(snapTag2);
+        assertEquals(4, restored.getPendingPayloadBytes());
+        sendPortTx(fx.ram, restored, fx.qPortTx, fx.portTxBuf, payPart2);
+        Object[] splitTypeRep = fx.readReply(44, VirtioOcBridgeDevice.OP_COMPONENT_TYPE);
+        assertEquals(Boolean.TRUE, splitTypeRep[0]);
+        assertEquals("redstone", splitTypeRep[1]);
+
+        // Part B & C: RX saturation evicts droppable async signals, buffers overflow RPC replies,
+        // and >1 MiB responses roll back & dispose newly registered Value handles!
+        final AtomicInteger bigValDisposed = new AtomicInteger(0);
+        final Value bigReturnedVal = new AbstractValue() {
+
+            @Override
+            public void dispose(Context context) {
+                bigValDisposed.incrementAndGet();
+            }
+        };
+        final Map<String, Callback> bigMethods = new LinkedHashMap<String, Callback>();
+        bigMethods.put("returnHugeWithValue", mockCallback(true, false, false, "returns value + >1MiB"));
+        final Environment bigHost = mockEnvironment();
+        final Component bigComp = new RealStyleComponent("big-1", "test", bigHost, bigMethods) {
+
+            @Override
+            public Object[] invoke(String method, Context context, Object... args) {
+                return new Object[] { bigReturnedVal, new byte[VirtioOcBridgeDevice.MAX_PAYLOAD_BYTES + 128] };
+            }
+        };
+        final Machine bigMachine = (Machine) Proxy.newProxyInstance(
+            Machine.class.getClassLoader(),
+            new Class<?>[] { Machine.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String m = method.getName();
+                    if ("components".equals(m)) return Collections.singletonMap("big-1", "test");
+                    if ("isRunning".equals(m)) return Boolean.TRUE;
+                    if ("methods".equals(m) && args != null && args.length == 1 && args[0] == bigHost) {
+                        return bigMethods;
+                    }
+                    return null;
+                }
+            });
+
+        RamMemory bigRam = new RamMemory(8 * 1024 * 1024);
+        PlicDevice bigPlic = new PlicDevice();
+        VirtioOcBridgeDevice bigDev = new VirtioOcBridgeDevice(bigRam, bigPlic, new VirtioOcBridgeDevice.BridgeHost() {
+
+            @Override
+            public Machine getMachine() {
+                return bigMachine;
+            }
+
+            @Override
+            public Component findVisibleComponent(String address) {
+                return "big-1".equals(address) ? bigComp : null;
+            }
+
+            @Override
+            public long getTotalMemoryBytes() {
+                return 8L * 1024L * 1024L;
+            }
+
+            @Override
+            public long getFreeMemoryBytes() {
+                return 4L * 1024L * 1024L;
+            }
+
+            @Override
+            public void requestPower(boolean reboot) {}
+        });
+        LargeBridgeHelper lh = new LargeBridgeHelper(bigRam, bigDev);
+        lh.handshakeAndOpen();
+
+        // Part C: >1 MiB reply containing a Value must return error AND roll back + dispose the Value!
+        Object[] hugeErr = lh
+            .rpc(VirtioOcBridgeDevice.OP_COMPONENT_INVOKE, 90, "big-1", "returnHugeWithValue", new Object[0]);
+        assertEquals(Boolean.FALSE, hugeErr[0]);
+        assertTrue(
+            String.valueOf(hugeErr[1])
+                .contains("1 MiB"));
+        assertEquals("Value handles from rejected >1 MiB reply must not leak", 0, bigDev.getActiveValueHandleCount());
+        assertEquals("Rejected >1 MiB reply must dispose rolled-back Value", 1, bigValDisposed.get());
+
+        // Part B: Saturate 2 MiB RX queue with droppable async 0x8022 signals (with ZERO guest RX
+        // descriptors posted) so RPC replies MUST evict droppable signals, AND test non-droppable
+        // overflow replies buffering in deferredReplies until guest posts RX descriptors!
+        final Map<String, Callback> satMethods = new LinkedHashMap<String, Callback>();
+        satMethods.put("echoBig", mockCallback(true, false, false, "echoBig"));
+        final Environment satHost = mockEnvironment();
+        final Component satComp = new RealStyleComponent("sat-1", "test", satHost, satMethods) {
+
+            @Override
+            public Object[] invoke(String method, Context context, Object... args) {
+                return new Object[] { args[0] };
+            }
+        };
+        final Machine satMachine = (Machine) Proxy.newProxyInstance(
+            Machine.class.getClassLoader(),
+            new Class<?>[] { Machine.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String m = method.getName();
+                    if ("components".equals(m)) return Collections.singletonMap("sat-1", "test");
+                    if ("isRunning".equals(m)) return Boolean.TRUE;
+                    if ("methods".equals(m) && args != null && args.length == 1 && args[0] == satHost) {
+                        return satMethods;
+                    }
+                    return null;
+                }
+            });
+
+        RamMemory satRam = new RamMemory(8 * 1024 * 1024);
+        VirtioOcBridgeDevice satDev = new VirtioOcBridgeDevice(
+            satRam,
+            new PlicDevice(),
+            new VirtioOcBridgeDevice.BridgeHost() {
+
+                @Override
+                public Machine getMachine() {
+                    return satMachine;
+                }
+
+                @Override
+                public Component findVisibleComponent(String address) {
+                    return "sat-1".equals(address) ? satComp : null;
+                }
+
+                @Override
+                public long getTotalMemoryBytes() {
+                    return 8L * 1024L * 1024L;
+                }
+
+                @Override
+                public long getFreeMemoryBytes() {
+                    return 4L * 1024L * 1024L;
+                }
+
+                @Override
+                public void requestPower(boolean reboot) {}
+            });
+        LargeBridgeHelper sh = new LargeBridgeHelper(satRam, satDev);
+        // Handshake + open WITHOUT posting port RX descriptors yet
+        long ctrlRxBufBase = RamMemory.RAM_BASE + 0x18_0000L;
+        for (int i = 0; i < 4; i++) {
+            sh.qCtrlRx.postWritable(satRam, i, ctrlRxBufBase + (long) i * 256L, 256);
+        }
+        satDev.write32(VirtioMultiportConsoleBase.REG_STATUS, VirtioMultiportConsoleBase.VIRTIO_CONFIG_S_DRIVER_OK);
+        satDev.write32(VirtioMultiportConsoleBase.REG_QUEUE_NOTIFY, VirtioMultiportConsoleBase.QUEUE_CTRL_RX);
+        sendCtrlTx(satRam, satDev, sh.qCtrlTx, sh.ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 0, 1, null));
+        sendCtrlTx(satRam, satDev, sh.qCtrlTx, sh.ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 3, 1, null));
+        sendCtrlTx(satRam, satDev, sh.qCtrlTx, sh.ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 6, 1, null));
+
+        // 1. Subscribe to async signals and fill portRxQueue right up to 2 MiB (leaving < 200B free)
+        sendPortTx(
+            satRam,
+            satDev,
+            sh.qPortTx,
+            sh.portTxBuf,
+            VirtioOcBridgeDevice.buildRequestFrame(
+                VirtioOcBridgeDevice.OP_SIGNAL_SUBSCRIBE,
+                1,
+                OcValueCodec.encodeTuple(new Object[] { Boolean.TRUE }, null)));
+        byte[] chunk512k = new byte[512 * 1024];
+        for (int i = 0; i < 3; i++) {
+            assertTrue(satDev.offerOcSignal("sat_" + i, new Object[] { chunk512k }, false));
+        }
+        int remainingBytes = (2 * 1024 * 1024) - satDev.getPendingPortRxBytes();
+        byte[] filler = new byte[Math.max(0, remainingBytes - 64)];
+        assertTrue(satDev.offerOcSignal("sat_fill", new Object[] { filler }, false));
+        assertTrue(
+            "RX queue should leave < 128B before RPC eviction test",
+            (2 * 1024 * 1024) - satDev.getPendingPortRxBytes() < 128);
+
+        // Send a 1024B RPC echoBig (reqId=99) -> MUST evict at least one droppable async signal and enqueue!
+        long satDroppedBefore = satDev.getSignalsDropped();
+        byte[] rpc1k = new byte[1024];
+        rpc1k[0] = 0x33;
+        rpc1k[1023] = 0x44;
+        sendPortTx(
+            satRam,
+            satDev,
+            sh.qPortTx,
+            sh.portTxBuf,
+            VirtioOcBridgeDevice.buildRequestFrame(
+                VirtioOcBridgeDevice.OP_COMPONENT_INVOKE,
+                99,
+                OcValueCodec.encodeTuple(new Object[] { "sat-1", "echoBig", new Object[] { rpc1k } }, null)));
+        assertTrue(
+            "Saturated RX queue MUST evict droppable async signal(s) to admit RPC reply",
+            satDev.getSignalsDropped() > satDroppedBefore);
+        assertEquals(0L, satDev.getFramesDropped());
+
+        // 2. Now saturate portRxQueue with 4 x 600 KiB non-droppable RPC replies (2.4 MiB > 2 MiB) ->
+        // must spill into deferredReplies instead of silently dropping!
+        byte[] rpc600k = new byte[600 * 1024];
+        rpc600k[0] = 0x55;
+        rpc600k[rpc600k.length - 1] = 0x66;
+        byte[] echo600kPayload = OcValueCodec
+            .encodeTuple(new Object[] { "sat-1", "echoBig", new Object[] { rpc600k } }, null);
+        for (int rid = 100; rid <= 103; rid++) {
+            sendPortTx(
+                satRam,
+                satDev,
+                sh.qPortTx,
+                sh.portTxBuf,
+                VirtioOcBridgeDevice.buildRequestFrame(VirtioOcBridgeDevice.OP_COMPONENT_INVOKE, rid, echo600kPayload));
+        }
+        assertTrue(
+            "Non-droppable RPC replies exceeding 2 MiB must buffer in deferredReplies",
+            satDev.getDeferredReplyCount() >= 1);
+        assertEquals(0L, satDev.getFramesDropped());
+
+        // Post RX descriptors and drain in batches -> ALL 5 RPC replies (99..103) must arrive intact!
+        ByteArrayOutputStream rxStream = new ByteArrayOutputStream();
+        int nextDesc = 0;
+        for (int round = 0; round < 4; round++) {
+            for (int i = 0; i < 32; i++) {
+                int slot = (nextDesc++) % sh.qPortRx.num;
+                long bufAddr = sh.portRxBufBase + (long) (i % 32) * sh.rxBufSize;
+                sh.qPortRx.postWritable(satRam, slot, bufAddr, sh.rxBufSize);
+            }
+            satDev.poll();
+            while (sh.rxNextReadIdx < sh.qPortRx.getUsedIdx(satRam)) {
+                rxStream.write(sh.qPortRx.readUsedBytes(satRam, sh.rxNextReadIdx++));
+            }
+            if (satDev.getPendingPortRxBytes() == 0 && satDev.getDeferredReplyCount() == 0) {
+                break;
+            }
+        }
+        assertEquals(0, satDev.getPendingPortRxBytes());
+        assertEquals(0, satDev.getDeferredReplyCount());
+
+        byte[] allBytes = rxStream.toByteArray();
+        int pos = 0;
+        boolean[] foundRids = new boolean[5]; // 99, 100, 101, 102, 103
+        while (pos + VirtioOcBridgeDevice.HEADER_BYTES <= allBytes.length) {
+            assertEquals(
+                "Stream framing must remain intact after droppable eviction & deferred promotion",
+                VirtioOcBridgeDevice.MAGIC_OCB1,
+                getLe32(allBytes, pos));
+            int op = getLe16(allBytes, pos + 6);
+            int rid = getLe32(allBytes, pos + 8);
+            int plen = getLe32(allBytes, pos + 12);
+            if (rid >= 99 && rid <= 103
+                && op == (VirtioOcBridgeDevice.OP_COMPONENT_INVOKE | VirtioOcBridgeDevice.FLAG_REPLY)) {
+                Object[] decoded = OcValueCodec
+                    .decodeTuple(allBytes, pos + VirtioOcBridgeDevice.HEADER_BYTES, plen, satDev);
+                assertEquals(Boolean.TRUE, decoded[0]);
+                byte[] echoed = (byte[]) ((Object[]) decoded[1])[0];
+                if (rid == 99) {
+                    assertArrayEquals(rpc1k, echoed);
+                } else {
+                    assertEquals(rpc600k.length, echoed.length);
+                    assertEquals(0x55, echoed[0]);
+                    assertEquals(0x66, echoed[echoed.length - 1]);
+                }
+                foundRids[rid - 99] = true;
+            }
+            pos += VirtioOcBridgeDevice.HEADER_BYTES + plen;
+        }
+        assertEquals("All delivered bytes must align cleanly on OCB1 frame boundaries", allBytes.length, pos);
+        for (int i = 0; i < foundRids.length; i++) {
+            assertTrue("RPC reply reqId=" + (99 + i) + " must NEVER be dropped under RX saturation", foundRids[i]);
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 verifier-15 P1: in Pure Java mode ({@code enableNativeAccelerator=false}),
+     * {@link RiscVArchitecture#drainOcBridgeOnServerThread()} must defer guest-RAM RX virtqueue DMA
+     * via {@code pendingVirtioInputFlush} whenever {@code javaSliceExecLock} is held by an active
+     * worker slice, and flush synchronously when the lock is free.
+     */
+    @Test
+    public void testJavaModeServerThreadOcBridgeDefersWhenJavaSliceLockHeldAndFlushesWhenFree() throws Exception {
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            byte[] tinyKernel = new byte[128];
+            putLe32(tinyKernel, 0x00, 0x0400_006F);
+            putLe32(tinyKernel, 0x08, 0x0020_0000);
+            putLe32(tinyKernel, 0x10, tinyKernel.length);
+            tinyKernel[0x30] = 'R';
+            tinyKernel[0x31] = 'I';
+            tinyKernel[0x32] = 'S';
+            tinyKernel[0x33] = 'C';
+            tinyKernel[0x34] = 'V';
+            putLe32(tinyKernel, 0x40, 0x1050_0073); // wfi
+            putLe32(tinyKernel, 0x44, 0xFFDFF06F); // j -4
+            String eepromAddr = "eep-jdef-01";
+            String fsAddr = "fs-jdef-01";
+            String bridgeAddr = "br-jdef-01";
+            OcBridgeEnvironment bridgeEnv = new OcBridgeEnvironment(null);
+            Map<String, String> comps = new LinkedHashMap<String, String>();
+            comps.put(eepromAddr, "eeprom");
+            comps.put(fsAddr, "filesystem");
+            comps.put(bridgeAddr, OcBridgeEnvironment.COMPONENT_NAME);
+            Map<String, Component> byAddr = new HashMap<String, Component>();
+            byAddr.put(bridgeAddr, mockComponent(bridgeAddr, OcBridgeEnvironment.COMPONENT_NAME, bridgeEnv));
+            Queue<Signal> sigQueue = new ArrayDeque<Signal>();
+
+            RiscVArchitecture arch = new RiscVArchitecture(
+                mockBootableMachine(comps, byAddr, eepromAddr, fsAddr, tinyKernel, sigQueue)) {
+
+                @Override
+                protected long computeInstalledMemoryBytes(Iterable<ItemStack> c) {
+                    return 16L * 1024L * 1024L;
+                }
+            };
+            try {
+                assertTrue(arch.initialize());
+                bootToLinux(arch);
+                assertTrue(arch.isLinuxMode());
+                assertNull("Expected pure Java execution mode", arch.getNativeSession());
+                VirtioOcBridgeDevice liveBridge = arch.getVirtioOcBridge();
+                assertNotNull(liveBridge);
+                RamMemory liveRam = arch.getCpu()
+                    .getRam();
+                LargeBridgeHelper liveHelper = new LargeBridgeHelper(liveRam, liveBridge);
+                liveHelper.handshakeAndOpen();
+
+                Field lockField = RiscVArchitecture.class.getDeclaredField("javaSliceExecLock");
+                lockField.setAccessible(true);
+                final ReentrantLock sliceLock = (ReentrantLock) lockField.get(arch);
+
+                // Part A: Hold javaSliceExecLock on a simulated Java worker thread -> MUST defer!
+                int usedBefore = liveHelper.qPortRx.getUsedIdx(liveRam);
+                liveHelper
+                    .sendReq(VirtioOcBridgeDevice.OP_COMPUTER_BEEP, 91, Integer.valueOf(440), Double.valueOf(0.1));
+                assertEquals(1, liveBridge.getPendingServerCallCount());
+
+                final CountDownLatch locked = new CountDownLatch(1);
+                final CountDownLatch release = new CountDownLatch(1);
+                Thread fakeWorker = new Thread(new Runnable() {
+
+                    @Override
+                    public void run() {
+                        sliceLock.lock();
+                        try {
+                            locked.countDown();
+                            release.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread()
+                                .interrupt();
+                        } finally {
+                            sliceLock.unlock();
+                        }
+                    }
+                }, "fake-java-worker-ocbridge");
+                fakeWorker.start();
+                assertTrue("Simulated Java worker must acquire javaSliceExecLock", locked.await(3L, TimeUnit.SECONDS));
+                try {
+                    int drained = arch.drainOcBridgeOnServerThread();
+                    assertEquals(1, drained);
+                    assertTrue(
+                        "Java-mode server-thread OC Bridge drain MUST set pendingVirtioInputFlush while slice lock held",
+                        arch.isPendingVirtioInputFlush());
+                    assertEquals(
+                        "Java-mode server-thread OC Bridge drain MUST NOT write guest RAM while slice lock held",
+                        usedBefore,
+                        liveHelper.qPortRx.getUsedIdx(liveRam));
+                    assertTrue(
+                        "Deferred OC Bridge reply must stay buffered until worker pollVirtioNet()",
+                        liveBridge.getPendingPortRxBytes() > 0);
+                } finally {
+                    release.countDown();
+                    fakeWorker.join(3000L);
+                }
+
+                // Worker pollVirtioNet() delivers the deferred reply cleanly
+                arch.pollVirtioNet();
+                assertFalse("pollVirtioNet() must clear pendingVirtioInputFlush", arch.isPendingVirtioInputFlush());
+                assertEquals(0, liveBridge.getPendingPortRxBytes());
+                assertTrue(liveHelper.qPortRx.getUsedIdx(liveRam) > usedBefore);
+                Object[] replyA = liveHelper.readReply(91, VirtioOcBridgeDevice.OP_COMPUTER_BEEP);
+                assertEquals(Boolean.TRUE, replyA[0]);
+
+                // Part B: With javaSliceExecLock FREE -> flushes synchronously!
+                int usedBeforeFree = liveHelper.qPortRx.getUsedIdx(liveRam);
+                liveHelper
+                    .sendReq(VirtioOcBridgeDevice.OP_COMPUTER_BEEP, 92, Integer.valueOf(880), Double.valueOf(0.1));
+                int drainedFree = arch.drainOcBridgeOnServerThread();
+                assertEquals(1, drainedFree);
+                assertFalse(
+                    "Free javaSliceExecLock must flush synchronously without setting pendingVirtioInputFlush",
+                    arch.isPendingVirtioInputFlush());
+                assertEquals(0, liveBridge.getPendingPortRxBytes());
+                assertTrue(
+                    "Free javaSliceExecLock must deliver reply directly to guest RAM",
+                    liveHelper.qPortRx.getUsedIdx(liveRam) > usedBeforeFree);
+                Object[] replyB = liveHelper.readReply(92, VirtioOcBridgeDevice.OP_COMPUTER_BEEP);
+                assertEquals(Boolean.TRUE, replyB[0]);
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
     }
 }

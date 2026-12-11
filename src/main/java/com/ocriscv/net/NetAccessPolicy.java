@@ -54,6 +54,16 @@ public interface NetAccessPolicy {
     }
 
     /**
+     * Returns whether external networking is currently enabled (e.g. an OpenComputers Internet Card
+     * is installed and OC settings permit internet access). When this returns {@code false},
+     * {@link UserModeNetStack} tears down active external TCP/UDP channels and suppresses pending
+     * async ICMP/DNS replies.
+     */
+    default boolean isNetworkingEnabled() {
+        return true;
+    }
+
+    /**
      * Returns whether an outbound ICMP probe (e.g. Echo Request / {@code ping}) to {@code addr}
      * is permitted. Default delegates to {@link #isResolvedHostAllowed(InetAddress, String)}.
      */

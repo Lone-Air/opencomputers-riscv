@@ -39,6 +39,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import com.ocriscv.platform.VirtioNetDevice;
 
@@ -92,6 +93,9 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
     private static final int ICMP_TIMEOUT_MS = 2_000;
     private static final int MAX_UDP_PAYLOAD = NetPacketUtil.MTU - NetPacketUtil.IPV4_MIN_HEADER_LEN
         - NetPacketUtil.UDP_HEADER_LEN;
+    private static final int MAX_IPV4_UDP_PAYLOAD = 65535 - NetPacketUtil.IPV4_MIN_HEADER_LEN
+        - NetPacketUtil.UDP_HEADER_LEN;
+    private static final int UDP_MAX_TRACKED_PEERS = 64;
     private static final int IP_HOST_CACHE_MAX = 256;
 
     private static final int DHCP_SERVER_PORT = 67;
@@ -458,6 +462,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         int guestNextSeq;
         int guestWindow;
         int guestMss;
+        boolean hostFinSent;
         boolean guestFinReceived;
         boolean outputShutdown;
         final Deque<ByteBuffer> txToRemote = new ArrayDeque<ByteBuffer>();
@@ -512,11 +517,53 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         final DatagramChannel channel;
         SelectionKey selectionKey;
         long lastActivityMs;
+        final LinkedHashMap<Long, Long> contactedPeers = new LinkedHashMap<Long, Long>(16, 0.75f, true) {
+
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<Long, Long> eldest) {
+                return size() > UDP_MAX_TRACKED_PEERS;
+            }
+        };
 
         UdpBinding(UdpKey key, DatagramChannel channel) {
             this.key = key;
             this.channel = channel;
             this.lastActivityMs = System.currentTimeMillis();
+        }
+
+        private static long peerKey(int remoteIp, int remotePort) {
+            return (((long) remoteIp) << 32) | (remotePort & 0xFFFFL);
+        }
+
+        void recordContactedPeer(int remoteIp, int remotePort, long nowMs) {
+            contactedPeers.put(Long.valueOf(peerKey(remoteIp, remotePort)), Long.valueOf(nowMs));
+        }
+
+        boolean isContactedPeer(int remoteIp, int remotePort, long nowMs) {
+            Long key = Long.valueOf(peerKey(remoteIp, remotePort));
+            Long lastOutbound = contactedPeers.get(key);
+            if (lastOutbound == null) {
+                return false;
+            }
+            if (nowMs - lastOutbound.longValue() >= UDP_IDLE_TIMEOUT_MS) {
+                contactedPeers.remove(key);
+                return false;
+            }
+            return true;
+        }
+
+        void pruneExpiredPeers(long nowMs) {
+            Iterator<Map.Entry<Long, Long>> it = contactedPeers.entrySet()
+                .iterator();
+            while (it.hasNext()) {
+                if (nowMs - it.next()
+                    .getValue()
+                    .longValue() >= UDP_IDLE_TIMEOUT_MS) {
+                    it.remove();
+                }
+            }
         }
     }
 
@@ -528,6 +575,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
     private final AtomicInteger rxQueueSize = new AtomicInteger(0);
     private final AtomicInteger ipIdCounter = new AtomicInteger(1);
     private final AtomicInteger seqSeed = new AtomicInteger(0x1020_3040);
+    private final AtomicLong accessEpoch = new AtomicLong(1L);
 
     private final Map<TcpKey, TcpConn> tcpConns = new HashMap<TcpKey, TcpConn>();
     private final Map<UdpKey, UdpBinding> udpBindings = new HashMap<UdpKey, UdpBinding>();
@@ -543,12 +591,13 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         });
 
     private final ByteBuffer tcpReadBuf = ByteBuffer.allocate(TCP_MSS * 4);
-    private final ByteBuffer udpReadBuf = ByteBuffer.allocate(MAX_UDP_PAYLOAD + 64);
+    private final ByteBuffer udpReadBuf = ByteBuffer.allocate(MAX_IPV4_UDP_PAYLOAD + 64);
 
     private final Selector selector;
     private final ExecutorService dnsExecutor;
     private final ExecutorService icmpExecutor;
     private long lastCleanupMs = System.currentTimeMillis();
+    private boolean externalAccessActive = true;
     private volatile boolean closed;
 
     public UserModeNetStack(NetAccessPolicy policy) {
@@ -821,8 +870,25 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             return;
         }
 
+        if (!policy.isNetworkingEnabled()) {
+            teardownExternalConnections(true);
+            enqueueRxFrame(
+                NetPacketUtil.buildIcmpErrorFrame(
+                    guestMac,
+                    GATEWAY_MAC,
+                    GATEWAY_IP,
+                    srcIp,
+                    nextIpId(),
+                    NetPacketUtil.ICMP_TYPE_DEST_UNREACHABLE,
+                    NetPacketUtil.ICMP_CODE_ADMIN_PROHIBITED,
+                    frame,
+                    ipOff,
+                    ipTotalLen));
+            return;
+        }
+
         final InetAddress remoteAddr = NetPacketUtil.intToInetAddress(dstIp);
-        String knownHost = ipToHostname.get(Integer.valueOf(dstIp));
+        final String knownHost = ipToHostname.get(Integer.valueOf(dstIp));
         if (!policy.isIcmpAllowed(remoteAddr, knownHost)) {
             enqueueRxFrame(
                 NetPacketUtil.buildIcmpErrorFrame(
@@ -841,12 +907,13 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
 
         final byte[] dstMacCopy = Arrays.copyOf(guestMac, 6);
         final byte[] reqIcmpCopy = Arrays.copyOfRange(frame, l4Off, l4Off + l4Len);
+        final long epoch = accessEpoch.get();
         try {
             icmpExecutor.execute(new Runnable() {
 
                 @Override
                 public void run() {
-                    probeIcmpAsync(dstMacCopy, srcIp, dstIp, remoteAddr, reqIcmpCopy);
+                    probeIcmpAsync(epoch, dstMacCopy, srcIp, dstIp, remoteAddr, knownHost, reqIcmpCopy);
                 }
             });
         } catch (RejectedExecutionException ignored) {
@@ -854,12 +921,16 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         }
     }
 
-    private void probeIcmpAsync(byte[] dstMac, int guestIp, int remoteIp, InetAddress remoteAddr, byte[] reqIcmp) {
-        if (closed) {
+    private void probeIcmpAsync(long epoch, byte[] dstMac, int guestIp, int remoteIp, InetAddress remoteAddr,
+        String knownHost, byte[] reqIcmp) {
+        if (closed || accessEpoch.get() != epoch || !policy.isNetworkingEnabled()) {
             return;
         }
         try {
-            if (icmpProber.isReachable(remoteAddr, ICMP_TIMEOUT_MS) && !closed) {
+            if (icmpProber.isReachable(remoteAddr, ICMP_TIMEOUT_MS) && !closed
+                && accessEpoch.get() == epoch
+                && policy.isNetworkingEnabled()
+                && policy.isIcmpAllowed(remoteAddr, knownHost)) {
                 enqueueRxFrame(
                     NetPacketUtil.buildIcmpEchoReplyFrame(
                         dstMac,
@@ -1127,12 +1198,22 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         }
 
         final byte[] dstMacCopy = Arrays.copyOf(guestMac, 6);
+        final long epoch = accessEpoch.get();
         try {
             dnsExecutor.execute(new Runnable() {
 
                 @Override
                 public void run() {
-                    resolveDnsAsync(guestIp, guestPort, dstMacCopy, txId, queryFlags, hostname, qtype, questionBytes);
+                    resolveDnsAsync(
+                        epoch,
+                        guestIp,
+                        guestPort,
+                        dstMacCopy,
+                        txId,
+                        queryFlags,
+                        hostname,
+                        qtype,
+                        questionBytes);
                 }
             });
         } catch (RejectedExecutionException e) {
@@ -1140,13 +1221,16 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         }
     }
 
-    private void resolveDnsAsync(int guestIp, int guestPort, byte[] dstMac, int txId, int queryFlags, String hostname,
-        int qtype, byte[] questionBytes) {
-        if (closed) {
+    private void resolveDnsAsync(long epoch, int guestIp, int guestPort, byte[] dstMac, int txId, int queryFlags,
+        String hostname, int qtype, byte[] questionBytes) {
+        if (closed || accessEpoch.get() != epoch || !policy.isNetworkingEnabled()) {
             return;
         }
         try {
             InetAddress[] resolved = dnsResolver.resolveAll(hostname);
+            if (closed || accessEpoch.get() != epoch || !policy.isNetworkingEnabled()) {
+                return;
+            }
             if (resolved == null || resolved.length == 0) {
                 sendDnsReplyToMac(
                     dstMac,
@@ -1160,11 +1244,16 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
                 return;
             }
             List<InetAddress> allowed = new ArrayList<InetAddress>(resolved.length);
+            boolean sawAnyAllowed = false;
             boolean sawMatchingFamily = false;
             for (int i = 0; i < resolved.length; i++) {
                 InetAddress addr = resolved[i];
                 if (addr == null) {
                     continue;
+                }
+                boolean addrAllowed = policy.isResolvedHostAllowed(addr, hostname);
+                if (addrAllowed) {
+                    sawAnyAllowed = true;
                 }
                 boolean matchesType = (qtype == DNS_TYPE_A && addr instanceof Inet4Address)
                     || (qtype == DNS_TYPE_AAAA && addr instanceof Inet6Address)
@@ -1173,7 +1262,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
                     continue;
                 }
                 sawMatchingFamily = true;
-                if (policy.isResolvedHostAllowed(addr, hostname)) {
+                if (addrAllowed) {
                     allowed.add(addr);
                     if (addr instanceof Inet4Address) {
                         int ipv4Int = NetPacketUtil.ipv4BytesToInt(addr.getAddress());
@@ -1181,17 +1270,46 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
                     }
                 }
             }
-            if (sawMatchingFamily && allowed.isEmpty()) {
-                // Matching records existed but all were blocked by NetAccessPolicy
-                sendDnsReplyToMac(dstMac, guestIp, guestPort, txId, queryFlags, DNS_RCODE_REFUSED, questionBytes, null);
+            if (!sawAnyAllowed || (sawMatchingFamily && allowed.isEmpty())) {
+                // Return uniform NXDOMAIN (matching UnknownHostException) when all resolved IPs are
+                // policy-blocked so internal LAN/host DNS records cannot be enumerated via REFUSED vs NXDOMAIN.
+                sendDnsReplyToMac(
+                    dstMac,
+                    guestIp,
+                    guestPort,
+                    txId,
+                    queryFlags,
+                    DNS_RCODE_NXDOMAIN,
+                    questionBytes,
+                    null);
                 return;
             }
-            // If !sawMatchingFamily (e.g. AAAA query for IPv4-only host), return NOERROR with 0 answers (NODATA).
+            // If !sawMatchingFamily (e.g. AAAA query for IPv4-only allowed host), return NOERROR with 0 answers.
             sendDnsReplyToMac(dstMac, guestIp, guestPort, txId, queryFlags, DNS_RCODE_NOERROR, questionBytes, allowed);
         } catch (UnknownHostException e) {
-            sendDnsReplyToMac(dstMac, guestIp, guestPort, txId, queryFlags, DNS_RCODE_NXDOMAIN, questionBytes, null);
+            if (!closed && accessEpoch.get() == epoch && policy.isNetworkingEnabled()) {
+                sendDnsReplyToMac(
+                    dstMac,
+                    guestIp,
+                    guestPort,
+                    txId,
+                    queryFlags,
+                    DNS_RCODE_NXDOMAIN,
+                    questionBytes,
+                    null);
+            }
         } catch (Throwable t) {
-            sendDnsReplyToMac(dstMac, guestIp, guestPort, txId, queryFlags, DNS_RCODE_SERVFAIL, questionBytes, null);
+            if (!closed && accessEpoch.get() == epoch && policy.isNetworkingEnabled()) {
+                sendDnsReplyToMac(
+                    dstMac,
+                    guestIp,
+                    guestPort,
+                    txId,
+                    queryFlags,
+                    DNS_RCODE_SERVFAIL,
+                    questionBytes,
+                    null);
+            }
         }
     }
 
@@ -1284,6 +1402,10 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         if (selector == null || remotePort <= 0 || remotePort > 65535) {
             return;
         }
+        if (!policy.isNetworkingEnabled()) {
+            teardownExternalConnections(true);
+            return;
+        }
         InetAddress remoteAddr = NetPacketUtil.intToInetAddress(remoteIp);
         String knownHost = ipToHostname.get(Integer.valueOf(remoteIp));
         if (!policy.isUdpAllowed(remoteAddr, remotePort, knownHost)) {
@@ -1303,8 +1425,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             try {
                 ch = openIpv4DatagramChannel();
                 ch.configureBlocking(false);
-                ch.socket()
-                    .bind(new InetSocketAddress(0));
+                ch.bind(null);
                 binding = new UdpBinding(key, ch);
                 binding.selectionKey = ch.register(selector, SelectionKey.OP_READ, binding);
                 udpBindings.put(key, binding);
@@ -1314,7 +1435,9 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             }
         }
 
-        binding.lastActivityMs = System.currentTimeMillis();
+        long now = System.currentTimeMillis();
+        binding.lastActivityMs = now;
+        binding.recordContactedPeer(remoteIp, remotePort, now);
         try {
             binding.channel
                 .send(ByteBuffer.wrap(frame, dataOff, dataLen), new InetSocketAddress(remoteAddr, remotePort));
@@ -1359,6 +1482,10 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
     }
 
     private void handleUdpReadable(UdpBinding binding) {
+        if (!policy.isNetworkingEnabled()) {
+            teardownExternalConnections(true);
+            return;
+        }
         for (int i = 0; i < 8; i++) {
             if (rxQueueSize.get() >= RX_BACKPRESSURE_LIMIT) {
                 return;
@@ -1374,33 +1501,92 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             if (sender == null) {
                 return;
             }
-            binding.lastActivityMs = System.currentTimeMillis();
             if (!(sender instanceof InetSocketAddress)) {
                 continue;
             }
             InetSocketAddress isa = (InetSocketAddress) sender;
             int remoteIp = extractIpv4Int(isa.getAddress());
-            if (remoteIp == 0) {
+            int remotePort = isa.getPort();
+            if (remoteIp == 0 || remotePort <= 0 || remotePort > 65535) {
                 continue;
             }
+            long now = System.currentTimeMillis();
+            if (!binding.isContactedPeer(remoteIp, remotePort, now)) {
+                continue;
+            }
+            InetAddress remoteAddr = NetPacketUtil.intToInetAddress(remoteIp);
+            String knownHost = ipToHostname.get(Integer.valueOf(remoteIp));
+            if (!policy.isUdpAllowed(remoteAddr, remotePort, knownHost)) {
+                if (!policy.isNetworkingEnabled()) {
+                    teardownExternalConnections(true);
+                    return;
+                }
+                continue;
+            }
+
             udpReadBuf.flip();
-            int len = Math.min(udpReadBuf.remaining(), MAX_UDP_PAYLOAD);
+            int len = udpReadBuf.remaining();
+            if (len > MAX_IPV4_UDP_PAYLOAD) {
+                // Drop oversized datagrams (> 65507B) cleanly instead of truncating with a bogus checksum.
+                continue;
+            }
+            binding.lastActivityMs = now;
             byte[] payload = new byte[len];
             udpReadBuf.get(payload, 0, len);
-            int remotePort = isa.getPort();
+            deliverIncomingUdpPayload(
+                remoteIp,
+                remotePort,
+                binding.key.guestIp,
+                binding.key.guestPort,
+                payload,
+                0,
+                len);
+        }
+    }
+
+    /**
+     * Encapsulates an accepted incoming UDP datagram into either a single IPv4 frame ({@code <= 1472B})
+     * or RFC 791 IPv4 fragments ({@code 1473..65507B}), dropping datagrams exceeding {@code 65507B}
+     * cleanly instead of truncating with a corrupt UDP checksum. Package-private for unit tests.
+     */
+    boolean deliverIncomingUdpPayload(int remoteIp, int remotePort, int guestIp, int guestPort, byte[] payload, int off,
+        int len) {
+        if (payload == null || off < 0 || len < 0 || off + len > payload.length || len > MAX_IPV4_UDP_PAYLOAD) {
+            return false;
+        }
+        if (len <= MAX_UDP_PAYLOAD) {
             enqueueRxFrame(
                 NetPacketUtil.buildUdpFrame(
                     guestMac,
                     GATEWAY_MAC,
                     remoteIp,
                     remotePort,
-                    binding.key.guestIp,
-                    binding.key.guestPort,
+                    guestIp,
+                    guestPort,
                     nextIpId(),
                     payload,
-                    0,
+                    off,
                     len));
+            return true;
         }
+        List<byte[]> frags = NetPacketUtil.buildUdpFrames(
+            guestMac,
+            GATEWAY_MAC,
+            remoteIp,
+            remotePort,
+            guestIp,
+            guestPort,
+            nextIpId(),
+            payload,
+            off,
+            len);
+        if (rxQueueSize.get() + frags.size() > MAX_RX_QUEUE_FRAMES) {
+            return false;
+        }
+        for (int f = 0; f < frags.size(); f++) {
+            enqueueRxFrame(frags.get(f));
+        }
+        return true;
     }
 
     private void evictOldestUdpBinding() {
@@ -1463,6 +1649,26 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             return;
         }
 
+        if (!policy.isNetworkingEnabled()) {
+            teardownExternalConnections(true);
+            if (conn == null) {
+                if (ack) {
+                    sendTcpReset(guestIp, guestPort, remoteIp, remotePort, guestAck, 0, NetPacketUtil.TCP_RST);
+                } else {
+                    int nextSeq = guestSeq + payloadLen + (syn || fin ? 1 : 0);
+                    sendTcpReset(
+                        guestIp,
+                        guestPort,
+                        remoteIp,
+                        remotePort,
+                        0,
+                        nextSeq,
+                        NetPacketUtil.TCP_RST | NetPacketUtil.TCP_ACK);
+                }
+            }
+            return;
+        }
+
         if (syn && !ack) {
             if (conn != null) {
                 if (conn.state == TcpState.SYN_SENT) {
@@ -1521,10 +1727,20 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             if (conn.state == TcpState.SYN_RECEIVED && guestAck == conn.hostSeq) {
                 conn.state = TcpState.ESTABLISHED;
                 updateTcpInterestOps(conn);
-            } else if (conn.state == TcpState.LAST_ACK && (guestAck - conn.hostSeq) >= 0) {
+            } else if (conn.state == TcpState.LAST_ACK && isReadyToClose(conn)) {
                 closeTcpConn(conn);
                 return;
             }
+        }
+
+        if (conn.state == TcpState.LAST_ACK) {
+            // During simultaneous close or while flushing buffered TX bytes before close,
+            // acknowledge any retransmitted FIN without emitting a spurious RST.
+            if (fin && ((guestSeq + payloadLen) - conn.guestNextSeq) < 0) {
+                sendTcpSegment(conn, conn.hostSeq, conn.guestNextSeq, NetPacketUtil.TCP_ACK, null, null, 0, 0);
+            }
+            updateTcpInterestOps(conn);
+            return;
         }
 
         if (conn.state != TcpState.ESTABLISHED && conn.state != TcpState.CLOSE_WAIT
@@ -1535,17 +1751,20 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         boolean sendAckNow = false;
 
         if (payloadLen > 0) {
-            int rel = guestSeq - conn.guestNextSeq;
-            if (rel > 0) {
+            // Widen modular 32-bit sequence delta to signed 64-bit so rel == Integer.MIN_VALUE
+            // never overflows on negation (-Integer.MIN_VALUE == Integer.MIN_VALUE in 32-bit int).
+            long rel = (long) (guestSeq - conn.guestNextSeq);
+            if (rel > 0L) {
                 // Out-of-order future segment -> request retransmit via dup ACK
                 sendTcpSegment(conn, conn.hostSeq, conn.guestNextSeq, NetPacketUtil.TCP_ACK, null, null, 0, 0);
                 return;
             }
-            int skip = -rel;
-            if (skip < payloadLen) {
-                int acceptOff = payloadOff + skip;
-                int acceptLen = payloadLen - skip;
-                if (conn.txQueuedBytes + acceptLen <= MAX_TCP_TX_BUFFER_BYTES) {
+            long skip = -rel;
+            if (skip < (long) payloadLen) {
+                int skipInt = (int) skip;
+                int acceptOff = payloadOff + skipInt;
+                int acceptLen = payloadLen - skipInt;
+                if (acceptLen <= MAX_TCP_TX_BUFFER_BYTES - conn.txQueuedBytes) {
                     byte[] copy = Arrays.copyOfRange(frame, acceptOff, acceptOff + acceptLen);
                     conn.txToRemote.addLast(ByteBuffer.wrap(copy));
                     conn.txQueuedBytes += acceptLen;
@@ -1560,12 +1779,16 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
                     sendAckNow = true;
                 }
             } else {
-                // Pure duplicate segment -> ACK current expected seq
+                // Pure duplicate segment (including 1-byte keepalive probe) -> ACK current expected seq
                 sendAckNow = true;
             }
+        } else if (ack && !fin && (guestSeq - conn.guestNextSeq) < 0) {
+            // RFC 1122 Section 4.2.3.6: 0-byte TCP keepalive probe (guestSeq == guestNextSeq - 1)
+            // -> reply with current (hostSeq, guestNextSeq) ACK so idle SO_KEEPALIVE sockets stay alive.
+            sendAckNow = true;
         }
 
-        if (fin && ((guestSeq + payloadLen) == conn.guestNextSeq)) {
+        if (fin && !conn.guestFinReceived && ((guestSeq + payloadLen) == conn.guestNextSeq)) {
             conn.guestNextSeq += 1;
             conn.guestFinReceived = true;
             sendAckNow = true;
@@ -1580,8 +1803,13 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             if (conn.state == TcpState.ESTABLISHED) {
                 conn.state = TcpState.FIN_WAIT;
             } else if (conn.state == TcpState.CLOSE_WAIT) {
+                conn.state = TcpState.LAST_ACK;
                 sendTcpSegment(conn, conn.hostSeq, conn.guestNextSeq, NetPacketUtil.TCP_ACK, null, null, 0, 0);
-                closeTcpConn(conn);
+                if (isReadyToClose(conn)) {
+                    closeTcpConn(conn);
+                } else {
+                    updateTcpInterestOps(conn);
+                }
                 return;
             }
         }
@@ -1751,6 +1979,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
                 0,
                 0);
             conn.hostSeq += 1;
+            conn.hostFinSent = true;
             if (conn.state == TcpState.ESTABLISHED) {
                 conn.state = TcpState.CLOSE_WAIT;
             } else if (conn.state == TcpState.FIN_WAIT) {
@@ -1809,7 +2038,19 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
                 // Remote already closed
             }
         }
+        if (conn.state == TcpState.LAST_ACK && isReadyToClose(conn)) {
+            closeTcpConn(conn);
+            return;
+        }
         updateTcpInterestOps(conn);
+    }
+
+    private boolean isHostFinAcked(TcpConn conn) {
+        return conn.hostFinSent && (conn.hostAcked - conn.hostSeq) >= 0;
+    }
+
+    private boolean isReadyToClose(TcpConn conn) {
+        return conn.guestFinReceived && conn.txToRemote.isEmpty() && isHostFinAcked(conn);
     }
 
     private int effectiveGuestWindow(TcpConn conn) {
@@ -1843,7 +2084,8 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
                 ops |= SelectionKey.OP_READ;
             }
             if (!conn.txToRemote.isEmpty() && (conn.state == TcpState.ESTABLISHED || conn.state == TcpState.CLOSE_WAIT
-                || conn.state == TcpState.FIN_WAIT)) {
+                || conn.state == TcpState.FIN_WAIT
+                || conn.state == TcpState.LAST_ACK)) {
                 ops |= SelectionKey.OP_WRITE;
             }
         }
@@ -1942,6 +2184,40 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         closeQuietly(conn.channel);
     }
 
+    @Override
+    public void revokeExternalAccess() {
+        externalAccessActive = false;
+        teardownExternalConnections(true);
+    }
+
+    private void teardownExternalConnections(boolean sendTcpResets) {
+        accessEpoch.incrementAndGet();
+        if (!tcpConns.isEmpty()) {
+            List<TcpConn> conns = new ArrayList<TcpConn>(tcpConns.values());
+            for (int i = 0; i < conns.size(); i++) {
+                TcpConn conn = conns.get(i);
+                if (sendTcpResets && !closed) {
+                    sendTcpReset(
+                        conn.key.guestIp,
+                        conn.key.guestPort,
+                        conn.key.remoteIp,
+                        conn.key.remotePort,
+                        conn.hostSeq,
+                        conn.guestNextSeq,
+                        NetPacketUtil.TCP_RST | NetPacketUtil.TCP_ACK);
+                }
+                closeTcpConn(conn);
+            }
+        }
+        if (!udpBindings.isEmpty()) {
+            List<UdpBinding> bindings = new ArrayList<UdpBinding>(udpBindings.values());
+            for (int i = 0; i < bindings.size(); i++) {
+                closeUdpBinding(bindings.get(i));
+            }
+        }
+        ipToHostname.clear();
+    }
+
     // -------------------------------------------------------------------------
     // Non-blocking Poll, Cleanup, Reset, Close
     // -------------------------------------------------------------------------
@@ -1951,6 +2227,14 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         if (closed || selector == null || !selector.isOpen()) {
             return;
         }
+        if (!policy.isNetworkingEnabled()) {
+            if (externalAccessActive || !tcpConns.isEmpty() || !udpBindings.isEmpty()) {
+                externalAccessActive = false;
+                teardownExternalConnections(true);
+            }
+            return;
+        }
+        externalAccessActive = true;
         if (tcpConns.isEmpty() && udpBindings.isEmpty()) {
             return;
         }
@@ -2002,8 +2286,13 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
     }
 
     private void sweepIdleConnections(long now) {
+        if (!policy.isNetworkingEnabled()) {
+            teardownExternalConnections(true);
+            return;
+        }
         if (!tcpConns.isEmpty()) {
             List<TcpConn> expiredTcp = null;
+            List<TcpConn> revokedTcp = null;
             for (TcpConn conn : tcpConns.values()) {
                 long limit = (conn.state == TcpState.ESTABLISHED) ? TCP_IDLE_TIMEOUT_MS : TCP_CLOSING_TIMEOUT_MS;
                 if (now - conn.lastActivityMs >= limit) {
@@ -2011,6 +2300,15 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
                         expiredTcp = new ArrayList<TcpConn>();
                     }
                     expiredTcp.add(conn);
+                    continue;
+                }
+                InetAddress remoteAddr = NetPacketUtil.intToInetAddress(conn.key.remoteIp);
+                String knownHost = ipToHostname.get(Integer.valueOf(conn.key.remoteIp));
+                if (!policy.isTcpAllowed(remoteAddr, conn.key.remotePort, knownHost)) {
+                    if (revokedTcp == null) {
+                        revokedTcp = new ArrayList<TcpConn>();
+                    }
+                    revokedTcp.add(conn);
                 }
             }
             if (expiredTcp != null) {
@@ -2018,10 +2316,25 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
                     closeTcpConn(expiredTcp.get(i));
                 }
             }
+            if (revokedTcp != null) {
+                for (int i = 0; i < revokedTcp.size(); i++) {
+                    TcpConn conn = revokedTcp.get(i);
+                    sendTcpReset(
+                        conn.key.guestIp,
+                        conn.key.guestPort,
+                        conn.key.remoteIp,
+                        conn.key.remotePort,
+                        conn.hostSeq,
+                        conn.guestNextSeq,
+                        NetPacketUtil.TCP_RST | NetPacketUtil.TCP_ACK);
+                    closeTcpConn(conn);
+                }
+            }
         }
         if (!udpBindings.isEmpty()) {
             List<UdpBinding> expiredUdp = null;
             for (UdpBinding b : udpBindings.values()) {
+                b.pruneExpiredPeers(now);
                 if (now - b.lastActivityMs >= UDP_IDLE_TIMEOUT_MS) {
                     if (expiredUdp == null) {
                         expiredUdp = new ArrayList<UdpBinding>();
@@ -2039,6 +2352,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
 
     @Override
     public void reset() {
+        accessEpoch.incrementAndGet();
         List<TcpConn> conns = new ArrayList<TcpConn>(tcpConns.values());
         for (int i = 0; i < conns.size(); i++) {
             closeTcpConn(conns.get(i));

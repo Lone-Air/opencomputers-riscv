@@ -2,6 +2,9 @@ package com.ocriscv.net;
 
 import java.net.InetAddress;
 import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 /**
  * Low-level Ethernet II, IPv4, ICMP, UDP, and TCP packet framing and RFC 1071 checksum helpers
@@ -152,10 +155,19 @@ public final class NetPacketUtil {
     }
 
     /**
-     * Builds an Ethernet II + IPv4 packet wrapping {@code l4Payload}.
+     * Builds an Ethernet II + IPv4 packet wrapping {@code l4Payload} with Don't-Fragment set.
      */
     public static byte[] buildIpv4Frame(byte[] dstMac, byte[] srcMac, int srcIp, int dstIp, int proto, int ipId,
         byte[] l4Payload, int l4Off, int l4Len) {
+        return buildIpv4FragmentFrame(dstMac, srcMac, srcIp, dstIp, proto, ipId, 0x4000, l4Payload, l4Off, l4Len);
+    }
+
+    /**
+     * Builds an Ethernet II + IPv4 packet wrapping {@code l4Payload} with an explicit 16-bit IPv4
+     * flags/fragment-offset field ({@code 0x4000} = DF, {@code 0x2000} = MF, low 13 bits = offset/8).
+     */
+    public static byte[] buildIpv4FragmentFrame(byte[] dstMac, byte[] srcMac, int srcIp, int dstIp, int proto, int ipId,
+        int fragField, byte[] l4Payload, int l4Off, int l4Len) {
         int totalIpLen = IPV4_MIN_HEADER_LEN + l4Len;
         byte[] frame = new byte[ETH_HEADER_LEN + totalIpLen];
         System.arraycopy(dstMac, 0, frame, 0, 6);
@@ -167,7 +179,7 @@ public final class NetPacketUtil {
         frame[ipOff + 1] = 0x00;
         putU16(frame, ipOff + 2, totalIpLen);
         putU16(frame, ipOff + 4, ipId & 0xFFFF);
-        putU16(frame, ipOff + 6, 0x4000); // Don't Fragment
+        putU16(frame, ipOff + 6, fragField & 0xFFFF);
         frame[ipOff + 8] = 64; // TTL
         frame[ipOff + 9] = (byte) proto;
         putU16(frame, ipOff + 10, 0);
@@ -246,6 +258,44 @@ public final class NetPacketUtil {
         int csum = transportChecksum(srcIp, dstIp, IP_PROTO_UDP, udp, 0, udpLen);
         putU16(udp, 6, csum == 0 ? 0xFFFF : csum);
         return buildIpv4Frame(dstMac, srcMac, srcIp, dstIp, IP_PROTO_UDP, ipId, udp, 0, udpLen);
+    }
+
+    /**
+     * Builds one or more RFC 791 IPv4 Ethernet frames encapsulating a UDP datagram up to 65,507 bytes
+     * (emitting a single unfragmented frame when {@code payloadLen <= MTU - 28}, or 8-byte-aligned
+     * IPv4 fragments sharing {@code ipId} with full UDP length and checksum computed over the complete
+     * datagram).
+     */
+    public static List<byte[]> buildUdpFrames(byte[] dstMac, byte[] srcMac, int srcIp, int srcPort, int dstIp,
+        int dstPort, int ipId, byte[] payload, int payloadOff, int payloadLen) {
+        int maxUnfragPayload = MTU - IPV4_MIN_HEADER_LEN - UDP_HEADER_LEN;
+        if (payloadLen <= maxUnfragPayload) {
+            return Collections.singletonList(
+                buildUdpFrame(dstMac, srcMac, srcIp, srcPort, dstIp, dstPort, ipId, payload, payloadOff, payloadLen));
+        }
+        int udpLen = UDP_HEADER_LEN + payloadLen;
+        byte[] udp = new byte[udpLen];
+        putU16(udp, 0, srcPort);
+        putU16(udp, 2, dstPort);
+        putU16(udp, 4, udpLen);
+        putU16(udp, 6, 0);
+        if (payloadLen > 0) {
+            System.arraycopy(payload, payloadOff, udp, UDP_HEADER_LEN, payloadLen);
+        }
+        int csum = transportChecksum(srcIp, dstIp, IP_PROTO_UDP, udp, 0, udpLen);
+        putU16(udp, 6, csum == 0 ? 0xFFFF : csum);
+
+        int maxFragPayload = ((MTU - IPV4_MIN_HEADER_LEN) / 8) * 8; // 1480 bytes (exact multiple of 8)
+        int fragCount = (udpLen + maxFragPayload - 1) / maxFragPayload;
+        List<byte[]> frames = new ArrayList<byte[]>(fragCount);
+        for (int off = 0; off < udpLen; off += maxFragPayload) {
+            int fragLen = Math.min(maxFragPayload, udpLen - off);
+            boolean moreFrags = (off + fragLen) < udpLen;
+            int fragField = (moreFrags ? 0x2000 : 0) | ((off >>> 3) & 0x1FFF);
+            frames.add(
+                buildIpv4FragmentFrame(dstMac, srcMac, srcIp, dstIp, IP_PROTO_UDP, ipId, fragField, udp, off, fragLen));
+        }
+        return frames;
     }
 
     /**

@@ -20,6 +20,7 @@ import org.apache.logging.log4j.Logger;
 import com.ocriscv.display.BlockScreenT4;
 import com.ocriscv.display.DriverGraphicsAccelerator;
 import com.ocriscv.display.ItemGraphicsAccelerator;
+import com.ocriscv.display.ScreenT4Packets;
 import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.oc.DriverOcBridgeCard;
 import com.ocriscv.oc.ItemOcBridgeCard;
@@ -223,6 +224,7 @@ public class OcRiscVMod {
     @Mod.EventHandler
     public void onServerStopped(FMLServerStoppedEvent event) {
         serverStopping = false;
+        ScreenT4Packets.clearServerTasks();
         RiscVArchitecture.endAutosaveCooperativeYield();
         SparseDiskBlockBackend.flushAllCoalescedSyncs();
     }
@@ -277,6 +279,9 @@ public class OcRiscVMod {
                 if (tick > 0 && (tick % MC_AUTOSAVE_INTERVAL_TICKS) == 0) {
                     RiscVArchitecture.beginAutosaveCooperativeYield(AUTOSAVE_YIELD_MAX_NANOS);
                 }
+                // Drain Netty-marshalled T4 screen control/input/sync packets strictly on the
+                // Minecraft server tick thread before display sync and World.updateEntities().
+                ScreenT4Packets.drainServerTasks();
                 // Sync T4 framebuffer/GPU/2D-accel displays BEFORE World.updateEntities() runs
                 // TileEntityScreenT4.updateEntity(), eliminating 50 ms (1-tick) frame lag!
                 RiscVArchitecture.syncAllT4DisplaysOnServerThread();

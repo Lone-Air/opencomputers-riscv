@@ -1398,13 +1398,29 @@ public final class UefiFirmware {
                 ElToritoGptScanner.PartitionInfo p = scan.partitions.get(i);
                 byte[] partNode = buildPartitionDevicePathNode(p);
                 byte[] partDp = concatDevicePaths(diskDp, partNode);
+                int partBlockSize = p.lbaBlockSize;
+                long sliceLen = p.byteLength;
+                if (p.scheme == ElToritoGptScanner.PartitionScheme.EL_TORITO
+                    && (sliceLen % (long) partBlockSize) != 0L) {
+                    if ((sliceLen % (long) ElToritoGptScanner.SECTOR_512) == 0L) {
+                        partBlockSize = ElToritoGptScanner.SECTOR_512;
+                    } else {
+                        long aligned2048 = p.lbaCount * (long) ElToritoGptScanner.SECTOR_2048;
+                        long avail = drive.backend.getSizeBytes() - p.byteOffset;
+                        if (aligned2048 > 0L && aligned2048 <= avail) {
+                            sliceLen = aligned2048;
+                        } else {
+                            partBlockSize = ElToritoGptScanner.SECTOR_512;
+                        }
+                    }
+                }
                 ElToritoGptScanner.SliceBlockBackend slice = new ElToritoGptScanner.SliceBlockBackend(
                     drive.backend,
                     p.byteOffset,
-                    p.byteLength,
+                    sliceLen,
                     drive.backend.isReadOnly() || p.scheme == ElToritoGptScanner.PartitionScheme.EL_TORITO);
-                int partBlockSize = p.lbaBlockSize;
-                long partLastBlock = Math.max(0L, (p.byteLength / partBlockSize) - 1L);
+                long partBlocks = (sliceLen + (long) partBlockSize - 1L) / (long) partBlockSize;
+                long partLastBlock = Math.max(0L, partBlocks - 1L);
                 long partHandle = registerBlockIoHandle(
                     slice,
                     drive.slotIndex + 1,
@@ -2416,14 +2432,16 @@ public final class UefiFirmware {
 
     /**
      * Patches UEFI {@code LoadedImage.LoadOptions} for Live ISO Linux kernel boots (where GRUB2
-     * passes Linux kernel args like {@code modules=} or {@code console=ttyS0} without
-     * {@code root=}): ensures {@code virtio_console,virtio_scsi,sr_mod} are present in
-     * {@code modules=} and configures {@code console=hvc0}. When {@code modules=} is present
-     * (Alpine Live ISO, where {@code virtio_console} is injected), emits {@code console=hvc0}
-     * without any preceding {@code console=ttyS0} so both Linux {@code /dev/console} and Alpine
-     * {@code setup-disk}'s left-to-right {@code find_serial_console()} select {@code hvc0}
-     * (DTB {@code /chosen/stdout-path} still covers early boot output). Leaves installed HDD
-     * command lines specifying {@code root=} and non-Linux EFI options completely untouched.
+     * passes Linux kernel args like {@code modules=} or {@code console=ttyS0}/{@code console=hvc0}
+     * without {@code root=}): ensures {@code virtio_mmio,virtio_console,virtio_scsi,sr_mod,isofs}
+     * are present in {@code modules=} and, when VirtIO-Console is exposed, keeps a built-in
+     * {@code console=ttyS0} preceding {@code console=hvc0} ({@code console=ttyS0 console=hvc0}).
+     * Keeping built-in {@code ttyS0} first guarantees {@code kernel_init_freeable()} opens
+     * {@code /dev/console} (valid PID 1 fd 0/1/2 so Alpine initramfs {@code apk} post-install
+     * scripts and recovery shells succeed and {@code setup-disk} writes a valid {@code --unit=0}),
+     * while trailing {@code console=hvc0} selects VirtIO-Console for {@code switch_root -c /dev/hvc0}
+     * and live {@code TIOCGWINSZ}/{@code SIGWINCH}. Leaves installed HDD command lines specifying
+     * {@code root=} and non-Linux EFI options completely untouched.
      */
     public static String patchLiveIsoLoadOptions(String rawOptions) {
         return patchLiveIsoLoadOptions(rawOptions, true);
@@ -2448,6 +2466,8 @@ public final class UefiFirmware {
         boolean hasModules = false;
         boolean hasConsoleTtyS0 = false;
         boolean hasConsoleHvc0 = false;
+        int firstHvc0Idx = -1;
+        int lastTtyS0Idx = -1;
 
         for (int i = 0; i < tokens.size(); i++) {
             String tok = tokens.get(i);
@@ -2461,13 +2481,17 @@ public final class UefiFirmware {
             if (tok.startsWith("console=")) {
                 if ("console=ttyS0".equals(tok) || tok.startsWith("console=ttyS0,")) {
                     hasConsoleTtyS0 = true;
+                    lastTtyS0Idx = i;
                 } else if ("console=hvc0".equals(tok) || tok.startsWith("console=hvc0,")) {
                     hasConsoleHvc0 = true;
+                    if (firstHvc0Idx < 0) {
+                        firstHvc0Idx = i;
+                    }
                 }
             }
         }
 
-        if (hasRoot || (!hasModules && !hasConsoleTtyS0)) {
+        if (hasRoot || (!hasModules && !hasConsoleTtyS0 && !hasConsoleHvc0)) {
             return rawOptions;
         }
         if (!virtioConsoleEnabled && !hasModules) {
@@ -2475,6 +2499,11 @@ public final class UefiFirmware {
         }
 
         boolean changed = false;
+        boolean reorderHvcAfterTtyS0 = virtioConsoleEnabled && hasConsoleHvc0
+            && hasConsoleTtyS0
+            && firstHvc0Idx < lastTtyS0Idx;
+        List<String> deferredHvcTokens = reorderHvcAfterTtyS0 ? new ArrayList<String>(1) : null;
+        boolean insertedTtyS0BeforeHvc = false;
         List<String> out = new ArrayList<String>(tokens.size() + 2);
         for (int i = 0; i < tokens.size(); i++) {
             String tok = tokens.get(i);
@@ -2484,18 +2513,34 @@ public final class UefiFirmware {
                     changed = true;
                 }
                 out.add(updated);
-            } else if (virtioConsoleEnabled && hasModules
-                && ("console=ttyS0".equals(tok) || tok.startsWith("console=ttyS0,"))) {
-                    // Drop preceding console=ttyS0 on Alpine Live ISOs where virtio_console is injected,
-                    // so Alpine setup-disk picks hvc0 as the first console= token.
+            } else if (virtioConsoleEnabled && ("console=hvc0".equals(tok) || tok.startsWith("console=hvc0,"))) {
+                if (reorderHvcAfterTtyS0) {
+                    deferredHvcTokens.add(tok);
                     changed = true;
                 } else {
+                    if (!hasConsoleTtyS0 && !insertedTtyS0BeforeHvc) {
+                        out.add("console=ttyS0");
+                        insertedTtyS0BeforeHvc = true;
+                        changed = true;
+                    }
                     out.add(tok);
                 }
+            } else {
+                out.add(tok);
+            }
         }
-        if (virtioConsoleEnabled && !hasConsoleHvc0) {
-            out.add("console=hvc0");
-            changed = true;
+        if (virtioConsoleEnabled) {
+            if (reorderHvcAfterTtyS0) {
+                for (int i = 0; i < deferredHvcTokens.size(); i++) {
+                    out.add(deferredHvcTokens.get(i));
+                }
+            } else if (!hasConsoleHvc0) {
+                if (!hasConsoleTtyS0) {
+                    out.add("console=ttyS0");
+                }
+                out.add("console=hvc0");
+                changed = true;
+            }
         }
         if (!changed) {
             return rawOptions;
@@ -2544,9 +2589,11 @@ public final class UefiFirmware {
                 mods.add(m);
             }
         }
+        mods.add("virtio_mmio");
         mods.add("virtio_console");
         mods.add("virtio_scsi");
         mods.add("sr_mod");
+        mods.add("isofs");
 
         StringBuilder sb = new StringBuilder("modules=");
         boolean first = true;
@@ -2756,7 +2803,8 @@ public final class UefiFirmware {
         if ((bufSize % entry.blockSize) != 0L) {
             return retVal(cpu, UefiConstants.EFI_BAD_BUFFER_SIZE);
         }
-        long totalBlocks = entry.backend.getSizeBytes() / entry.blockSize;
+        long backendBytes = entry.backend.getSizeBytes();
+        long totalBlocks = (backendBytes + (long) entry.blockSize - 1L) / (long) entry.blockSize;
         long blockCount = bufSize / entry.blockSize;
         if (lba < 0L || lba > totalBlocks || blockCount > totalBlocks - lba) {
             return retVal(cpu, UefiConstants.EFI_INVALID_PARAMETER);
@@ -2769,7 +2817,15 @@ public final class UefiFirmware {
             long dstPos = bufPtr;
             while (rem > 0L) {
                 int chunk = (int) Math.min(rem, tmp.length);
-                entry.backend.read(srcPos, tmp, 0, chunk);
+                if (srcPos >= backendBytes) {
+                    Arrays.fill(tmp, 0, chunk, (byte) 0);
+                } else {
+                    int readable = (int) Math.min((long) chunk, backendBytes - srcPos);
+                    entry.backend.read(srcPos, tmp, 0, readable);
+                    if (readable < chunk) {
+                        Arrays.fill(tmp, readable, chunk, (byte) 0);
+                    }
+                }
                 ram.writeBytes(dstPos, tmp, 0, chunk);
                 srcPos += chunk;
                 dstPos += chunk;
@@ -2937,26 +2993,35 @@ public final class UefiFirmware {
             if (inEscSeq) {
                 escBuf.write(b);
                 byte[] seq = escBuf.toByteArray();
-                if (seq.length == 1 && b != '[') {
+                if (seq.length == 1 && b != '[' && b != 'O') {
                     keyQueue.add(new KeyStroke(UefiConstants.SCAN_ESC, 0));
-                    inEscSeq = false;
                     escBuf.reset();
-                    pushPlainByte(b);
-                } else if (seq.length == 2 && seq[0] == '[') {
-                    int scan = decodeCsiFinal(b);
-                    if (scan != 0) {
-                        keyQueue.add(new KeyStroke(scan, 0));
+                    if (b == 0x1B) {
+                        inEscSeq = true;
+                    } else {
                         inEscSeq = false;
-                        escBuf.reset();
+                        pushPlainByte(b);
                     }
-                } else if (seq.length >= 3 && seq[0] == '[' && b == '~') {
-                    int scan = decodeCsiTilde(seq[1]);
+                } else if (seq.length == 2 && seq[0] == 'O') {
+                    int scan = decodeSs3Final(b);
                     if (scan != 0) {
                         keyQueue.add(new KeyStroke(scan, 0));
                     }
                     inEscSeq = false;
                     escBuf.reset();
-                } else if (seq.length >= 6) {
+                } else if (seq[0] == '[' && seq.length >= 2 && b >= 0x40 && b <= 0x7E) {
+                    int scan;
+                    if (b == '~') {
+                        scan = decodeCsiTilde(seq);
+                    } else {
+                        scan = decodeCsiFinal(b);
+                    }
+                    if (scan != 0) {
+                        keyQueue.add(new KeyStroke(scan, 0));
+                    }
+                    inEscSeq = false;
+                    escBuf.reset();
+                } else if (seq.length >= 16) {
                     inEscSeq = false;
                     escBuf.reset();
                 }
@@ -2984,6 +3049,14 @@ public final class UefiFirmware {
         }
     }
 
+    private static int decodeSs3Final(int b) {
+        if (b == 'P') return UefiConstants.SCAN_F1;
+        if (b == 'Q') return UefiConstants.SCAN_F2;
+        if (b == 'R') return UefiConstants.SCAN_F3;
+        if (b == 'S') return UefiConstants.SCAN_F4;
+        return decodeCsiFinal(b);
+    }
+
     private static int decodeCsiFinal(int b) {
         if (b == 'A') return UefiConstants.SCAN_UP;
         if (b == 'B') return UefiConstants.SCAN_DOWN;
@@ -2991,15 +3064,78 @@ public final class UefiFirmware {
         if (b == 'D') return UefiConstants.SCAN_LEFT;
         if (b == 'H') return UefiConstants.SCAN_HOME;
         if (b == 'F') return UefiConstants.SCAN_END;
+        if (b == 'P') return UefiConstants.SCAN_F1;
+        if (b == 'Q') return UefiConstants.SCAN_F2;
+        if (b == 'R') return UefiConstants.SCAN_F3;
+        if (b == 'S') return UefiConstants.SCAN_F4;
         return 0;
     }
 
-    private static int decodeCsiTilde(byte code) {
-        if (code == '2') return UefiConstants.SCAN_INSERT;
-        if (code == '3') return UefiConstants.SCAN_DELETE;
-        if (code == '5') return UefiConstants.SCAN_PAGE_UP;
-        if (code == '6') return UefiConstants.SCAN_PAGE_DOWN;
-        return 0;
+    private static int decodeCsiTilde(byte[] seq) {
+        if (seq.length < 3 || seq[0] != '[') {
+            return 0;
+        }
+        int code = 0;
+        boolean sawDigit = false;
+        for (int i = 1; i < seq.length - 1; i++) {
+            int ch = seq[i] & 0xFF;
+            if (ch == ';') {
+                break;
+            }
+            if (ch < '0' || ch > '9') {
+                return 0;
+            }
+            sawDigit = true;
+            code = code * 10 + (ch - '0');
+            if (code > 999) {
+                return 0;
+            }
+        }
+        if (!sawDigit) {
+            return 0;
+        }
+        switch (code) {
+            case 1:
+            case 7:
+                return UefiConstants.SCAN_HOME;
+            case 2:
+                return UefiConstants.SCAN_INSERT;
+            case 3:
+                return UefiConstants.SCAN_DELETE;
+            case 4:
+            case 8:
+                return UefiConstants.SCAN_END;
+            case 5:
+                return UefiConstants.SCAN_PAGE_UP;
+            case 6:
+                return UefiConstants.SCAN_PAGE_DOWN;
+            case 11:
+                return UefiConstants.SCAN_F1;
+            case 12:
+                return UefiConstants.SCAN_F2;
+            case 13:
+                return UefiConstants.SCAN_F3;
+            case 14:
+                return UefiConstants.SCAN_F4;
+            case 15:
+                return UefiConstants.SCAN_F5;
+            case 17:
+                return UefiConstants.SCAN_F6;
+            case 18:
+                return UefiConstants.SCAN_F7;
+            case 19:
+                return UefiConstants.SCAN_F8;
+            case 20:
+                return UefiConstants.SCAN_F9;
+            case 21:
+                return UefiConstants.SCAN_F10;
+            case 23:
+                return UefiConstants.SCAN_F11;
+            case 24:
+                return UefiConstants.SCAN_F12;
+            default:
+                return 0;
+        }
     }
 
     private static char mapBoxDrawingChar(int ch) {

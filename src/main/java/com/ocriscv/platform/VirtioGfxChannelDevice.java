@@ -3,6 +3,8 @@ package com.ocriscv.platform;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
+import net.minecraft.nbt.NBTTagCompound;
+
 import com.ocriscv.cpu.RamMemory;
 
 /**
@@ -42,6 +44,19 @@ public final class VirtioGfxChannelDevice extends VirtioMultiportConsoleBase {
     private static final int MAX_TX_FRAME_BYTES = HEADER_BYTES + MAX_PAYLOAD_BYTES;
     private static final int MAX_RX_QUEUE_BYTES = 256 * 1024;
 
+    private static final String NBT_HDR_POS = "gfxChHdrPos";
+    private static final String NBT_HDR_BUF = "gfxChHdrBuf";
+    private static final String NBT_READING_PAY = "gfxChReadPay";
+    private static final String NBT_CUR_VER = "gfxChCurVer";
+    private static final String NBT_CUR_OP = "gfxChCurOp";
+    private static final String NBT_CUR_SEQ = "gfxChCurSeq";
+    private static final String NBT_CUR_PAY_LEN = "gfxChCurPayLen";
+    private static final String NBT_PAY_POS = "gfxChPayPos";
+    private static final String NBT_PAY_DATA = "gfxChPayData";
+    private static final String NBT_SKIP_REM = "gfxChSkipRem";
+    private static final String NBT_FRAMES_RX = "gfxChFramesRx";
+    private static final String NBT_FRAMES_DROP = "gfxChFramesDrop";
+
     private final GfxAccelDevice accel;
     private final Object parserLock = new Object();
 
@@ -55,6 +70,7 @@ public final class VirtioGfxChannelDevice extends VirtioMultiportConsoleBase {
     private int curPayloadLen;
     private byte[] payloadBuf = new byte[4096];
     private int payloadPos;
+    private long skipPayloadRemaining;
 
     private long framesReceived;
     private long framesDropped;
@@ -89,6 +105,18 @@ public final class VirtioGfxChannelDevice extends VirtioMultiportConsoleBase {
         }
     }
 
+    public int getPendingPayloadBytes() {
+        synchronized (parserLock) {
+            return readingPayload ? payloadPos : 0;
+        }
+    }
+
+    public long getSkipPayloadRemaining() {
+        synchronized (parserLock) {
+            return skipPayloadRemaining;
+        }
+    }
+
     private void resetParserState() {
         synchronized (parserLock) {
             headerPos = 0;
@@ -98,6 +126,7 @@ public final class VirtioGfxChannelDevice extends VirtioMultiportConsoleBase {
             curSeq = 0;
             curPayloadLen = 0;
             payloadPos = 0;
+            skipPayloadRemaining = 0L;
         }
     }
 
@@ -110,6 +139,9 @@ public final class VirtioGfxChannelDevice extends VirtioMultiportConsoleBase {
     protected void onGuestPortClose() {
         resetParserState();
         clearPendingPortRx();
+        // Return MODE_AUTO cleanly to OcConsoleBridge terminal (and hide cursor overlay) when the
+        // guest org.ocriscv.gfx application closes its port or exits.
+        accel.deactivatePresentation();
     }
 
     @Override
@@ -126,6 +158,13 @@ public final class VirtioGfxChannelDevice extends VirtioMultiportConsoleBase {
             int pos = offset;
             int end = offset + length;
             while (pos < end) {
+                if (skipPayloadRemaining > 0L) {
+                    long avail = (long) (end - pos);
+                    long skip = Math.min(skipPayloadRemaining, avail);
+                    pos += (int) skip;
+                    skipPayloadRemaining -= skip;
+                    continue;
+                }
                 if (!readingPayload) {
                     int need = HEADER_BYTES - headerPos;
                     int take = Math.min(need, end - pos);
@@ -170,6 +209,9 @@ public final class VirtioGfxChannelDevice extends VirtioMultiportConsoleBase {
                             || (curOpcodeRaw & FLAG_WANT_REPLY) != 0) {
                             sendSimpleStatusReply(op, curSeq, GfxAccelDevice.ERR_TOO_LARGE);
                         }
+                        // Skip the full oversized body cleanly so raw pixel bytes are never
+                        // misinterpreted as OCG1 headers (resyncing on the exact next frame).
+                        skipPayloadRemaining = curPayloadLen & 0xFFFF_FFFFL;
                         continue;
                     }
 
@@ -397,6 +439,89 @@ public final class VirtioGfxChannelDevice extends VirtioMultiportConsoleBase {
         synchronized (parserLock) {
             if (!readingPayload && payloadBuf.length > 65536) {
                 payloadBuf = Arrays.copyOf(payloadBuf, 4096);
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Snapshot Persistence (preserves in-flight OCG1 stream parser state)
+    // -------------------------------------------------------------------------
+
+    @Override
+    public void save(NBTTagCompound nbt) {
+        // Lock order strictly matches onPortTxBytes: parserLock -> super (this).
+        synchronized (parserLock) {
+            super.save(nbt);
+            if (nbt == null) {
+                return;
+            }
+            nbt.setInteger(NBT_HDR_POS, headerPos);
+            if (headerPos > 0 && headerPos < HEADER_BYTES) {
+                nbt.setByteArray(NBT_HDR_BUF, Arrays.copyOf(headerBuf, headerPos));
+            }
+            nbt.setBoolean(NBT_READING_PAY, readingPayload);
+            if (readingPayload && curPayloadLen > 0 && curPayloadLen <= MAX_PAYLOAD_BYTES) {
+                nbt.setInteger(NBT_CUR_VER, curVersion);
+                nbt.setInteger(NBT_CUR_OP, curOpcodeRaw);
+                nbt.setInteger(NBT_CUR_SEQ, curSeq);
+                nbt.setInteger(NBT_CUR_PAY_LEN, curPayloadLen);
+                int clampedPos = Math.max(0, Math.min(payloadPos, curPayloadLen));
+                nbt.setInteger(NBT_PAY_POS, clampedPos);
+                if (clampedPos > 0) {
+                    nbt.setByteArray(NBT_PAY_DATA, Arrays.copyOf(payloadBuf, clampedPos));
+                }
+            }
+            if (skipPayloadRemaining > 0L) {
+                nbt.setLong(NBT_SKIP_REM, skipPayloadRemaining);
+            }
+            nbt.setLong(NBT_FRAMES_RX, framesReceived);
+            nbt.setLong(NBT_FRAMES_DROP, framesDropped);
+        }
+    }
+
+    @Override
+    public void load(NBTTagCompound nbt) {
+        // super.load(nbt) restores transport state and invokes onDeviceReset() -> resetParserState().
+        super.load(nbt);
+        if (nbt == null) {
+            return;
+        }
+        synchronized (parserLock) {
+            framesReceived = nbt.getLong(NBT_FRAMES_RX);
+            framesDropped = nbt.getLong(NBT_FRAMES_DROP);
+            skipPayloadRemaining = Math.max(0L, nbt.getLong(NBT_SKIP_REM));
+
+            int savedHdrPos = nbt.getInteger(NBT_HDR_POS);
+            if (savedHdrPos > 0 && savedHdrPos < HEADER_BYTES && nbt.hasKey(NBT_HDR_BUF)) {
+                byte[] savedHdr = nbt.getByteArray(NBT_HDR_BUF);
+                if (savedHdr != null && savedHdr.length >= savedHdrPos) {
+                    System.arraycopy(savedHdr, 0, headerBuf, 0, savedHdrPos);
+                    headerPos = savedHdrPos;
+                }
+            }
+
+            boolean savedReadingPay = nbt.getBoolean(NBT_READING_PAY);
+            if (savedReadingPay) {
+                int pLen = nbt.getInteger(NBT_CUR_PAY_LEN);
+                int pPos = nbt.getInteger(NBT_PAY_POS);
+                if (pLen > 0 && pLen <= MAX_PAYLOAD_BYTES && pPos >= 0 && pPos < pLen) {
+                    byte[] savedPay = (pPos > 0 && nbt.hasKey(NBT_PAY_DATA)) ? nbt.getByteArray(NBT_PAY_DATA) : null;
+                    if (pPos == 0 || (savedPay != null && savedPay.length >= pPos)) {
+                        if (payloadBuf.length < pLen) {
+                            payloadBuf = new byte[pLen];
+                        }
+                        if (pPos > 0) {
+                            System.arraycopy(savedPay, 0, payloadBuf, 0, pPos);
+                        }
+                        curVersion = nbt.getInteger(NBT_CUR_VER);
+                        curOpcodeRaw = nbt.getInteger(NBT_CUR_OP);
+                        curSeq = nbt.getInteger(NBT_CUR_SEQ);
+                        curPayloadLen = pLen;
+                        payloadPos = pPos;
+                        readingPayload = true;
+                        headerPos = 0;
+                    }
+                }
             }
         }
     }

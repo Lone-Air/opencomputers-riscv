@@ -1008,6 +1008,228 @@ public class GraphicsAcceleratorTest {
     }
 
     // -------------------------------------------------------------------------
+    // 6. v0.14.2 Stage 3 Regression Tests (#22, #28)
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testVirtioGfxChannelGuestPortCloseDeactivatesPresentationForModeAuto() throws Exception {
+        RamMemory ram = new RamMemory(4 * 1024 * 1024);
+        PlicDevice plic = new PlicDevice();
+        GfxAccelDevice accel = new GfxAccelDevice(ram, plic, 128, 128);
+        VirtioGfxChannelDevice dev = new VirtioGfxChannelDevice(ram, plic, accel);
+
+        long qBase = RamMemory.RAM_BASE + 0x10_0000L;
+        QueueRing qPortRx = setupQueue(ram, dev, VirtioMultiportConsoleBase.QUEUE_PORT0_RX, qBase + 0x00000L, 16);
+        QueueRing qPortTx = setupQueue(ram, dev, VirtioMultiportConsoleBase.QUEUE_PORT0_TX, qBase + 0x10000L, 16);
+        QueueRing qCtrlRx = setupQueue(ram, dev, VirtioMultiportConsoleBase.QUEUE_CTRL_RX, qBase + 0x20000L, 16);
+        QueueRing qCtrlTx = setupQueue(ram, dev, VirtioMultiportConsoleBase.QUEUE_CTRL_TX, qBase + 0x30000L, 16);
+
+        long ctrlRxBufBase = RamMemory.RAM_BASE + 0x18_0000L;
+        for (int i = 0; i < 4; i++) {
+            qCtrlRx.postWritable(ram, i, ctrlRxBufBase + (long) i * 256L, 256);
+        }
+        long portRxBufBase = RamMemory.RAM_BASE + 0x24_0000L;
+        for (int i = 0; i < 8; i++) {
+            qPortRx.postWritable(ram, i, portRxBufBase + (long) i * 512L, 512);
+        }
+        dev.write32(VirtioMultiportConsoleBase.REG_STATUS, VirtioMultiportConsoleBase.VIRTIO_CONFIG_S_DRIVER_OK);
+        dev.write32(VirtioMultiportConsoleBase.REG_QUEUE_NOTIFY, VirtioMultiportConsoleBase.QUEUE_CTRL_RX);
+        dev.write32(VirtioMultiportConsoleBase.REG_QUEUE_NOTIFY, VirtioMultiportConsoleBase.QUEUE_PORT0_RX);
+
+        long ctrlTxBuf = RamMemory.RAM_BASE + 0x19_0000L;
+        long portTxBuf = RamMemory.RAM_BASE + 0x20_0000L;
+        sendCtrlTx(ram, dev, qCtrlTx, ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 0, 1, null));
+        sendCtrlTx(ram, dev, qCtrlTx, ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 3, 1, null));
+        sendCtrlTx(ram, dev, qCtrlTx, ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 6, 1, null));
+
+        // App clears, enables hardware cursor, and presents -> MODE_AUTO enters GfxAccel pixel mode!
+        byte[] clearPay = new byte[4];
+        putLe32(clearPay, 0, 0xFF112233);
+        sendPortTx(
+            ram,
+            dev,
+            qPortTx,
+            portTxBuf,
+            VirtioGfxChannelDevice.buildRequestFrame(GfxAccelDevice.OP_CLEAR, 1, clearPay));
+        byte[] curPay = new byte[28 + 4];
+        putLe32(curPay, 0, 1); // visible
+        putLe32(curPay, 4, 10);
+        putLe32(curPay, 8, 10);
+        putLe32(curPay, 12, 1);
+        putLe32(curPay, 16, 1);
+        putLe32(curPay, 28, 0xFFFFFFFF);
+        sendPortTx(
+            ram,
+            dev,
+            qPortTx,
+            portTxBuf,
+            VirtioGfxChannelDevice.buildRequestFrame(GfxAccelDevice.OP_SET_CURSOR, 2, curPay));
+        sendPortTx(
+            ram,
+            dev,
+            qPortTx,
+            portTxBuf,
+            VirtioGfxChannelDevice.buildRequestFrame(GfxAccelDevice.OP_PRESENT, 3, new byte[4]));
+
+        assertTrue("hasPresentedFrame must be true while app is presenting", accel.hasPresentedFrame());
+        assertTrue("cursorVisible must be true before port close", accel.isCursorVisible());
+        assertEquals(1L, accel.getFrameCount());
+
+        // App exits/crashes -> Linux virtio_console sends PORT_OPEN=0!
+        sendCtrlTx(ram, dev, qCtrlTx, ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 6, 0, null));
+        assertFalse(
+            "Closing org.ocriscv.gfx port MUST clear hasPresentedFrame so MODE_AUTO returns to terminal",
+            accel.hasPresentedFrame());
+        assertFalse("Closing org.ocriscv.gfx port MUST reset hardware cursor overlay", accel.isCursorVisible());
+        assertEquals("Telemetry frameCount must remain preserved", 1L, accel.getFrameCount());
+
+        // Subsequent app opens port and presents -> cleanly re-activates!
+        sendCtrlTx(ram, dev, qCtrlTx, ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 6, 1, null));
+        putLe32(clearPay, 0, 0xFF445566);
+        sendPortTx(
+            ram,
+            dev,
+            qPortTx,
+            portTxBuf,
+            VirtioGfxChannelDevice.buildRequestFrame(GfxAccelDevice.OP_CLEAR, 4, clearPay));
+        sendPortTx(
+            ram,
+            dev,
+            qPortTx,
+            portTxBuf,
+            VirtioGfxChannelDevice.buildRequestFrame(GfxAccelDevice.OP_PRESENT, 5, new byte[4]));
+        assertTrue(accel.hasPresentedFrame());
+        assertEquals(0x445566, accel.getFrontPixelRgb24(0, 0));
+    }
+
+    @Test
+    public void testVirtioGfxChannelSnapshotRestoresMidFrameParserAndResyncsOversizedFrame() throws Exception {
+        RamMemory ram = new RamMemory(16 * 1024 * 1024);
+        PlicDevice plic = new PlicDevice();
+        GfxAccelDevice accel1 = new GfxAccelDevice(ram, plic, 128, 128);
+        VirtioGfxChannelDevice dev1 = new VirtioGfxChannelDevice(ram, plic, accel1);
+
+        long qBase = RamMemory.RAM_BASE + 0x10_0000L;
+        QueueRing qPortRx = setupQueue(ram, dev1, VirtioMultiportConsoleBase.QUEUE_PORT0_RX, qBase + 0x00000L, 16);
+        QueueRing qPortTx = setupQueue(ram, dev1, VirtioMultiportConsoleBase.QUEUE_PORT0_TX, qBase + 0x10000L, 16);
+        QueueRing qCtrlRx = setupQueue(ram, dev1, VirtioMultiportConsoleBase.QUEUE_CTRL_RX, qBase + 0x20000L, 16);
+        QueueRing qCtrlTx = setupQueue(ram, dev1, VirtioMultiportConsoleBase.QUEUE_CTRL_TX, qBase + 0x30000L, 16);
+
+        long ctrlRxBufBase = RamMemory.RAM_BASE + 0x18_0000L;
+        for (int i = 0; i < 4; i++) {
+            qCtrlRx.postWritable(ram, i, ctrlRxBufBase + (long) i * 256L, 256);
+        }
+        long portRxBufBase = RamMemory.RAM_BASE + 0x24_0000L;
+        for (int i = 0; i < 8; i++) {
+            qPortRx.postWritable(ram, i, portRxBufBase + (long) i * 512L, 512);
+        }
+        dev1.write32(VirtioMultiportConsoleBase.REG_STATUS, VirtioMultiportConsoleBase.VIRTIO_CONFIG_S_DRIVER_OK);
+        dev1.write32(VirtioMultiportConsoleBase.REG_QUEUE_NOTIFY, VirtioMultiportConsoleBase.QUEUE_CTRL_RX);
+        dev1.write32(VirtioMultiportConsoleBase.REG_QUEUE_NOTIFY, VirtioMultiportConsoleBase.QUEUE_PORT0_RX);
+
+        long ctrlTxBuf = RamMemory.RAM_BASE + 0x19_0000L;
+        long portTxBuf = RamMemory.RAM_BASE + 0x30_0000L;
+        sendCtrlTx(ram, dev1, qCtrlTx, ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 0, 1, null));
+        sendCtrlTx(ram, dev1, qCtrlTx, ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 3, 1, null));
+        sendCtrlTx(ram, dev1, qCtrlTx, ctrlTxBuf, VirtioMultiportConsoleBase.buildCtrlMsg(0, 6, 1, null));
+
+        // 1. Mid-frame snapshot restore: send header + first half of an OP_BLIT_RGBA (WANT_REPLY) frame,
+        // save NBT, load into a fresh device, then send the remaining payload bytes!
+        byte[] blitPayload = new byte[24 + 4 * 4]; // 2x2 RGBA8888 blit
+        putLe32(blitPayload, 0, 8); // dstX
+        putLe32(blitPayload, 4, 8); // dstY
+        putLe32(blitPayload, 8, 2); // w
+        putLe32(blitPayload, 12, 2); // h
+        putLe32(blitPayload, 16, 8); // stride
+        putLe32(blitPayload, 20, GfxAccelDevice.FMT_RGBA8888);
+        for (int i = 0; i < 4; i++) {
+            blitPayload[24 + i * 4 + 0] = (byte) 0xAA;
+            blitPayload[24 + i * 4 + 1] = (byte) 0x55;
+            blitPayload[24 + i * 4 + 2] = (byte) 0xCC;
+            blitPayload[24 + i * 4 + 3] = (byte) 0xFF;
+        }
+        byte[] fullBlitFrame = VirtioGfxChannelDevice
+            .buildRequestFrame(GfxAccelDevice.OP_BLIT_RGBA | VirtioGfxChannelDevice.FLAG_WANT_REPLY, 777, blitPayload);
+        int splitAt = VirtioGfxChannelDevice.HEADER_BYTES + 18;
+        byte[] part1 = java.util.Arrays.copyOfRange(fullBlitFrame, 0, splitAt);
+        byte[] part2 = java.util.Arrays.copyOfRange(fullBlitFrame, splitAt, fullBlitFrame.length);
+
+        sendPortTx(ram, dev1, qPortTx, portTxBuf, part1);
+        assertEquals("Parser must be mid-payload before snapshot", 18, dev1.getPendingPayloadBytes());
+        assertEquals(0L, dev1.getFramesReceived());
+
+        NBTTagCompound chTag = new NBTTagCompound();
+        dev1.save(chTag);
+
+        GfxAccelDevice accel2 = new GfxAccelDevice(ram, plic, 128, 128);
+        VirtioGfxChannelDevice dev2 = new VirtioGfxChannelDevice(ram, plic, accel2);
+        dev2.load(chTag);
+        assertEquals("Restored device must preserve mid-payload byte position", 18, dev2.getPendingPayloadBytes());
+
+        // Deliver second half of payload on restored device -> must complete cleanly without desync!
+        sendPortTx(ram, dev2, qPortTx, portTxBuf, part2);
+        assertEquals(1L, dev2.getFramesReceived());
+        assertEquals(0L, dev2.getFramesDropped());
+        assertEquals(0xAA55CC, accel2.getBackPixelRgb24(8, 8));
+        assertEquals(1, qPortRx.getUsedIdx(ram));
+        byte[] blitReply = qPortRx.readUsedBytes(ram, 0);
+        assertEquals(777, getLe32(blitReply, 8));
+        assertEquals(GfxAccelDevice.ERR_OK, getLe32(blitReply, 16));
+
+        // 2. Oversized frame resync: send a frame with payload_len = MAX_PAYLOAD_BYTES + 64 whose body
+        // contains decoy 'OCG1' bytes, followed immediately by a valid OP_GET_INFO frame!
+        int oversizedLen = VirtioGfxChannelDevice.MAX_PAYLOAD_BYTES + 64;
+        byte[] badHdr = new byte[VirtioGfxChannelDevice.HEADER_BYTES];
+        putLe32(badHdr, 0, GfxAccelDevice.MAGIC_OCG1);
+        badHdr[4] = (byte) (GfxAccelDevice.PROTOCOL_VERSION & 0xFF);
+        badHdr[5] = (byte) ((GfxAccelDevice.PROTOCOL_VERSION >>> 8) & 0xFF);
+        int badOp = GfxAccelDevice.OP_BLIT_RGBA | VirtioGfxChannelDevice.FLAG_WANT_REPLY;
+        badHdr[6] = (byte) (badOp & 0xFF);
+        badHdr[7] = (byte) ((badOp >>> 8) & 0xFF);
+        putLe32(badHdr, 8, 888);
+        putLe32(badHdr, 12, oversizedLen);
+        sendPortTx(ram, dev2, qPortTx, portTxBuf, badHdr);
+        assertEquals(1L, dev2.getFramesDropped());
+        assertEquals((long) oversizedLen, dev2.getSkipPayloadRemaining());
+        assertEquals(2, qPortRx.getUsedIdx(ram));
+        byte[] errReply = qPortRx.readUsedBytes(ram, 1);
+        assertEquals(888, getLe32(errReply, 8));
+        assertEquals(GfxAccelDevice.ERR_TOO_LARGE, getLe32(errReply, 16));
+
+        // Stream all oversizedLen body bytes in 1 MiB chunks with decoy 'OCG1' headers embedded!
+        byte[] decoyChunk = new byte[1024 * 1024];
+        decoyChunk[100] = 'O';
+        decoyChunk[101] = 'C';
+        decoyChunk[102] = 'G';
+        decoyChunk[103] = '1';
+        int remaining = oversizedLen;
+        while (remaining > 0) {
+            int take = Math.min(remaining, decoyChunk.length);
+            byte[] slice = (take == decoyChunk.length) ? decoyChunk : java.util.Arrays.copyOf(decoyChunk, take);
+            sendPortTx(ram, dev2, qPortTx, portTxBuf, slice);
+            remaining -= take;
+        }
+        assertEquals("All oversized payload bytes must be skipped cleanly", 0L, dev2.getSkipPayloadRemaining());
+        assertEquals(
+            "Decoy OCG1 inside skipped oversized body must NOT increment framesDropped",
+            1L,
+            dev2.getFramesDropped());
+
+        // Immediately following valid OP_GET_INFO frame must dispatch cleanly!
+        sendPortTx(
+            ram,
+            dev2,
+            qPortTx,
+            portTxBuf,
+            VirtioGfxChannelDevice.buildRequestFrame(GfxAccelDevice.OP_GET_INFO, 999, null));
+        assertEquals(2L, dev2.getFramesReceived());
+        assertEquals(3, qPortRx.getUsedIdx(ram));
+        byte[] okReply = qPortRx.readUsedBytes(ram, 2);
+        assertEquals(999, getLe32(okReply, 8));
+        assertEquals(GfxAccelDevice.ERR_OK, getLe32(okReply, 16));
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 

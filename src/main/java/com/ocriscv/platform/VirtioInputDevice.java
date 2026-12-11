@@ -272,6 +272,8 @@ public final class VirtioInputDevice implements MmioDevice {
     private final int irqNum;
     private final VirtQueue[] queues = new VirtQueue[NUM_QUEUES];
     private final Deque<InputEvent> pendingEvents = new ArrayDeque<InputEvent>(64);
+    private final boolean[] pressedKeys = new boolean[249];
+    private int pressedKeyCount;
 
     private int status;
     private int deviceFeaturesSel;
@@ -343,9 +345,100 @@ public final class VirtioInputDevice implements MmioDevice {
         return pendingEvents.size();
     }
 
+    public synchronized boolean isKeyPressed(int linuxKeyCode) {
+        return linuxKeyCode > 0 && linuxKeyCode < pressedKeys.length && pressedKeys[linuxKeyCode];
+    }
+
+    public synchronized int getPressedKeyCount() {
+        return pressedKeyCount;
+    }
+
+    /**
+     * Releases every currently-pressed Linux key code by emitting atomic
+     * {@code (EV_KEY, code, 0) + (EV_SYN, SYN_REPORT, 0)} frames (preventing stuck keys / infinite
+     * {@code EV_REP} autorepeat on GUI close or pixel-&gt;text mode transitions).
+     *
+     * @return number of pressed keys released
+     */
+    public synchronized int releaseAllPressedKeys() {
+        if (pressedKeyCount <= 0) {
+            return 0;
+        }
+        int released = 0;
+        for (int k = 1; k < pressedKeys.length; k++) {
+            if (pressedKeys[k]) {
+                pressedKeys[k] = false;
+                pushSynFrame2Locked(EV_KEY, k, 0);
+                released++;
+            }
+        }
+        pressedKeyCount = 0;
+        return released;
+    }
+
     // -------------------------------------------------------------------------
     // Host-side input event injection API
     // -------------------------------------------------------------------------
+
+    /**
+     * Drops the oldest complete {@code EV_SYN/SYN_REPORT}-delimited packet from
+     * {@link #pendingEvents} (or a single raw event if no {@code SYN_REPORT} appears within the
+     * head window), guaranteeing queue overflow never splits a multi-event {@code EV_SYN} frame.
+     */
+    private boolean dropOldestFrameLocked() {
+        if (pendingEvents.isEmpty()) {
+            return false;
+        }
+        int scan = 0;
+        int synPos = -1;
+        for (InputEvent ev : pendingEvents) {
+            if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                synPos = scan;
+                break;
+            }
+            scan++;
+            if (scan >= 16) {
+                break;
+            }
+        }
+        if (synPos >= 0) {
+            for (int i = 0; i <= synPos; i++) {
+                pendingEvents.pollFirst();
+            }
+        } else {
+            pendingEvents.pollFirst();
+        }
+        return true;
+    }
+
+    private boolean ensureCapacityForFrameLocked(int frameSize) {
+        if (frameSize <= 0 || frameSize > MAX_PENDING_EVENTS) {
+            return false;
+        }
+        while (pendingEvents.size() + frameSize > MAX_PENDING_EVENTS) {
+            if (!dropOldestFrameLocked()) {
+                return false;
+            }
+        }
+        return pendingEvents.size() + frameSize <= MAX_PENDING_EVENTS;
+    }
+
+    private void pushSynFrame2Locked(int type, int code, int value) {
+        if (!ensureCapacityForFrameLocked(2)) {
+            return;
+        }
+        pendingEvents.addLast(new InputEvent(type, code, value));
+        pendingEvents.addLast(new InputEvent(EV_SYN, SYN_REPORT, 0));
+    }
+
+    private void pushSynFrame3Locked(int type1, int code1, int val1, int type2, int code2, int val2) {
+        if (!ensureCapacityForFrameLocked(3)) {
+            return;
+        }
+        pendingEvents.addLast(new InputEvent(type1, code1, val1));
+        pendingEvents.addLast(new InputEvent(type2, code2, val2));
+        pendingEvents.addLast(new InputEvent(EV_SYN, SYN_REPORT, 0));
+    }
 
     /**
      * Enqueues a raw VirtIO input event ({@code type, code, value}). Call {@link #poll()} from
@@ -353,21 +446,19 @@ public final class VirtioInputDevice implements MmioDevice {
      */
     public synchronized void pushEvent(int type, int code, int value) {
         if (pendingEvents.size() >= MAX_PENDING_EVENTS) {
-            pendingEvents.pollFirst();
+            dropOldestFrameLocked();
         }
         pendingEvents.addLast(new InputEvent(type, code, value));
     }
 
     /**
      * Pushes an absolute tablet pointer move in normalized {@code 0..32767} coordinates followed
-     * by {@code EV_SYN / SYN_REPORT}.
+     * atomically by {@code EV_SYN / SYN_REPORT}.
      */
     public synchronized void pushMouseMove(int normX, int normY) {
         int clampedX = Math.max(ABS_MIN, Math.min(ABS_MAX, normX));
         int clampedY = Math.max(ABS_MIN, Math.min(ABS_MAX, normY));
-        pushEvent(EV_ABS, ABS_X, clampedX);
-        pushEvent(EV_ABS, ABS_Y, clampedY);
-        pushEvent(EV_SYN, SYN_REPORT, 0);
+        pushSynFrame3Locked(EV_ABS, ABS_X, clampedX, EV_ABS, ABS_Y, clampedY);
     }
 
     /**
@@ -398,8 +489,7 @@ public final class VirtioInputDevice implements MmioDevice {
         } else {
             return;
         }
-        pushEvent(EV_KEY, code, pressed ? 1 : 0);
-        pushEvent(EV_SYN, SYN_REPORT, 0);
+        pushSynFrame2Locked(EV_KEY, code, pressed ? 1 : 0);
     }
 
     /**
@@ -409,8 +499,7 @@ public final class VirtioInputDevice implements MmioDevice {
         if (delta == 0) {
             return;
         }
-        pushEvent(EV_REL, REL_WHEEL, delta);
-        pushEvent(EV_SYN, SYN_REPORT, 0);
+        pushSynFrame2Locked(EV_REL, REL_WHEEL, delta);
     }
 
     /**
@@ -420,19 +509,28 @@ public final class VirtioInputDevice implements MmioDevice {
         if (delta == 0) {
             return;
         }
-        pushEvent(EV_REL, REL_HWHEEL, delta);
-        pushEvent(EV_SYN, SYN_REPORT, 0);
+        pushSynFrame2Locked(EV_REL, REL_HWHEEL, delta);
     }
 
     /**
-     * Pushes a Linux {@code KEY_*} press or release followed by {@code EV_SYN / SYN_REPORT}.
+     * Pushes a Linux {@code KEY_*} press or release followed atomically by
+     * {@code EV_SYN / SYN_REPORT}.
      */
     public synchronized void pushKey(int linuxKeyCode, boolean pressed) {
         if (linuxKeyCode <= 0 || linuxKeyCode > 248) {
             return;
         }
-        pushEvent(EV_KEY, linuxKeyCode, pressed ? 1 : 0);
-        pushEvent(EV_SYN, SYN_REPORT, 0);
+        boolean wasPressed = pressedKeys[linuxKeyCode];
+        if (pressed && !wasPressed) {
+            pressedKeys[linuxKeyCode] = true;
+            pressedKeyCount++;
+        } else if (!pressed && wasPressed) {
+            pressedKeys[linuxKeyCode] = false;
+            if (pressedKeyCount > 0) {
+                pressedKeyCount--;
+            }
+        }
+        pushSynFrame2Locked(EV_KEY, linuxKeyCode, pressed ? 1 : 0);
     }
 
     /**
@@ -934,6 +1032,8 @@ public final class VirtioInputDevice implements MmioDevice {
             queues[i].reset();
         }
         pendingEvents.clear();
+        Arrays.fill(pressedKeys, false);
+        pressedKeyCount = 0;
         interruptStatus = 0;
         cfgSelect = VIRTIO_INPUT_CFG_UNSET;
         cfgSubsel = 0;
@@ -972,6 +1072,8 @@ public final class VirtioInputDevice implements MmioDevice {
             queues[i].load(nbt, i);
         }
         pendingEvents.clear();
+        Arrays.fill(pressedKeys, false);
+        pressedKeyCount = 0;
         updateIrq();
     }
 }

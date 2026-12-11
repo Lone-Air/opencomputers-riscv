@@ -13,6 +13,7 @@ import java.io.File;
 import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -27,6 +28,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
@@ -46,10 +50,14 @@ import com.ocriscv.cpu.TrapException;
 import com.ocriscv.firmware.UefiFirmware;
 import com.ocriscv.oc.RiscVArchitecture;
 import com.ocriscv.oc.VmSnapshotStore;
+import com.ocriscv.optical.TileEntityOpticalBurner;
+import com.ocriscv.optical.TileEntityOpticalDrive;
 
 import li.cil.oc.api.fs.FileSystem;
 import li.cil.oc.api.fs.Handle;
 import li.cil.oc.api.fs.Mode;
+import li.cil.oc.api.machine.Arguments;
+import li.cil.oc.api.machine.Context;
 import li.cil.oc.api.machine.ExecutionResult;
 import li.cil.oc.api.machine.Machine;
 import li.cil.oc.api.machine.MachineHost;
@@ -144,12 +152,12 @@ public class VirtioScsiDeviceTest {
         assertEquals(126, scsi.read32(VirtioScsiDevice.REG_CONFIG_BASE + 4L)); // seg_max
         assertEquals(256, scsi.read32(VirtioScsiDevice.REG_CONFIG_BASE + 8L)); // max_sectors
         assertEquals(64, scsi.read32(VirtioScsiDevice.REG_CONFIG_BASE + 12L)); // cmd_per_lun
-        assertEquals(4, scsi.read32(VirtioScsiDevice.REG_CONFIG_BASE + 16L)); // event_info_size
+        assertEquals(16, scsi.read32(VirtioScsiDevice.REG_CONFIG_BASE + 16L)); // event_info_size
         assertEquals(96, scsi.read32(VirtioScsiDevice.REG_CONFIG_BASE + 20L)); // sense_size
         assertEquals(32, scsi.read32(VirtioScsiDevice.REG_CONFIG_BASE + 24L)); // cdb_size
         assertEquals(0, scsi.read16(VirtioScsiDevice.REG_CONFIG_BASE + 28L)); // max_channel
-        assertEquals(24, scsi.read16(VirtioScsiDevice.REG_CONFIG_BASE + 30L)); // max_target
-        assertEquals(1, scsi.read32(VirtioScsiDevice.REG_CONFIG_BASE + 32L)); // max_lun
+        assertEquals(23, scsi.read16(VirtioScsiDevice.REG_CONFIG_BASE + 30L)); // max_target
+        assertEquals(0, scsi.read32(VirtioScsiDevice.REG_CONFIG_BASE + 32L)); // max_lun
 
         // Queue selection bounds
         scsi.write32(VirtioScsiDevice.REG_QUEUE_SEL, 0);
@@ -259,27 +267,64 @@ public class VirtioScsiDeviceTest {
         assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD, gcfgEmpty.scsiStatus);
         assertEquals(0x0000, readU16BE(gcfgEmpty.dataIn, 6));
 
-        // Insert ISO disc (8 optical sectors = 16 KiB)
+        // Empty -> empty replaceMedia(0, null, null) MUST be a complete no-op (no UNIT_ATTENTION, no eventq events).
+        int emptyEventsBefore = ram.read16(Q1_USED + 2L) & 0xFFFF;
+        assertNull(scsi.replaceMedia(0, null, null));
+        assertEquals(0, readUsedEvents(ram, emptyEventsBefore).size());
+        assertEquals(
+            0,
+            scsi.getTarget(0)
+                .getUnitAttentionAsc());
+        assertEquals(
+            VirtioScsiDevice.GESN_MEDIA_NO_CHANGE,
+            scsi.getTarget(0)
+                .getGesnMediaEvent());
+
+        // Insert ISO disc (8 optical sectors = 16 KiB) WITHOUT AN_SUBSCRIBE -> emits ONLY PARAM_CHANGE(0x2A, 0x09)!
         byte[] iso1 = new byte[8 * 2048];
         byte[] sig1 = "OPTICAL_DISC_ONE_OK".getBytes(StandardCharsets.US_ASCII);
         System.arraycopy(sig1, 0, iso1, 2 * 2048, sig1.length);
         int usedEventsBefore = ram.read16(Q1_USED + 2L) & 0xFFFF;
         scsi.replaceMedia(0, new VirtioBlockDevice.MemoryBlockBackend(iso1, true), "disc1.iso");
 
-        // Verify eventq delivered ASYNC_NOTIFY (media class 0x10) + PARAM_CHANGE (ASC=0x28, ASCQ=0x00)
         List<int[]> evs = readUsedEvents(ram, usedEventsBefore);
-        assertEquals(2, evs.size());
-        assertEquals(VirtioScsiDevice.VIRTIO_SCSI_T_ASYNC_NOTIFY, evs.get(0)[0]);
+        assertEquals(
+            "Unsubscribed optical insert must emit only PARAM_CHANGE (no unsubscribed ASYNC_NOTIFY)",
+            1,
+            evs.size());
+        assertEquals(VirtioScsiDevice.VIRTIO_SCSI_T_PARAM_CHANGE, evs.get(0)[0]);
         assertEquals(0, evs.get(0)[1]);
-        assertEquals(VirtioScsiDevice.VIRTIO_SCSI_EVT_ASYNC_MEDIA_CHANGE, evs.get(0)[3]);
-        assertEquals(VirtioScsiDevice.VIRTIO_SCSI_T_PARAM_CHANGE, evs.get(1)[0]);
-        assertEquals(0x28, evs.get(1)[3] & 0xFF);
-        assertEquals(0x00, (evs.get(1)[3] >>> 8) & 0xFF);
+        assertEquals(VirtioScsiDevice.ASC_PARAMETERS_CHANGED, evs.get(0)[3] & 0xFF);
+        assertEquals(VirtioScsiDevice.ASCQ_CAPACITY_DATA_CHANGED, (evs.get(0)[3] >>> 8) & 0xFF);
 
-        // GET_EVENT_STATUS_NOTIFICATION reports NEW_MEDIA (2) + MediaPresent (0x02), then clears to 0
+        // Subscribe to ASYNC_MEDIA_CHANGE via controlq VIRTIO_SCSI_T_AN_SUBSCRIBE -> subsequent swap emits BOTH!
+        int[] anSubResp = sendAnControl(
+            ram,
+            scsi,
+            VirtioScsiDevice.VIRTIO_SCSI_T_AN_SUBSCRIBE,
+            0,
+            0,
+            VirtioScsiDevice.VIRTIO_SCSI_EVT_ASYNC_MEDIA_CHANGE);
+        assertEquals(VirtioScsiDevice.VIRTIO_SCSI_S_OK, anSubResp[1]);
+        assertEquals(VirtioScsiDevice.VIRTIO_SCSI_EVT_ASYNC_MEDIA_CHANGE, anSubResp[0]);
+        int subEventsBefore = ram.read16(Q1_USED + 2L) & 0xFFFF;
+        scsi.replaceMedia(0, new VirtioBlockDevice.MemoryBlockBackend(iso1, true), "disc1-sub.iso");
+        List<int[]> subEvs = readUsedEvents(ram, subEventsBefore);
+        assertEquals("Subscribed optical media change must emit ASYNC_NOTIFY + PARAM_CHANGE", 2, subEvs.size());
+        assertEquals(VirtioScsiDevice.VIRTIO_SCSI_T_ASYNC_NOTIFY, subEvs.get(0)[0]);
+        assertEquals(VirtioScsiDevice.VIRTIO_SCSI_EVT_ASYNC_MEDIA_CHANGE, subEvs.get(0)[3]);
+        assertEquals(VirtioScsiDevice.VIRTIO_SCSI_T_PARAM_CHANGE, subEvs.get(1)[0]);
+        assertEquals(VirtioScsiDevice.ASC_PARAMETERS_CHANGED, subEvs.get(1)[3] & 0xFF);
+        assertEquals(VirtioScsiDevice.ASCQ_CAPACITY_DATA_CHANGED, (subEvs.get(1)[3] >>> 8) & 0xFF);
+        // Unsubscribe so subsequent test checks stay on default unsubscribed path.
+        int[] anUnsubResp = sendAnControl(ram, scsi, VirtioScsiDevice.VIRTIO_SCSI_T_AN_SUBSCRIBE, 0, 0, 0);
+        assertEquals(VirtioScsiDevice.VIRTIO_SCSI_S_OK, anUnsubResp[1]);
+        assertEquals(0, anUnsubResp[0]);
+
+        // GET_EVENT_STATUS_NOTIFICATION reports CHANGED (4) + MediaPresent (0x02), then clears to 0
         ScsiReply gesnIns = execScsi(ram, scsi, 0, 0, new byte[] { 0x4A, 0x01, 0, 0, 0x10, 0, 0, 0, 8, 0 }, null, 8);
         assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD, gesnIns.scsiStatus);
-        assertEquals(VirtioScsiDevice.GESN_MEDIA_NEW_MEDIA, gesnIns.dataIn[4] & 0x0F);
+        assertEquals(VirtioScsiDevice.GESN_MEDIA_CHANGED, gesnIns.dataIn[4] & 0x0F);
         assertEquals(0x02, gesnIns.dataIn[5] & 0x02);
         ScsiReply gesnSteady = execScsi(ram, scsi, 0, 0, new byte[] { 0x4A, 0x01, 0, 0, 0x10, 0, 0, 0, 8, 0 }, null, 8);
         assertEquals(VirtioScsiDevice.GESN_MEDIA_NO_CHANGE, gesnSteady.dataIn[4] & 0x0F);
@@ -1246,6 +1291,345 @@ public class VirtioScsiDeviceTest {
     }
 
     // -------------------------------------------------------------------------
+    // 8. Regression Tests for v0.14.2 Bugs #10, #31, #32, #34
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testBuiltInLiveCdInOpticalDriveExcludedFromFloppyTargetsAtBootAndRuntime() throws Exception {
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            LiveScsiArchEnv env = new LiveScsiArchEnv();
+            env.addHostFs("fs-kernel", buildUartSpinKernelFs(), 64L * 1024L, true, "kernel");
+
+            // Optical drive 0 starts with a built-in Live CD (RO, capacity <= 0, no ISO file!).
+            SimpleMemOcFs liveCdFsBoot = new SimpleMemOcFs(0L, true);
+            liveCdFsBoot.putFile("alpine-live.txt", "BUILT_IN_LIVE_CD".getBytes(StandardCharsets.UTF_8));
+            StubOpticalDrive opt0 = new StubOpticalDrive(null, "fs-live-cd-boot");
+            env.addOpticalDrive("opt-0", opt0);
+            env.addHostFs("fs-live-cd-boot", liveCdFsBoot, 0L, true, "Alpine-RV");
+
+            // Optical drive 1 starts empty; a built-in Live CD will be hot-inserted at runtime.
+            StubOpticalDrive opt1 = new StubOpticalDrive(null, null);
+            env.addOpticalDrive("opt-1", opt1);
+
+            RiscVArchitecture arch = env.createArch(16L * 1024L * 1024L);
+            assertTrue(arch.initialize());
+            try {
+                bootArchIntoLinux(arch, 25);
+                VirtioScsiDevice scsi = arch.getVirtioScsi();
+                assertNotNull(scsi);
+                // Targets 0 & 1 are the two optical drives (empty SCSI media because built-in Live CDs have no ISO).
+                assertNotNull(scsi.getTarget(0));
+                assertNotNull(scsi.getTarget(1));
+                // Targets 8..15 may only contain the standalone fs-kernel floppy ("kernel"), NEVER the built-in Live
+                // CD!
+                for (int t = VirtioScsiDevice.FLOPPY_TARGET_START; t <= VirtioScsiDevice.FLOPPY_TARGET_END; t++) {
+                    VirtioScsiDevice.TargetState ts = scsi.getTarget(t);
+                    if (ts != null) {
+                        assertEquals(
+                            "Only standalone fs-kernel should appear on floppy targets, not built-in Live CD",
+                            "kernel",
+                            ts.getLabel());
+                    }
+                }
+                assertNull("Target 9 must remain empty (built-in Live CD excluded)", scsi.getTarget(9));
+
+                // Runtime hot-insert of a built-in Live CD into opt-1 -> MUST still NOT appear as a floppy!
+                SimpleMemOcFs liveCdFsRuntime = new SimpleMemOcFs(0L, true);
+                liveCdFsRuntime.putFile("debian-live.txt", "RUNTIME_LIVE_CD".getBytes(StandardCharsets.UTF_8));
+                opt1.mountedFsAddr = "fs-live-cd-runtime";
+                env.addHostFs("fs-live-cd-runtime", liveCdFsRuntime, 0L, true, "Debian-RV");
+                arch.syncScsiStorageOnServerThread(true);
+
+                for (int t = VirtioScsiDevice.FLOPPY_TARGET_START; t <= VirtioScsiDevice.FLOPPY_TARGET_END; t++) {
+                    VirtioScsiDevice.TargetState ts = scsi.getTarget(t);
+                    if (ts != null) {
+                        assertEquals(
+                            "Runtime-inserted built-in Live CD must NEVER appear as fake floppy on target " + t,
+                            "kernel",
+                            ts.getLabel());
+                    }
+                }
+                assertNull("Target 9 must remain empty after runtime built-in Live CD insert", scsi.getTarget(9));
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    @Test
+    public void testHotSwapToIneligibleOrUnreadableMediaEjectsStaleMediaWithoutRetryChurn() throws Exception {
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        File iso1 = new File(tempDir, "valid_disc1.iso");
+        File unreadableIso = new File(tempDir, "unreadable_disc2.iso");
+        try (FileOutputStream fos = new FileOutputStream(iso1)) {
+            fos.write(new byte[4096]);
+        }
+        try (FileOutputStream fos = new FileOutputStream(unreadableIso)) {
+            fos.write(new byte[4096]);
+        }
+        try {
+            LiveScsiArchEnv env = new LiveScsiArchEnv();
+            env.addHostFs("fs-kernel", buildUartSpinKernelFs(), 64L * 1024L, true, "kernel");
+
+            // Optical drive starts with valid ISO #1
+            StubOpticalDrive opt0 = new StubOpticalDrive(iso1, "fs-iso-1");
+            env.addOpticalDrive("opt-0", opt0);
+
+            // Disk drive starts with valid floppy #1
+            env.addDiskDrive("dd-0");
+            SimpleMemOcFs flop1 = new SimpleMemOcFs(512L * 1024L, false);
+            flop1.putFile("old.txt", "STALE_FLOPPY".getBytes(StandardCharsets.UTF_8));
+            env.insertIntoDiskDrive("dd-0", "fs-flop-1", flop1, "FLOP1");
+
+            RiscVArchitecture arch = env.createArch(16L * 1024L * 1024L);
+            assertTrue(arch.initialize());
+            try {
+                bootArchIntoLinux(arch, 25);
+                VirtioScsiDevice scsi = arch.getVirtioScsi();
+                assertNotNull(scsi);
+                assertTrue(
+                    "Expected initial ISO mounted on target 0",
+                    scsi.getTarget(0)
+                        .hasMedia());
+                assertTrue(
+                    "Expected initial floppy mounted on target 8",
+                    scsi.getTarget(VirtioScsiDevice.FLOPPY_TARGET_START)
+                        .hasMedia());
+
+                // 1. Direct swap of disk_drive media from valid floppy -> ineligible 4 MiB writable HDD FS
+                // within a single poll interval MUST eject stale floppy #1 and NOT retry every tick!
+                SimpleMemOcFs ineligibleLargeFs = new SimpleMemOcFs(4L * 1024L * 1024L, false);
+                env.components.remove("fs-flop-1");
+                env.hosts.remove("fs-flop-1");
+                env.insertIntoDiskDrive("dd-0", "fs-ineligible-hdd", ineligibleLargeFs, "BIG_HDD");
+                arch.syncScsiStorageOnServerThread(true);
+                assertFalse(
+                    "Swapping disk_drive to ineligible FS must eject stale floppy media",
+                    scsi.getTarget(VirtioScsiDevice.FLOPPY_TARGET_START)
+                        .hasMedia());
+
+                int labelsBefore = env.getLabelInvokeCount;
+                for (int i = 0; i < 5; i++) {
+                    arch.syncScsiStorageOnServerThread(true);
+                }
+                assertEquals(
+                    "Failed/ineligible disk_drive media must not re-probe getLabel every poll",
+                    labelsBefore,
+                    env.getLabelInvokeCount);
+
+                // 2. Direct swap of optical_drive from valid ISO #1 -> unreadable/broken File
+                // (use a File subclass that reports isFile()==true & length()==4096 but fails RandomAccessFile open!)
+                File failingIso = new File(tempDir, "nonexistent_dir/broken.iso") {
+
+                    private static final long serialVersionUID = 1L;
+
+                    @Override
+                    public boolean isFile() {
+                        return true;
+                    }
+
+                    @Override
+                    public long length() {
+                        return 4096L;
+                    }
+
+                    @Override
+                    public long lastModified() {
+                        return 123456L;
+                    }
+                };
+                opt0.isoFile = failingIso;
+                opt0.mountedFsAddr = "fs-iso-broken";
+                arch.syncScsiStorageOnServerThread(true);
+                assertFalse(
+                    "Swapping optical_drive to unreadable ISO must eject stale ISO #1",
+                    scsi.getTarget(0)
+                        .hasMedia());
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    @Test
+    public void testGuestStartStopUnitEjectRejectedWhileOpticalBurnerIsBurning() throws Exception {
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        File iso1 = new File(tempDir, "burner_disc.iso");
+        try (FileOutputStream fos = new FileOutputStream(iso1)) {
+            fos.write(new byte[8192]);
+        }
+        try {
+            LiveScsiArchEnv env = new LiveScsiArchEnv();
+            env.addHostFs("fs-kernel", buildUartSpinKernelFs(), 64L * 1024L, true, "kernel");
+
+            StubOpticalBurner burner = new StubOpticalBurner(iso1, "fs-burner-iso", false);
+            env.addOpticalBurner("burner-0", burner);
+
+            RiscVArchitecture arch = env.createArch(16L * 1024L * 1024L);
+            assertTrue(arch.initialize());
+            try {
+                bootArchIntoLinux(arch, 25);
+                VirtioScsiDevice scsi = arch.getVirtioScsi();
+                assertNotNull(scsi);
+                assertTrue(
+                    "Expected ISO mounted on burner target 0",
+                    scsi.getTarget(0)
+                        .hasMedia());
+
+                // Begin burn! Now guest sends START_STOP_UNIT (LoEj=1, Start=0).
+                burner.burning = true;
+                initAllQueues(
+                    arch.getCpu()
+                        .getRam(),
+                    scsi);
+                ScsiReply ej = execScsi(
+                    arch.getCpu()
+                        .getRam(),
+                    scsi,
+                    0,
+                    0,
+                    new byte[] { 0x1B, 0, 0, 0, 0x02, 0 },
+                    null,
+                    0);
+                if (ej.scsiStatus == VirtioScsiDevice.SCSI_STATUS_CHECK_CONDITION) {
+                    ej = execScsi(
+                        arch.getCpu()
+                            .getRam(),
+                        scsi,
+                        0,
+                        0,
+                        new byte[] { 0x1B, 0, 0, 0, 0x02, 0 },
+                        null,
+                        0);
+                }
+                assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD, ej.scsiStatus);
+
+                // Drain eject while burning: MUST keep burner ejectCount == 0 and keep target 0 bound cleanly!
+                // Note: resolveOpticalHostIsoFile() returns null during burn, so verify specifically that
+                // guest eject path did NOT invoke ejectFromGui()!
+                arch.syncScsiStorageOnServerThread(true);
+                assertEquals(
+                    "Guest START_STOP_UNIT must NOT call burner.ejectFromGui() while burning",
+                    0,
+                    burner.ejectGuiCount);
+
+                // Stop burn and verify normal guest eject works cleanly!
+                burner.burning = false;
+                arch.syncScsiStorageOnServerThread(true);
+                assertTrue(
+                    "ISO should re-mount once burn finishes",
+                    scsi.getTarget(0)
+                        .hasMedia());
+                ScsiReply ej2 = execScsi(
+                    arch.getCpu()
+                        .getRam(),
+                    scsi,
+                    0,
+                    0,
+                    new byte[] { 0x1B, 0, 0, 0, 0x02, 0 },
+                    null,
+                    0);
+                if (ej2.scsiStatus == VirtioScsiDevice.SCSI_STATUS_CHECK_CONDITION) {
+                    ej2 = execScsi(
+                        arch.getCpu()
+                            .getRam(),
+                        scsi,
+                        0,
+                        0,
+                        new byte[] { 0x1B, 0, 0, 0, 0x02, 0 },
+                        null,
+                        0);
+                }
+                assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD, ej2.scsiStatus);
+                arch.syncScsiStorageOnServerThread(true);
+                assertEquals("Guest eject after burn ends must invoke ejectFromGui()", 1, burner.ejectGuiCount);
+                assertFalse(
+                    "Target 0 must be empty after normal guest eject",
+                    scsi.getTarget(0)
+                        .hasMedia());
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    @Test
+    public void testHotplugHddDoesNotCreateSvhdWhenScsiHddTargetsAreFull() throws Exception {
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        File worldDir = new File(tempDir, "full_hdd_world");
+        File ocDir = new File(worldDir, "opencomputers");
+        assertTrue(ocDir.mkdirs());
+        try {
+            LiveScsiArchEnv env = new LiveScsiArchEnv();
+            env.addHostFs("fs-kernel", buildUartSpinKernelFs(), 64L * 1024L, true, "kernel");
+
+            RiscVArchitecture arch = env.createArch(16L * 1024L * 1024L);
+            assertTrue(arch.initialize());
+            try {
+                bootArchIntoLinux(arch, 25);
+                VirtioScsiDevice scsi = arch.getVirtioScsi();
+                assertNotNull(scsi);
+
+                // Hot-add 8 external HDDs to completely fill SCSI targets 16..23.
+                for (int i = 0; i < 8; i++) {
+                    String addr = "ext-hdd-" + i;
+                    File dir = new File(ocDir, addr);
+                    assertTrue(dir.mkdirs());
+                    env.addHostBackedHdd(addr, dir, 4L * 1024L * 1024L, "ext-" + i);
+                }
+                arch.syncScsiStorageOnServerThread(true);
+                assertEquals(
+                    "All 8 SCSI HDD targets 16..23 must now be occupied",
+                    -1,
+                    scsi.findFreeTarget(VirtioScsiDevice.HDD_TARGET_START, VirtioScsiDevice.HDD_TARGET_END));
+
+                // Now add a 9th external HDD whose .svhd does NOT exist yet.
+                String extraAddr = "ext-hdd-overflow-9";
+                File extraOcDir = new File(ocDir, extraAddr);
+                assertTrue(extraOcDir.mkdirs());
+                File extraSvhd = new File(new File(new File(worldDir, "ocriscv"), "disks"), extraAddr + ".svhd");
+                assertFalse("9th HDD .svhd must not exist before sync", extraSvhd.exists());
+
+                env.addHostBackedHdd(extraAddr, extraOcDir, 4L * 1024L * 1024L, "ext-overflow");
+                for (int i = 0; i < 10; i++) {
+                    arch.syncScsiStorageOnServerThread(true);
+                }
+                assertFalse(
+                    "syncHotplugHddTargetsOnServerThread must NOT create/open/fsync .svhd when targets 16..23 are full!",
+                    extraSvhd.exists());
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    private static void bootArchIntoLinux(RiscVArchitecture arch, int maxSteps) {
+        boolean syncRet = false;
+        for (int i = 0; i < maxSteps && !arch.isLinuxMode(); i++) {
+            ExecutionResult res = arch.runThreaded(syncRet);
+            syncRet = false;
+            if (res instanceof ExecutionResult.SynchronizedCall) {
+                arch.runSynchronized();
+                syncRet = true;
+            }
+        }
+        assertTrue("VM must enter linuxMode", arch.isLinuxMode());
+    }
+
+    // -------------------------------------------------------------------------
     // VirtQueue Test Harness Helpers
     // -------------------------------------------------------------------------
 
@@ -1327,6 +1711,27 @@ public class VirtioScsiDeviceTest {
             events.add(new int[] { ev, target, lun, reason });
         }
         return events;
+    }
+
+    private static int[] sendAnControl(RamMemory ram, VirtioScsiDevice scsi, int ctrlType, int target, int lun,
+        int eventRequested) throws TrapException {
+        byte[] req = new byte[16];
+        putU32LE(req, 0, ctrlType);
+        req[4] = 1;
+        req[5] = (byte) target;
+        req[6] = (byte) ((lun >>> 8) & 0x3F);
+        req[7] = (byte) (lun & 0xFF);
+        putU32LE(req, 12, eventRequested);
+        ram.writeBytes(CTRL_REQ_BUF, req, 0, req.length);
+        ram.writeBytes(CTRL_RESP_BUF, new byte[5], 0, 5);
+        int availIdx = ram.read16(Q0_AVAIL + 2L) & 0xFFFF;
+        writeDesc(ram, Q0_DESC, 0, CTRL_REQ_BUF, 16, VirtioScsiDevice.VRING_DESC_F_NEXT, 1);
+        writeDesc(ram, Q0_DESC, 1, CTRL_RESP_BUF, 5, VirtioScsiDevice.VRING_DESC_F_WRITE, 0);
+        ram.write16(Q0_AVAIL + 4L + (long) (availIdx % Q_SIZE) * 2L, 0);
+        ram.write16(Q0_AVAIL + 2L, (availIdx + 1) & 0xFFFF);
+        scsi.write32(VirtioScsiDevice.REG_QUEUE_NOTIFY, VirtioScsiDevice.QUEUE_CONTROL);
+        byte[] resp = ram.readBytes(CTRL_RESP_BUF, 5);
+        return new int[] { readU32LE(resp, 0), resp[4] & 0xFF };
     }
 
     private static int sendTmf(RamMemory ram, VirtioScsiDevice scsi, int subtype, int target, int lun)
@@ -1961,6 +2366,16 @@ public class VirtioScsiDeviceTest {
             diskDriveMedia.put(driveAddr, null);
         }
 
+        void addOpticalDrive(String driveAddr, TileEntityOpticalDrive drive) {
+            components.put(driveAddr, "optical_drive");
+            hosts.put(driveAddr, drive);
+        }
+
+        void addOpticalBurner(String driveAddr, TileEntityOpticalBurner burner) {
+            components.put(driveAddr, "optical_burner");
+            hosts.put(driveAddr, burner);
+        }
+
         void insertIntoDiskDrive(String driveAddr, String fsAddr, FileSystem fs, String label) {
             components.put(fsAddr, "filesystem");
             hosts.put(fsAddr, wrapFsEnv(fs));
@@ -2168,6 +2583,282 @@ public class VirtioScsiDeviceTest {
                 return Double.valueOf(0.0D);
             }
             return null;
+        }
+    }
+
+    private static final class StubOpticalDrive extends TileEntityOpticalDrive {
+
+        File isoFile;
+        String mountedFsAddr;
+
+        StubOpticalDrive(File isoFile, String mountedFsAddr) {
+            this.isoFile = isoFile;
+            this.mountedFsAddr = mountedFsAddr;
+        }
+
+        @Override
+        public File getInsertedIsoFile() {
+            return isoFile;
+        }
+
+        @Override
+        public Object[] getFilesystemAddress(Context context, Arguments args) {
+            return new Object[] { mountedFsAddr };
+        }
+
+        @Override
+        public Object[] eject(Context context, Arguments args) {
+            isoFile = null;
+            mountedFsAddr = null;
+            return new Object[] { Boolean.TRUE };
+        }
+    }
+
+    private static final class StubOpticalBurner extends TileEntityOpticalBurner {
+
+        File isoFile;
+        String mountedFsAddr;
+        boolean burning;
+        int ejectGuiCount;
+
+        StubOpticalBurner(File isoFile, String mountedFsAddr, boolean burning) {
+            this.isoFile = isoFile;
+            this.mountedFsAddr = mountedFsAddr;
+            this.burning = burning;
+        }
+
+        @Override
+        public File getInsertedIsoFile() {
+            return isoFile;
+        }
+
+        @Override
+        public boolean isBurning() {
+            return burning;
+        }
+
+        @Override
+        public Object[] getFilesystemAddress(Context context, Arguments args) {
+            return new Object[] { mountedFsAddr };
+        }
+
+        @Override
+        public String ejectFromGui() {
+            ejectGuiCount++;
+            isoFile = null;
+            mountedFsAddr = null;
+            return null;
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 #3: server-thread SCSI media/target changes must enqueue events
+     * without touching guest RAM when deferred ({@code flushEventNow == false} or native mode in
+     * {@link RiscVArchitecture}), and deliver them strictly when the OC worker thread invokes
+     * {@link VirtioScsiDevice#pollEvents()}.
+     */
+    @Test
+    public void testDeferredServerThreadScsiEventsDoNotTouchGuestRamUntilWorkerPoll() throws Exception {
+        // 1. Unit-level check on VirtioScsiDevice deferred overloads
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, 4 * 1024 * 1024);
+        PlicDevice plic = new PlicDevice();
+        VirtioScsiDevice scsi = new VirtioScsiDevice(ram, plic);
+        initAllQueues(ram, scsi);
+        postEventBuffers(ram, scsi, 2);
+        scsi.write32(VirtioScsiDevice.REG_INTERRUPT_ACK, scsi.read32(VirtioScsiDevice.REG_INTERRUPT_STATUS));
+        assertEquals(0, ram.read16(Q1_USED + 2L) & 0xFFFF);
+
+        byte[] discData = new byte[8192];
+        scsi.attachTarget(
+            0,
+            VirtioScsiDevice.TargetKind.OPTICAL,
+            new VirtioBlockDevice.MemoryBlockBackend(discData, true),
+            "ROM",
+            "DISC1",
+            true,
+            false);
+        assertEquals(
+            "Deferred attachTarget must enqueue event without touching guest RAM",
+            1,
+            scsi.getPendingEventCount());
+        assertEquals(
+            "Guest eventq usedIdx must remain 0 before worker pollEvents()",
+            0,
+            ram.read16(Q1_USED + 2L) & 0xFFFF);
+        assertEquals(
+            "Deferred attachTarget must not assert IRQ before worker pollEvents()",
+            0,
+            scsi.getInterruptStatus());
+
+        scsi.pollEvents();
+        assertEquals("Worker pollEvents() must drain pending event queue", 0, scsi.getPendingEventCount());
+        assertEquals(
+            "Worker pollEvents() must deliver event into guest RAM used ring",
+            1,
+            ram.read16(Q1_USED + 2L) & 0xFFFF);
+        List<int[]> delivered = readUsedEvents(ram, 0);
+        assertEquals(1, delivered.size());
+        assertEquals(VirtioScsiDevice.VIRTIO_SCSI_T_TRANSPORT_RESET, delivered.get(0)[0]);
+        assertTrue("Worker pollEvents() must assert PLIC IRQ 17", plic.isIrqPending(VirtioScsiDevice.IRQ_NUM));
+
+        // 2. End-to-end native-mode RiscVArchitecture deferral check
+        if (NativeLoader.isAvailable()) {
+            boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+            OcRiscVConfig.enableNativeAccelerator = true;
+            try {
+                LiveScsiArchEnv env = new LiveScsiArchEnv();
+                env.addHostFs("fs-kernel", buildUartSpinKernelFs(), 64L * 1024L, true, "kernel");
+                env.addDiskDrive("dd-0");
+                RiscVArchitecture arch = env.createArch(16L * 1024L * 1024L);
+                assertTrue(arch.initialize());
+                try {
+                    bootArchIntoLinux(arch, 25);
+                    assertTrue(arch.isLinuxMode());
+                    assertNotNull("Expected native session active", arch.getNativeSession());
+                    VirtioScsiDevice liveScsi = arch.getVirtioScsi();
+                    RamMemory liveRam = arch.getCpu()
+                        .getRam();
+                    initAllQueues(liveRam, liveScsi);
+                    postEventBuffers(liveRam, liveScsi, 2);
+                    liveScsi.write32(
+                        VirtioScsiDevice.REG_INTERRUPT_ACK,
+                        liveScsi.read32(VirtioScsiDevice.REG_INTERRUPT_STATUS));
+                    int usedBefore = liveRam.read16(Q1_USED + 2L) & 0xFFFF;
+
+                    SimpleMemOcFs flop = new SimpleMemOcFs(512L * 1024L, false);
+                    flop.putFile("hello.txt", "hi".getBytes(StandardCharsets.UTF_8));
+                    env.insertIntoDiskDrive("dd-0", "fs-flop-deferred", flop, "DEFERRED");
+                    arch.syncScsiStorageOnServerThread(true);
+
+                    assertTrue(
+                        "Native-mode server-thread SCSI sync must set pendingVirtioInputFlush",
+                        arch.isPendingVirtioInputFlush());
+                    assertEquals(
+                        "Native-mode server-thread SCSI sync must NOT write guest RAM eventq",
+                        usedBefore,
+                        liveRam.read16(Q1_USED + 2L) & 0xFFFF);
+                    assertTrue(
+                        "Pending SCSI event must remain queued for OC worker thread",
+                        liveScsi.getPendingEventCount() > 0);
+
+                    liveScsi.pollEvents();
+                    assertEquals(0, liveScsi.getPendingEventCount());
+                    assertEquals(
+                        "Worker pollEvents() must deliver deferred SCSI event to guest RAM",
+                        usedBefore + 1,
+                        liveRam.read16(Q1_USED + 2L) & 0xFFFF);
+                } finally {
+                    arch.close();
+                }
+            } finally {
+                OcRiscVConfig.enableNativeAccelerator = prevNative;
+            }
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 verifier-15 P1: in Pure Java mode ({@code enableNativeAccelerator=false}),
+     * {@link RiscVArchitecture#syncScsiStorageOnServerThread(boolean)} must defer guest-RAM
+     * {@code eventq} DMA via {@code pendingVirtioInputFlush} whenever {@code javaSliceExecLock} is
+     * held by an active worker slice, and flush synchronously when the lock is free.
+     */
+    @Test
+    public void testJavaModeServerThreadScsiSyncDefersWhenJavaSliceLockHeldAndFlushesWhenFree() throws Exception {
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            LiveScsiArchEnv env = new LiveScsiArchEnv();
+            env.addHostFs("fs-kernel", buildUartSpinKernelFs(), 64L * 1024L, true, "kernel");
+            env.addDiskDrive("dd-0");
+            RiscVArchitecture arch = env.createArch(16L * 1024L * 1024L);
+            assertTrue(arch.initialize());
+            try {
+                bootArchIntoLinux(arch, 25);
+                assertTrue(arch.isLinuxMode());
+                assertNull("Expected pure Java execution mode", arch.getNativeSession());
+                VirtioScsiDevice liveScsi = arch.getVirtioScsi();
+                RamMemory liveRam = arch.getCpu()
+                    .getRam();
+                initAllQueues(liveRam, liveScsi);
+                postEventBuffers(liveRam, liveScsi, 4);
+                liveScsi.write32(
+                    VirtioScsiDevice.REG_INTERRUPT_ACK,
+                    liveScsi.read32(VirtioScsiDevice.REG_INTERRUPT_STATUS));
+
+                Field lockField = RiscVArchitecture.class.getDeclaredField("javaSliceExecLock");
+                lockField.setAccessible(true);
+                final ReentrantLock sliceLock = (ReentrantLock) lockField.get(arch);
+                Method pollMethod = RiscVArchitecture.class.getDeclaredMethod("pollVirtioNet");
+                pollMethod.setAccessible(true);
+
+                // Part A: Hold javaSliceExecLock on a simulated Java worker thread -> MUST defer!
+                int usedBefore = liveRam.read16(Q1_USED + 2L) & 0xFFFF;
+                SimpleMemOcFs flop = new SimpleMemOcFs(512L * 1024L, false);
+                flop.putFile("hello.txt", "hi".getBytes(StandardCharsets.UTF_8));
+                env.insertIntoDiskDrive("dd-0", "fs-flop-jdef", flop, "JDEF");
+
+                final CountDownLatch locked = new CountDownLatch(1);
+                final CountDownLatch release = new CountDownLatch(1);
+                Thread fakeWorker = new Thread(new Runnable() {
+
+                    @Override
+                    public void run() {
+                        sliceLock.lock();
+                        try {
+                            locked.countDown();
+                            release.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread()
+                                .interrupt();
+                        } finally {
+                            sliceLock.unlock();
+                        }
+                    }
+                }, "fake-java-worker-scsi");
+                fakeWorker.start();
+                assertTrue("Simulated Java worker must acquire javaSliceExecLock", locked.await(3L, TimeUnit.SECONDS));
+                try {
+                    arch.syncScsiStorageOnServerThread(true);
+                    assertTrue(
+                        "Java-mode server-thread SCSI sync MUST set pendingVirtioInputFlush while slice lock held",
+                        arch.isPendingVirtioInputFlush());
+                    assertEquals(
+                        "Java-mode server-thread SCSI sync MUST NOT write guest RAM eventq while slice lock held",
+                        usedBefore,
+                        liveRam.read16(Q1_USED + 2L) & 0xFFFF);
+                    assertTrue(
+                        "Deferred SCSI event must remain queued for worker pollVirtioNet()",
+                        liveScsi.getPendingEventCount() > 0);
+                } finally {
+                    release.countDown();
+                    fakeWorker.join(3000L);
+                }
+
+                // Worker pollVirtioNet() delivers the deferred SCSI event cleanly
+                pollMethod.invoke(arch);
+                assertFalse("pollVirtioNet() must clear pendingVirtioInputFlush", arch.isPendingVirtioInputFlush());
+                assertEquals(0, liveScsi.getPendingEventCount());
+                int usedAfterDeferred = liveRam.read16(Q1_USED + 2L) & 0xFFFF;
+                assertEquals(
+                    "Worker pollVirtioNet() must deliver deferred SCSI event to guest RAM",
+                    usedBefore + 1,
+                    usedAfterDeferred);
+
+                // Part B: With javaSliceExecLock FREE -> flushes synchronously!
+                env.ejectDiskDrive("dd-0");
+                arch.syncScsiStorageOnServerThread(true);
+                assertFalse(
+                    "Free javaSliceExecLock must flush SCSI event synchronously without deferring",
+                    arch.isPendingVirtioInputFlush());
+                assertEquals(0, liveScsi.getPendingEventCount());
+                assertTrue(
+                    "Free javaSliceExecLock must advance guest RAM eventq immediately",
+                    (liveRam.read16(Q1_USED + 2L) & 0xFFFF) > usedAfterDeferred);
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
         }
     }
 }

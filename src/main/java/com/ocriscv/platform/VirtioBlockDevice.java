@@ -10,7 +10,6 @@ import java.util.List;
 
 import net.minecraft.nbt.NBTTagCompound;
 
-import com.ocriscv.cpu.NativeCpuBridge;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.TrapException;
 
@@ -85,7 +84,8 @@ public final class VirtioBlockDevice implements MmioDevice {
 
     private static final int VIRTIO_BLK_ID_BYTES = 20;
     private static final int MAX_SEG_SIZE = 1 << 20;
-    private static final int MAX_SEG_COUNT = 128;
+    /** Maximum data segments per request without INDIRECT_DESC: leaves 2 descriptors for header + status. */
+    public static final int MAX_SEG_COUNT = QUEUE_NUM_MAX - 2;
     private static final int MAX_REUSABLE_DMA_BYTES = 64 * 1024;
 
     private static final String NBT_STATUS = "vblkStatus";
@@ -637,18 +637,7 @@ public final class VirtioBlockDevice implements MmioDevice {
         if (len <= 0) {
             return;
         }
-        long nativeHandle = ram.getNativeHandle();
-        if (nativeHandle != 0L) {
-            if (!NativeCpuBridge.readRamBytes(nativeHandle, addr, dst, dstOff, len)) {
-                throw new TrapException(
-                    TrapException.CAUSE_LOAD_ACCESS_FAULT,
-                    addr,
-                    String.format("Native RAM read failed: addr=0x%016x length=%d", addr, len));
-            }
-            return;
-        }
-        byte[] tmp = ram.readBytes(addr, len);
-        System.arraycopy(tmp, 0, dst, dstOff, len);
+        ram.readBytes(addr, dst, dstOff, len);
     }
 
     private static int readU16LE(byte[] buf, int off) {

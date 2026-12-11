@@ -5,6 +5,8 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import net.minecraft.client.Minecraft;
 import net.minecraft.tileentity.TileEntity;
@@ -35,9 +37,34 @@ import cpw.mods.fml.relauncher.SideOnly;
 @SideOnly(Side.CLIENT)
 public final class ScreenT4ClientHandler {
 
+    private static final int MAX_PENDING_TILE_PACKETS = 512;
+
+    private static final class PendingTilePacket {
+
+        final int x;
+        final int y;
+        final int z;
+        final int width;
+        final int height;
+        final int seq;
+        final byte[] payload;
+
+        PendingTilePacket(int x, int y, int z, int width, int height, int seq, byte[] payload) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.width = width;
+            this.height = height;
+            this.seq = seq;
+            this.payload = payload;
+        }
+    }
+
     private static final Map<TileEntityScreenT4, ScreenT4ClientTexture> TEXTURES = new IdentityHashMap<TileEntityScreenT4, ScreenT4ClientTexture>();
     private static final Object DISPOSE_LOCK = new Object();
     private static final List<ScreenT4ClientTexture> PENDING_DISPOSE = new ArrayList<ScreenT4ClientTexture>();
+    private static final ConcurrentLinkedQueue<PendingTilePacket> PENDING_TILE_PACKETS = new ConcurrentLinkedQueue<PendingTilePacket>();
+    private static final AtomicInteger PENDING_TILE_PACKET_COUNT = new AtomicInteger();
     private static boolean hooksRegistered;
 
     private ScreenT4ClientHandler() {}
@@ -66,25 +93,52 @@ public final class ScreenT4ClientHandler {
     }
 
     /**
-     * Handles an incoming {@link com.ocriscv.display.PacketScreenT4Tile} on the client.
+     * Handles an incoming {@link com.ocriscv.display.PacketScreenT4Tile} from the Netty client IO
+     * thread by enqueueing it for safe application on the Minecraft client main/render thread
+     * (never racing {@code WorldClient}, {@code onDataPacket()}, or {@code checkMultiBlock()}).
      */
     public static void handleTilePacket(int x, int y, int z, int width, int height, int seq, byte[] payload) {
-        Minecraft mc = Minecraft.getMinecraft();
-        if (mc == null || mc.theWorld == null) {
+        if (payload == null || payload.length == 0) {
             return;
         }
-        TileEntity te = mc.theWorld.getTileEntity(x, y, z);
-        if (te instanceof TileEntityScreenT4) {
-            ((TileEntityScreenT4) te).applyClientTilePacket(width, height, seq, payload);
+        while (PENDING_TILE_PACKET_COUNT.get() >= MAX_PENDING_TILE_PACKETS) {
+            if (PENDING_TILE_PACKETS.poll() != null) {
+                PENDING_TILE_PACKET_COUNT.decrementAndGet();
+            } else {
+                break;
+            }
+        }
+        PENDING_TILE_PACKETS.add(new PendingTilePacket(x, y, z, width, height, seq, payload));
+        PENDING_TILE_PACKET_COUNT.incrementAndGet();
+    }
+
+    /**
+     * Drains queued incoming tile delta packets strictly on the client main/render thread.
+     */
+    public static void drainPendingTilePackets() {
+        Minecraft mc = Minecraft.getMinecraft();
+        World world = (mc != null) ? mc.theWorld : null;
+        PendingTilePacket pkt;
+        while ((pkt = PENDING_TILE_PACKETS.poll()) != null) {
+            PENDING_TILE_PACKET_COUNT.decrementAndGet();
+            if (world == null || !world.blockExists(pkt.x, pkt.y, pkt.z)) {
+                continue;
+            }
+            TileEntity te = world.getTileEntity(pkt.x, pkt.y, pkt.z);
+            if (te instanceof TileEntityScreenT4 && !((TileEntityScreenT4) te).isUnloadedOrInvalid()) {
+                ((TileEntityScreenT4) te).applyClientTilePacket(pkt.width, pkt.height, pkt.seq, pkt.payload);
+            }
         }
     }
 
     /**
      * Returns the {@link ScreenT4ClientTexture} for {@code screen}, creating it on demand and
-     * requesting an initial progressive full sync from the server on first render.
+     * requesting an initial progressive full sync from the server once the player is within sync
+     * range (with automatic timeout retry if no tile has arrived yet).
      */
     public static ScreenT4ClientTexture getOrCreateTexture(TileEntityScreenT4 screen) {
         drainPendingDisposals();
+        drainPendingTilePackets();
         pruneInvalidatedTextures();
 
         TileEntityScreenT4 orig = screen.getOrigin();
@@ -93,10 +147,20 @@ public final class ScreenT4ClientHandler {
             tex = new ScreenT4ClientTexture();
             TEXTURES.put(orig, tex);
         }
-        if (!orig.isClientSyncRequested()) {
-            orig.markClientSyncRequested();
-            ScreenT4Packets.getChannel()
-                .sendToServer(new PacketScreenT4SyncRequest(orig.xCoord, orig.yCoord, orig.zCoord, true));
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc != null && mc.thePlayer != null) {
+            double distSq = orig.getDistanceSqToMultiBlock(mc.thePlayer.posX, mc.thePlayer.posY, mc.thePlayer.posZ);
+            if (distSq > PacketScreenT4SyncRequest.MAX_SYNC_DIST_SQ) {
+                // Out of server sync range: clear sync state so walking back in range triggers a fresh sync.
+                orig.resetClientSyncState();
+            } else {
+                long nowMs = System.currentTimeMillis();
+                if (orig.shouldRequestClientSync(nowMs)) {
+                    orig.markClientSyncRequested(nowMs);
+                    ScreenT4Packets.getChannel()
+                        .sendToServer(new PacketScreenT4SyncRequest(orig.xCoord, orig.yCoord, orig.zCoord, true));
+                }
+            }
         }
         return tex;
     }
@@ -120,13 +184,17 @@ public final class ScreenT4ClientHandler {
      * {@code unloadedWorld == null}) to prevent {@code WorldClient} and VRAM leaks.
      */
     public static void onClientWorldUnload(World unloadedWorld) {
+        while (PENDING_TILE_PACKETS.poll() != null) {
+            PENDING_TILE_PACKET_COUNT.decrementAndGet();
+        }
+        PENDING_TILE_PACKET_COUNT.set(0);
         Iterator<Map.Entry<TileEntityScreenT4, ScreenT4ClientTexture>> it = TEXTURES.entrySet()
             .iterator();
         while (it.hasNext()) {
             Map.Entry<TileEntityScreenT4, ScreenT4ClientTexture> entry = it.next();
             TileEntityScreenT4 te = entry.getKey();
             if (unloadedWorld == null || te == null
-                || te.isInvalid()
+                || te.isUnloadedOrInvalid()
                 || te.getWorldObj() == null
                 || te.getWorldObj() == unloadedWorld) {
                 enqueueDispose(entry.getValue());
@@ -175,7 +243,7 @@ public final class ScreenT4ClientHandler {
         while (it.hasNext()) {
             Map.Entry<TileEntityScreenT4, ScreenT4ClientTexture> entry = it.next();
             TileEntityScreenT4 te = entry.getKey();
-            if (te == null || te.isInvalid()
+            if (te == null || te.isUnloadedOrInvalid()
                 || te.getWorldObj() == null
                 || !te.isOrigin()
                 || (activeWorld != null && te.getWorldObj() != activeWorld)) {
@@ -202,7 +270,15 @@ public final class ScreenT4ClientHandler {
 
         @SubscribeEvent
         public void onClientTick(TickEvent.ClientTickEvent event) {
-            if (event != null && event.phase == TickEvent.Phase.END) {
+            if (event == null) {
+                return;
+            }
+            if (event.phase == TickEvent.Phase.START) {
+                drainPendingTilePackets();
+                return;
+            }
+            if (event.phase == TickEvent.Phase.END) {
+                drainPendingTilePackets();
                 drainPendingDisposals();
                 Minecraft mc = Minecraft.getMinecraft();
                 if (mc == null || mc.theWorld == null) {

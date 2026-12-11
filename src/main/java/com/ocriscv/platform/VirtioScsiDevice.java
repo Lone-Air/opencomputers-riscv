@@ -11,7 +11,6 @@ import java.util.List;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagList;
 
-import com.ocriscv.cpu.NativeCpuBridge;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.TrapException;
 
@@ -56,12 +55,12 @@ public final class VirtioScsiDevice implements MmioDevice {
     public static final int CONFIG_SEG_MAX = 126;
     public static final int CONFIG_MAX_SECTORS = 256;
     public static final int CONFIG_CMD_PER_LUN = 64;
-    public static final int CONFIG_EVENT_INFO_SIZE = 4;
+    public static final int CONFIG_EVENT_INFO_SIZE = 16;
     public static final int DEFAULT_SENSE_SIZE = 96;
     public static final int DEFAULT_CDB_SIZE = 32;
     public static final int CONFIG_MAX_CHANNEL = 0;
-    public static final int CONFIG_MAX_TARGET = 24;
-    public static final int CONFIG_MAX_LUN = 1;
+    public static final int CONFIG_MAX_TARGET = 23;
+    public static final int CONFIG_MAX_LUN = 0;
 
     // Target topology ranges (targets 0..23, lun 0)
     public static final int MAX_TARGETS = 24;
@@ -282,6 +281,7 @@ public final class VirtioScsiDevice implements MmioDevice {
         private int lastSenseAscq;
         private int gesnMediaEvent;
         private boolean preventRemoval;
+        private int subscribedAsyncEvents;
 
         TargetState(int target, TargetKind kind, VirtioBlockDevice.BlockBackend backend, String productId,
             String label) {
@@ -345,6 +345,10 @@ public final class VirtioScsiDevice implements MmioDevice {
             return preventRemoval;
         }
 
+        public int getSubscribedAsyncEvents() {
+            return subscribedAsyncEvents;
+        }
+
         public void saveSenseState(NBTTagCompound tag) {
             tag.setInteger("uaAsc", unitAttentionAsc);
             tag.setInteger("uaAscq", unitAttentionAscq);
@@ -353,6 +357,7 @@ public final class VirtioScsiDevice implements MmioDevice {
             tag.setInteger("lastAscq", lastSenseAscq);
             tag.setInteger("gesnEvent", gesnMediaEvent);
             tag.setBoolean("preventRemoval", preventRemoval);
+            tag.setInteger("anSubMask", subscribedAsyncEvents);
         }
 
         public void loadSenseState(NBTTagCompound tag) {
@@ -366,6 +371,7 @@ public final class VirtioScsiDevice implements MmioDevice {
             lastSenseAscq = tag.getInteger("lastAscq") & 0xFF;
             gesnMediaEvent = tag.getInteger("gesnEvent") & 0x0F;
             preventRemoval = tag.getBoolean("preventRemoval");
+            subscribedAsyncEvents = tag.getInteger("anSubMask");
         }
     }
 
@@ -634,6 +640,17 @@ public final class VirtioScsiDevice implements MmioDevice {
      */
     public synchronized VirtioBlockDevice.BlockBackend attachTarget(int target, TargetKind kind,
         VirtioBlockDevice.BlockBackend backend, String productId, String label, boolean emitRescanEvent) {
+        return attachTarget(target, kind, backend, productId, label, emitRescanEvent, true);
+    }
+
+    /**
+     * Registers or replaces a SCSI target ({@code 0..23}, LUN 0). When {@code flushEventNow} is
+     * {@code false}, any emitted {@code eventq} notification is queued without touching guest RAM
+     * so it can be flushed later on the VM worker thread via {@link #pollEvents()}.
+     */
+    public synchronized VirtioBlockDevice.BlockBackend attachTarget(int target, TargetKind kind,
+        VirtioBlockDevice.BlockBackend backend, String productId, String label, boolean emitRescanEvent,
+        boolean flushEventNow) {
         validateTargetIndex(target);
         if (kind == null) {
             throw new IllegalArgumentException("kind must not be null");
@@ -643,7 +660,9 @@ public final class VirtioScsiDevice implements MmioDevice {
         targets[target] = new TargetState(target, kind, backend, productId, label);
         if (emitRescanEvent) {
             enqueueEventLocked(VIRTIO_SCSI_T_TRANSPORT_RESET, target, 0, VIRTIO_SCSI_EVT_RESET_RESCAN);
-            flushPendingEventsLocked();
+            if (flushEventNow) {
+                flushPendingEventsLocked();
+            }
         }
         return prevBackend;
     }
@@ -655,12 +674,23 @@ public final class VirtioScsiDevice implements MmioDevice {
      * @return the detached {@link VirtioBlockDevice.BlockBackend}, or {@code null} if none
      */
     public synchronized VirtioBlockDevice.BlockBackend detachTarget(int target, boolean emitRemovedEvent) {
+        return detachTarget(target, emitRemovedEvent, true);
+    }
+
+    /**
+     * Unregisters a SCSI target ({@code 0..23}), deferring guest-RAM {@code eventq} flushing to
+     * {@link #pollEvents()} when {@code flushEventNow} is {@code false}.
+     */
+    public synchronized VirtioBlockDevice.BlockBackend detachTarget(int target, boolean emitRemovedEvent,
+        boolean flushEventNow) {
         validateTargetIndex(target);
         TargetState prev = targets[target];
         targets[target] = null;
         if (emitRemovedEvent) {
             enqueueEventLocked(VIRTIO_SCSI_T_TRANSPORT_RESET, target, 0, VIRTIO_SCSI_EVT_RESET_REMOVED);
-            flushPendingEventsLocked();
+            if (flushEventNow) {
+                flushPendingEventsLocked();
+            }
         }
         return (prev != null) ? prev.backend : null;
     }
@@ -674,6 +704,15 @@ public final class VirtioScsiDevice implements MmioDevice {
      */
     public synchronized VirtioBlockDevice.BlockBackend replaceMedia(int target,
         VirtioBlockDevice.BlockBackend newBackend, String mediaLabel) {
+        return replaceMedia(target, newBackend, mediaLabel, true);
+    }
+
+    /**
+     * Live-replaces removable media inside an attached target, deferring guest-RAM {@code eventq}
+     * DMA flushing to {@link #pollEvents()} when {@code flushEventNow} is {@code false}.
+     */
+    public synchronized VirtioBlockDevice.BlockBackend replaceMedia(int target,
+        VirtioBlockDevice.BlockBackend newBackend, String mediaLabel, boolean flushEventNow) {
         validateTargetIndex(target);
         TargetState slot = targets[target];
         if (slot == null) {
@@ -682,6 +721,10 @@ public final class VirtioScsiDevice implements MmioDevice {
         VirtioBlockDevice.BlockBackend prevBackend = slot.backend;
         boolean hadMedia = (prevBackend != null);
         boolean hasNewMedia = (newBackend != null);
+        if (!hadMedia && !hasNewMedia) {
+            slot.label = null;
+            return null;
+        }
         slot.backend = newBackend;
         slot.label = mediaLabel;
 
@@ -693,29 +736,36 @@ public final class VirtioScsiDevice implements MmioDevice {
             slot.gesnMediaEvent = GESN_MEDIA_NEW_MEDIA;
         } else if (hadMedia && !hasNewMedia) {
             slot.gesnMediaEvent = GESN_MEDIA_REMOVAL;
-        } else if (hadMedia) {
-            slot.gesnMediaEvent = GESN_MEDIA_CHANGED;
         } else {
-            slot.gesnMediaEvent = GESN_MEDIA_NO_CHANGE;
+            slot.gesnMediaEvent = GESN_MEDIA_CHANGED;
         }
 
+        int paramReason = (ASC_PARAMETERS_CHANGED & 0xFF) | ((ASCQ_CAPACITY_DATA_CHANGED & 0xFF) << 8);
         if (slot.kind == TargetKind.OPTICAL) {
-            enqueueEventLocked(VIRTIO_SCSI_T_ASYNC_NOTIFY, target, 0, VIRTIO_SCSI_EVT_ASYNC_MEDIA_CHANGE);
-            enqueueEventLocked(VIRTIO_SCSI_T_PARAM_CHANGE, target, 0, ASC_MEDIUM_MAY_HAVE_CHANGED);
-        } else if (slot.kind == TargetKind.FLOPPY) {
-            int paramReason = (ASC_PARAMETERS_CHANGED & 0xFF) | ((ASCQ_CAPACITY_DATA_CHANGED & 0xFF) << 8);
+            if ((slot.subscribedAsyncEvents & VIRTIO_SCSI_EVT_ASYNC_MEDIA_CHANGE) != 0) {
+                enqueueEventLocked(VIRTIO_SCSI_T_ASYNC_NOTIFY, target, 0, VIRTIO_SCSI_EVT_ASYNC_MEDIA_CHANGE);
+            }
             enqueueEventLocked(VIRTIO_SCSI_T_PARAM_CHANGE, target, 0, paramReason);
         } else {
-            int paramReason = (ASC_PARAMETERS_CHANGED & 0xFF) | ((ASCQ_CAPACITY_DATA_CHANGED & 0xFF) << 8);
             enqueueEventLocked(VIRTIO_SCSI_T_PARAM_CHANGE, target, 0, paramReason);
         }
-        flushPendingEventsLocked();
+        if (flushEventNow) {
+            flushPendingEventsLocked();
+        }
         return prevBackend;
     }
 
     /** Ejects media from a removable target ({@code replaceMedia(target, null, null)}). */
     public VirtioBlockDevice.BlockBackend ejectMedia(int target) {
-        return replaceMedia(target, null, null);
+        return replaceMedia(target, null, null, true);
+    }
+
+    /**
+     * Ejects media from a removable target, deferring guest-RAM {@code eventq} flushing to
+     * {@link #pollEvents()} when {@code flushEventNow} is {@code false}.
+     */
+    public VirtioBlockDevice.BlockBackend ejectMedia(int target, boolean flushEventNow) {
+        return replaceMedia(target, null, null, flushEventNow);
     }
 
     public synchronized TargetState getTarget(int target) {
@@ -766,9 +816,19 @@ public final class VirtioScsiDevice implements MmioDevice {
         return out;
     }
 
+    /** Enqueues a VirtIO-SCSI asynchronous event without touching guest RAM (flushed via {@link #pollEvents()}). */
+    public synchronized void enqueueEvent(int eventType, int target, int lun, int reason) {
+        enqueueEventLocked(eventType, target, lun, reason);
+    }
+
     /** Explicitly enqueues a VirtIO-SCSI asynchronous event and delivers it if {@code eventq} is ready. */
     public synchronized void pushEvent(int eventType, int target, int lun, int reason) {
         enqueueEventLocked(eventType, target, lun, reason);
+        flushPendingEventsLocked();
+    }
+
+    /** Attempts to flush any queued {@code eventq} notifications into newly posted guest buffers. */
+    public synchronized void pollEvents() {
         flushPendingEventsLocked();
     }
 
@@ -1082,18 +1142,7 @@ public final class VirtioScsiDevice implements MmioDevice {
         if (len <= 0) {
             return;
         }
-        long nativeHandle = ram.getNativeHandle();
-        if (nativeHandle != 0L) {
-            if (!NativeCpuBridge.readRamBytes(nativeHandle, addr, dst, dstOff, len)) {
-                throw new TrapException(
-                    TrapException.CAUSE_LOAD_ACCESS_FAULT,
-                    addr,
-                    String.format("Native RAM read failed: addr=0x%016x length=%d", addr, len));
-            }
-            return;
-        }
-        byte[] tmp = ram.readBytes(addr, len);
-        System.arraycopy(tmp, 0, dst, dstOff, len);
+        ram.readBytes(addr, dst, dstOff, len);
     }
 
     private List<Descriptor> readDescriptorChain(VirtQueue q, int headIdx) throws TrapException {
@@ -1231,16 +1280,29 @@ public final class VirtioScsiDevice implements MmioDevice {
 
         if (ctrlType == VIRTIO_SCSI_T_AN_QUERY || ctrlType == VIRTIO_SCSI_T_AN_SUBSCRIBE) {
             int supported = VIRTIO_SCSI_EVT_ASYNC_OPERATIONAL_CHANGE | VIRTIO_SCSI_EVT_ASYNC_MEDIA_CHANGE;
-            int actual = supported;
+            int actual = 0;
+            int respCode = VIRTIO_SCSI_S_FUNCTION_REJECTED;
             if (outStream.totalBytes >= 16L) {
                 byte[] req = new byte[16];
                 outStream.readAt(this, 0L, req, 0, 16);
+                int target = parseTargetFromLun(req, 4);
+                int lunId = parseLunIdFromLun(req, 4);
                 int requested = readU32LE(req, 12);
-                actual = requested & supported;
+                if (target < 0 || target >= MAX_TARGETS || targets[target] == null) {
+                    respCode = VIRTIO_SCSI_S_BAD_TARGET;
+                } else if (lunId != 0) {
+                    respCode = VIRTIO_SCSI_S_INCORRECT_LUN;
+                } else {
+                    actual = requested & supported;
+                    if (ctrlType == VIRTIO_SCSI_T_AN_SUBSCRIBE) {
+                        targets[target].subscribedAsyncEvents = actual;
+                    }
+                    respCode = VIRTIO_SCSI_S_OK;
+                }
             }
             byte[] resp = new byte[5];
             putU32LE(resp, 0, actual);
-            resp[4] = (byte) VIRTIO_SCSI_S_OK;
+            resp[4] = (byte) (respCode & 0xFF);
             int writeLen = (int) Math.min(5L, inStream.totalBytes);
             return inStream.writeAt(this, 0L, resp, 0, writeLen);
         }
@@ -2358,6 +2420,11 @@ public final class VirtioScsiDevice implements MmioDevice {
         eventsMissed = false;
         pendingEvents.clear();
         pendingGuestEjects.clear();
+        for (int i = 0; i < MAX_TARGETS; i++) {
+            if (targets[i] != null) {
+                targets[i].subscribedAsyncEvents = 0;
+            }
+        }
         for (int i = 0; i < NUM_QUEUES; i++) {
             queues[i].reset();
         }

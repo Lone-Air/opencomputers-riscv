@@ -2,6 +2,7 @@ package com.ocriscv.platform;
 
 import com.ocriscv.cpu.CsrFile;
 import com.ocriscv.cpu.Mmu;
+import com.ocriscv.cpu.NativeExecutionSession;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.RiscVCpu;
 import com.ocriscv.cpu.TrapException;
@@ -17,6 +18,19 @@ public final class SbiHandler {
         SHUTDOWN,
         REBOOT
     }
+
+    /** Kind of remote fence requested by the most recent {@link #handle} invocation. */
+    public enum FenceKind {
+        NONE,
+        FENCE_I,
+        SFENCE_VMA
+    }
+
+    /** Maximum chunk buffer allocated on JVM heap for a single SBI DBCN transfer. */
+    public static final int DBCN_CHUNK_BYTES = 4096;
+
+    /** Maximum byte count transferred per single SBI DBCN call (callers loop on returned count). */
+    public static final int DBCN_MAX_CALL_BYTES = 64 * 1024;
 
     // Standard SBI error codes
     public static final long SBI_SUCCESS = 0L;
@@ -64,10 +78,21 @@ public final class SbiHandler {
 
     private final ClintDevice clint;
     private final Uart16550Device uart;
+    private FenceKind lastFenceKind = FenceKind.NONE;
 
     public SbiHandler(ClintDevice clint, Uart16550Device uart) {
         this.clint = clint;
         this.uart = uart;
+    }
+
+    public FenceKind getLastFenceKind() {
+        return lastFenceKind;
+    }
+
+    public FenceKind consumeLastFenceKind() {
+        FenceKind kind = this.lastFenceKind;
+        this.lastFenceKind = FenceKind.NONE;
+        return kind;
     }
 
     public static boolean isSupportedExtension(long eid) {
@@ -84,15 +109,26 @@ public final class SbiHandler {
 
     /**
      * Handles an S-mode SBI {@code ECALL}, sets return registers ({@code a0}, and {@code a1} for
-     * modern extensions), advances PC past the {@code ECALL}, and returns the resulting host action.
+     * modern extensions), advances PC past the {@code ECALL}, propagates remote fences to any
+     * attached native backend, and returns the resulting host action.
      */
     public Action handle(RiscVCpu cpu) {
+        return handle(cpu, null);
+    }
+
+    /**
+     * Handles an S-mode SBI {@code ECALL} and propagates {@code REMOTE_FENCE_I} /
+     * {@code REMOTE_SFENCE_VMA*} flushes to {@code nativeSession} (or to {@code cpu.getRam()}'s
+     * attached native context when {@code nativeSession == null}).
+     */
+    public Action handle(RiscVCpu cpu, NativeExecutionSession nativeSession) {
         long eid = cpu.getReg(RiscVCpu.REG_A7);
         long fid = cpu.getReg(RiscVCpu.REG_A6);
         long a0 = cpu.getReg(RiscVCpu.REG_A0);
         long a1 = cpu.getReg(RiscVCpu.REG_A1);
         long a2 = cpu.getReg(RiscVCpu.REG_A2);
 
+        this.lastFenceKind = FenceKind.NONE;
         Action action = Action.CONTINUE;
 
         if (eid == EID_LEGACY_SET_TIMER) {
@@ -116,33 +152,63 @@ public final class SbiHandler {
         } else if (eid == EID_LEGACY_SEND_IPI) {
             handleLegacySendIpi(cpu, a0);
             cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
-        } else if (eid == EID_LEGACY_REMOTE_FENCE_I || eid == EID_LEGACY_REMOTE_SFENCE_VMA
-            || eid == EID_LEGACY_REMOTE_SFENCE_VMA_ASID) {
-                cpu.flushTlb();
-                cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
-            } else if (eid == EID_LEGACY_SHUTDOWN) {
-                cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
-                action = Action.SHUTDOWN;
-            } else if (eid == EID_BASE) {
-                handleBase(cpu, fid, a0);
-            } else if (eid == EID_TIME) {
-                handleTime(cpu, fid, a0);
-            } else if (eid == EID_SPI) {
-                handleSpi(cpu, fid, a0, a1);
-            } else if (eid == EID_RFNC) {
-                handleRfnc(cpu, fid);
-            } else if (eid == EID_HSM) {
-                action = handleHsm(cpu, fid, a0);
-            } else if (eid == EID_SRST) {
-                action = handleSrst(cpu, fid, a0);
-            } else if (eid == EID_DBCN) {
-                handleDbcn(cpu, fid, a0, a1, a2);
-            } else {
-                setReturn(cpu, SBI_ERR_NOT_SUPPORTED, 0L);
-            }
+        } else if (eid == EID_LEGACY_REMOTE_FENCE_I) {
+            cpu.flushTlb();
+            this.lastFenceKind = FenceKind.FENCE_I;
+            applyNativeFence(cpu, nativeSession, FenceKind.FENCE_I);
+            cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
+        } else if (eid == EID_LEGACY_REMOTE_SFENCE_VMA || eid == EID_LEGACY_REMOTE_SFENCE_VMA_ASID) {
+            cpu.flushTlb();
+            this.lastFenceKind = FenceKind.SFENCE_VMA;
+            applyNativeFence(cpu, nativeSession, FenceKind.SFENCE_VMA);
+            cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
+        } else if (eid == EID_LEGACY_SHUTDOWN) {
+            cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
+            action = Action.SHUTDOWN;
+        } else if (eid == EID_BASE) {
+            handleBase(cpu, fid, a0);
+        } else if (eid == EID_TIME) {
+            handleTime(cpu, fid, a0);
+        } else if (eid == EID_SPI) {
+            handleSpi(cpu, fid, a0, a1);
+        } else if (eid == EID_RFNC) {
+            handleRfnc(cpu, fid, nativeSession);
+        } else if (eid == EID_HSM) {
+            action = handleHsm(cpu, fid, a0);
+        } else if (eid == EID_SRST) {
+            action = handleSrst(cpu, fid, a0);
+        } else if (eid == EID_DBCN) {
+            handleDbcn(cpu, fid, a0, a1, a2);
+        } else {
+            setReturn(cpu, SBI_ERR_NOT_SUPPORTED, 0L);
+        }
 
         cpu.advancePcAfterEcall();
         return action;
+    }
+
+    private static void applyNativeFence(RiscVCpu cpu, NativeExecutionSession nativeSession, FenceKind fence) {
+        if (fence == FenceKind.NONE) {
+            return;
+        }
+        if (nativeSession != null && nativeSession.isOpen()) {
+            if (fence == FenceKind.FENCE_I) {
+                nativeSession.flushJitCache();
+                nativeSession.flushTlb();
+            } else {
+                nativeSession.flushTlb();
+            }
+            return;
+        }
+        RamMemory ram = (cpu != null) ? cpu.getRam() : null;
+        if (ram != null && ram.isNativeBacked()) {
+            if (fence == FenceKind.FENCE_I) {
+                ram.flushNativeJitCache();
+                ram.flushNativeTlb();
+            } else {
+                ram.flushNativeTlb();
+            }
+        }
     }
 
     private void handleLegacySendIpi(RiscVCpu cpu, long hartMaskPtr) {
@@ -204,9 +270,16 @@ public final class SbiHandler {
         }
     }
 
-    private void handleRfnc(RiscVCpu cpu, long fid) {
-        if (fid >= 0L && fid <= 6L) {
+    private void handleRfnc(RiscVCpu cpu, long fid, NativeExecutionSession nativeSession) {
+        if (fid == 0L) {
             cpu.flushTlb();
+            this.lastFenceKind = FenceKind.FENCE_I;
+            applyNativeFence(cpu, nativeSession, FenceKind.FENCE_I);
+            setReturn(cpu, SBI_SUCCESS, 0L);
+        } else if (fid >= 1L && fid <= 6L) {
+            cpu.flushTlb();
+            this.lastFenceKind = FenceKind.SFENCE_VMA;
+            applyNativeFence(cpu, nativeSession, FenceKind.SFENCE_VMA);
             setReturn(cpu, SBI_SUCCESS, 0L);
         } else {
             setReturn(cpu, SBI_ERR_NOT_SUPPORTED, 0L);
@@ -266,60 +339,80 @@ public final class SbiHandler {
     private void handleDbcn(RiscVCpu cpu, long fid, long a0, long a1, long a2) {
         if (fid == 0L) {
             // sbi_debug_console_write(num_bytes, base_addr_lo, base_addr_hi)
-            if (a2 != 0L || a0 < 0L || a0 > Integer.MAX_VALUE) {
+            if (a2 != 0L || a0 < 0L) {
                 setReturn(cpu, SBI_ERR_INVALID_ADDRESS, 0L);
                 return;
             }
-            int len = (int) a0;
-            if (len == 0) {
-                setReturn(cpu, SBI_SUCCESS, 0L);
-                return;
-            }
-            RamMemory ram = cpu.getRam();
-            try {
-                byte[] data = ram.readBytes(a1, len);
-                if (uart != null) {
-                    for (int i = 0; i < data.length; i++) {
-                        uart.writeTxByte(data[i] & 0xFF);
-                    }
-                }
-                setReturn(cpu, SBI_SUCCESS, len);
-            } catch (TrapException e) {
-                setReturn(cpu, SBI_ERR_INVALID_ADDRESS, 0L);
-            }
-        } else if (fid == 1L) {
-            // sbi_debug_console_read(num_bytes, base_addr_lo, base_addr_hi)
-            if (a2 != 0L || a0 < 0L || a0 > Integer.MAX_VALUE) {
-                setReturn(cpu, SBI_ERR_INVALID_ADDRESS, 0L);
-                return;
-            }
-            int maxLen = (int) a0;
-            if (maxLen == 0) {
+            if (a0 == 0L) {
                 setReturn(cpu, SBI_SUCCESS, 0L);
                 return;
             }
             RamMemory ram = cpu.getRam();
             long offset = a1 - ram.getBaseAddress();
-            if (offset < 0L || offset > ram.getSizeBytes() - (long) maxLen) {
+            if (offset < 0L || a0 > ram.getSizeBytes() || offset > ram.getSizeBytes() - a0) {
                 setReturn(cpu, SBI_ERR_INVALID_ADDRESS, 0L);
                 return;
             }
+            int toWrite = (int) Math.min(a0, (long) DBCN_MAX_CALL_BYTES);
+            byte[] chunkBuf = new byte[Math.min(toWrite, DBCN_CHUNK_BYTES)];
+            int written = 0;
+            try {
+                while (written < toWrite) {
+                    int step = Math.min(chunkBuf.length, toWrite - written);
+                    ram.readBytes(a1 + (long) written, chunkBuf, 0, step);
+                    if (uart != null) {
+                        for (int i = 0; i < step; i++) {
+                            uart.writeTxByte(chunkBuf[i] & 0xFF);
+                        }
+                    }
+                    written += step;
+                }
+                setReturn(cpu, SBI_SUCCESS, written);
+            } catch (TrapException e) {
+                setReturn(cpu, SBI_ERR_INVALID_ADDRESS, 0L);
+            }
+        } else if (fid == 1L) {
+            // sbi_debug_console_read(num_bytes, base_addr_lo, base_addr_hi)
+            if (a2 != 0L || a0 < 0L) {
+                setReturn(cpu, SBI_ERR_INVALID_ADDRESS, 0L);
+                return;
+            }
+            if (a0 == 0L) {
+                setReturn(cpu, SBI_SUCCESS, 0L);
+                return;
+            }
+            RamMemory ram = cpu.getRam();
+            long offset = a1 - ram.getBaseAddress();
+            if (offset < 0L || a0 > ram.getSizeBytes() || offset > ram.getSizeBytes() - a0) {
+                setReturn(cpu, SBI_ERR_INVALID_ADDRESS, 0L);
+                return;
+            }
+            int maxRead = (int) Math.min(a0, (long) DBCN_MAX_CALL_BYTES);
             int readCount = 0;
             if (uart != null) {
-                byte[] buf = new byte[maxLen];
-                while (readCount < maxLen) {
-                    int ch = uart.pollRxByte();
-                    if (ch < 0) {
+                byte[] chunkBuf = new byte[Math.min(maxRead, DBCN_CHUNK_BYTES)];
+                while (readCount < maxRead) {
+                    int want = Math.min(chunkBuf.length, maxRead - readCount);
+                    int got = 0;
+                    while (got < want) {
+                        int ch = uart.pollRxByte();
+                        if (ch < 0) {
+                            break;
+                        }
+                        chunkBuf[got++] = (byte) ch;
+                    }
+                    if (got == 0) {
                         break;
                     }
-                    buf[readCount++] = (byte) ch;
-                }
-                if (readCount > 0) {
                     try {
-                        ram.writeBytes(a1, buf, 0, readCount);
+                        ram.writeBytes(a1 + (long) readCount, chunkBuf, 0, got);
                     } catch (TrapException e) {
                         setReturn(cpu, SBI_ERR_INVALID_ADDRESS, 0L);
                         return;
+                    }
+                    readCount += got;
+                    if (got < want) {
+                        break;
                     }
                 }
             }

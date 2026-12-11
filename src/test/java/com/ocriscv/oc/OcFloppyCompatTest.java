@@ -591,6 +591,343 @@ public class OcFloppyCompatTest {
         }
     }
 
+    @Test
+    public void testFloppyNeverDeletesUnprojectedHostFilesOnRootOverflowOrCaps() throws Exception {
+        // 1. Root directory overflow: 220 long-named files (~660 FAT16 root slots > 512 fixed slots).
+        InMemoryOcFileSystem rootOverflowFs = new InMemoryOcFileSystem(512L * 1024L, false);
+        for (int i = 0; i < 220; i++) {
+            String name = String.format("long_player_document_number_%03d.txt", i);
+            rootOverflowFs.putFile(name, ("FILE_" + i).getBytes(StandardCharsets.US_ASCII));
+        }
+        OcFloppyBlockBackend backend = new OcFloppyBlockBackend(rootOverflowFs, "OVERFLOW", false);
+        try {
+            // Trigger dirty + flush via a harmless sector-0 rewrite (preserves valid FAT16 BPB).
+            byte[] bpb = new byte[512];
+            backend.read(0L, bpb, 0, 512);
+            backend.write(0L, bpb, 0, 512);
+            backend.flush();
+
+            // EVERY single one of the 220 host files (including the ~50 omitted from the 512-slot root!)
+            // MUST remain intact on the underlying OC FileSystem!
+            for (int i = 0; i < 220; i++) {
+                String name = String.format("long_player_document_number_%03d.txt", i);
+                assertTrue("Unprojected root-overflow file was deleted: " + name, rootOverflowFs.exists(name));
+                assertEquals("FILE_" + i, new String(rootOverflowFs.getFileBytes(name), StandardCharsets.US_ASCII));
+            }
+
+            // Also verify fromRestoredImage() preserves the same protection for unprojected host files!
+            byte[] savedImg = backend.exportImageBytes();
+            OcFloppyBlockBackend restored = OcFloppyBlockBackend
+                .fromRestoredImage(rootOverflowFs, "OVERFLOW", false, savedImg);
+            restored.write(0L, bpb, 0, 512);
+            restored.flush();
+            restored.close();
+            for (int i = 0; i < 220; i++) {
+                String name = String.format("long_player_document_number_%03d.txt", i);
+                assertTrue("Restored floppy deleted unprojected host file: " + name, rootOverflowFs.exists(name));
+            }
+        } finally {
+            backend.close();
+        }
+
+        // 2. MAX_FILES cap (> 1024 files in a subdirectory so root dir does NOT overflow):
+        // Unwalked files beyond MAX_FILES must never be deleted on flush!
+        InMemoryOcFileSystem manyFilesFs = new InMemoryOcFileSystem(2L * 1024L * 1024L, false);
+        int totalFiles = OcFloppyBlockBackend.MAX_FILES + 12;
+        for (int i = 0; i < totalFiles; i++) {
+            manyFilesFs.putFile(String.format("sub/F%04d.TXT", i), ("D" + i).getBytes(StandardCharsets.US_ASCII));
+        }
+        OcFloppyBlockBackend manyBackend = new OcFloppyBlockBackend(manyFilesFs, "MANY", false);
+        try {
+            byte[] bpb = new byte[512];
+            manyBackend.read(0L, bpb, 0, 512);
+            manyBackend.write(0L, bpb, 0, 512);
+            manyBackend.flush();
+            for (int i = 0; i < totalFiles; i++) {
+                String path = String.format("sub/F%04d.TXT", i);
+                assertTrue("File beyond MAX_FILES cap was deleted: " + path, manyFilesFs.exists(path));
+            }
+        } finally {
+            manyBackend.close();
+        }
+
+        // 3. MAX_DEPTH cap (> 16 nested dirs): deep host files must never be deleted on flush!
+        InMemoryOcFileSystem deepFs = new InMemoryOcFileSystem(512L * 1024L, false);
+        StringBuilder deepPath = new StringBuilder();
+        for (int d = 1; d <= OcFloppyBlockBackend.MAX_DEPTH + 3; d++) {
+            if (d > 1) {
+                deepPath.append('/');
+            }
+            deepPath.append("d")
+                .append(d);
+        }
+        String deepFile = deepPath + "/deep_secret.txt";
+        deepFs.putFile(deepFile, "DEEP_DATA_SAFE".getBytes(StandardCharsets.US_ASCII));
+        deepFs.putFile("top.txt", "TOP_OK".getBytes(StandardCharsets.US_ASCII));
+        OcFloppyBlockBackend deepBackend = new OcFloppyBlockBackend(deepFs, "DEEP", false);
+        try {
+            byte[] bpb = new byte[512];
+            deepBackend.read(0L, bpb, 0, 512);
+            deepBackend.write(0L, bpb, 0, 512);
+            deepBackend.flush();
+            assertTrue("Deep file beyond MAX_DEPTH must not be deleted", deepFs.exists(deepFile));
+            assertEquals("DEEP_DATA_SAFE", new String(deepFs.getFileBytes(deepFile), StandardCharsets.US_ASCII));
+            assertTrue("Top-level file must remain intact", deepFs.exists("top.txt"));
+        } finally {
+            deepBackend.close();
+        }
+
+        // 4. Parser MAX_FILES overflow: if the FAT16 image itself grows beyond MAX_FILES (1025+ entries),
+        // parseFat16Directory() MUST mark tree.corrupt = true and skip destructive sync!
+        InMemoryOcFileSystem parseCapFs = new InMemoryOcFileSystem(2L * 1024L * 1024L, false);
+        parseCapFs.putFile("keep_me.txt", "PROTECTED".getBytes(StandardCharsets.US_ASCII));
+        // Build a valid FAT16 image with 1024 files in sub/ plus 2 entries at root (1026 total > MAX_FILES)
+        // by appending extra valid 8.3 entries directly into a synthesized subdirectory cluster chain.
+        InMemoryOcFileSystem seedFs = new InMemoryOcFileSystem(2L * 1024L * 1024L, false);
+        for (int i = 0; i < OcFloppyBlockBackend.MAX_FILES - 2; i++) {
+            seedFs.putFile(String.format("big/A%04d.TXT", i), new byte[0]);
+        }
+        seedFs.putFile("keep_me.txt", "PROTECTED".getBytes(StandardCharsets.US_ASCII));
+        OcFloppyBlockBackend seedBackend = new OcFloppyBlockBackend(seedFs, "PARSECAP", false);
+        byte[] img = seedBackend.exportImageBytes();
+        seedBackend.close();
+
+        // Inject 10 extra empty 8.3 file entries into the root directory so total parsed entries > MAX_FILES (1024).
+        int reserved = (img[14] & 0xFF) | ((img[15] & 0xFF) << 8);
+        int numFats = img[16] & 0xFF;
+        int spf = (img[22] & 0xFF) | ((img[23] & 0xFF) << 8);
+        int rootOff = (reserved + numFats * spf) * 512;
+        int rootEntries = (img[17] & 0xFF) | ((img[18] & 0xFF) << 8);
+        int freeOff = -1;
+        for (int off = rootOff; off < rootOff + rootEntries * 32; off += 32) {
+            if (img[off] == 0x00) {
+                freeOff = off;
+                break;
+            }
+        }
+        assertTrue("Expected free root slot for extra entries", freeOff > 0);
+        for (int k = 0; k < 10; k++) {
+            writeDirEntry83(img, freeOff + k * 32, String.format("EXTRA%03dTXT", k), 0x20, 0, 0);
+        }
+        // Also delete keep_me.txt's entry in the corrupt-capped image -> if parser did NOT abort on MAX_FILES,
+        // flush() would delete keep_me.txt from parseCapFs!
+        for (int off = rootOff; off < freeOff; off += 32) {
+            String raw = new String(img, off, 11, StandardCharsets.ISO_8859_1);
+            if (raw.startsWith("KEEP_ME")) {
+                img[off] = (byte) 0xE5;
+            }
+        }
+        OcFloppyBlockBackend capBackend = OcFloppyBlockBackend.fromRestoredImage(parseCapFs, "PARSECAP", false, img);
+        try {
+            byte[] bpb = Arrays.copyOf(img, 512);
+            capBackend.write(0L, bpb, 0, 512);
+            capBackend.flush();
+            assertTrue(
+                "MAX_FILES parse overflow must set tree.corrupt=true and refuse destructive sync",
+                parseCapFs.exists("keep_me.txt"));
+        } finally {
+            capBackend.close();
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 verifier-15 P2: {@code OcFloppyBlockBackend.reconcileProjectedFromParsed()}
+     * (used on snapshot restore via {@link OcFloppyBlockBackend#fromRestoredImage}) must NOT add a
+     * directory to {@code syncedDirs} if any descendant file or subdirectory is unprojected in the
+     * restored FAT16 image, so even a recursive {@code FileSystem.delete()} can never wipe unprojected
+     * host descendants when the guest removes the directory.
+     */
+    @Test
+    public void testReconcileProjectedFromParsedProtectsDirectoryWithUnprojectedDescendant() throws Exception {
+        // 1. Create initial floppy with keepdir/nested/projected.txt and export its exact FAT16 image.
+        InMemoryOcFileSystem baseFs = new InMemoryOcFileSystem(512L * 1024L, false);
+        baseFs.putDir("keepdir");
+        baseFs.putDir("keepdir/nested");
+        baseFs.putFile("keepdir/nested/projected.txt", "visible".getBytes(StandardCharsets.UTF_8));
+        baseFs.putDir("emptydir");
+        OcFloppyBlockBackend orig = new OcFloppyBlockBackend(baseFs, "SNAPDIR", false);
+        byte[] savedImg;
+        try {
+            savedImg = orig.exportImageBytes();
+        } finally {
+            orig.close();
+        }
+
+        // 2. Add an unprojected descendant file on the live OC filesystem that does NOT exist in savedImg.
+        baseFs.putFile("keepdir/nested/secret.bin", "DO_NOT_DELETE".getBytes(StandardCharsets.UTF_8));
+
+        // Wrap baseFs with a recursive-deleting FileSystem that tracks delete() calls so any erroneous
+        // delete("keepdir") or delete("keepdir/nested") would immediately wipe secret.bin!
+        final List<String> deletedPaths = new ArrayList<String>();
+        FileSystem recursiveDeleteFs = new FileSystem() {
+
+            @Override
+            public boolean isReadOnly() {
+                return baseFs.isReadOnly();
+            }
+
+            @Override
+            public long spaceTotal() {
+                return baseFs.spaceTotal();
+            }
+
+            @Override
+            public long spaceUsed() {
+                return baseFs.spaceUsed();
+            }
+
+            @Override
+            public boolean exists(String path) {
+                return baseFs.exists(path);
+            }
+
+            @Override
+            public long size(String path) {
+                return baseFs.size(path);
+            }
+
+            @Override
+            public boolean isDirectory(String path) {
+                return baseFs.isDirectory(path);
+            }
+
+            @Override
+            public long lastModified(String path) {
+                return baseFs.lastModified(path);
+            }
+
+            @Override
+            public String[] list(String path) {
+                return baseFs.list(path);
+            }
+
+            @Override
+            public boolean delete(String path) {
+                deletedPaths.add(path);
+                // Recursive delete simulation: remove the path and any descendants!
+                String norm = path.startsWith("/") ? path.substring(1) : path;
+                if (baseFs.isDirectory(norm)) {
+                    String[] kids = baseFs.list(norm);
+                    if (kids != null) {
+                        for (int i = 0; i < kids.length; i++) {
+                            String k = kids[i].endsWith("/") ? kids[i].substring(0, kids[i].length() - 1) : kids[i];
+                            delete(norm + "/" + k);
+                        }
+                    }
+                }
+                return baseFs.delete(norm);
+            }
+
+            @Override
+            public boolean makeDirectory(String path) {
+                return baseFs.makeDirectory(path);
+            }
+
+            @Override
+            public boolean rename(String from, String to) throws FileNotFoundException {
+                return baseFs.rename(from, to);
+            }
+
+            @Override
+            public boolean setLastModified(String path, long time) {
+                return baseFs.setLastModified(path, time);
+            }
+
+            @Override
+            public int open(String path, Mode mode) throws FileNotFoundException {
+                return baseFs.open(path, mode);
+            }
+
+            @Override
+            public Handle getHandle(int id) {
+                return baseFs.getHandle(id);
+            }
+
+            @Override
+            public void close() {
+                baseFs.close();
+            }
+
+            @Override
+            public void load(NBTTagCompound nbt) {
+                baseFs.load(nbt);
+            }
+
+            @Override
+            public void save(NBTTagCompound nbt) {
+                baseFs.save(nbt);
+            }
+        };
+
+        // 3. Restore via fromRestoredImage() -> invokes reconcileProjectedFromParsed().
+        OcFloppyBlockBackend restored = OcFloppyBlockBackend
+            .fromRestoredImage(recursiveDeleteFs, "SNAPDIR", false, Arrays.copyOf(savedImg, savedImg.length));
+        try {
+            // Simulate guest removing BOTH keepdir and emptydir in the FAT16 root directory.
+            byte[] modified = restored.exportImageBytes();
+            int reserved = (modified[14] & 0xFF) | ((modified[15] & 0xFF) << 8);
+            int numFats = modified[16] & 0xFF;
+            int spf = (modified[22] & 0xFF) | ((modified[23] & 0xFF) << 8);
+            int rootOff = (reserved + numFats * spf) * 512;
+            int rootEntries = (modified[17] & 0xFF) | ((modified[18] & 0xFF) << 8);
+            boolean markedKeep = false;
+            boolean markedEmpty = false;
+            for (int off = rootOff; off < rootOff + rootEntries * 32; off += 32) {
+                int first = modified[off] & 0xFF;
+                if (first == 0x00) {
+                    break;
+                }
+                if (first == 0xE5 || (modified[off + 11] & 0xFF) == 0x0F) {
+                    continue;
+                }
+                String raw = new String(modified, off, 11, StandardCharsets.ISO_8859_1);
+                if (raw.startsWith("KEEPDI")) {
+                    modified[off] = (byte) 0xE5;
+                    for (int prev = off - 32; prev >= rootOff && (modified[prev + 11] & 0xFF) == 0x0F; prev -= 32) {
+                        modified[prev] = (byte) 0xE5;
+                    }
+                    markedKeep = true;
+                } else if (raw.startsWith("EMPTYD")) {
+                    modified[off] = (byte) 0xE5;
+                    for (int prev = off - 32; prev >= rootOff && (modified[prev + 11] & 0xFF) == 0x0F; prev -= 32) {
+                        modified[prev] = (byte) 0xE5;
+                    }
+                    markedEmpty = true;
+                }
+            }
+            assertTrue("Expected KEEPDIR entry in root dir", markedKeep);
+            assertTrue("Expected EMPTYDIR entry in root dir", markedEmpty);
+
+            restored.write(rootOff, modified, rootOff, rootEntries * 32);
+            restored.flush();
+
+            // Unprojected descendant and its ancestor dirs MUST survive untouched!
+            assertTrue(
+                "Unprojected descendant file MUST survive snapshot-restored rmdir",
+                baseFs.exists("keepdir/nested/secret.bin"));
+            assertArrayEquals(
+                "DO_NOT_DELETE".getBytes(StandardCharsets.UTF_8),
+                baseFs.getFileBytes("keepdir/nested/secret.bin"));
+            assertTrue("Ancestor directory keepdir MUST survive", baseFs.exists("keepdir"));
+            assertTrue("Ancestor directory keepdir/nested MUST survive", baseFs.exists("keepdir/nested"));
+            assertFalse(
+                "Projected file inside keepdir/nested should still sync removal",
+                baseFs.exists("keepdir/nested/projected.txt"));
+            assertFalse(
+                "Fully projected empty directory emptydir should still sync removal",
+                baseFs.exists("emptydir"));
+            for (int i = 0; i < deletedPaths.size(); i++) {
+                String p = deletedPaths.get(i);
+                assertFalse("Must never invoke delete() on keepdir: " + p, "keepdir".equals(p) || "/keepdir".equals(p));
+                assertFalse(
+                    "Must never invoke delete() on keepdir/nested: " + p,
+                    "keepdir/nested".equals(p) || "/keepdir/nested".equals(p));
+            }
+        } finally {
+            restored.close();
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Helpers & Minimal Test Doubles
     // -------------------------------------------------------------------------

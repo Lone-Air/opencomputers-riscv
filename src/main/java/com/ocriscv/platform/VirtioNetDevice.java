@@ -112,6 +112,9 @@ public final class VirtioNetDevice implements MmioDevice, Closeable {
         /** Resets transient connection state when the guest resets the NIC. */
         void reset();
 
+        /** Tears down active external sockets when host network access is revoked (e.g. Internet Card removed). */
+        default void revokeExternalAccess() {}
+
         @Override
         void close();
     }
@@ -238,6 +241,19 @@ public final class VirtioNetDevice implements MmioDevice, Closeable {
             this.configGeneration++;
             this.interruptStatus |= 2; // Configuration change notification
             updateIrq();
+        }
+    }
+
+    /**
+     * Updates link state and, when external access is disabled (e.g. OpenComputers Internet Card
+     * removed), immediately tears down active backend sockets under the device lock and flushes
+     * any resulting TCP RST frames to the guest RX ring.
+     */
+    public synchronized void setExternalAccessEnabled(boolean enabled) {
+        setLinkUp(enabled);
+        if (!enabled && backend != null && !closed) {
+            backend.revokeExternalAccess();
+            flushPendingRx();
         }
     }
 
@@ -529,33 +545,39 @@ public final class VirtioNetDevice implements MmioDevice, Closeable {
                 tx.lastAvailIdx = (tx.lastAvailIdx + 1) & 0xFFFF;
 
                 List<Descriptor> chain = readDescriptorChain(tx, headIdx);
-                int totalLen = 0;
+                long totalLen = 0L;
+                boolean oversized = false;
                 for (int i = 0; i < chain.size(); i++) {
                     Descriptor d = chain.get(i);
-                    if ((d.flags & VRING_DESC_F_WRITE) != 0 || d.len <= 0) {
+                    if ((d.flags & VRING_DESC_F_WRITE) != 0 || d.len == 0) {
                         continue;
                     }
-                    if (totalLen + d.len > MAX_TX_PACKET_BYTES) {
-                        totalLen = MAX_TX_PACKET_BYTES + 1;
+                    long dLen = d.len & 0xFFFF_FFFFL;
+                    if (dLen > (long) MAX_TX_PACKET_BYTES - totalLen) {
+                        oversized = true;
                         break;
                     }
-                    totalLen += d.len;
+                    totalLen += dLen;
                 }
 
-                if (totalLen > VIRTIO_NET_HDR_SIZE && totalLen <= MAX_TX_PACKET_BYTES) {
-                    byte[] raw = new byte[totalLen];
+                if (!oversized && totalLen > VIRTIO_NET_HDR_SIZE) {
+                    int frameTotalLen = (int) totalLen;
+                    byte[] raw = new byte[frameTotalLen];
                     int pos = 0;
                     for (int i = 0; i < chain.size(); i++) {
                         Descriptor d = chain.get(i);
-                        if ((d.flags & VRING_DESC_F_WRITE) != 0 || d.len <= 0) {
+                        if ((d.flags & VRING_DESC_F_WRITE) != 0 || d.len == 0) {
                             continue;
                         }
-                        byte[] chunk = ram.readBytes(d.addr, d.len);
-                        System.arraycopy(chunk, 0, raw, pos, d.len);
+                        ram.readBytes(d.addr, raw, pos, d.len);
                         pos += d.len;
                     }
-                    byte[] ethFrame = Arrays.copyOfRange(raw, VIRTIO_NET_HDR_SIZE, totalLen);
-                    backend.onGuestTxFrame(ethFrame);
+                    byte[] ethFrame = Arrays.copyOfRange(raw, VIRTIO_NET_HDR_SIZE, frameTotalLen);
+                    try {
+                        backend.onGuestTxFrame(ethFrame);
+                    } catch (RuntimeException ignored) {
+                        // Defensively isolate malformed guest frame processing so the VM cannot crash.
+                    }
                 }
 
                 pushUsed(tx, headIdx, 0);
@@ -601,10 +623,11 @@ public final class VirtioNetDevice implements MmioDevice, Closeable {
                 int written = 0;
                 for (int i = 0; i < chain.size() && written < totalToWrite; i++) {
                     Descriptor d = chain.get(i);
-                    if ((d.flags & VRING_DESC_F_WRITE) == 0 || d.len <= 0) {
+                    if ((d.flags & VRING_DESC_F_WRITE) == 0 || d.len == 0) {
                         continue;
                     }
-                    int chunkLen = Math.min(d.len, totalToWrite - written);
+                    long dLen = d.len & 0xFFFF_FFFFL;
+                    int chunkLen = (int) Math.min(dLen, (long) (totalToWrite - written));
                     ram.writeBytes(d.addr, packet, written, chunkLen);
                     written += chunkLen;
                 }

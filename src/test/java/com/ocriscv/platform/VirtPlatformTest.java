@@ -1069,4 +1069,98 @@ public class VirtPlatformTest {
         assertTrue("Unclosed FDT node(s)", stack.isEmpty());
         return nodes;
     }
+
+    /**
+     * Regression for v0.14.2 #42 &amp; #5: {@link RamMemory#readBytes(long, int)} must bounds-check
+     * before allocating {@code new byte[length]}, {@link SbiHandler} DBCN must bounds-check and
+     * chunk/cap large requests without giant heap allocations, and {@link SbiHandler} must track
+     * {@link SbiHandler.FenceKind} for legacy and modern RFNC calls.
+     */
+    @Test
+    public void testRamReadBytesPreBoundsCheckDbcnChunkingAndSbiFenceKind() throws Exception {
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, 256 * 1024);
+        PhysicalBus bus = new PhysicalBus(ram);
+        ClintDevice clint = new ClintDevice();
+        PlicDevice plic = new PlicDevice();
+        Uart16550Device uart = new Uart16550Device(plic);
+        SbiHandler sbi = new SbiHandler(clint, uart);
+        RiscVCpu cpu = new RiscVCpu(bus);
+        cpu.reset(RamMemory.RAM_BASE);
+
+        // 1. RamMemory.readBytes(base, Integer.MAX_VALUE) MUST throw TrapException BEFORE allocating 2 GiB!
+        try {
+            ram.readBytes(RamMemory.RAM_BASE, Integer.MAX_VALUE);
+            fail("Expected TrapException on out-of-bounds readBytes(Integer.MAX_VALUE)");
+        } catch (TrapException expected) {
+            assertEquals(TrapException.CAUSE_LOAD_ACCESS_FAULT, expected.getCauseCode());
+        }
+
+        // 2. SBI DBCN write & read with malformed / out-of-bounds lengths MUST return SBI_ERR_INVALID_ADDRESS
+        cpu.setReg(RiscVCpu.REG_A7, SbiHandler.EID_DBCN);
+        cpu.setReg(RiscVCpu.REG_A6, 0L);
+        cpu.setReg(RiscVCpu.REG_A0, Integer.MAX_VALUE);
+        cpu.setReg(RiscVCpu.REG_A1, RamMemory.RAM_BASE);
+        cpu.setReg(RiscVCpu.REG_A2, 0L);
+        sbi.handle(cpu);
+        assertEquals(SbiHandler.SBI_ERR_INVALID_ADDRESS, cpu.getReg(RiscVCpu.REG_A0));
+
+        cpu.setReg(RiscVCpu.REG_A7, SbiHandler.EID_DBCN);
+        cpu.setReg(RiscVCpu.REG_A6, 1L);
+        cpu.setReg(RiscVCpu.REG_A0, Integer.MAX_VALUE);
+        cpu.setReg(RiscVCpu.REG_A1, RamMemory.RAM_BASE);
+        cpu.setReg(RiscVCpu.REG_A2, 0L);
+        sbi.handle(cpu);
+        assertEquals(SbiHandler.SBI_ERR_INVALID_ADDRESS, cpu.getReg(RiscVCpu.REG_A0));
+
+        // 3. SBI DBCN write of 128 KiB inside 256 KiB RAM succeeds and caps single call at DBCN_MAX_CALL_BYTES (64 KiB)
+        ram.write8(RamMemory.RAM_BASE, 'A');
+        ram.write8(RamMemory.RAM_BASE + SbiHandler.DBCN_MAX_CALL_BYTES - 1L, 'Z');
+        cpu.setReg(RiscVCpu.REG_A7, SbiHandler.EID_DBCN);
+        cpu.setReg(RiscVCpu.REG_A6, 0L);
+        cpu.setReg(RiscVCpu.REG_A0, 128L * 1024L);
+        cpu.setReg(RiscVCpu.REG_A1, RamMemory.RAM_BASE);
+        cpu.setReg(RiscVCpu.REG_A2, 0L);
+        sbi.handle(cpu);
+        assertEquals(SbiHandler.SBI_SUCCESS, cpu.getReg(RiscVCpu.REG_A0));
+        assertEquals(SbiHandler.DBCN_MAX_CALL_BYTES, cpu.getReg(RiscVCpu.REG_A1));
+        uart.drainTxString();
+
+        // 4. SBI DBCN read of 128 KiB when UART has 5 bytes reads 5 bytes cleanly in small chunks
+        uart.pushRxBytes("hello".getBytes(StandardCharsets.US_ASCII));
+        long rxBuf = RamMemory.RAM_BASE + 0x2000L;
+        cpu.setReg(RiscVCpu.REG_A7, SbiHandler.EID_DBCN);
+        cpu.setReg(RiscVCpu.REG_A6, 1L);
+        cpu.setReg(RiscVCpu.REG_A0, 128L * 1024L);
+        cpu.setReg(RiscVCpu.REG_A1, rxBuf);
+        cpu.setReg(RiscVCpu.REG_A2, 0L);
+        sbi.handle(cpu);
+        assertEquals(SbiHandler.SBI_SUCCESS, cpu.getReg(RiscVCpu.REG_A0));
+        assertEquals(5L, cpu.getReg(RiscVCpu.REG_A1));
+        assertEquals("hello", new String(ram.readBytes(rxBuf, 5), StandardCharsets.US_ASCII));
+
+        // 5. SBI remote fence classification (FENCE_I vs SFENCE_VMA vs unsupported)
+        cpu.setReg(RiscVCpu.REG_A7, SbiHandler.EID_LEGACY_REMOTE_FENCE_I);
+        sbi.handle(cpu);
+        assertEquals(SbiHandler.FenceKind.FENCE_I, sbi.consumeLastFenceKind());
+
+        cpu.setReg(RiscVCpu.REG_A7, SbiHandler.EID_LEGACY_REMOTE_SFENCE_VMA);
+        sbi.handle(cpu);
+        assertEquals(SbiHandler.FenceKind.SFENCE_VMA, sbi.consumeLastFenceKind());
+
+        cpu.setReg(RiscVCpu.REG_A7, SbiHandler.EID_RFNC);
+        cpu.setReg(RiscVCpu.REG_A6, 0L);
+        sbi.handle(cpu);
+        assertEquals(SbiHandler.FenceKind.FENCE_I, sbi.consumeLastFenceKind());
+
+        cpu.setReg(RiscVCpu.REG_A7, SbiHandler.EID_RFNC);
+        cpu.setReg(RiscVCpu.REG_A6, 2L);
+        sbi.handle(cpu);
+        assertEquals(SbiHandler.FenceKind.SFENCE_VMA, sbi.consumeLastFenceKind());
+
+        cpu.setReg(RiscVCpu.REG_A7, SbiHandler.EID_RFNC);
+        cpu.setReg(RiscVCpu.REG_A6, 99L);
+        sbi.handle(cpu);
+        assertEquals(SbiHandler.SBI_ERR_NOT_SUPPORTED, cpu.getReg(RiscVCpu.REG_A0));
+        assertEquals(SbiHandler.FenceKind.NONE, sbi.consumeLastFenceKind());
+    }
 }

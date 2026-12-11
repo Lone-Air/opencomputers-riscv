@@ -3,12 +3,17 @@ package com.ocriscv.cpu;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.Collections;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
@@ -20,8 +25,12 @@ import com.ocriscv.display.ScreenT4Buffer;
 import com.ocriscv.oc.BiosAndRiscOsBootTest;
 import com.ocriscv.oc.RealLinuxBootTest;
 import com.ocriscv.oc.RiscVArchitecture;
+import com.ocriscv.platform.ClintDevice;
 import com.ocriscv.platform.FramebufferDevice;
 import com.ocriscv.platform.PhysicalBus;
+import com.ocriscv.platform.PlicDevice;
+import com.ocriscv.platform.SbiHandler;
+import com.ocriscv.platform.Uart16550Device;
 
 import li.cil.oc.api.machine.Machine;
 import li.cil.oc.api.machine.MachineHost;
@@ -3669,5 +3678,802 @@ public class NativeCpuParityTest {
             legacyMsPerFrame,
             speedup);
         assertTrue("Native VRAM aperture must be dramatically faster than legacy MMIO VM-exit", speedup > 3.0);
+    }
+
+    // -------------------------------------------------------------------------
+    // Stage 2 (v0.14.2) Regression & 3-Way Parity Tests (#2, #3, #5, #6, #7, #38, #43)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Regression for v0.14.2 #2: Sv39 TLB hit with stale {@code host_page == NULL} must re-resolve
+     * the newly allocated 64 KiB backing page (e.g. after VirtIO DMA write or VA alias write)
+     * instead of re-mapping {@code softmmu_r} to {@code k_zero_page_4k}.
+     */
+    @Test
+    public void testSv39StaleNullHostPageAfterDmaAndAliasWrite() throws Exception {
+        final int ramSize = 4 * 1024 * 1024;
+        final long rootPt = BASE + 0x0010_0000L;
+        final long l1Pt = BASE + 0x0010_1000L;
+        final long l0Pt = BASE + 0x0010_2000L;
+        final long sCodePa = BASE + 0x0010_4000L;
+        // Two completely untouched 64 KiB backing pages (ctx->pages[p] == NULL initially!)
+        final long dmaTargetPa = BASE + 0x0020_0000L;
+        final long aliasTargetPa = BASE + 0x0021_0000L;
+        final long vaDma = 0x0000_0000_4000_0000L; // 4 KiB page -> dmaTargetPa
+        final long vaAlias1 = 0x0000_0000_4000_1000L; // 4 KiB page -> aliasTargetPa
+        final long vaAlias2 = 0x0000_0000_4000_2000L; // 4 KiB alias -> aliasTargetPa
+        final long dmaMagic = 0xCAFE_BABE_1234_5678L;
+        final long aliasMagic = 0xDEAD_BEEF_9988_7766L;
+
+        final long pteFlagsS = Mmu.PTE_V | Mmu.PTE_R | Mmu.PTE_W | Mmu.PTE_X | Mmu.PTE_A | Mmu.PTE_D;
+        final long satpVal = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPt >>> 12);
+
+        RiscVCpu[] cpus = new RiscVCpu[3];
+        RamMemory[] rams = new RamMemory[3];
+        PhysicalBus[] buses = new PhysicalBus[3];
+        NativeExecutionSession[] sessions = new NativeExecutionSession[3];
+        try {
+            for (int mode = 0; mode < 3; mode++) {
+                RamMemory ram = new RamMemory(BASE, ramSize);
+                if (mode > 0) {
+                    NativeExecutionSession sess = new NativeExecutionSession(BASE, ramSize);
+                    sess.setJitEnabled(mode == 2);
+                    ram.attachNativeSession(sess);
+                    sessions[mode] = sess;
+                }
+                PhysicalBus bus = new PhysicalBus(ram);
+                RiscVCpu cpu = new RiscVCpu(bus);
+                cpu.reset(BASE);
+                cpu.setHostSbiEnabled(true);
+                cpu.getCsrs()
+                    .setMisa(CsrFile.MISA_RV64GC);
+
+                // Identity map 0x8000_0000 (1 GiB gigapage, vpn2=2)
+                ram.write64(rootPt + 2L * 8L, ((0x8000_0000L >>> 12) << 10) | pteFlagsS);
+                // Map 0x4000_0000..0x4000_2FFF via 4 KiB leaf PTEs
+                ram.write64(rootPt + 1L * 8L, ((l1Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l1Pt + 0L * 8L, ((l0Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l0Pt + 0L * 8L, ((dmaTargetPa >>> 12) << 10) | pteFlagsS);
+                ram.write64(l0Pt + 1L * 8L, ((aliasTargetPa >>> 12) << 10) | pteFlagsS);
+                ram.write64(l0Pt + 2L * 8L, ((aliasTargetPa >>> 12) << 10) | pteFlagsS);
+
+                cpu.setReg(1, sCodePa);
+                cpu.setReg(2, satpVal);
+                cpu.setReg(3, (1L << CsrFile.MSTATUS_MPP_SHIFT) | CsrFile.MSTATUS_FS_INITIAL);
+                cpu.setReg(5, vaDma);
+                cpu.setReg(6, vaAlias1);
+                cpu.setReg(7, vaAlias2);
+                cpu.setReg(8, aliasMagic);
+
+                writeWords(
+                    ram,
+                    BASE,
+                    encCsr(1, 0, 2, CsrFile.CSR_SATP), // csrw satp, x2
+                    0x1200_0073, // sfence.vma
+                    encCsr(1, 0, 1, CsrFile.CSR_MEPC), // csrw mepc, x1
+                    encCsr(1, 0, 3, CsrFile.CSR_MSTATUS), // csrw mstatus, x3 (MPP=S)
+                    0x3020_0073 // mret
+                );
+
+                // S-mode:
+                // 1) Load unallocated vaDma -> x10 (must be 0; caches TLB entry with host_page == NULL)
+                // 2) Load unallocated vaAlias1 -> x12 (must be 0; caches TLB entry with host_page == NULL)
+                // 3) SBI ECALL -> host performs VirtIO-style DMA write to dmaTargetPa!
+                // 4) Load vaDma again (NO sfence.vma!) -> x11 (MUST be dmaMagic!)
+                // 5) Store aliasMagic via alias vaAlias2, then load vaAlias1 (NO sfence.vma!) -> x13 (MUST be
+                // aliasMagic!)
+                // 6) Second SBI ECALL -> done!
+                writeWords(
+                    ram,
+                    sCodePa,
+                    encI(0x03, 10, 3, 5, 0), // ld x10, 0(x5) [vaDma -> 0]
+                    encI(0x03, 12, 3, 6, 0), // ld x12, 0(x6) [vaAlias1 -> 0]
+                    0x0000_0073, // ecall (yield for host DMA write!)
+                    encI(0x03, 11, 3, 5, 0), // ld x11, 0(x5) [vaDma -> dmaMagic!]
+                    encS(0x23, 3, 7, 8, 0), // sd x8, 0(x7) [store aliasMagic via vaAlias2]
+                    encI(0x03, 13, 3, 6, 0), // ld x13, 0(x6) [vaAlias1 -> aliasMagic!]
+                    0x0000_0073 // ecall (done)
+                );
+
+                if (mode > 0) {
+                    sessions[mode].pushCpuStateToNative(cpu);
+                }
+                cpus[mode] = cpu;
+                rams[mode] = ram;
+                buses[mode] = bus;
+            }
+
+            // Slice 1: execute until first SBI ECALL
+            for (int mode = 0; mode < 3; mode++) {
+                if (mode == 0) {
+                    RiscVCpu.StepOutcome out = RiscVCpu.StepOutcome.CONTINUE;
+                    for (int s = 0; s < 50 && out == RiscVCpu.StepOutcome.CONTINUE; s++) {
+                        out = cpus[0].step();
+                    }
+                    assertEquals(RiscVCpu.StepOutcome.SBI_ECALL, out);
+                } else {
+                    NativeExecutionSession.SliceResult res = sessions[mode]
+                        .runBatch(cpus[mode], buses[mode], null, null, 50, 0L);
+                    assertEquals(NativeCpuBridge.EXIT_SBI_ECALL, res.exitCode);
+                }
+                assertEquals("Initial sparse load x10 must be 0", 0L, cpus[mode].getReg(10));
+                assertEquals("Initial sparse load x12 must be 0", 0L, cpus[mode].getReg(12));
+
+                // Host DMA populates dmaTargetPa without flushing Sv39 TLB!
+                rams[mode].write64(dmaTargetPa, dmaMagic);
+                cpus[mode].advancePcAfterEcall();
+                if (mode > 0) {
+                    // Lightweight reg sync ONLY (does NOT flush native TLB!)
+                    sessions[mode].pushCpuRegsToNative(cpus[mode]);
+                }
+            }
+
+            // Slice 2: reload vaDma + alias write/load
+            for (int mode = 0; mode < 3; mode++) {
+                if (mode == 0) {
+                    RiscVCpu.StepOutcome out = RiscVCpu.StepOutcome.CONTINUE;
+                    for (int s = 0; s < 50 && out == RiscVCpu.StepOutcome.CONTINUE; s++) {
+                        out = cpus[0].step();
+                    }
+                    assertEquals(RiscVCpu.StepOutcome.SBI_ECALL, out);
+                } else {
+                    NativeExecutionSession.SliceResult res = sessions[mode]
+                        .runBatch(cpus[mode], buses[mode], null, null, 50, 0L);
+                    assertEquals(NativeCpuBridge.EXIT_SBI_ECALL, res.exitCode);
+                }
+                assertEquals(
+                    "Post-DMA Sv39 load x11 must observe real DMA bytes (mode=" + mode + ")",
+                    dmaMagic,
+                    cpus[mode].getReg(11));
+                assertEquals(
+                    "Post-alias-store Sv39 load x13 must observe real bytes (mode=" + mode + ")",
+                    aliasMagic,
+                    cpus[mode].getReg(13));
+            }
+
+            assertCpuStateEquals("Sv39-StaleNullHP Interp", cpus[0], cpus[1]);
+            assertCpuStateEquals("Sv39-StaleNullHP JIT", cpus[0], cpus[2]);
+            assertEquals("JIT fallback steps must be strictly 0", 0L, sessions[2].getJitFallbackSteps());
+        } finally {
+            for (int mode = 1; mode < 3; mode++) {
+                if (rams[mode] != null) {
+                    rams[mode].detachNativeHandle();
+                }
+                if (sessions[mode] != null) {
+                    sessions[mode].close();
+                }
+            }
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 #6: {@code SFENCE.VMA base, x0} after a {@code CSRW satp} context
+     * switch MUST invalidate SATP-tagged JIT L1 VA entries inside a 2 MiB superpage even when the
+     * compiled TB lies at a non-zero 4 KiB offset ({@code base + 0x2000}) inside that superpage.
+     */
+    @Test
+    public void testSv39SfenceVmaSuperpageInvalidatesL1AfterSatpSwitch() throws Exception {
+        final int ramSize = 8 * 1024 * 1024;
+        final long rootPt1 = BASE + 0x0010_0000L;
+        final long l1Pt1 = BASE + 0x0010_1000L;
+        final long rootPt2 = BASE + 0x0010_2000L;
+        final long sCodePa = BASE + 0x0010_4000L;
+        final long stvecPa = BASE + 0x0010_5000L;
+        final long superPaA = BASE + 0x0020_0000L; // 2 MiB aligned
+        final long superPaB = BASE + 0x0040_0000L; // 2 MiB aligned
+        final long superVaBase = 0x0000_0000_4000_0000L; // 2 MiB aligned
+        final long fnOffset = 0x2000L; // Non-zero offset so l1_va_page_filter[superVaBase >> 12] == 0!
+
+        runDifferentialTest("Sv39-Superpage-SFENCE-L1", ramSize, 2000, BASE, 16, new ProgramSetup() {
+
+            @Override
+            public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                cpu.getCsrs()
+                    .setMisa(CsrFile.MISA_RV64GC);
+                long pteFlagsS = Mmu.PTE_V | Mmu.PTE_R | Mmu.PTE_W | Mmu.PTE_X | Mmu.PTE_A | Mmu.PTE_D;
+
+                // SATP1: identity map 0x8000_0000 (1 GiB) + 2 MiB superpage at superVaBase -> superPaA
+                ram.write64(rootPt1 + 2L * 8L, ((0x8000_0000L >>> 12) << 10) | pteFlagsS);
+                ram.write64(rootPt1 + 1L * 8L, ((l1Pt1 >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l1Pt1 + 0L * 8L, ((superPaA >>> 12) << 10) | pteFlagsS);
+
+                // SATP2: identity map 0x8000_0000 (1 GiB) only
+                ram.write64(rootPt2 + 2L * 8L, ((0x8000_0000L >>> 12) << 10) | pteFlagsS);
+
+                // Function A at superPaA + 0x2000: addi a0, x0, 0x111; ret
+                writeWords(ram, superPaA + fnOffset, encI(0x13, 10, 0, 0, 0x111), encI(0x67, 0, 0, 1, 0));
+
+                // Function B at superPaB + 0x2000: addi a0, x0, 0x222; ret
+                writeWords(ram, superPaB + fnOffset, encI(0x13, 10, 0, 0, 0x222), encI(0x67, 0, 0, 1, 0));
+
+                // S-mode trap handler at stvecPa: record scause in x28, stval in x29, return to x1 (ra) via sret!
+                writeWords(
+                    ram,
+                    stvecPa,
+                    encCsr(2, 28, 0, CsrFile.CSR_SCAUSE), // csrr x28, scause
+                    encCsr(2, 29, 0, CsrFile.CSR_STVAL), // csrr x29, stval
+                    encCsr(1, 0, 1, CsrFile.CSR_SEPC), // csrw sepc, ra
+                    0x1020_0073 // sret
+                );
+
+                long satp1 = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPt1 >>> 12);
+                long satp2 = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPt2 >>> 12);
+                long pteB = ((superPaB >>> 12) << 10) | pteFlagsS;
+
+                cpu.setReg(2, satp1);
+                cpu.setReg(3, satp2);
+                cpu.setReg(4, sCodePa);
+                cpu.setReg(5, (1L << CsrFile.MSTATUS_MPP_SHIFT) | CsrFile.MSTATUS_FS_INITIAL);
+                cpu.setReg(6, superVaBase);
+                cpu.setReg(7, superVaBase + fnOffset);
+                cpu.setReg(8, l1Pt1);
+                cpu.setReg(9, pteB);
+                cpu.setReg(14, stvecPa);
+                cpu.setReg(15, 1L << TrapException.CAUSE_INSN_PAGE_FAULT);
+
+                // M-mode bootstrap: delegate INSN_PAGE_FAULT to S-mode, set stvec, enter S-mode under SATP1
+                writeWords(
+                    ram,
+                    BASE,
+                    encCsr(1, 0, 15, CsrFile.CSR_MEDELEG), // csrw medeleg, x15
+                    encCsr(1, 0, 14, CsrFile.CSR_STVEC), // csrw stvec, x14
+                    encCsr(1, 0, 2, CsrFile.CSR_SATP), // csrw satp, satp1
+                    0x1200_0073, // sfence.vma
+                    encCsr(1, 0, 4, CsrFile.CSR_MEPC), // csrw mepc, sCodePa
+                    encCsr(1, 0, 5, CsrFile.CSR_MSTATUS), // csrw mstatus, MPP=S
+                    0x3020_0073 // mret
+                );
+
+                // S-mode sequence:
+                // 1) Call fn at superVaBase+0x2000 under SATP1 -> x20 = 0x111 (populates JIT L1!)
+                // 2) Switch SATP1 -> SATP2 -> SATP1 (resets ctx->tlb_super_cnt = 0!)
+                // 3) Remap l1Pt1[0] to superPaB and execute SFENCE.VMA superVaBase, x0!
+                // 4) Call fn at superVaBase+0x2000 -> x21 MUST be 0x222 (NOT stale 0x111!)
+                // 5) Switch SATP1 -> SATP2 -> SATP1 again, UNMAP l1Pt1[0] = 0, SFENCE.VMA superVaBase, x0!
+                // 6) Call fn at superVaBase+0x2000 -> MUST trap INSN_PAGE_FAULT (12) into stvecPa (x28=12,
+                // x29=superVaBase+0x2000)!
+                int sfenceVaX6 = (0x09 << 25) | (0 << 20) | (6 << 15) | (0 << 12) | (0 << 7) | 0x73;
+                writeWords(
+                    ram,
+                    sCodePa,
+                    encI(0x67, 1, 0, 7, 0), // jalr ra, x7, 0 (call fn A)
+                    encI(0x13, 20, 0, 10, 0), // mv x20, a0 (expect 0x111)
+                    encCsr(1, 0, 3, CsrFile.CSR_SATP), // csrw satp, satp2
+                    encCsr(1, 0, 2, CsrFile.CSR_SATP), // csrw satp, satp1
+                    encS(0x23, 3, 8, 9, 0), // sd x9(pteB), 0(l1Pt1)
+                    sfenceVaX6, // sfence.vma x6(superVaBase), x0
+                    encI(0x67, 1, 0, 7, 0), // jalr ra, x7, 0 (call fn B!)
+                    encI(0x13, 21, 0, 10, 0), // mv x21, a0 (expect 0x222!)
+                    encCsr(1, 0, 3, CsrFile.CSR_SATP), // csrw satp, satp2
+                    encCsr(1, 0, 2, CsrFile.CSR_SATP), // csrw satp, satp1
+                    encS(0x23, 3, 8, 0, 0), // sd x0, 0(l1Pt1) [unmap superpage!]
+                    sfenceVaX6, // sfence.vma x6(superVaBase), x0
+                    encI(0x67, 1, 0, 7, 0), // jalr ra, x7, 0 -> MUST INSN_PAGE_FAULT!
+                    0x0000_0073 // ecall (S-mode trap -> unhandled exit)
+                );
+            }
+        });
+    }
+
+    /**
+     * Regression for v0.14.2 #5: SBI {@code REMOTE_FENCE_I} and {@code REMOTE_SFENCE_VMA*} must
+     * flush the native JIT code cache and native Sv39 TLB/SoftMMU/JIT L1 VA cache cleanly.
+     */
+    @Test
+    public void testSbiRemoteFenceIAndSfenceVmaFlushNativeJitAndTlb() throws Exception {
+        final int ramSize = 4 * 1024 * 1024;
+        final long rootPt = BASE + 0x0010_0000L;
+        final long l1Pt = BASE + 0x0010_1000L;
+        final long l0Pt = BASE + 0x0010_2000L;
+        final long sCodePa = BASE + 0x0010_4000L;
+        final long pageAPa = BASE + 0x0011_0000L;
+        final long pageBPa = BASE + 0x0012_0000L;
+        final long mapVa = 0x0000_0000_4000_0000L;
+        final long pteFlagsS = Mmu.PTE_V | Mmu.PTE_R | Mmu.PTE_W | Mmu.PTE_X | Mmu.PTE_A | Mmu.PTE_D;
+        final long satpVal = (((long) Mmu.SATP_MODE_SV39) << 60) | (rootPt >>> 12);
+
+        RiscVCpu[] cpus = new RiscVCpu[3];
+        RamMemory[] rams = new RamMemory[3];
+        PhysicalBus[] buses = new PhysicalBus[3];
+        NativeExecutionSession[] sessions = new NativeExecutionSession[3];
+        SbiHandler[] sbis = new SbiHandler[3];
+        try {
+            for (int mode = 0; mode < 3; mode++) {
+                RamMemory ram = new RamMemory(BASE, ramSize);
+                if (mode > 0) {
+                    NativeExecutionSession sess = new NativeExecutionSession(BASE, ramSize);
+                    sess.setJitEnabled(mode == 2);
+                    ram.attachNativeSession(sess);
+                    sessions[mode] = sess;
+                }
+                PhysicalBus bus = new PhysicalBus(ram);
+                ClintDevice clint = new ClintDevice();
+                PlicDevice plic = new PlicDevice();
+                Uart16550Device uart = new Uart16550Device(plic);
+                SbiHandler sbi = new SbiHandler(clint, uart);
+                RiscVCpu cpu = new RiscVCpu(bus);
+                cpu.reset(BASE);
+                cpu.setHostSbiEnabled(true);
+                cpu.getCsrs()
+                    .setMisa(CsrFile.MISA_RV64GC);
+
+                ram.write64(rootPt + 2L * 8L, ((0x8000_0000L >>> 12) << 10) | pteFlagsS);
+                ram.write64(rootPt + 1L * 8L, ((l1Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l1Pt + 0L * 8L, ((l0Pt >>> 12) << 10) | Mmu.PTE_V);
+                ram.write64(l0Pt + 0L * 8L, ((pageAPa >>> 12) << 10) | pteFlagsS);
+
+                // Page A: code at +0 returns 0x101, data at +0x100 = 0xAAAA_1111L
+                writeWords(ram, pageAPa, encI(0x13, 10, 0, 0, 0x101), encI(0x67, 0, 0, 1, 0));
+                ram.write64(pageAPa + 0x100L, 0xAAAA_1111L);
+
+                // Page B: code at +0 returns 0x202, data at +0x100 = 0xBBBB_2222L
+                writeWords(ram, pageBPa, encI(0x13, 10, 0, 0, 0x202), encI(0x67, 0, 0, 1, 0));
+                ram.write64(pageBPa + 0x100L, 0xBBBB_2222L);
+
+                cpu.setReg(2, satpVal);
+                cpu.setReg(3, sCodePa);
+                cpu.setReg(4, (1L << CsrFile.MSTATUS_MPP_SHIFT) | CsrFile.MSTATUS_FS_INITIAL);
+                cpu.setReg(5, mapVa);
+                cpu.setReg(6, l0Pt);
+                cpu.setReg(7, ((pageBPa >>> 12) << 10) | pteFlagsS);
+
+                writeWords(
+                    ram,
+                    BASE,
+                    encCsr(1, 0, 2, CsrFile.CSR_SATP),
+                    0x1200_0073,
+                    encCsr(1, 0, 3, CsrFile.CSR_MEPC),
+                    encCsr(1, 0, 4, CsrFile.CSR_MSTATUS),
+                    0x3020_0073);
+
+                // S-mode:
+                // 1) Call mapVa (Page A -> 0x101 -> x20) & load mapVa+0x100 (0xAAAA_1111 -> x21)
+                // 2) Remap l0Pt[0] to Page B WITHOUT local SFENCE.VMA
+                // 3) Invoke SBI EID_RFNC fid=1 (REMOTE_SFENCE_VMA)
+                // 4) Call mapVa (MUST be Page B -> 0x202 -> x22) & load mapVa+0x100 (MUST be 0xBBBB_2222 -> x23)
+                // 5) Invoke SBI EID_RFNC fid=0 (REMOTE_FENCE_I) -> MUST flush native JIT code cache!
+                // 6) Invoke SBI EID_LEGACY_REMOTE_FENCE_I (0x05) -> MUST flush native JIT code cache!
+                // 7) Invoke SBI EID_SRST shutdown
+                cpu.setReg(18, SbiHandler.EID_RFNC);
+                cpu.setReg(19, SbiHandler.EID_SRST);
+                writeWords(
+                    ram,
+                    sCodePa,
+                    encI(0x67, 1, 0, 5, 0), // jalr ra, mapVa -> 0x101
+                    encI(0x13, 20, 0, 10, 0), // mv x20, a0
+                    encI(0x03, 21, 3, 5, 0x100), // ld x21, 0x100(mapVa)
+                    encS(0x23, 3, 6, 7, 0), // sd pteB, 0(l0Pt) [remap to Page B]
+                    encI(0x13, 17, 0, 18, 0), // mv a7, EID_RFNC
+                    encI(0x13, 16, 0, 0, 1), // li a6, 1 (REMOTE_SFENCE_VMA)
+                    0x0000_0073, // ecall
+                    encI(0x67, 1, 0, 5, 0), // jalr ra, mapVa -> MUST be 0x202!
+                    encI(0x13, 22, 0, 10, 0), // mv x22, a0
+                    encI(0x03, 23, 3, 5, 0x100), // ld x23, 0x100(mapVa) -> MUST be 0xBBBB_2222!
+                    encI(0x13, 17, 0, 18, 0), // mv a7, EID_RFNC
+                    encI(0x13, 16, 0, 0, 0), // li a6, 0 (REMOTE_FENCE_I)
+                    0x0000_0073, // ecall
+                    encI(0x13, 17, 0, 0, (int) SbiHandler.EID_LEGACY_REMOTE_FENCE_I), // li a7, 0x05
+                    0x0000_0073, // ecall
+                    encI(0x13, 17, 0, 19, 0), // mv a7, EID_SRST
+                    encI(0x13, 16, 0, 0, 0), // li a6, 0
+                    encI(0x13, 10, 0, 0, 0), // li a0, SHUTDOWN
+                    0x0000_0073 // ecall
+                );
+
+                if (mode > 0) {
+                    sessions[mode].pushCpuStateToNative(cpu);
+                }
+                cpus[mode] = cpu;
+                rams[mode] = ram;
+                buses[mode] = bus;
+                sbis[mode] = sbi;
+            }
+
+            long jitFlushesBeforeFenceI = -1L;
+            long jitFlushesAfterRfncFenceI = -1L;
+            long jitFlushesAfterLegacyFenceI = -1L;
+
+            for (int mode = 0; mode < 3; mode++) {
+                int ecallNum = 0;
+                boolean shutdown = false;
+                for (int round = 0; round < 10 && !shutdown; round++) {
+                    if (mode == 0) {
+                        RiscVCpu.StepOutcome out = RiscVCpu.StepOutcome.CONTINUE;
+                        for (int s = 0; s < 100 && out == RiscVCpu.StepOutcome.CONTINUE; s++) {
+                            out = cpus[0].step();
+                        }
+                        assertEquals(RiscVCpu.StepOutcome.SBI_ECALL, out);
+                    } else {
+                        NativeExecutionSession.SliceResult res = sessions[mode]
+                            .runBatch(cpus[mode], buses[mode], null, null, 100, 0L);
+                        assertEquals(NativeCpuBridge.EXIT_SBI_ECALL, res.exitCode);
+                    }
+                    ecallNum++;
+                    if (mode == 2 && ecallNum == 2) {
+                        jitFlushesBeforeFenceI = sessions[2].getJitFlushCount();
+                        assertTrue(
+                            "Expected compiled JIT blocks before REMOTE_FENCE_I",
+                            sessions[2].getJitCompiledBlocks() > 0);
+                    }
+                    SbiHandler.Action act = sbis[mode].handle(cpus[mode], sessions[mode]);
+                    if (mode == 2 && ecallNum == 2) {
+                        jitFlushesAfterRfncFenceI = sessions[2].getJitFlushCount();
+                        assertEquals(
+                            "REMOTE_FENCE_I must flush compiled JIT blocks",
+                            0,
+                            sessions[2].getJitCompiledBlocks());
+                    } else if (mode == 2 && ecallNum == 3) {
+                        jitFlushesAfterLegacyFenceI = sessions[2].getJitFlushCount();
+                        assertEquals(
+                            "Legacy REMOTE_FENCE_I must flush compiled JIT blocks",
+                            0,
+                            sessions[2].getJitCompiledBlocks());
+                    }
+                    if (act == SbiHandler.Action.SHUTDOWN) {
+                        shutdown = true;
+                    } else if (mode > 0) {
+                        sessions[mode].pushCpuRegsToNative(cpus[mode]);
+                    }
+                }
+                assertTrue("Expected clean SBI shutdown (mode=" + mode + ")", shutdown);
+                assertEquals(0x101L, cpus[mode].getReg(20));
+                assertEquals(0xAAAA_1111L, cpus[mode].getReg(21));
+                assertEquals(0x202L, cpus[mode].getReg(22));
+                assertEquals(0xBBBB_2222L, cpus[mode].getReg(23));
+            }
+
+            assertTrue(
+                "SBI RFNC REMOTE_FENCE_I must increment JIT flush count",
+                jitFlushesAfterRfncFenceI > jitFlushesBeforeFenceI);
+            assertTrue(
+                "SBI Legacy REMOTE_FENCE_I must increment JIT flush count",
+                jitFlushesAfterLegacyFenceI > jitFlushesAfterRfncFenceI);
+            assertCpuStateEquals("SBI-RemoteFence Interp", cpus[0], cpus[1]);
+            assertCpuStateEquals("SBI-RemoteFence JIT", cpus[0], cpus[2]);
+            assertEquals("JIT fallback steps must be strictly 0", 0L, sessions[2].getJitFallbackSteps());
+        } finally {
+            for (int mode = 1; mode < 3; mode++) {
+                if (rams[mode] != null) {
+                    rams[mode].detachNativeHandle();
+                }
+                if (sessions[mode] != null) {
+                    sessions[mode].close();
+                }
+            }
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 #43: 3-way parity for RV64A trap priority (illegal encoding before
+     * alignment), spec trap causes ({@code LOAD_MISALIGNED} for {@code LR},
+     * {@code STORE_ACCESS_FAULT} for out-of-RAM {@code AMO*}), and unaligned stores spanning into
+     * a reserved 8-byte granule clearing the active LR/SC reservation.
+     */
+    @Test
+    public void testDifferentialParityRv64aTrapPriorityCausesAndUnalignedReservation() throws Exception {
+        final int ramSize = 256 * 1024;
+        final long trapHandlerPa = BASE + 0x1000L;
+        final long logPa = BASE + 0x2000L;
+        final long dataPa = BASE + 0x3000L;
+        final long unmappedPa = 0x0000_0000_4000_0000L;
+
+        final int illegalF5Amo = encAmo(0x1F, 2, 10, 5, 6); // illegal f5=0x1F on unaligned x5
+        final int illegalLrRs2 = encAmo(0x02, 2, 10, 5, 6); // LR.W with rs2=6!=0 on unaligned x5
+        final int illegalF3Amo = encAmo(0x00, 4, 10, 5, 6); // illegal f3=4 on unaligned x5
+        final int lrWMisaligned = encAmo(0x02, 2, 10, 6, 0); // LR.W on dataPa+2 -> LOAD_MISALIGNED(4)
+        final int lrDMisaligned = encAmo(0x02, 3, 10, 7, 0); // LR.D on dataPa+4 -> LOAD_MISALIGNED(4)
+        final int scWMisaligned = encAmo(0x03, 2, 10, 6, 11); // SC.W on dataPa+2 -> STORE_MISALIGNED(6)
+        final int amoDMisaligned = encAmo(0x00, 3, 10, 7, 11); // AMOADD.D on dataPa+4 -> STORE_MISALIGNED(6)
+        final int amoWUnmapped = encAmo(0x00, 2, 10, 8, 11); // AMOADD.W on unmapped -> STORE_ACCESS_FAULT(7)
+        final int amoDUnmapped = encAmo(0x00, 3, 10, 8, 11); // AMOADD.D on unmapped -> STORE_ACCESS_FAULT(7)
+        final int lrWUnmapped = encAmo(0x02, 2, 10, 8, 0); // LR.W on unmapped -> LOAD_ACCESS_FAULT(5)
+
+        RiscVCpu ref = runDifferentialTest(
+            "RV64A-Traps-UnalignedRes",
+            ramSize,
+            2000,
+            logPa,
+            16 * 16,
+            new ProgramSetup() {
+
+                @Override
+                public void setup(RamMemory ram, RiscVCpu cpu) throws Exception {
+                    cpu.getCsrs()
+                        .setMisa(CsrFile.MISA_RV64GC);
+                    cpu.setReg(5, dataPa + 1L); // unaligned (+1)
+                    cpu.setReg(6, dataPa + 2L); // unaligned for .W (+2)
+                    cpu.setReg(7, dataPa + 4L); // unaligned for .D (+4)
+                    cpu.setReg(8, unmappedPa); // aligned unmapped address
+                    cpu.setReg(9, dataPa); // aligned base
+                    cpu.setReg(11, 0x1234_5678L);
+                    cpu.setReg(12, trapHandlerPa);
+                    cpu.setReg(13, logPa); // trap log write pointer
+                    cpu.setReg(14, 0L); // trap counter
+
+                    // M-mode trap handler at trapHandlerPa:
+                    // stores mcause at 0(x13), mtval at 8(x13), advances x13 += 16, x14 += 1, mepc += 4, mret
+                    writeWords(
+                        ram,
+                        trapHandlerPa,
+                        encCsr(2, 28, 0, CsrFile.CSR_MCAUSE),
+                        encCsr(2, 29, 0, CsrFile.CSR_MTVAL),
+                        encS(0x23, 3, 13, 28, 0),
+                        encS(0x23, 3, 13, 29, 8),
+                        encI(0x13, 13, 0, 13, 16),
+                        encI(0x13, 14, 0, 14, 1),
+                        encCsr(2, 30, 0, CsrFile.CSR_MEPC),
+                        encI(0x13, 30, 0, 30, 4),
+                        encCsr(1, 0, 30, CsrFile.CSR_MEPC),
+                        0x3020_0073 // mret
+                    );
+
+                    // Main test sequence at BASE:
+                    writeWords(
+                        ram,
+                        BASE,
+                        encCsr(1, 0, 12, CsrFile.CSR_MTVEC), // csrw mtvec, trapHandlerPa
+                        // 1..10: trap priority & spec causes
+                        illegalF5Amo,
+                        illegalLrRs2,
+                        illegalF3Amo,
+                        lrWMisaligned,
+                        lrDMisaligned,
+                        scWMisaligned,
+                        amoDMisaligned,
+                        amoWUnmapped,
+                        amoDUnmapped,
+                        lrWUnmapped,
+                        // 11: Unaligned SW at dataPa+6 overlapping LR.D at dataPa+8 -> SC.D MUST fail (x20 = 1)
+                        encI(0x13, 15, 0, 9, 8), // x15 = dataPa + 8
+                        encAmo(0x02, 3, 16, 15, 0), // lr.d x16, (x15)
+                        encS(0x23, 2, 9, 11, 6), // sw x11, 6(dataPa) [spans bytes 6..9 -> overlaps granule 8..15!]
+                        encAmo(0x03, 3, 20, 15, 11), // sc.d x20, x11, (x15) -> MUST fail (1)!
+                        // 12: Unaligned SH at dataPa+7 overlapping LR.W at dataPa+8 -> SC.W MUST fail (x21 = 1)
+                        encAmo(0x02, 2, 16, 15, 0), // lr.w x16, (x15)
+                        encS(0x23, 1, 9, 11, 7), // sh x11, 7(dataPa) [spans bytes 7..8 -> overlaps granule 8..15!]
+                        encAmo(0x03, 2, 21, 15, 11), // sc.w x21, x11, (x15) -> MUST fail (1)!
+                        // 13: Unaligned SW at dataPa+10 NOT overlapping LR.D at dataPa+16 -> SC.D MUST succeed (x22 =
+                        // 0)
+                        encI(0x13, 17, 0, 9, 16), // x17 = dataPa + 16
+                        encAmo(0x02, 3, 16, 17, 0), // lr.d x16, (x17)
+                        encS(0x23, 2, 9, 11, 10), // sw x11, 10(dataPa) [spans bytes 10..13 -> stays in granule 8..15]
+                        encAmo(0x03, 3, 22, 17, 11), // sc.d x22, x11, (x17) -> MUST succeed (0)!
+                        0x0000_0073 // ecall
+                    );
+                }
+            });
+
+        assertEquals("Expected exactly 10 RV64A traps", 10L, ref.getReg(14));
+        RamMemory ram = ref.getRam();
+        long[] expectedCauses = new long[] { TrapException.CAUSE_ILLEGAL_INSN, TrapException.CAUSE_ILLEGAL_INSN,
+            TrapException.CAUSE_ILLEGAL_INSN, TrapException.CAUSE_LOAD_MISALIGNED, TrapException.CAUSE_LOAD_MISALIGNED,
+            TrapException.CAUSE_STORE_MISALIGNED, TrapException.CAUSE_STORE_MISALIGNED,
+            TrapException.CAUSE_STORE_ACCESS_FAULT, TrapException.CAUSE_STORE_ACCESS_FAULT,
+            TrapException.CAUSE_LOAD_ACCESS_FAULT };
+        long[] expectedTvals = new long[] { illegalF5Amo & 0xFFFF_FFFFL, illegalLrRs2 & 0xFFFF_FFFFL,
+            illegalF3Amo & 0xFFFF_FFFFL, dataPa + 2L, dataPa + 4L, dataPa + 2L, dataPa + 4L, unmappedPa, unmappedPa,
+            unmappedPa };
+        for (int i = 0; i < expectedCauses.length; i++) {
+            assertEquals("Trap #" + i + " mcause", expectedCauses[i], ram.read64(logPa + i * 16L));
+            assertEquals("Trap #" + i + " mtval", expectedTvals[i], ram.read64(logPa + i * 16L + 8L));
+        }
+        assertEquals("Unaligned SW crossing into reserved granule must invalidate LR.D (SC.D=1)", 1L, ref.getReg(20));
+        assertEquals("Unaligned SH crossing into reserved granule must invalidate LR.W (SC.W=1)", 1L, ref.getReg(21));
+        assertEquals("Unaligned SW outside reserved granule must preserve LR.D (SC.D=0)", 0L, ref.getReg(22));
+    }
+
+    /**
+     * Regression for v0.14.2 #7: concurrent {@link NativeLoader#isAvailable()} callers racing an
+     * in-flight {@link NativeLoader#tryLoad()} must wait and never observe a premature {@code false}.
+     */
+    @Test
+    public void testNativeLoaderConcurrentIsAvailableNeverReturnsFalseWhileLoading() throws Exception {
+        final NativeLoader.LoaderState state = new NativeLoader.LoaderState();
+        final CountDownLatch loadEntered = new CountDownLatch(1);
+        final CountDownLatch releaseLoad = new CountDownLatch(1);
+        final AtomicInteger loadInvocations = new AtomicInteger(0);
+        final NativeLoader.LoaderState.LoadAction slowSuccess = new NativeLoader.LoaderState.LoadAction() {
+
+            @Override
+            public String load() throws Throwable {
+                loadInvocations.incrementAndGet();
+                loadEntered.countDown();
+                if (!releaseLoad.await(5L, TimeUnit.SECONDS)) {
+                    throw new AssertionError("Timed out waiting to release simulated native load");
+                }
+                return "test-x86_64 (JNI)";
+            }
+        };
+
+        final int racers = 8;
+        final CountDownLatch allDone = new CountDownLatch(racers + 1);
+        final AtomicInteger successCount = new AtomicInteger(0);
+        final AtomicReference<Throwable> firstErr = new AtomicReference<Throwable>();
+
+        Thread t0 = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                try {
+                    if (state.isAvailable(slowSuccess)) {
+                        successCount.incrementAndGet();
+                    }
+                } catch (Throwable t) {
+                    firstErr.compareAndSet(null, t);
+                } finally {
+                    allDone.countDown();
+                }
+            }
+        }, "native-loader-primary");
+        t0.start();
+
+        assertTrue("Primary loader thread must enter load()", loadEntered.await(5L, TimeUnit.SECONDS));
+
+        // Spawn 8 concurrent callers while Thread 0 is mid-load; NONE may prematurely return false!
+        Thread[] workers = new Thread[racers];
+        for (int i = 0; i < racers; i++) {
+            workers[i] = new Thread(new Runnable() {
+
+                @Override
+                public void run() {
+                    try {
+                        if (state.isAvailable(slowSuccess)) {
+                            if ("test-x86_64 (JNI)".equals(state.getLoadedLibraryInfo())
+                                && state.getLastError() == null) {
+                                successCount.incrementAndGet();
+                            }
+                        }
+                    } catch (Throwable t) {
+                        firstErr.compareAndSet(null, t);
+                    } finally {
+                        allDone.countDown();
+                    }
+                }
+            }, "native-loader-racer-" + i);
+            workers[i].start();
+        }
+
+        // Wait briefly so all 8 racers contend on isAvailable() while load() is still in flight.
+        Thread.sleep(40L);
+        assertEquals("No racer may return before primary load publishes final state", racers + 1L, allDone.getCount());
+
+        releaseLoad.countDown();
+        assertTrue("All loader callers must finish cleanly", allDone.await(5L, TimeUnit.SECONDS));
+        assertNull("Unexpected loader exception: " + firstErr.get(), firstErr.get());
+        assertEquals("LoadAction must run strictly once", 1, loadInvocations.get());
+        assertEquals("ALL concurrent callers must observe available=true", racers + 1, successCount.get());
+        assertTrue("Real NativeLoader.isAvailable() must report true", NativeLoader.isAvailable());
+    }
+
+    /**
+     * Regression for v0.14.2 #38: {@link FramebufferDevice#configure(int, int)} with identical
+     * {@code (width, height)} must zero native VRAM pixels, dirty tiles, and {@code vram_has_writes}.
+     */
+    @Test
+    public void testFramebufferSameSizeConfigureClearsNativeVramAndWriteFlag() throws Exception {
+        final int ramSize = 256 * 1024;
+        final int w = 64;
+        final int h = 64;
+
+        NativeExecutionSession session = new NativeExecutionSession(BASE, ramSize);
+        RamMemory ram = new RamMemory(BASE, ramSize);
+        try {
+            session.setJitEnabled(true);
+            ram.attachNativeSession(session);
+            PhysicalBus bus = new PhysicalBus(ram);
+            FramebufferDevice fb = new FramebufferDevice(w, h);
+            bus.registerDevice(fb);
+            fb.attachNativeSession(session);
+
+            RiscVCpu cpu = new RiscVCpu(bus);
+            cpu.reset(BASE);
+            cpu.getCsrs()
+                .setMisa(CsrFile.MISA_RV64GC);
+            cpu.setReg(5, FramebufferDevice.BASE_ADDR);
+            cpu.setReg(6, 0x00AA_BBCC_0011_2233L);
+            // Write two pixels into native VRAM, then ECALL; on resume, read back pixel 0 into x10 and ECALL.
+            writeWords(
+                ram,
+                BASE,
+                encS(0x23, 3, 5, 6, 0), // sd x6, 0(vram)
+                0x0000_0073, // ecall
+                encI(0x03, 10, 3, 5, 0), // ld x10, 0(vram)
+                0x0000_0073 // ecall
+            );
+            session.pushCpuStateToNative(cpu);
+
+            NativeExecutionSession.SliceResult r1 = session.runBatch(cpu, bus, null, null, 20, 0L);
+            assertEquals(NativeCpuBridge.EXIT_ECALL, r1.exitCode);
+            assertEquals(0L, session.getJitFallbackSteps());
+            assertEquals("Only ECALL should VM-exit (VRAM sd must be 0 VM-exits)", 1L, session.getJitVmExitSteps());
+            assertTrue("Native VRAM must report guest pixel writes", fb.hasPixelWrites());
+            assertEquals(0x0011_2233, fb.getPixelRgb24(0, 0));
+            assertEquals(0x00AA_BBCC, fb.getPixelRgb24(1, 0));
+
+            // Reconfigure with the EXACT same (w, h) -> MUST clear native VRAM pixels & vram_has_writes!
+            fb.configure(w, h);
+            fb.snapshotVramToJava();
+            assertFalse("Same-size configure() must clear vram_has_writes", fb.hasPixelWrites());
+            assertEquals("Same-size configure() must zero pixel (0,0)", 0, fb.getPixelRgb24(0, 0));
+            assertEquals("Same-size configure() must zero pixel (1,0)", 0, fb.getPixelRgb24(1, 0));
+
+            // Guest readback directly from native VRAM must also observe 0!
+            cpu.advancePcAfterEcall();
+            session.pushCpuRegsToNative(cpu);
+            NativeExecutionSession.SliceResult r2 = session.runBatch(cpu, bus, null, null, 20, 0L);
+            assertEquals(NativeCpuBridge.EXIT_ECALL, r2.exitCode);
+            assertEquals(0L, session.getJitFallbackSteps());
+            assertEquals("Guest read from cleared native VRAM must return 0", 0L, cpu.getReg(10));
+            assertFalse("Guest read alone must keep hasPixelWrites=false", fb.hasPixelWrites());
+
+            fb.detachNativeSession();
+            ram.detachNativeHandle();
+        } finally {
+            session.close();
+        }
+    }
+
+    /**
+     * Regression for v0.14.2 #3 (nativeHandle UAF guard): concurrent {@link RamMemory} readers and
+     * writers racing {@link NativeExecutionSession#close()} must never crash or UAF native memory.
+     */
+    @Test
+    public void testRamMemoryConcurrentReadsWritesAgainstNativeSessionCloseNoUaf() throws Exception {
+        final int ramSize = 256 * 1024;
+        for (int round = 0; round < 30; round++) {
+            final NativeExecutionSession session = new NativeExecutionSession(BASE, ramSize);
+            final RamMemory ram = new RamMemory(BASE, ramSize);
+            if ((round & 1) == 0) {
+                ram.attachNativeSession(session);
+            } else {
+                ram.attachNativeHandle(session.getHandle());
+            }
+            ram.write64(BASE + 0x1000L, 0x1122_3344_5566_7788L);
+
+            final CountDownLatch start = new CountDownLatch(1);
+            final CountDownLatch done = new CountDownLatch(4);
+            final AtomicReference<Throwable> unexpectedErr = new AtomicReference<Throwable>();
+            final byte[] scratch = new byte[256];
+
+            for (int t = 0; t < 4; t++) {
+                final int tid = t;
+                new Thread(new Runnable() {
+
+                    @Override
+                    public void run() {
+                        try {
+                            start.await();
+                            byte[] localBuf = new byte[128];
+                            for (int iter = 0; iter < 500; iter++) {
+                                long addr = BASE + 0x1000L + ((long) (tid * 16));
+                                if ((tid & 1) == 0) {
+                                    ram.read32(addr);
+                                    ram.read64(addr);
+                                    ram.readBytes(BASE + 0x2000L, localBuf, 0, localBuf.length);
+                                } else {
+                                    ram.write32(addr, iter);
+                                    ram.writeBytes(BASE + 0x3000L, scratch, 0, 64);
+                                }
+                            }
+                        } catch (TrapException ignored) {
+                            // Allowed if bounds/backing changed mid-teardown.
+                        } catch (Throwable err) {
+                            unexpectedErr.compareAndSet(null, err);
+                        } finally {
+                            done.countDown();
+                        }
+                    }
+                }, "ram-uaf-stress-" + round + "-" + tid).start();
+            }
+
+            start.countDown();
+            Thread.yield();
+            session.close();
+            if ((round & 1) == 0) {
+                ram.detachNativeHandle();
+            }
+            assertTrue("Stress threads must finish cleanly", done.await(10L, TimeUnit.SECONDS));
+            assertNull("Unexpected error during concurrent close: " + unexpectedErr.get(), unexpectedErr.get());
+        }
     }
 }

@@ -101,27 +101,49 @@ public class PacketScreenT4Control implements IMessage {
 
         @Override
         public IMessage onMessage(PacketScreenT4Control message, MessageContext ctx) {
-            EntityPlayerMP player = ctx.getServerHandler().playerEntity;
-            if (player == null || player.worldObj == null) {
+            if (message == null || ctx == null || ctx.getServerHandler() == null) {
                 return null;
             }
-            if (!player.worldObj.blockExists(message.x, message.y, message.z)) {
+            final EntityPlayerMP player = ctx.getServerHandler().playerEntity;
+            if (player == null) {
                 return null;
             }
-            TileEntity te = player.worldObj.getTileEntity(message.x, message.y, message.z);
+            final int tx = message.x;
+            final int ty = message.y;
+            final int tz = message.z;
+            final byte act = message.action;
+            final int a0 = message.arg0;
+            final int a1 = message.arg1;
+            ScreenT4Packets.enqueueServerTask(new Runnable() {
+
+                @Override
+                public void run() {
+                    handleOnServerThread(player, tx, ty, tz, act, a0, a1);
+                }
+            });
+            return null;
+        }
+
+        static void handleOnServerThread(EntityPlayerMP player, int x, int y, int z, byte action, int arg0, int arg1) {
+            if (player == null || player.worldObj == null || player.worldObj.isRemote || player.isDead) {
+                return;
+            }
+            if (!player.worldObj.blockExists(x, y, z)) {
+                return;
+            }
+            TileEntity te = player.worldObj.getTileEntity(x, y, z);
             if (!(te instanceof TileEntityScreenT4)) {
-                return null;
+                return;
             }
             TileEntityScreenT4 origin = ((TileEntityScreenT4) te).getOrigin();
-            if (origin == null || origin.isInvalid()) {
-                return null;
+            if (origin == null || origin.isUnloadedOrInvalid()) {
+                return;
             }
             if (origin.getDistanceSqToMultiBlock(player.posX, player.posY, player.posZ)
                 > PacketScreenT4Input.MAX_INPUT_DIST_SQ) {
-                return null;
+                return;
             }
-            origin.handlePlayerControl(player, message.action, message.arg0, message.arg1);
-            return null;
+            origin.handlePlayerControl(player, action, arg0, arg1);
         }
     }
 }

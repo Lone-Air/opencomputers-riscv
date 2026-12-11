@@ -37,6 +37,7 @@ import net.minecraftforge.common.DimensionManager;
 import com.ocriscv.OcRiscVMod;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.platform.FramebufferDevice;
+import com.ocriscv.platform.GfxAccelDevice;
 
 /**
  * Atomic, streaming, crash-safe external VM snapshot store ({@code <worldSave>/ocriscv/snapshots/<uuid>.ocsnap}).
@@ -82,6 +83,8 @@ public final class VmSnapshotStore {
     private static final int MAX_INLINE_BLOCK_BYTES = 32 * 1024 * 1024;
     /** Base inline-image slot ID offset for VirtIO-SCSI targets (distinguishing them from VirtIO-Blk slots 0..7). */
     public static final int SCSI_INLINE_SLOT_BASE = 1000;
+    /** Reserved inline payload slot ID for full {@link GfxAccelDevice} external snapshot pixel buffers. */
+    public static final int GFX_ACCEL_INLINE_SLOT = 2000;
     /** Optional backward-compatible metadata keys for the split VirtIO-Input tablet/pointer device (IRQ 18). */
     public static final String NBT_HAS_VIRTIO_INPUT_POINTER = "hasVirtioInputPointer";
     public static final String NBT_VIRTIO_INPUT_POINTER = "virtioInputPointer";
@@ -490,8 +493,39 @@ public final class VmSnapshotStore {
     public static SnapshotWriteResult writeSnapshot(File targetFile, String snapshotId, RamMemory ram,
         NBTTagCompound metadataNbt, FramebufferDevice framebuffer, List<InlineBlockPayload> inlineBlocks)
         throws IOException {
+        return writeSnapshot(targetFile, snapshotId, ram, metadataNbt, framebuffer, null, inlineBlocks);
+    }
+
+    /**
+     * Atomically writes a complete VM snapshot to {@code targetFile}, optionally streaming full
+     * {@link GfxAccelDevice} pixel buffers inside the Deflate-compressed payload (zero 256 KiB NBT
+     * truncation cap, 100% Format Version 1 backward-compatible).
+     */
+    public static SnapshotWriteResult writeSnapshot(File targetFile, String snapshotId, RamMemory ram,
+        NBTTagCompound metadataNbt, FramebufferDevice framebuffer, GfxAccelDevice gfxAccel,
+        List<InlineBlockPayload> inlineBlocks) throws IOException {
         if (targetFile == null || snapshotId == null || snapshotId.isEmpty() || ram == null || metadataNbt == null) {
             throw new IllegalArgumentException("Snapshot write requires targetFile, snapshotId, ram, and metadataNbt");
+        }
+        List<InlineBlockPayload> effectiveInlineBlocks = inlineBlocks;
+        if (gfxAccel != null && (gfxAccel.hasPresentedFrame() || gfxAccel.hasBackDirtyTiles())) {
+            boolean alreadyIncluded = false;
+            if (inlineBlocks != null) {
+                for (int i = 0; i < inlineBlocks.size(); i++) {
+                    InlineBlockPayload p = inlineBlocks.get(i);
+                    if (p != null && p.slotIndex == GFX_ACCEL_INLINE_SLOT) {
+                        alreadyIncluded = true;
+                        break;
+                    }
+                }
+            }
+            if (!alreadyIncluded) {
+                List<InlineBlockPayload> merged = (inlineBlocks != null)
+                    ? new ArrayList<InlineBlockPayload>(inlineBlocks)
+                    : new ArrayList<InlineBlockPayload>(1);
+                merged.add(new InlineBlockPayload(GFX_ACCEL_INLINE_SLOT, gfxAccel.exportSnapshotPixels()));
+                effectiveInlineBlocks = merged;
+            }
         }
         long startNanos = System.nanoTime();
         File parent = targetFile.getParentFile();
@@ -544,10 +578,10 @@ public final class VmSnapshotStore {
                         framebuffer.writeSnapshotPixels(payOut);
                     }
 
-                    int inlineCount = (inlineBlocks != null) ? inlineBlocks.size() : 0;
+                    int inlineCount = (effectiveInlineBlocks != null) ? effectiveInlineBlocks.size() : 0;
                     payOut.writeInt(inlineCount);
                     for (int i = 0; i < inlineCount; i++) {
-                        InlineBlockPayload p = inlineBlocks.get(i);
+                        InlineBlockPayload p = effectiveInlineBlocks.get(i);
                         byte[] img = (p != null && p.imageBytes != null) ? p.imageBytes : new byte[0];
                         payOut.writeInt(p != null ? p.slotIndex : -1);
                         payOut.writeInt(img.length);
