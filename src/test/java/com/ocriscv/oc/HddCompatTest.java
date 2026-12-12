@@ -68,9 +68,12 @@ import li.cil.oc.api.machine.Machine;
 import li.cil.oc.api.machine.MachineHost;
 import li.cil.oc.api.network.Component;
 import li.cil.oc.api.network.Environment;
+import li.cil.oc.api.network.ManagedEnvironment;
 import li.cil.oc.api.network.Message;
 import li.cil.oc.api.network.Network;
 import li.cil.oc.api.network.Node;
+import li.cil.oc.common.inventory.ComponentInventory;
+import scala.Option;
 
 /**
  * Comprehensive test suite for RISC-V VM Hard Drive (HDD) compatibility:
@@ -1889,6 +1892,113 @@ public class HddCompatTest {
             "Expected Bay 0 -> Bay 1 -> external UUIDs sorted -> tmpfs last",
             Arrays.asList(bay0Uuid, bay1Uuid, extLowUuid, extHighUuid, tmpUuid),
             ordered);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testLiveComponentInventoryBayOrderCapturesNewlyInsertedVanillaHdd() {
+        // Newly-inserted vanilla OC HardDiskDrive in slot 5 has NO NBT address yet (only live ManagedEnvironment);
+        // ItemLargeHdd in slot 6 has an alphabetically LOWER UUID persisted in NBT.
+        // Bay 5 MUST still sort before Bay 6!
+        final String vanillaBay5Uuid = "ffff9999-0000-4000-8000-000000000005";
+        final String largeBay6Uuid = "00001111-0000-4000-8000-000000000006";
+        final String externalUuid = "00000000-0000-4000-8000-000000000001";
+        final String tmpUuid = "00000000-0000-4000-8000-000000000000";
+
+        Item dummyItem = new Item();
+        final ItemStack[] slots = new ItemStack[8];
+        slots[5] = new ItemStack(dummyItem); // vanilla OC HDD: NO NBT address before saveComponents()!
+        slots[6] = makeOcHddStack(dummyItem, "node", largeBay6Uuid);
+
+        final ManagedEnvironment vanillaEnv = mockManagedEnv(vanillaBay5Uuid);
+        final Option<ManagedEnvironment>[] liveComps = new Option[8];
+        for (int i = 0; i < liveComps.length; i++) {
+            liveComps[i] = Option.<ManagedEnvironment>empty();
+        }
+        liveComps[5] = Option.apply(vanillaEnv);
+        // Leave liveComps[6] empty to also exercise per-slot ItemStack NBT fallback at the same slot index!
+
+        final Object hostProxy = Proxy.newProxyInstance(
+            HddCompatTest.class.getClassLoader(),
+            new Class<?>[] { MachineHost.class, ComponentInventory.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String name = method.getName();
+                    if ("components".equals(name)) {
+                        return liveComps;
+                    }
+                    if ("getStackInSlot".equals(name) && args != null && args.length == 1) {
+                        int slot = ((Integer) args[0]).intValue();
+                        return (slot >= 0 && slot < slots.length) ? slots[slot] : null;
+                    }
+                    if ("internalComponents".equals(name)) {
+                        return Arrays.asList(slots[5], slots[6]);
+                    }
+                    if ("componentSlot".equals(name)) {
+                        return Integer.valueOf(-1);
+                    }
+                    return null;
+                }
+            });
+
+        final Map<String, String> compsMap = new LinkedHashMap<String, String>();
+        compsMap.put(externalUuid, "filesystem");
+        compsMap.put(largeBay6Uuid, "filesystem");
+        compsMap.put(vanillaBay5Uuid, "filesystem");
+        compsMap.put(tmpUuid, "filesystem");
+
+        final Machine machine = (Machine) Proxy.newProxyInstance(
+            Machine.class.getClassLoader(),
+            new Class<?>[] { Machine.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("host".equals(method.getName())) return hostProxy;
+                    if ("components".equals(method.getName())) return compsMap;
+                    return null;
+                }
+            });
+
+        Map<String, Integer> bayOrder = RiscVArchitecture.buildInternalBayOrder(machine);
+        assertEquals(Integer.valueOf(5), bayOrder.get(vanillaBay5Uuid));
+        assertEquals(Integer.valueOf(6), bayOrder.get(largeBay6Uuid));
+
+        List<String> ordered = RiscVArchitecture.orderAddressesByInternalBayThenUuid(
+            Arrays.asList(tmpUuid, externalUuid, largeBay6Uuid, vanillaBay5Uuid),
+            bayOrder,
+            tmpUuid);
+        assertEquals(
+            "Live ComponentInventory slot 5 (vanilla HDD) must precede slot 6 (LargeHdd) before external & tmpfs",
+            Arrays.asList(vanillaBay5Uuid, largeBay6Uuid, externalUuid, tmpUuid),
+            ordered);
+    }
+
+    private static ManagedEnvironment mockManagedEnv(final String addr) {
+        final Node node = (Node) Proxy.newProxyInstance(
+            Node.class.getClassLoader(),
+            new Class<?>[] { Node.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("address".equals(method.getName())) return addr;
+                    return null;
+                }
+            });
+        return (ManagedEnvironment) Proxy.newProxyInstance(
+            ManagedEnvironment.class.getClassLoader(),
+            new Class<?>[] { ManagedEnvironment.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("node".equals(method.getName())) return node;
+                    return null;
+                }
+            });
     }
 
     private static ItemStack makeOcHddStack(Item item, String nodeTagName, String uuid) {

@@ -24,10 +24,11 @@ public final class ScreenT4ClientStream {
     // Flow control & priority constants (GUI open)
     public static final int GUI_MIN_INTERVAL_TICKS = 1;
     public static final int GUI_MAX_IN_FLIGHT_FRAMES = 2;
+    public static final int GUI_MAX_IN_FLIGHT_FRAMES_TURBO = 2;
     public static final int GUI_MAX_IN_FLIGHT_BYTES_STD = 192 * 1024;
-    public static final int GUI_MAX_IN_FLIGHT_BYTES_TURBO = 384 * 1024;
-    public static final int GUI_MAX_CHUNKS_PER_TICK_STD = 6;
-    public static final int GUI_MAX_CHUNKS_PER_TICK_TURBO = 12;
+    public static final int GUI_MAX_IN_FLIGHT_BYTES_TURBO = 2 * 1024 * 1024;
+    public static final int GUI_MAX_CHUNKS_PER_TICK_STD = 12;
+    public static final int GUI_MAX_CHUNKS_PER_TICK_TURBO = 32;
 
     // Flow control & priority constants (passive in-world watcher)
     public static final int PASSIVE_CLOSE_INTERVAL_TICKS = 4;
@@ -35,7 +36,13 @@ public final class ScreenT4ClientStream {
     public static final double PASSIVE_FAR_DIST_SQ = 32.0D * 32.0D;
     public static final int PASSIVE_MAX_IN_FLIGHT_FRAMES = 1;
     public static final int PASSIVE_MAX_IN_FLIGHT_BYTES = 48 * 1024;
-    public static final int PASSIVE_MAX_CHUNKS_PER_TICK = 2;
+    public static final int PASSIVE_MAX_CHUNKS_PER_TICK = 4;
+
+    // Turbo flow control for passive close in-world viewers (distSq <= PASSIVE_FAR_DIST_SQ)
+    public static final int PASSIVE_TURBO_CLOSE_INTERVAL_TICKS = 1;
+    public static final int PASSIVE_TURBO_MAX_CHUNKS_PER_TICK = 16;
+    public static final int PASSIVE_TURBO_MAX_IN_FLIGHT_BYTES = 1024 * 1024;
+    public static final int PASSIVE_TURBO_MAX_IN_FLIGHT_FRAMES = 2;
 
     /** Stale ACK recovery timeout (1500 ms) so dropped ACKs/chunks never stall a stream forever. */
     public static final long STALE_ACK_TIMEOUT_NANOS = 1_500_000_000L;
@@ -239,11 +246,17 @@ public final class ScreenT4ClientStream {
     }
 
     public int getMinIntervalTicks(double distSq) {
-        boolean gui = hasGuiOpen();
-        if (gui) {
+        return getMinIntervalTicks(false, distSq);
+    }
+
+    public int getMinIntervalTicks(boolean turbo, double distSq) {
+        if (hasGuiOpen()) {
             return GUI_MIN_INTERVAL_TICKS;
         }
-        return (distSq > PASSIVE_FAR_DIST_SQ) ? PASSIVE_FAR_INTERVAL_TICKS : PASSIVE_CLOSE_INTERVAL_TICKS;
+        if (distSq > PASSIVE_FAR_DIST_SQ) {
+            return PASSIVE_FAR_INTERVAL_TICKS;
+        }
+        return turbo ? PASSIVE_TURBO_CLOSE_INTERVAL_TICKS : PASSIVE_CLOSE_INTERVAL_TICKS;
     }
 
     public int getMaxChunksPerTick(boolean turbo) {
@@ -253,14 +266,40 @@ public final class ScreenT4ClientStream {
         return PASSIVE_MAX_CHUNKS_PER_TICK;
     }
 
+    public int getMaxChunksPerTick(boolean turbo, double distSq) {
+        if (hasGuiOpen()) {
+            return turbo ? GUI_MAX_CHUNKS_PER_TICK_TURBO : GUI_MAX_CHUNKS_PER_TICK_STD;
+        }
+        if (turbo && distSq <= PASSIVE_FAR_DIST_SQ) {
+            return PASSIVE_TURBO_MAX_CHUNKS_PER_TICK;
+        }
+        return PASSIVE_MAX_CHUNKS_PER_TICK;
+    }
+
     public int getMaxInFlightFrames() {
         return hasGuiOpen() ? GUI_MAX_IN_FLIGHT_FRAMES : PASSIVE_MAX_IN_FLIGHT_FRAMES;
     }
 
+    public int getMaxInFlightFrames(boolean turbo, double distSq) {
+        if (hasGuiOpen()) {
+            return turbo ? GUI_MAX_IN_FLIGHT_FRAMES_TURBO : GUI_MAX_IN_FLIGHT_FRAMES;
+        }
+        if (turbo && distSq <= PASSIVE_FAR_DIST_SQ) {
+            return PASSIVE_TURBO_MAX_IN_FLIGHT_FRAMES;
+        }
+        return PASSIVE_MAX_IN_FLIGHT_FRAMES;
+    }
+
     public int getMaxInFlightBytes(boolean turbo) {
+        return getMaxInFlightBytes(turbo, Double.MAX_VALUE);
+    }
+
+    public int getMaxInFlightBytes(boolean turbo, double distSq) {
         int base;
         if (hasGuiOpen()) {
             base = turbo ? GUI_MAX_IN_FLIGHT_BYTES_TURBO : GUI_MAX_IN_FLIGHT_BYTES_STD;
+        } else if (turbo && distSq <= PASSIVE_FAR_DIST_SQ) {
+            base = PASSIVE_TURBO_MAX_IN_FLIGHT_BYTES;
         } else {
             base = PASSIVE_MAX_IN_FLIGHT_BYTES;
         }
@@ -466,7 +505,11 @@ public final class ScreenT4ClientStream {
      */
     public boolean tryScheduleEncode(ScreenT4Buffer buffer, final int x, final int y, final int z, long nowTick,
         final long nowNanos, double distSq, final boolean turbo) {
-        if (buffer == null || closed || !readyChunks.isEmpty()) {
+        if (buffer == null || closed) {
+            return false;
+        }
+        int maxChunks = getMaxChunksPerTick(turbo, distSq);
+        if (readyChunks.size() > maxChunks) {
             return false;
         }
         if (encodingInFlight.get()) {
@@ -484,7 +527,7 @@ public final class ScreenT4ClientStream {
         final long[] capturedDirtyBits;
 
         synchronized (stateLock) {
-            if (closed || !readyChunks.isEmpty()) {
+            if (closed || readyChunks.size() > maxChunks) {
                 return false;
             }
             // Detect resolution mismatch automatically
@@ -506,15 +549,23 @@ public final class ScreenT4ClientStream {
             }
 
             // Flow-control window check (always allow starting a frame when inFlightFrames == 0)
-            int maxFrames = hasGuiOpen ? GUI_MAX_IN_FLIGHT_FRAMES : PASSIVE_MAX_IN_FLIGHT_FRAMES;
-            int maxBytes = getMaxInFlightBytes(turbo);
+            boolean closePassiveTurbo = !hasGuiOpen && turbo && distSq <= PASSIVE_FAR_DIST_SQ;
+            int maxFrames = hasGuiOpen ? (turbo ? GUI_MAX_IN_FLIGHT_FRAMES_TURBO : GUI_MAX_IN_FLIGHT_FRAMES)
+                : (closePassiveTurbo ? PASSIVE_TURBO_MAX_IN_FLIGHT_FRAMES : PASSIVE_MAX_IN_FLIGHT_FRAMES);
+            int maxBytes = getMaxInFlightBytes(turbo, distSq);
             if (inFlightFrames >= maxFrames || (inFlightFrames > 0 && inFlightBytes >= maxBytes)) {
                 return false;
             }
 
             // Interval check (keyframes bypass interval for immediate initial paint/recovery)
-            int minInterval = hasGuiOpen ? GUI_MIN_INTERVAL_TICKS
-                : ((distSq > PASSIVE_FAR_DIST_SQ) ? PASSIVE_FAR_INTERVAL_TICKS : PASSIVE_CLOSE_INTERVAL_TICKS);
+            int minInterval;
+            if (hasGuiOpen) {
+                minInterval = GUI_MIN_INTERVAL_TICKS;
+            } else if (distSq > PASSIVE_FAR_DIST_SQ) {
+                minInterval = PASSIVE_FAR_INTERVAL_TICKS;
+            } else {
+                minInterval = turbo ? PASSIVE_TURBO_CLOSE_INTERVAL_TICKS : PASSIVE_CLOSE_INTERVAL_TICKS;
+            }
             if (!keyframeRequired && (nowTick - lastSendTick) < minInterval) {
                 return false;
             }

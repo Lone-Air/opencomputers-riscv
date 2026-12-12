@@ -51,6 +51,15 @@ public final class FramebufferDevice implements MmioDevice {
     private static final String NBT_PIXEL_WRITTEN = "fbPixelWritten";
     private static final String NBT_PIXELS_ZLIB = "fbPixelsZlib";
 
+    /**
+     * Optional callback receiving tear-free frame snapshots for same-JVM singleplayer direct
+     * display updates.
+     */
+    public interface PresentListener {
+
+        void onFramePresented(int[] xrgbPixels, int width, int height, int dirtyMinY, int dirtyMaxY);
+    }
+
     private final Object resizeLock = new Object();
 
     private volatile int width;
@@ -61,8 +70,11 @@ public final class FramebufferDevice implements MmioDevice {
     private volatile int[] pixels;
     private volatile AtomicLongArray dirtyTileBits;
     private volatile boolean pixelWritten;
+    private volatile boolean directPublishDirty;
     private volatile NativeExecutionSession nativeSession;
+    private volatile PresentListener presentListener;
     private final long[] nativeDirtyScratch = new long[64];
+    private long[] syncDirtyScratch = new long[64];
 
     public FramebufferDevice() {
         this(DEFAULT_WIDTH, DEFAULT_HEIGHT);
@@ -192,6 +204,10 @@ public final class FramebufferDevice implements MmioDevice {
         }
     }
 
+    public void setPresentListener(PresentListener listener) {
+        this.presentListener = listener;
+    }
+
     private boolean drainNativeVramLocked(NativeExecutionSession session) {
         if (session == null || !session.isOpen()) {
             return false;
@@ -213,6 +229,9 @@ public final class FramebufferDevice implements MmioDevice {
                     cur = bits.get(i);
                 }
             }
+        }
+        if (hasWrites || anyDirty) {
+            this.directPublishDirty = true;
         }
         if (hasWrites && !this.pixelWritten) {
             this.pixelWritten = true;
@@ -342,6 +361,7 @@ public final class FramebufferDevice implements MmioDevice {
         if (rem > 0 && fullWords < bits.length()) {
             bits.set(fullWords, (1L << rem) - 1L);
         }
+        this.directPublishDirty = true;
     }
 
     private void markPixelDirty(int pixelIdx, int w, int tx, AtomicLongArray bits) {
@@ -360,6 +380,7 @@ public final class FramebufferDevice implements MmioDevice {
             }
             cur = bits.get(wordIdx);
         }
+        this.directPublishDirty = true;
         if (!pixelWritten) {
             pixelWritten = true;
         }
@@ -587,6 +608,7 @@ public final class FramebufferDevice implements MmioDevice {
                 }
             }
             this.pixelWritten = true;
+            this.directPublishDirty = true;
             if (session != null && session.isOpen()) {
                 syncJavaToNativeVram();
             }
@@ -607,78 +629,118 @@ public final class FramebufferDevice implements MmioDevice {
     }
 
     /**
+     * Publishes a snapshot of the framebuffer to the registered {@link PresentListener} (if any)
+     * when {@code forceFull} is {@code true} or guest writes occurred since the previous publish,
+     * without clearing {@link #dirtyTileBits} (so remote multiplayer viewers still receive every
+     * modified tile on server ticks).
+     */
+    public boolean publishToPresentListenerIfDirty(boolean forceFull) {
+        PresentListener listener = this.presentListener;
+        if (listener == null) {
+            return false;
+        }
+        synchronized (resizeLock) {
+            NativeExecutionSession session = this.nativeSession;
+            boolean nativeDirty = (session != null && session.isOpen()) && drainNativeVramLocked(session);
+            if (!forceFull && !this.directPublishDirty && !nativeDirty) {
+                return false;
+            }
+            this.directPublishDirty = false;
+            int w = this.width;
+            int h = this.height;
+            int[] src = this.pixels;
+            if (src == null || w <= 0 || h <= 0) {
+                return false;
+            }
+            listener.onFramePresented(src, w, h, 0, h - 1);
+            return true;
+        }
+    }
+
+    /**
      * Synchronizes modified {@code 32x32} tiles (or all tiles when {@code forceFull} is {@code true})
-     * into {@code target}. When {@code target}'s resolution differs from this boot-time framebuffer
-     * (for example after a T4 multiblock expansion or user resize), scales/letterboxes cleanly into
-     * {@code target} without overwriting {@code target}'s dimensions. Returns the number of tiles
-     * copied.
+     * into {@code target} under {@link #resizeLock} and ONE single {@link ScreenT4Buffer} lock
+     * acquisition. When {@code target}'s resolution differs from this boot-time framebuffer,
+     * scales/letterboxes cleanly into {@code target} without overwriting {@code target}'s
+     * dimensions. Returns the number of tiles copied.
      */
     public int syncDirtyTilesTo(ScreenT4Buffer target, boolean forceFull) {
         if (target == null) {
             return 0;
         }
-        int w;
-        int h;
-        int tx;
-        int total;
-        int[] src;
-        AtomicLongArray bits;
         synchronized (resizeLock) {
             NativeExecutionSession session = this.nativeSession;
             if (session != null && session.isOpen()) {
                 drainNativeVramLocked(session);
             }
-            w = this.width;
-            h = this.height;
-            tx = this.tilesX;
-            total = this.totalTiles;
-            src = this.pixels;
-            bits = this.dirtyTileBits;
-        }
-
-        boolean sizeDiffers = (target.getWidth() != w || target.getHeight() != h);
-        if (sizeDiffers) {
-            boolean anyDirty = forceFull;
+            int w = this.width;
+            int h = this.height;
+            int tx = this.tilesX;
+            int ty = this.tilesY;
+            int total = this.totalTiles;
+            int[] src = this.pixels;
+            AtomicLongArray bits = this.dirtyTileBits;
             int wordCount = bits.length();
+            if (syncDirtyScratch.length < wordCount) {
+                syncDirtyScratch = new long[wordCount];
+            }
+
+            boolean anyDirty = forceFull;
+            int dirtyMinTy = Integer.MAX_VALUE;
+            int dirtyMaxTy = -1;
             for (int i = 0; i < wordCount; i++) {
-                if (bits.getAndSet(i, 0L) != 0L) {
+                long word = bits.getAndSet(i, 0L);
+                syncDirtyScratch[i] = word;
+                if (word != 0L) {
                     anyDirty = true;
+                    if (!forceFull) {
+                        int firstTile = (i << 6) + Long.numberOfTrailingZeros(word);
+                        int lastTile = (i << 6) + (63 - Long.numberOfLeadingZeros(word));
+                        if (firstTile < total) {
+                            int firstRow = firstTile / tx;
+                            if (firstRow < dirtyMinTy) {
+                                dirtyMinTy = firstRow;
+                            }
+                        }
+                        int clampedLast = Math.min(total - 1, lastTile);
+                        if (clampedLast >= 0) {
+                            int lastRow = clampedLast / tx;
+                            if (lastRow > dirtyMaxTy) {
+                                dirtyMaxTy = lastRow;
+                            }
+                        }
+                    }
                 }
             }
             if (!anyDirty) {
                 return 0;
             }
-            target.blitScaledXrgb32(src, w, h, 0, 0, w, h);
-            return total;
-        }
+            this.directPublishDirty = false;
 
-        if (forceFull) {
-            // Clear pending dirty bits since we are copying the entire surface.
-            for (int i = 0; i < bits.length(); i++) {
-                bits.set(i, 0L);
+            int copied;
+            boolean sizeDiffers = (target.getWidth() != w || target.getHeight() != h);
+            if (sizeDiffers) {
+                target.blitScaledXrgb32(src, w, h, 0, 0, w, h);
+                copied = total;
+            } else {
+                copied = target.commitTilesFromXrgb32Bits(src, w, h, syncDirtyScratch, tx, ty, forceFull);
             }
-            target.blitXrgb32(0, 0, w, h, src);
-            return total;
-        }
 
-        int copied = 0;
-        int wordCount = bits.length();
-        for (int wordIdx = 0; wordIdx < wordCount; wordIdx++) {
-            long word = bits.getAndSet(wordIdx, 0L);
-            while (word != 0L) {
-                int bit = Long.numberOfTrailingZeros(word);
-                word &= word - 1L;
-                int tileIdx = (wordIdx << 6) + bit;
-                if (tileIdx >= total) {
-                    break;
+            PresentListener listener = this.presentListener;
+            if (listener != null) {
+                int dirtyMinY;
+                int dirtyMaxY;
+                if (forceFull || dirtyMinTy > dirtyMaxTy) {
+                    dirtyMinY = 0;
+                    dirtyMaxY = h - 1;
+                } else {
+                    dirtyMinY = Math.max(0, dirtyMinTy * TILE_SIZE);
+                    dirtyMaxY = Math.min(h - 1, (dirtyMaxTy + 1) * TILE_SIZE - 1);
                 }
-                int tileY = tileIdx / tx;
-                int tileX = tileIdx - tileY * tx;
-                target.copyTileFromXrgb32(tileX, tileY, src, w, h);
-                copied++;
+                listener.onFramePresented(src, w, h, dirtyMinY, dirtyMaxY);
             }
+            return copied;
         }
-        return copied;
     }
 
     // -------------------------------------------------------------------------

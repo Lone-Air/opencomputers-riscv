@@ -21,6 +21,7 @@ import org.apache.logging.log4j.Logger;
 import com.ocriscv.display.BlockScreenT4;
 import com.ocriscv.display.DriverGraphicsAccelerator;
 import com.ocriscv.display.ItemGraphicsAccelerator;
+import com.ocriscv.display.ScreenT4LocalBridge;
 import com.ocriscv.display.ScreenT4Packets;
 import com.ocriscv.display.ScreenT4StreamExecutor;
 import com.ocriscv.display.TileEntityScreenT4;
@@ -272,6 +273,7 @@ public class OcRiscVMod {
     @Mod.EventHandler
     public void onServerAboutToStart(FMLServerAboutToStartEvent event) {
         serverStopping = false;
+        ScreenT4LocalBridge.clearAll();
         RiscVArchitecture.endAutosaveCooperativeYield();
     }
 
@@ -296,6 +298,7 @@ public class OcRiscVMod {
     public void onServerStopped(FMLServerStoppedEvent event) {
         serverStopping = false;
         TileEntityDataDownloader.shutdownAllDownloads();
+        ScreenT4LocalBridge.clearAll();
         ScreenT4Packets.clearServerTasks();
         ScreenT4StreamExecutor.shutdown();
         RiscVArchitecture.endAutosaveCooperativeYield();

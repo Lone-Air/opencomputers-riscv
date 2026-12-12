@@ -16,6 +16,8 @@ import net.minecraftforge.event.world.WorldEvent;
 
 import com.ocriscv.display.PacketScreenT4StreamAck;
 import com.ocriscv.display.PacketScreenT4SyncRequest;
+import com.ocriscv.display.ScreenT4DirectSwapchain;
+import com.ocriscv.display.ScreenT4LocalBridge;
 import com.ocriscv.display.ScreenT4Packets;
 import com.ocriscv.display.ScreenT4StreamCodec;
 import com.ocriscv.display.TileEntityScreenT4;
@@ -40,7 +42,7 @@ import cpw.mods.fml.relauncher.SideOnly;
 public final class ScreenT4ClientHandler {
 
     private static final int MAX_PENDING_TILE_PACKETS = 512;
-    private static final int MAX_PENDING_STREAM_CHUNKS = 1024;
+    private static final int MAX_PENDING_STREAM_CHUNKS = 4096;
 
     private static final class PendingStreamChunk {
 
@@ -151,14 +153,44 @@ public final class ScreenT4ClientHandler {
     }
 
     /**
+     * Returns the active same-JVM singleplayer {@link ScreenT4DirectSwapchain} for {@code screen}
+     * when running against an integrated singleplayer server, or {@code null} in multiplayer or
+     * when the direct swapchain is inactive (e.g., text mode / powered off).
+     */
+    public static ScreenT4DirectSwapchain getActiveLocalSwapchain(TileEntityScreenT4 screen) {
+        if (screen == null || screen.isUnloadedOrInvalid()) {
+            return null;
+        }
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc == null || !mc.isSingleplayer()) {
+            return null;
+        }
+        TileEntityScreenT4 orig = screen.getOrigin();
+        if (orig == null || orig.isUnloadedOrInvalid()) {
+            return null;
+        }
+        World w = orig.getWorldObj();
+        if (w == null || w.provider == null) {
+            return null;
+        }
+        ScreenT4DirectSwapchain sc = ScreenT4LocalBridge
+            .get(w.provider.dimensionId, orig.xCoord, orig.yCoord, orig.zCoord);
+        return (sc != null && sc.isActive()) ? sc : null;
+    }
+
+    /**
      * Sends a Stream V3 ACK/opt-in/keyframe-request packet for {@code orig} using its current
-     * reassembler epoch &amp; sequence numbers.
+     * reassembler epoch &amp; sequence numbers. Suppresses {@code FLAG_WANT_KEYFRAME} loopback
+     * traffic while a same-JVM singleplayer {@link ScreenT4DirectSwapchain} is active.
      */
     public static void sendStreamAckForOrigin(TileEntityScreenT4 orig, boolean guiOpen, boolean wantKeyframe) {
         if (orig == null || orig.isUnloadedOrInvalid()) {
             return;
         }
         TileEntityScreenT4 resolved = orig.getOrigin();
+        if (wantKeyframe && getActiveLocalSwapchain(resolved) != null) {
+            return;
+        }
         ScreenT4StreamCodec.FrameReassembler reassembler = STREAM_REASSEMBLERS.get(resolved);
         int epoch = (reassembler != null) ? reassembler.getActiveEpoch() : 0;
         int seq = (reassembler != null) ? reassembler.getLastAppliedSeq() : 0;
@@ -296,6 +328,9 @@ public final class ScreenT4ClientHandler {
                     continue;
                 }
             }
+            if (getActiveLocalSwapchain(orig) != null) {
+                continue;
+            }
             ScreenT4StreamCodec.ReassemblyOutcome outcome = entry.getValue()
                 .checkIncompleteTimeout(nowNanos);
             if (outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_WANT_KEYFRAME) {
@@ -381,7 +416,7 @@ public final class ScreenT4ClientHandler {
                 // Out of server sync range: clear sync & stream state so walking back in range requests a fresh keyframe.
                 orig.resetClientSyncState();
                 STREAM_REASSEMBLERS.remove(orig);
-            } else {
+            } else if (getActiveLocalSwapchain(orig) == null) {
                 long nowMs = System.currentTimeMillis();
                 if (orig.shouldRequestClientSync(nowMs)) {
                     orig.markClientSyncRequested(nowMs);
@@ -425,6 +460,9 @@ public final class ScreenT4ClientHandler {
         PENDING_STREAM_CHUNK_COUNT.set(0);
         STREAM_REASSEMBLERS.clear();
         activeGuiOrigin = null;
+        if (unloadedWorld == null) {
+            ScreenT4LocalBridge.clearAll();
+        }
         Iterator<Map.Entry<TileEntityScreenT4, ScreenT4ClientTexture>> it = TEXTURES.entrySet()
             .iterator();
         while (it.hasNext()) {

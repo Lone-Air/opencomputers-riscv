@@ -183,14 +183,24 @@ public class RealLinuxBootTest {
         // Verify FDT placed in RAM contains our custom cmdline string and initrd properties.
         long dtbAddr = arch.getCpu()
             .getReg(RiscVCpu.REG_A1);
-        byte[] dtbBytes = arch.getCpu()
-            .getRam()
-            .readBytes(dtbAddr, 2048);
+        byte[] dtbBytes = readFdtBytes(
+            arch.getCpu()
+                .getRam(),
+            dtbAddr);
         String dtbAscii = new String(dtbBytes, StandardCharsets.ISO_8859_1);
         assertTrue("DTB missing custom cmdline", dtbAscii.contains("custom=1"));
         assertTrue("DTB missing linux,initrd-start", dtbAscii.contains("linux,initrd-start"));
 
         arch.close();
+    }
+
+    private static byte[] readFdtBytes(RamMemory ram, long dtbAddr) throws Exception {
+        byte[] hdr = ram.readBytes(dtbAddr, 8);
+        int magic = ((hdr[0] & 0xFF) << 24) | ((hdr[1] & 0xFF) << 16) | ((hdr[2] & 0xFF) << 8) | (hdr[3] & 0xFF);
+        assertEquals("Invalid FDT magic at 0x" + Long.toHexString(dtbAddr), 0xD00DFEED, magic);
+        int totalSize = ((hdr[4] & 0xFF) << 24) | ((hdr[5] & 0xFF) << 16) | ((hdr[6] & 0xFF) << 8) | (hdr[7] & 0xFF);
+        int clamped = Math.max(40, Math.min(totalSize, 1024 * 1024));
+        return ram.readBytes(dtbAddr, clamped);
     }
 
     /**

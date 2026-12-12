@@ -673,21 +673,49 @@ public final class RiscVCpu {
                     case 7:
                         res = a & imm;
                         break; // ANDI
-                    case 1: { // SLLI (6-bit shamt)
+                    case 1: { // SLLI + Zbb unary (CLZ/CTZ/CPOP/SEXT.B/SEXT.H) + Zbs (BSETI/BCLRI/BINVI)
                         int top6 = insn >>> 26;
-                        if (top6 != 0x00) {
+                        int imm12 = (insn >>> 20) & 0xFFF;
+                        int shamt = imm12 & 0x3F;
+                        if (top6 == 0x00) {
+                            res = a << shamt;
+                        } else if (top6 == 0x0A) { // BSETI
+                            res = a | (1L << shamt);
+                        } else if (top6 == 0x12) { // BCLRI
+                            res = a & ~(1L << shamt);
+                        } else if (top6 == 0x1A) { // BINVI
+                            res = a ^ (1L << shamt);
+                        } else if (imm12 == 0x600) { // CLZ
+                            res = Long.numberOfLeadingZeros(a);
+                        } else if (imm12 == 0x601) { // CTZ
+                            res = Long.numberOfTrailingZeros(a);
+                        } else if (imm12 == 0x602) { // CPOP
+                            res = Long.bitCount(a);
+                        } else if (imm12 == 0x604) { // SEXT.B
+                            res = (long) (byte) a;
+                        } else if (imm12 == 0x605) { // SEXT.H
+                            res = (long) (short) a;
+                        } else {
                             throw illegal(insn);
                         }
-                        res = a << ((insn >>> 20) & 0x3F);
                         break;
                     }
-                    case 5: { // SRLI / SRAI (6-bit shamt)
+                    case 5: { // SRLI / SRAI + Zbb (RORI/ORC.B/REV8) + Zbs (BEXTI)
                         int top6 = insn >>> 26;
-                        int shamt = (insn >>> 20) & 0x3F;
+                        int imm12 = (insn >>> 20) & 0xFFF;
+                        int shamt = imm12 & 0x3F;
                         if (top6 == 0x00) {
                             res = a >>> shamt;
                         } else if (top6 == 0x10) {
                             res = a >> shamt;
+                        } else if (top6 == 0x18) { // RORI
+                            res = Long.rotateRight(a, shamt);
+                        } else if (top6 == 0x12) { // BEXTI
+                            res = (a >>> shamt) & 1L;
+                        } else if (imm12 == 0x287) { // ORC.B
+                            res = orcB(a);
+                        } else if (imm12 == 0x6B8) { // REV8 (RV64)
+                            res = Long.reverseBytes(a);
                         } else {
                             throw illegal(insn);
                         }
@@ -699,24 +727,37 @@ public final class RiscVCpu {
                 setReg(rd, res);
                 break;
             }
-            case 0x1B: { // OP-IMM-32 (RV64I word ops)
+            case 0x1B: { // OP-IMM-32 (RV64I word ops + Zba SLLI.UW + Zbb CLZW/CTZW/CPOPW/RORIW)
                 int a = (int) regs[rs1];
-                int res;
                 switch (funct3) {
                     case 0: // ADDIW
-                        res = a + (int) immI(insn);
+                        setReg(rd, (long) (a + (int) immI(insn)));
                         break;
-                    case 1: // SLLIW
-                        if (funct7 != 0x00) {
+                    case 1: {
+                        int top6 = insn >>> 26;
+                        int imm12 = (insn >>> 20) & 0xFFF;
+                        if (funct7 == 0x00) { // SLLIW
+                            setReg(rd, (long) (a << (rs2 & 0x1F)));
+                        } else if (top6 == 0x02) { // SLLI.UW (Zba: full 64-bit result, 6-bit shamt)
+                            setReg(rd, (regs[rs1] & 0xFFFF_FFFFL) << (imm12 & 0x3F));
+                        } else if (imm12 == 0x600) { // CLZW
+                            setReg(rd, (long) Integer.numberOfLeadingZeros(a));
+                        } else if (imm12 == 0x601) { // CTZW
+                            setReg(rd, (long) Integer.numberOfTrailingZeros(a));
+                        } else if (imm12 == 0x602) { // CPOPW
+                            setReg(rd, (long) Integer.bitCount(a));
+                        } else {
                             throw illegal(insn);
                         }
-                        res = a << (rs2 & 0x1F);
                         break;
-                    case 5: // SRLIW / SRAIW
+                    }
+                    case 5: // SRLIW / SRAIW / RORIW
                         if (funct7 == 0x00) {
-                            res = a >>> (rs2 & 0x1F);
+                            setReg(rd, (long) (a >>> (rs2 & 0x1F)));
                         } else if (funct7 == 0x20) {
-                            res = a >> (rs2 & 0x1F);
+                            setReg(rd, (long) (a >> (rs2 & 0x1F)));
+                        } else if (funct7 == 0x30) { // RORIW
+                            setReg(rd, (long) Integer.rotateRight(a, rs2 & 0x1F));
                         } else {
                             throw illegal(insn);
                         }
@@ -724,10 +765,9 @@ public final class RiscVCpu {
                     default:
                         throw illegal(insn);
                 }
-                setReg(rd, (long) res);
                 break;
             }
-            case 0x33: { // OP (64-bit R-type + RV64M)
+            case 0x33: { // OP (64-bit R-type + RV64M + Zba/Zbb/Zbs)
                 long a = regs[rs1];
                 long b = regs[rs2];
                 long res;
@@ -739,7 +779,20 @@ public final class RiscVCpu {
                 setReg(rd, res);
                 break;
             }
-            case 0x3B: { // OP-32 (RV64I/M word R-type)
+            case 0x3B: { // OP-32 (RV64I/M word R-type + Zba *.UW + Zbb ZEXT.H/ROLW/RORW)
+                if (funct7 == 0x04 && funct3 == 0) { // ADD.UW (Zba: full 64-bit)
+                    setReg(rd, (regs[rs1] & 0xFFFF_FFFFL) + regs[rs2]);
+                    break;
+                }
+                if (funct7 == 0x10 && (funct3 == 2 || funct3 == 4 || funct3 == 6)) { // SH{1,2,3}ADD.UW (Zba)
+                    int sh = funct3 >>> 1;
+                    setReg(rd, ((regs[rs1] & 0xFFFF_FFFFL) << sh) + regs[rs2]);
+                    break;
+                }
+                if (funct7 == 0x04 && funct3 == 4 && rs2 == 0) { // ZEXT.H (Zbb on RV64)
+                    setReg(rd, regs[rs1] & 0xFFFFL);
+                    break;
+                }
                 int a = (int) regs[rs1];
                 int b = (int) regs[rs2];
                 int res;
@@ -864,6 +917,12 @@ public final class RiscVCpu {
         return StepOutcome.CONTINUE;
     }
 
+    private static long orcB(long a) {
+        long lo = (a & 0x7F7F_7F7F_7F7F_7F7FL) + 0x7F7F_7F7F_7F7F_7F7FL;
+        long msb = (lo | a) & 0x8080_8080_8080_8080L;
+        return (msb - (msb >>> 7)) | msb;
+    }
+
     private long executeAlu64(int funct3, int funct7, long a, long b, int insn) throws TrapException {
         switch (funct3) {
             case 0:
@@ -872,25 +931,41 @@ public final class RiscVCpu {
                 throw illegal(insn);
             case 1:
                 if (funct7 == 0x00) return a << (b & 0x3F); // SLL
+                if (funct7 == 0x14) return a | (1L << (b & 0x3F)); // BSET (Zbs)
+                if (funct7 == 0x24) return a & ~(1L << (b & 0x3F)); // BCLR (Zbs)
+                if (funct7 == 0x30) return Long.rotateLeft(a, (int) (b & 0x3F)); // ROL (Zbb)
+                if (funct7 == 0x34) return a ^ (1L << (b & 0x3F)); // BINV (Zbs)
                 throw illegal(insn);
             case 2:
                 if (funct7 == 0x00) return (a < b) ? 1L : 0L; // SLT
+                if (funct7 == 0x10) return (a << 1) + b; // SH1ADD (Zba)
                 throw illegal(insn);
             case 3:
                 if (funct7 == 0x00) return (Long.compareUnsigned(a, b) < 0) ? 1L : 0L; // SLTU
                 throw illegal(insn);
             case 4:
                 if (funct7 == 0x00) return a ^ b; // XOR
+                if (funct7 == 0x05) return (a < b) ? a : b; // MIN (Zbb)
+                if (funct7 == 0x10) return (a << 2) + b; // SH2ADD (Zba)
+                if (funct7 == 0x20) return ~(a ^ b); // XNOR (Zbb)
                 throw illegal(insn);
             case 5:
                 if (funct7 == 0x00) return a >>> (b & 0x3F); // SRL
+                if (funct7 == 0x05) return (Long.compareUnsigned(a, b) < 0) ? a : b; // MINU (Zbb)
                 if (funct7 == 0x20) return a >> (b & 0x3F); // SRA
+                if (funct7 == 0x24) return (a >>> (b & 0x3F)) & 1L; // BEXT (Zbs)
+                if (funct7 == 0x30) return Long.rotateRight(a, (int) (b & 0x3F)); // ROR (Zbb)
                 throw illegal(insn);
             case 6:
                 if (funct7 == 0x00) return a | b; // OR
+                if (funct7 == 0x05) return (a > b) ? a : b; // MAX (Zbb)
+                if (funct7 == 0x10) return (a << 3) + b; // SH3ADD (Zba)
+                if (funct7 == 0x20) return a | ~b; // ORN (Zbb)
                 throw illegal(insn);
             case 7:
                 if (funct7 == 0x00) return a & b; // AND
+                if (funct7 == 0x05) return (Long.compareUnsigned(a, b) > 0) ? a : b; // MAXU (Zbb)
+                if (funct7 == 0x20) return a & ~b; // ANDN (Zbb)
                 throw illegal(insn);
             default:
                 throw illegal(insn);
@@ -905,10 +980,12 @@ public final class RiscVCpu {
                 throw illegal(insn);
             case 1:
                 if (funct7 == 0x00) return a << (b & 0x1F); // SLLW
+                if (funct7 == 0x30) return Integer.rotateLeft(a, b & 0x1F); // ROLW (Zbb)
                 throw illegal(insn);
             case 5:
                 if (funct7 == 0x00) return a >>> (b & 0x1F); // SRLW
                 if (funct7 == 0x20) return a >> (b & 0x1F); // SRAW
+                if (funct7 == 0x30) return Integer.rotateRight(a, b & 0x1F); // RORW (Zbb)
                 throw illegal(insn);
             default:
                 throw illegal(insn);

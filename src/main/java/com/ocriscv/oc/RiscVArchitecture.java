@@ -49,6 +49,7 @@ import com.ocriscv.display.GraphicsAcceleratorEnvironment;
 import com.ocriscv.display.PacketScreenT4Clipboard;
 import com.ocriscv.display.PacketScreenT4Input;
 import com.ocriscv.display.ScreenT4Buffer;
+import com.ocriscv.display.ScreenT4DirectSwapchain;
 import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.firmware.UefiFirmware;
 import com.ocriscv.net.OcInternetAccessPolicy;
@@ -106,7 +107,10 @@ import li.cil.oc.api.machine.Signal;
 import li.cil.oc.api.machine.Value;
 import li.cil.oc.api.network.Component;
 import li.cil.oc.api.network.Connector;
+import li.cil.oc.api.network.ManagedEnvironment;
 import li.cil.oc.api.network.Node;
+import li.cil.oc.common.inventory.ComponentInventory;
+import scala.Option;
 
 /**
  * OpenComputers {@link Architecture} implementation running a pure-Java 64-bit RISC-V (RV64GC) CPU
@@ -1010,7 +1014,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private volatile GraphicsAcceleratorEnvironment attachedGfxAccelEnv;
     private VirtioOcBridgeDevice virtioOcBridge;
     private volatile OcBridgeEnvironment attachedOcBridgeEnv;
+    private static final int DIRECT_BACKEND_NONE = 0;
+    private static final int DIRECT_BACKEND_GFX_ACCEL = 1;
+    private static final int DIRECT_BACKEND_VIRTIO_GPU = 2;
+    private static final int DIRECT_BACKEND_FRAMEBUFFER = 3;
+    private static final long FB_DIRECT_PUBLISH_MIN_INTERVAL_NANOS = 16_000_000L;
+
     private volatile TileEntityScreenT4 attachedScreenT4;
+    private volatile ScreenT4DirectSwapchain activeDirectSwapchain;
+    private volatile int activeDirectBackend;
+    private volatile long lastFbDirectPublishNanos;
     private volatile boolean screenT4WasPixelMode;
     private volatile boolean screenT4WasVirtioGpu;
     private volatile boolean screenT4WasGfxAccel;
@@ -1791,11 +1804,91 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return findRawScreenT4();
     }
 
+    private void deactivateActiveDirectSwapchain() {
+        this.activeDirectBackend = DIRECT_BACKEND_NONE;
+        ScreenT4DirectSwapchain prev = this.activeDirectSwapchain;
+        this.activeDirectSwapchain = null;
+        if (prev != null) {
+            prev.deactivate();
+        }
+    }
+
+    private void refreshDirectSwapchainBinding(TileEntityScreenT4 screenT4, int backend) {
+        if (screenT4 == null || backend == DIRECT_BACKEND_NONE) {
+            deactivateActiveDirectSwapchain();
+            return;
+        }
+        ScreenT4DirectSwapchain target = screenT4.getDirectSwapchain();
+        ScreenT4DirectSwapchain prev = this.activeDirectSwapchain;
+        int prevBackend = this.activeDirectBackend;
+        if (prev == target && prevBackend == backend) {
+            if (target == null) {
+                this.activeDirectBackend = DIRECT_BACKEND_NONE;
+            }
+            return;
+        }
+        // Stop VM-thread present listeners before swapping target or backend so no cross-backend
+        // frame can race into the wrong swapchain or leave stale pixels from the previous backend.
+        this.activeDirectBackend = DIRECT_BACKEND_NONE;
+        if (prev != null) {
+            prev.deactivate();
+        }
+        if (target != null && target != prev) {
+            target.deactivate();
+        }
+        this.activeDirectSwapchain = target;
+        this.activeDirectBackend = (target != null) ? backend : DIRECT_BACKEND_NONE;
+    }
+
+    private void wireDirectPresentListeners() {
+        VirtioGpuDevice gpu = this.virtioGpu;
+        if (gpu != null) {
+            gpu.setPresentListener(new VirtioGpuDevice.PresentListener() {
+
+                @Override
+                public void onFramePresented(int[] xrgbPixels, int width, int height, int dirtyMinY, int dirtyMaxY) {
+                    ScreenT4DirectSwapchain sc = activeDirectSwapchain;
+                    if (sc != null && activeDirectBackend == DIRECT_BACKEND_VIRTIO_GPU) {
+                        sc.publishFrame(xrgbPixels, width, height, dirtyMinY, dirtyMaxY);
+                    }
+                }
+            });
+        }
+        GfxAccelDevice gfx = this.gfxAccel;
+        if (gfx != null) {
+            gfx.setPresentListener(new GfxAccelDevice.PresentListener() {
+
+                @Override
+                public void onFramePresented(int[] xrgbPixels, int width, int height, int dirtyMinY, int dirtyMaxY) {
+                    ScreenT4DirectSwapchain sc = activeDirectSwapchain;
+                    if (sc != null && activeDirectBackend == DIRECT_BACKEND_GFX_ACCEL) {
+                        sc.publishFrame(xrgbPixels, width, height, dirtyMinY, dirtyMaxY);
+                    }
+                }
+            });
+        }
+        FramebufferDevice fb = this.framebuffer;
+        if (fb != null) {
+            fb.setPresentListener(new FramebufferDevice.PresentListener() {
+
+                @Override
+                public void onFramePresented(int[] xrgbPixels, int width, int height, int dirtyMinY, int dirtyMaxY) {
+                    ScreenT4DirectSwapchain sc = activeDirectSwapchain;
+                    if (sc != null && activeDirectBackend == DIRECT_BACKEND_FRAMEBUFFER) {
+                        sc.publishFrame(xrgbPixels, width, height, dirtyMinY, dirtyMaxY);
+                    }
+                }
+            });
+        }
+    }
+
     private void suspendScreenT4OutputForMissingGpu() {
         clearPendingPasteQueues(false);
+        deactivateActiveDirectSwapchain();
         TileEntityScreenT4 prev = this.attachedScreenT4;
         if (prev != null) {
             TileEntityScreenT4 orig = prev.isUnloadedOrInvalid() ? prev : prev.getOrigin();
+            orig.deactivateDirectSwapchain();
             orig.setInputListener(null);
             orig.setTurboStreamingEnabled(false);
             orig.getBuffer()
@@ -2046,6 +2139,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.gfxAccel = accel;
         this.virtioGfxChannel = channel;
         this.screenT4WasGfxAccel = false;
+        wireDirectPresentListeners();
         physicalBus.registerDevice(accel);
         physicalBus.registerDevice(channel);
 
@@ -2063,9 +2157,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private void detachScreenT4Display(boolean clearBuffer) {
         clearPendingPasteQueues(false);
+        deactivateActiveDirectSwapchain();
         TileEntityScreenT4 prev = this.attachedScreenT4;
         if (prev != null) {
             TileEntityScreenT4 orig = prev.isUnloadedOrInvalid() ? prev : prev.getOrigin();
+            orig.deactivateDirectSwapchain();
             orig.setInputListener(null);
             orig.setTurboStreamingEnabled(false);
             if (clearBuffer) {
@@ -2123,6 +2219,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         physicalBus.registerDevice(vinpKbd);
         physicalBus.registerDevice(vinpPtr);
         physicalBus.registerDevice(vgpu);
+        wireDirectPresentListeners();
         bindScreenT4Listener(orig);
     }
 
@@ -2627,12 +2724,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         TileEntityScreenT4 orig = (screen != null) ? screen.getOrigin() : null;
         TileEntityScreenT4 prev = this.attachedScreenT4;
         if (prev != null && prev != orig && !prev.isUnloadedOrInvalid() && prev.getOrigin() != orig) {
+            prev.deactivateDirectSwapchain();
             prev.setInputListener(null);
             prev.setTurboStreamingEnabled(false);
         }
         this.attachedScreenT4 = orig;
         this.pendingScreenT4Bind = (orig == null);
         if (orig == null) {
+            deactivateActiveDirectSwapchain();
             return;
         }
         if (this.gfxAccel != null) {
@@ -3064,12 +3163,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         RiscVCpu c = this.cpu;
         if (c != null && (c.getPc() & (1L << 63)) != 0L) {
             this.edk2OsEntered = true;
+            VirtioGpuDevice gpu = this.virtioGpu;
+            boolean hadVisibleGop = (gpu != null && gpu.hasVisibleScanoutContent());
             OcConsoleBridge bridge = this.consoleBridge;
             if (bridge != null) {
                 bridge.restorePhysicalSize();
+                if (hadVisibleGop) {
+                    bridge.reset();
+                }
                 this.pendingConsoleResolutionSync = true;
             }
-            VirtioGpuDevice gpu = this.virtioGpu;
             if (gpu != null && gpu.hasActiveScanout()) {
                 gpu.reset();
             }
@@ -4024,17 +4127,20 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             VirtioGpuDevice gpu = this.virtioGpu;
             GfxAccelDevice gfx = this.gfxAccel;
 
-            // Keep Turbo T4 streaming flag live-synced with installed riscv_gpu card.
-            if (gfx != null && hasGraphicsAcceleratorComponent()) {
+            // Keep Turbo T4 streaming flag live-synced with installed riscv_gpu card for ALL pixel
+            // backends (VirtioGpuDevice, GfxAccelDevice, and FramebufferDevice).
+            if (hasGraphicsAcceleratorComponent()) {
                 GraphicsAcceleratorEnvironment env = this.attachedGfxAccelEnv;
                 if (env == null) {
                     env = findGraphicsAcceleratorEnvironment();
                     if (env != null) {
                         this.attachedGfxAccelEnv = env;
-                        env.bindRuntimeDevices(gfx, this.virtioGfxChannel, screenT4);
+                        if (gfx != null) {
+                            env.bindRuntimeDevices(gfx, this.virtioGfxChannel, screenT4);
+                        }
                     }
                 }
-                boolean wantTurbo = (env != null) ? env.isTurboMode() : gfx.isTurboMode();
+                boolean wantTurbo = (env != null) ? env.isTurboMode() : (gfx == null || gfx.isTurboMode());
                 if (screenT4.isTurboStreamingEnabled() != wantTurbo) {
                     screenT4.setTurboStreamingEnabled(wantTurbo);
                 }
@@ -4105,9 +4211,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             boolean gpuActive = (mode == ScreenT4Buffer.MODE_PIXEL) ? gpuActivePixel : gpuActiveAuto;
             if (usePixels && gfxActive) {
                 boolean switched = !this.screenT4WasPixelMode || !this.screenT4WasGfxAccel || resChanged;
+                boolean wasDirect = (this.activeDirectBackend == DIRECT_BACKEND_GFX_ACCEL
+                    && this.activeDirectSwapchain != null
+                    && this.activeDirectSwapchain.isActive());
                 this.screenT4WasPixelMode = true;
                 this.screenT4WasVirtioGpu = false;
                 this.screenT4WasGfxAccel = true;
+                refreshDirectSwapchainBinding(screenT4, DIRECT_BACKEND_GFX_ACCEL);
+                if (switched || !wasDirect) {
+                    gfx.publishCurrentFrameToListener();
+                }
                 if (switched || gfx.hasFrontDirtyTiles()) {
                     if (gfx.syncDirtyTo(t4Buf, switched) > 0) {
                         flushedAny = true;
@@ -4115,9 +4228,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 }
             } else if (usePixels && gpuActive) {
                 boolean switched = !this.screenT4WasPixelMode || !this.screenT4WasVirtioGpu || resChanged;
+                boolean wasDirect = (this.activeDirectBackend == DIRECT_BACKEND_VIRTIO_GPU
+                    && this.activeDirectSwapchain != null
+                    && this.activeDirectSwapchain.isActive());
                 this.screenT4WasPixelMode = true;
                 this.screenT4WasVirtioGpu = true;
                 this.screenT4WasGfxAccel = false;
+                refreshDirectSwapchainBinding(screenT4, DIRECT_BACKEND_VIRTIO_GPU);
+                if (switched || !wasDirect) {
+                    gpu.publishCurrentFrameToListener();
+                }
                 if (switched || gpu.hasDirtyTiles()) {
                     if (gpu.syncDirtyTo(t4Buf, switched) > 0) {
                         flushedAny = true;
@@ -4127,13 +4247,22 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 boolean switched = !this.screenT4WasPixelMode || this.screenT4WasVirtioGpu
                     || this.screenT4WasGfxAccel
                     || resChanged;
+                boolean wasDirect = (this.activeDirectBackend == DIRECT_BACKEND_FRAMEBUFFER
+                    && this.activeDirectSwapchain != null
+                    && this.activeDirectSwapchain.isActive());
                 this.screenT4WasPixelMode = true;
                 this.screenT4WasVirtioGpu = false;
                 this.screenT4WasGfxAccel = false;
+                refreshDirectSwapchainBinding(screenT4, DIRECT_BACKEND_FRAMEBUFFER);
+                boolean fbSynced = false;
                 if (switched || fb.hasDirtyTiles()) {
                     if (fb.syncDirtyTilesTo(t4Buf, switched) > 0) {
                         flushedAny = true;
+                        fbSynced = true;
                     }
+                }
+                if (!fbSynced && !wasDirect) {
+                    fb.publishToPresentListenerIfDirty(true);
                 }
             } else {
                 boolean leavingPixelMode = this.screenT4WasPixelMode;
@@ -4141,6 +4270,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 this.screenT4WasPixelMode = false;
                 this.screenT4WasVirtioGpu = false;
                 this.screenT4WasGfxAccel = false;
+                deactivateActiveDirectSwapchain();
+                screenT4.deactivateDirectSwapchain();
                 if (leavingPixelMode) {
                     clearPendingPixelPaste();
                     releaseHeldVirtioKeys();
@@ -4172,7 +4303,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         String gpuAddr = findFirstComponentOfType("gpu");
         String screenAddr = (gpuAddr != null) ? findFirstComponentOfType("screen") : null;
         boolean hasClassicDisplay = (gpuAddr != null && screenAddr != null);
-        boolean flushedAny = syncT4DisplayInternal(bridge, hasClassicDisplay);
+        // When ServerTickEvent Phase.START already ran syncAllT4DisplaysOnServerThread(), skip the
+        // redundant second T4 sync on Phase.END. Standalone unit tests (serverTickConsoleFlushActive=false)
+        // continue syncing here directly.
+        boolean flushedAny = serverTickConsoleFlushActive ? false : syncT4DisplayInternal(bridge, hasClassicDisplay);
         TileEntityScreenT4 screenT4 = resolveAttachedScreenT4();
 
         // 2. Flush classic OpenComputers GPU/Screen if present (skip unbound GPU when only T4 Screen is attached).
@@ -4209,6 +4343,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private ExecutionResult finishLinuxShutdown(boolean reboot) {
         clearPendingPasteQueues(false);
+        deactivateActiveDirectSwapchain();
+        TileEntityScreenT4 prevT4 = this.attachedScreenT4;
+        if (prevT4 != null && !prevT4.isUnloadedOrInvalid()) {
+            prevT4.deactivateDirectSwapchain();
+        }
         flushVirtioBlocks(true);
         flushUefiNvram(true);
         drainUartToConsole();
@@ -4226,6 +4365,19 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private ExecutionResult finishLinuxSlice(boolean isWfiSleep) {
         drainUartToConsole();
+        // Publish dirty FramebufferDevice frames directly to singleplayer swapchain at ~60 Hz
+        // without waiting for 20 TPS ServerTickEvent.
+        if (this.activeDirectBackend == DIRECT_BACKEND_FRAMEBUFFER && this.activeDirectSwapchain != null) {
+            FramebufferDevice fb = this.framebuffer;
+            if (fb != null) {
+                long nowNanos = System.nanoTime();
+                if ((nowNanos - this.lastFbDirectPublishNanos) >= FB_DIRECT_PUBLISH_MIN_INTERVAL_NANOS) {
+                    if (fb.publishToPresentListenerIfDirty(false)) {
+                        this.lastFbDirectPublishNanos = nowNanos;
+                    }
+                }
+            }
+        }
         // GPU console flushes are decoupled to Forge ServerTickEvent (Phase.END), eliminating all
         // SynchronizedCall stalls and the 100ms EXIT_WFI + dirty-console double-tick bug.
         // In standalone unit tests without ServerTickEvent, flush dirty console rows directly on
@@ -4694,18 +4846,50 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     /**
-     * Builds a deterministic physical bay index map ({@code componentAddress -> slotOrder}) by
-     * iterating {@link MachineHost#internalComponents()} on the Minecraft server thread.
-     * Works for both {@link com.ocriscv.storage.ItemLargeHdd} and vanilla OpenComputers
-     * {@code HardDiskDrive} items (both store their UUID at {@code oc:data.node.address}).
+     * Builds a deterministic physical bay index map ({@code componentAddress -> slotOrder}) on the
+     * Minecraft server thread. Prefers live {@link ComponentInventory#components()} slot order so
+     * newly-inserted vanilla OpenComputers {@code HardDiskDrive}s (whose NBT {@code oc:data.node.address}
+     * is not persisted until {@code saveComponents()}) are ordered identically to their physical bays,
+     * falling back to {@link MachineHost#componentSlot(String)} and {@link MachineHost#internalComponents()}.
      */
     private Map<String, Integer> buildInternalBayOrderOnServerThread() {
+        return buildInternalBayOrder(this.machine);
+    }
+
+    static Map<String, Integer> buildInternalBayOrder(Machine machine) {
         Map<String, Integer> bayOrder = new HashMap<String, Integer>();
         if (machine == null || machine.host() == null) {
             return bayOrder;
         }
-        Iterable<ItemStack> internal = machine.host()
-            .internalComponents();
+        MachineHost host = machine.host();
+        if (host instanceof ComponentInventory) {
+            ComponentInventory compInv = (ComponentInventory) host;
+            Option<ManagedEnvironment>[] liveComps = compInv.components();
+            if (liveComps != null) {
+                for (int slot = 0; slot < liveComps.length; slot++) {
+                    String addr = null;
+                    Option<ManagedEnvironment> opt = liveComps[slot];
+                    if (opt != null && opt.isDefined()) {
+                        ManagedEnvironment env = opt.get();
+                        if (env != null && env.node() != null) {
+                            addr = env.node()
+                                .address();
+                        }
+                    }
+                    if (addr == null || addr.isEmpty()) {
+                        ItemStack stack = compInv.getStackInSlot(slot);
+                        if (stack != null) {
+                            addr = extractComponentAddressFromStack(stack);
+                        }
+                    }
+                    if (addr != null && !addr.isEmpty() && !bayOrder.containsKey(addr)) {
+                        bayOrder.put(addr, Integer.valueOf(slot));
+                    }
+                }
+                return bayOrder;
+            }
+        }
+        Iterable<ItemStack> internal = host.internalComponents();
         if (internal == null) {
             return bayOrder;
         }
@@ -10697,6 +10881,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 this.screenT4WasVirtioGpu = false;
                 this.screenT4WasGfxAccel = false;
                 this.pendingScreenT4Bind = true;
+                wireDirectPresentListeners();
                 bindScreenT4IfPresent();
             }
 

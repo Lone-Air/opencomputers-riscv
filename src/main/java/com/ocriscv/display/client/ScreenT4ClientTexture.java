@@ -1,6 +1,8 @@
 package com.ocriscv.display.client;
 
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
 
 import net.minecraft.client.renderer.texture.TextureUtil;
 
@@ -9,6 +11,7 @@ import org.lwjgl.opengl.GL11;
 import org.lwjgl.opengl.GL12;
 
 import com.ocriscv.display.ScreenT4Buffer;
+import com.ocriscv.display.ScreenT4DirectSwapchain;
 
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
@@ -35,6 +38,8 @@ public final class ScreenT4ClientTexture {
 
     private final int[] fullMetaScratch = new int[3];
     private final int[] bandMetaScratch = new int[5];
+    private final int[] rowScratch = new int[ScreenT4Buffer.MAX_WIDTH];
+    private final ScreenT4DirectSwapchain.ClaimedFrame claimedFrameScratch = new ScreenT4DirectSwapchain.ClaimedFrame();
     private final AngelicaRenderCompat.PixelUnpackGuard unpackGuard = new AngelicaRenderCompat.PixelUnpackGuard();
 
     private ByteBuffer fullUploadBuf;
@@ -42,6 +47,9 @@ public final class ScreenT4ClientTexture {
     private int texWidth;
     private int texHeight;
     private int lastResGen = -1;
+    private int lastDirectResGen = -1;
+    private ScreenT4DirectSwapchain lastDirectSwapchain;
+    private boolean lastSyncedViaDirect;
     private boolean smoothFilter;
     private boolean filterDirty = true;
     private boolean forceFullUpload = AngelicaRenderCompat.isFullUploadForcedByProperty();
@@ -139,12 +147,187 @@ public final class ScreenT4ClientTexture {
         syncOnDefaultUnit(buffer);
     }
 
+    /**
+     * Claims any ready tear-free frame from a same-JVM singleplayer {@link ScreenT4DirectSwapchain}
+     * and uploads the coalesced dirty scanline band {@code [dirtyMinY .. dirtyMaxY]} in ONE single
+     * {@code glTexSubImage2D} call (or {@code glTexImage2D} on dimension change) without altering
+     * the caller's active texture unit or bound 2D texture.
+     *
+     * @return {@code true} if the GPU texture now holds a valid direct-swapchain frame
+     */
+    public boolean syncFromDirectSwapchain(ScreenT4DirectSwapchain swapchain, ScreenT4Buffer screenBuffer) {
+        return syncOnlyFromDirectSwapchain(swapchain, screenBuffer);
+    }
+
+    /**
+     * Pre-draw direct swapchain sync preserving the caller's active texture unit and bound 2D
+     * texture (ideal for {@link GuiScreenT4} so Vulkan keeps GUI quads in one contiguous render
+     * pass).
+     */
+    public boolean syncOnlyFromDirectSwapchain(ScreenT4DirectSwapchain swapchain, ScreenT4Buffer screenBuffer) {
+        if (swapchain == null || !swapchain.isActive()) {
+            return false;
+        }
+        int prevActive = AngelicaRenderCompat.pushDefaultTextureUnit();
+        int prevBound = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
+        try {
+            return syncOnDefaultUnitFromDirect(swapchain, screenBuffer);
+        } finally {
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevBound);
+            AngelicaRenderCompat.popDefaultTextureUnit(prevActive);
+        }
+    }
+
+    /**
+     * Direct swapchain sync leaving this texture bound to {@code GL_TEXTURE_2D} on
+     * {@code GL_TEXTURE0} (used by {@link TileEntityScreenT4Renderer}).
+     */
+    public boolean syncAndBindFromDirectSwapchain(ScreenT4DirectSwapchain swapchain, ScreenT4Buffer screenBuffer) {
+        if (swapchain == null || !swapchain.isActive()) {
+            return false;
+        }
+        AngelicaRenderCompat.pushDefaultTextureUnit();
+        return syncOnDefaultUnitFromDirect(swapchain, screenBuffer);
+    }
+
+    private boolean syncOnDefaultUnitFromDirect(ScreenT4DirectSwapchain swapchain, ScreenT4Buffer screenBuffer) {
+        boolean sameSwapchain = (this.lastDirectSwapchain == swapchain);
+        boolean needFull = (glTexId == 0 || !lastSyncedViaDirect || !sameSwapchain);
+        if (!swapchain.claimFrame(claimedFrameScratch, needFull)) {
+            if (glTexId != 0 && lastSyncedViaDirect && sameSwapchain && swapchain.isActive()) {
+                GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTexId);
+                applyFilterParamsIfDirty();
+                return true;
+            }
+            return false;
+        }
+        int w = claimedFrameScratch.width;
+        int h = claimedFrameScratch.height;
+        int resGen = claimedFrameScratch.resGen;
+        int[] srcPixels = claimedFrameScratch.pixels;
+        if (srcPixels == null || w <= 0 || h <= 0 || srcPixels.length < w * h) {
+            return glTexId != 0 && lastSyncedViaDirect && sameSwapchain && swapchain.isActive();
+        }
+
+        if (screenBuffer != null) {
+            screenBuffer.ensurePixelDimensions(w, h);
+        }
+
+        boolean realloc = (glTexId == 0 || texWidth != w || texHeight != h
+            || lastDirectResGen != resGen
+            || !lastSyncedViaDirect
+            || !sameSwapchain);
+        if (realloc) {
+            ByteBuffer fullBuf = ensureFullUploadBuffer(w, h);
+            packXrgbBandToRgba(srcPixels, w, 0, h, fullBuf, rowScratch);
+
+            boolean createdNewTex = false;
+            int targetTexId = glTexId;
+            if (targetTexId == 0) {
+                targetTexId = TextureUtil.glGenTextures();
+                createdNewTex = true;
+            }
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, targetTexId);
+            applyBaseTextureParams();
+            unpackGuard.begin();
+            try {
+                GL11.glTexImage2D(
+                    GL11.GL_TEXTURE_2D,
+                    0,
+                    GL11.GL_RGBA8,
+                    w,
+                    h,
+                    0,
+                    GL11.GL_RGBA,
+                    GL11.GL_UNSIGNED_BYTE,
+                    fullBuf);
+                glTexId = targetTexId;
+                texWidth = w;
+                texHeight = h;
+                lastDirectResGen = resGen;
+                lastDirectSwapchain = swapchain;
+                lastSyncedViaDirect = true;
+            } catch (RuntimeException e) {
+                if (createdNewTex && targetTexId != 0 && AngelicaRenderCompat.isRenderContextCurrent()) {
+                    TextureUtil.deleteTexture(targetTexId);
+                } else if (!createdNewTex) {
+                    dispose();
+                }
+                throw e;
+            } finally {
+                unpackGuard.end();
+            }
+            return true;
+        }
+
+        GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTexId);
+        applyFilterParamsIfDirty();
+
+        int minY = forceFullUpload ? 0 : Math.max(0, Math.min(h - 1, claimedFrameScratch.dirtyMinY));
+        int maxY = forceFullUpload ? (h - 1) : Math.max(minY, Math.min(h - 1, claimedFrameScratch.dirtyMaxY));
+        int bandH = maxY - minY + 1;
+        ByteBuffer bandBuf = ensureFullUploadBuffer(w, h);
+        packXrgbBandToRgba(srcPixels, w, minY, bandH, bandBuf, rowScratch);
+
+        unpackGuard.begin();
+        try {
+            GL11.glTexSubImage2D(
+                GL11.GL_TEXTURE_2D,
+                0,
+                0,
+                minY,
+                w,
+                bandH,
+                GL11.GL_RGBA,
+                GL11.GL_UNSIGNED_BYTE,
+                bandBuf);
+        } finally {
+            unpackGuard.end();
+        }
+        return true;
+    }
+
+    private static void packXrgbBandToRgba(int[] srcXrgb, int width, int startY, int bandH, ByteBuffer dst,
+        int[] scratch) {
+        int totalPixels = width * bandH;
+        dst.clear();
+        IntBuffer ib = dst.asIntBuffer();
+        if (dst.order() == ByteOrder.LITTLE_ENDIAN) {
+            for (int r = 0; r < bandH; r++) {
+                int rowBase = (startY + r) * width;
+                for (int c = 0; c < width; c++) {
+                    int p = srcXrgb[rowBase + c];
+                    scratch[c] = 0xFF00_0000 | ((p & 0xFF) << 16) | (p & 0x0000_FF00) | ((p >>> 16) & 0xFF);
+                }
+                ib.put(scratch, 0, width);
+            }
+        } else {
+            for (int r = 0; r < bandH; r++) {
+                int rowBase = (startY + r) * width;
+                for (int c = 0; c < width; c++) {
+                    int p = srcXrgb[rowBase + c];
+                    scratch[c] = ((p & 0x00FF_FFFF) << 8) | 0xFF;
+                }
+                ib.put(scratch, 0, width);
+            }
+        }
+        dst.position(0);
+        dst.limit(totalPixels * 4);
+    }
+
     private void syncOnDefaultUnit(ScreenT4Buffer buffer) {
         int w = buffer.getWidth();
         int h = buffer.getHeight();
         int resGen = buffer.getResolutionGeneration();
 
-        if (glTexId == 0 || texWidth != w || texHeight != h || lastResGen != resGen) {
+        boolean exitingDirect = this.lastSyncedViaDirect;
+        if (exitingDirect) {
+            this.lastSyncedViaDirect = false;
+            this.lastDirectResGen = -1;
+            this.lastDirectSwapchain = null;
+        }
+
+        if (glTexId == 0 || exitingDirect || texWidth != w || texHeight != h || lastResGen != resGen) {
             reallocateTexture(buffer, w, h, resGen);
             return;
         }
@@ -331,6 +514,9 @@ public final class ScreenT4ClientTexture {
         texWidth = 0;
         texHeight = 0;
         lastResGen = -1;
+        lastDirectResGen = -1;
+        lastDirectSwapchain = null;
+        lastSyncedViaDirect = false;
         filterDirty = true;
         fullUploadBuf = null;
         if (id != 0 && AngelicaRenderCompat.isRenderContextCurrent()) {

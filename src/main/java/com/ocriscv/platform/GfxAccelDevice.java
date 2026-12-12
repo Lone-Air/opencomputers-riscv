@@ -206,8 +206,19 @@ public final class GfxAccelDevice implements MmioDevice {
     private final int[] args = new int[8];
     private long dmaAddr;
 
+    /**
+     * Optional callback invoked immediately at the end of {@link #present(boolean)} or hardware
+     * cursor updates to push the tear-free front buffer straight into a same-JVM singleplayer
+     * direct swapchain at native FPS.
+     */
+    public interface PresentListener {
+
+        void onFramePresented(int[] xrgbPixels, int width, int height, int dirtyMinY, int dirtyMaxY);
+    }
+
     // Reusable host scratch buffers
-    private final int[] compositeTileScratch = new int[TILE_SIZE * TILE_SIZE];
+    private int[] presentedOutputScratch;
+    private volatile PresentListener presentListener;
     private byte[] dmaScratch = new byte[0];
 
     public GfxAccelDevice(RamMemory ram, PlicDevice plic, int initialWidth, int initialHeight) {
@@ -830,6 +841,45 @@ public final class GfxAccelDevice implements MmioDevice {
         totalDrawOps++;
     }
 
+    public void setPresentListener(PresentListener listener) {
+        this.presentListener = listener;
+    }
+
+    /**
+     * Immediately publishes the current tear-free front buffer (with cursor overlay if visible) to
+     * the registered {@link PresentListener}, if any.
+     */
+    public synchronized void publishCurrentFrameToListener() {
+        if (hasPresentedFrame && frontBuffer != null && width > 0 && height > 0) {
+            notifyPresentListenerLocked(0, height - 1);
+        }
+    }
+
+    private int[] prepareFrontOutputLocked() {
+        boolean curVis = this.cursorVisible && this.cursorPixels != null && this.cursorW > 0 && this.cursorH > 0;
+        if (!curVis) {
+            return frontBuffer;
+        }
+        int len = width * height;
+        if (presentedOutputScratch == null || presentedOutputScratch.length != len) {
+            presentedOutputScratch = new int[len];
+        }
+        System.arraycopy(frontBuffer, 0, presentedOutputScratch, 0, len);
+        compositeCursorOntoBuffer(presentedOutputScratch, width, height, 0, 0, cursorX - cursorHotX, cursorY - cursorHotY);
+        return presentedOutputScratch;
+    }
+
+    private void notifyPresentListenerLocked(int dirtyMinY, int dirtyMaxY) {
+        PresentListener listener = this.presentListener;
+        if (listener == null || !hasPresentedFrame || frontBuffer == null || width <= 0 || height <= 0) {
+            return;
+        }
+        int minY = Math.max(0, Math.min(height - 1, dirtyMinY));
+        int maxY = Math.max(minY, Math.min(height - 1, dirtyMaxY));
+        int[] out = prepareFrontOutputLocked();
+        listener.onFramePresented(out, width, height, minY, maxY);
+    }
+
     /** Opcode 0x08: SET_CURSOR(visible, x, y, w, h, hotX, hotY, argbPixels). */
     public synchronized int setCursor(boolean visible, int x, int y, int w, int h, int hotX, int hotY,
         int[] argbPixels) {
@@ -839,10 +889,14 @@ public final class GfxAccelDevice implements MmioDevice {
         if (w > 0 && h > 0 && (argbPixels == null || argbPixels.length < w * h)) {
             return ERR_BAD_PAYLOAD;
         }
+        int dirtyMinY = Integer.MAX_VALUE;
+        int dirtyMaxY = -1;
         if (hasPresentedFrame && cursorVisible && cursorW > 0 && cursorH > 0) {
             int ox = cursorX - cursorHotX;
             int oy = cursorY - cursorHotY;
             markFrontRectDirtyLocked(ox, oy, ox + cursorW, oy + cursorH);
+            dirtyMinY = Math.min(dirtyMinY, oy);
+            dirtyMaxY = Math.max(dirtyMaxY, oy + cursorH - 1);
         }
         this.cursorVisible = visible;
         this.cursorX = x;
@@ -858,6 +912,11 @@ public final class GfxAccelDevice implements MmioDevice {
             int nx = cursorX - cursorHotX;
             int ny = cursorY - cursorHotY;
             markFrontRectDirtyLocked(nx, ny, nx + cursorW, ny + cursorH);
+            dirtyMinY = Math.min(dirtyMinY, ny);
+            dirtyMaxY = Math.max(dirtyMaxY, ny + cursorH - 1);
+        }
+        if (hasPresentedFrame && dirtyMinY <= dirtyMaxY) {
+            notifyPresentListenerLocked(dirtyMinY, dirtyMaxY);
         }
         return ERR_OK;
     }
@@ -874,6 +933,8 @@ public final class GfxAccelDevice implements MmioDevice {
         int txCount = this.tilesX;
         int total = this.totalTiles;
         boolean firstFrame = !this.hasPresentedFrame;
+        int dirtyMinY = firstFrame ? 0 : Integer.MAX_VALUE;
+        int dirtyMaxY = firstFrame ? (this.height - 1) : -1;
 
         for (int wordIdx = 0; wordIdx < backDirtyTiles.length; wordIdx++) {
             long word = backDirtyTiles[wordIdx];
@@ -901,6 +962,14 @@ public final class GfxAccelDevice implements MmioDevice {
                 frontTileHashes[tileIdx] = backHash;
                 frontTileHashValid[tileIdx] = true;
                 frontDirtyTiles[wordIdx] |= (1L << bit);
+                int py0 = ty << 5;
+                int py1 = Math.min(this.height - 1, py0 + TILE_SIZE - 1);
+                if (py0 < dirtyMinY) {
+                    dirtyMinY = py0;
+                }
+                if (py1 > dirtyMaxY) {
+                    dirtyMaxY = py1;
+                }
                 flipped++;
             }
         }
@@ -913,6 +982,12 @@ public final class GfxAccelDevice implements MmioDevice {
             int cx = cursorX - cursorHotX;
             int cy = cursorY - cursorHotY;
             markFrontRectDirtyLocked(cx, cy, cx + cursorW, cy + cursorH);
+            if (cy < dirtyMinY) {
+                dirtyMinY = cy;
+            }
+            if (cy + cursorH - 1 > dirtyMaxY) {
+                dirtyMaxY = cy + cursorH - 1;
+            }
         }
 
         this.hasPresentedFrame = true;
@@ -921,6 +996,10 @@ public final class GfxAccelDevice implements MmioDevice {
         this.lastPresentSkippedTiles = skipped;
         this.totalTilesFlipped += flipped;
         this.totalTilesSkipped += skipped;
+
+        if (dirtyMinY <= dirtyMaxY) {
+            notifyPresentListenerLocked(dirtyMinY, dirtyMaxY);
+        }
 
         if ((this.irqEnable & IRQ_PRESENT_DONE) != 0) {
             this.irqStatus |= IRQ_PRESENT_DONE;
@@ -985,103 +1064,23 @@ public final class GfxAccelDevice implements MmioDevice {
             return 0;
         }
 
+        int[] src = prepareFrontOutputLocked();
         int dstW = target.getWidth();
         int dstH = target.getHeight();
         boolean exactMatch = (dstW == width && dstH == height);
-        boolean curVis = this.cursorVisible && this.cursorPixels != null && this.cursorW > 0 && this.cursorH > 0;
-        int curDrawX = cursorX - cursorHotX;
-        int curDrawY = cursorY - cursorHotY;
 
         if (!exactMatch) {
             frontFullDirty = false;
             Arrays.fill(frontDirtyTiles, 0L);
-            if (!curVis) {
-                target.blitScaledXrgb32(frontBuffer, width, height, 0, 0, width, height);
-            } else {
-                int[] blended = Arrays.copyOf(frontBuffer, frontBuffer.length);
-                compositeCursorOntoBuffer(blended, width, height, 0, 0, curDrawX, curDrawY);
-                target.blitScaledXrgb32(blended, width, height, 0, 0, width, height);
-            }
+            target.blitScaledXrgb32(src, width, height, 0, 0, width, height);
             return target.getTotalTiles();
         }
 
-        if (doFull) {
-            frontFullDirty = false;
-            Arrays.fill(frontDirtyTiles, 0L);
-            target.blitXrgb32(0, 0, dstW, dstH, frontBuffer);
-            if (curVis) {
-                compositeCursorTilesToTarget(target, curDrawX, curDrawY);
-            }
-            return target.getTotalTiles();
-        }
-
-        int copied = 0;
-        int txCount = this.tilesX;
-        int total = this.totalTiles;
-        for (int wordIdx = 0; wordIdx < frontDirtyTiles.length; wordIdx++) {
-            long word = frontDirtyTiles[wordIdx];
-            if (word == 0L) {
-                continue;
-            }
-            frontDirtyTiles[wordIdx] = 0L;
-            while (word != 0L) {
-                int bit = Long.numberOfTrailingZeros(word);
-                word &= word - 1L;
-                int tileIdx = (wordIdx << 6) + bit;
-                if (tileIdx >= total) {
-                    break;
-                }
-                int ty = tileIdx / txCount;
-                int tx = tileIdx - ty * txCount;
-                if (curVis && tileIntersectsRect(tx, ty, curDrawX, curDrawY, cursorW, cursorH)) {
-                    copyCompositedTileToTarget(target, tx, ty, curDrawX, curDrawY);
-                } else {
-                    target.copyTileFromXrgb32(tx, ty, frontBuffer, width, height);
-                }
-                copied++;
-            }
-        }
+        int copied = target
+            .commitTilesFromXrgb32Bits(src, width, height, frontDirtyTiles, tilesX, tilesY, doFull);
+        Arrays.fill(frontDirtyTiles, 0L);
+        frontFullDirty = false;
         return copied;
-    }
-
-    private static boolean tileIntersectsRect(int tx, int ty, int rx, int ry, int rw, int rh) {
-        int px0 = tx << 5;
-        int py0 = ty << 5;
-        return px0 < rx + rw && px0 + TILE_SIZE > rx && py0 < ry + rh && py0 + TILE_SIZE > ry;
-    }
-
-    private void copyCompositedTileToTarget(ScreenT4Buffer target, int tx, int ty, int curDrawX, int curDrawY) {
-        int px0 = tx << 5;
-        int py0 = ty << 5;
-        int tw = Math.min(TILE_SIZE, width - px0);
-        int th = Math.min(TILE_SIZE, height - py0);
-        if (tw <= 0 || th <= 0) {
-            return;
-        }
-        for (int r = 0; r < th; r++) {
-            System.arraycopy(frontBuffer, (py0 + r) * width + px0, compositeTileScratch, r * tw, tw);
-        }
-        compositeCursorOntoBuffer(compositeTileScratch, tw, th, px0, py0, curDrawX, curDrawY);
-        target.blitXrgb32(px0, py0, tw, th, compositeTileScratch);
-    }
-
-    private void compositeCursorTilesToTarget(ScreenT4Buffer target, int curDrawX, int curDrawY) {
-        int cx0 = Math.max(0, curDrawX);
-        int cy0 = Math.max(0, curDrawY);
-        int cx1 = Math.min(width, curDrawX + cursorW);
-        int cy1 = Math.min(height, curDrawY + cursorH);
-        if (cx0 >= cx1 || cy0 >= cy1) {
-            return;
-        }
-        int tx0 = cx0 >>> 5;
-        int tx1 = (cx1 - 1) >>> 5;
-        int ty0 = cy0 >>> 5;
-        int ty1 = (cy1 - 1) >>> 5;
-        for (int ty = ty0; ty <= ty1; ty++) {
-            for (int tx = tx0; tx <= tx1; tx++) {
-                copyCompositedTileToTarget(target, tx, ty, curDrawX, curDrawY);
-            }
-        }
     }
 
     private void compositeCursorOntoBuffer(int[] dst, int dstW, int dstH, int originX, int originY, int curDrawX,

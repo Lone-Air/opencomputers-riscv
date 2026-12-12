@@ -9,6 +9,7 @@ import net.minecraftforge.common.util.ForgeDirection;
 import org.lwjgl.opengl.GL11;
 
 import com.ocriscv.display.ScreenT4Buffer;
+import com.ocriscv.display.ScreenT4DirectSwapchain;
 import com.ocriscv.display.TileEntityScreenT4;
 
 import cpw.mods.fml.relauncher.Side;
@@ -53,6 +54,7 @@ public class TileEntityScreenT4Renderer extends TileEntitySpecialRenderer {
             return;
         }
         ScreenT4ClientTexture tex = ScreenT4ClientHandler.getOrCreateTexture(screen);
+        ScreenT4DirectSwapchain directSwap = ScreenT4ClientHandler.getActiveLocalSwapchain(screen);
 
         int mbW = Math.max(1, screen.getMbWidth());
         int mbH = Math.max(1, screen.getMbHeight());
@@ -77,8 +79,10 @@ public class TileEntityScreenT4Renderer extends TileEntitySpecialRenderer {
         double centerU = (innerUMin + innerUMax) * 0.5D;
 
         // Preserve framebuffer aspect ratio inside the inner multiblock screen aperture.
-        int fbW = Math.max(1, buffer.getWidth());
-        int fbH = Math.max(1, buffer.getHeight());
+        int directW = (directSwap != null) ? directSwap.getLastPublishedWidth() : 0;
+        int directH = (directSwap != null) ? directSwap.getLastPublishedHeight() : 0;
+        int fbW = Math.max(1, (directW > 0) ? directW : buffer.getWidth());
+        int fbH = Math.max(1, (directH > 0) ? directH : buffer.getHeight());
         double fbAspect = (double) fbW / (double) fbH;
         double innerAspect = innerW / innerH;
         double halfW;
@@ -98,7 +102,9 @@ public class TileEntityScreenT4Renderer extends TileEntitySpecialRenderer {
         try {
             // Upload dirty tiles BEFORE issuing any draw calls so Vulkan keeps geometry in one
             // contiguous render pass.
-            tex.syncAndBind(buffer);
+            if (directSwap == null || !tex.syncAndBindFromDirectSwapchain(directSwap, buffer)) {
+                tex.syncAndBind(buffer);
+            }
 
             GL11.glTranslated(x + 0.5D, y + 0.5D, z + 0.5D);
 

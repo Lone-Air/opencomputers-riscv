@@ -2949,4 +2949,70 @@ public class Edk2UefiBootTest {
         @Override
         public void save(NBTTagCompound nbt) {}
     }
+
+    @Test
+    public void testEdk2GopToOsTransitionClearsStaleFirmwareConsoleText() throws Exception {
+        Assume.assumeTrue("Native library required for EDK II GOP handoff test", NativeLoader.isAvailable());
+        Assume.assumeTrue("EDK II firmware required", Edk2FirmwareAssets.isAvailable());
+        OcRiscVConfig.uefiBootTimeoutSeconds = 0;
+
+        byte[] gopApp = buildGopExitBootServicesAppPe();
+        byte[] fat12Esp = buildCompliantFat12Esp("BOOTRISCV64.EFI", gopApp);
+        byte[] isoBytes = buildCompliantElToritoIso(fat12Esp);
+        File isoFile = new File(tempDir, "edk2_gop_clear_test.iso");
+        writeFile(isoFile, isoBytes);
+
+        Iso9660FileSystem isoFs = new Iso9660FileSystem(isoFile);
+        Edk2SimEnv env = new Edk2SimEnv("vm-edk2-gop-clear-" + shortUuid(), edk2Magic());
+        TileEntityScreenT4 screenT4 = new TileEntityScreenT4();
+        screenT4.getBuffer()
+            .setDisplayMode(ScreenT4Buffer.MODE_AUTO);
+        env.addFilesystem("iso-gop-clear-1", new ReadOnlyFileSystem(isoFs), "EDK2-GOP");
+        env.addGenericComponent("gpu-1", "gpu", new DummyEnvironment());
+        env.addGenericComponent("screen-t4-1", TileEntityScreenT4.COMPONENT_NAME, screenT4);
+        RiscVArchitecture arch = env.createArch(RAM_64M);
+        try {
+            assertTrue(arch.initialize());
+            bootArch(arch);
+            long deadline = System.nanoTime() + 25_000_000_000L;
+            boolean sawVisibleGop = false;
+            while (System.nanoTime() < deadline) {
+                stepOnce(arch);
+                arch.syncT4DisplayOnServerThread();
+                VirtioGpuDevice gpu = arch.getVirtioGpu();
+                if (gpu != null && gpu.hasVisibleScanoutContent()) {
+                    sawVisibleGop = true;
+                    break;
+                }
+            }
+            assertTrue("EDK II VirtioGpuDxe must present visible GOP scanout on T4", sawVisibleGop);
+            assertTrue("Still in EDK II pre-OS prior to kernel jump", arch.isEdk2PreOsActive());
+
+            // Inject stale pre-OS BdsDxe warning line into OcConsoleBridge (UART stream)
+            arch.getConsoleBridge()
+                .feedOutput("BdsDxe: failed to load Boot0001 \"UEFI Misc Device\": Not Found\r\n");
+            assertTrue(
+                arch.getConsoleBridge()
+                    .getScreenText()
+                    .contains("BdsDxe: failed to load Boot0001"));
+
+            // Simulate one-way OS kernel takeover (high-VA PC >= 0xFFFF_FF...)
+            arch.getCpu()
+                .setPc(0xFFFF_FFFF_8000_0000L);
+            arch.syncT4DisplayOnServerThread();
+
+            assertFalse("OS entry must clear edk2PreOsActive", arch.isEdk2PreOsActive());
+            assertFalse(
+                "VirtIO-GPU firmware scanout must be reset on OS entry",
+                arch.getVirtioGpu()
+                    .hasActiveScanout());
+            assertFalse(
+                "Stale pre-OS BdsDxe text MUST be cleared from OcConsoleBridge on GOP->OS handoff",
+                arch.getConsoleBridge()
+                    .getScreenText()
+                    .contains("BdsDxe"));
+        } finally {
+            arch.close();
+        }
+    }
 }

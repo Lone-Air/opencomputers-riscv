@@ -21,6 +21,7 @@ import com.ocriscv.display.PacketScreenT4Clipboard;
 import com.ocriscv.display.PacketScreenT4Control;
 import com.ocriscv.display.PacketScreenT4Input;
 import com.ocriscv.display.ScreenT4Buffer;
+import com.ocriscv.display.ScreenT4DirectSwapchain;
 import com.ocriscv.display.ScreenT4Packets;
 import com.ocriscv.display.TileEntityScreenT4;
 
@@ -686,21 +687,28 @@ public class GuiScreenT4 extends GuiScreen {
 
     @Override
     public void drawScreen(int mouseX, int mouseY, float partialTicks) {
+        ScreenT4ClientHandler.drainPendingTilePackets();
+        ScreenT4ClientHandler.drainPendingStreamChunks();
         TileEntityScreenT4 orig = resolveOrigin();
         if (orig == null) {
             return;
         }
-        trackPointerMotion(mouseX, mouseY);
-
         ScreenT4Buffer buf = orig.getBuffer();
         if (clientTexture == null) {
             clientTexture = ScreenT4ClientHandler.getOrCreateTexture(orig);
         }
         // Upload dirty framebuffer tiles BEFORE GUI draw calls so Vulkan keeps all GUI quads in a
         // single contiguous render pass without mid-pass copy splits.
-        if (buf != null) {
+        ScreenT4DirectSwapchain directSwap = ScreenT4ClientHandler.getActiveLocalSwapchain(orig);
+        if (directSwap != null) {
+            if (!clientTexture.syncOnlyFromDirectSwapchain(directSwap, buf) && buf != null) {
+                clientTexture.syncOnly(buf);
+            }
+        } else if (buf != null) {
             clientTexture.syncOnly(buf);
         }
+        recomputeViewport();
+        trackPointerMotion(mouseX, mouseY);
 
         // Dark dimmed backdrop
         drawRect(0, 0, this.width, this.height, 0xCC090B10);

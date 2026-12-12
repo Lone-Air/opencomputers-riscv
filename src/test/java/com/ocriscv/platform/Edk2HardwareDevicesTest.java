@@ -639,10 +639,10 @@ public class Edk2HardwareDevicesTest {
         assertEquals(2, readBe32(rtc.get("interrupt-parent"), 0));
         assertEquals(19, readBe32(rtc.get("interrupts"), 0));
 
-        // /cpus/cpu@0 accurate ISA (no sstc/zicbom) + sv39
+        // /cpus/cpu@0 accurate ISA (rv64imafdc_zicsr_zifencei_zba_zbb_zbs, no sstc/zicbom) + sv39
         Map<String, byte[]> cpu0 = tree.get("/cpus/cpu@0");
         String isa = propStr(cpu0.get("riscv,isa"));
-        assertEquals("rv64imafdc_zicsr_zifencei", isa);
+        assertEquals("rv64imafdc_zicsr_zifencei_zba_zbb_zbs", isa);
         assertFalse(isa.contains("sstc"));
         assertFalse(isa.contains("zicbom"));
         assertEquals("riscv,sv39", propStr(cpu0.get("mmu-type")));

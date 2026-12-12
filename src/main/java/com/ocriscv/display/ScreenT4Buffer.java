@@ -131,6 +131,7 @@ public final class ScreenT4Buffer {
     private int resolutionGeneration;
     private int displayMode = MODE_AUTO;
     private boolean drawnContent;
+    private final int[] rowScratch = new int[MAX_WIDTH];
 
     // Telemetry from most recent encoded batch
     private int lastBatchSolidCount;
@@ -255,6 +256,21 @@ public final class ScreenT4Buffer {
             }
             allocateInternal(newWidth, newHeight);
             return true;
+        }
+    }
+
+    /**
+     * Ensures this buffer's pixel dimensions match {@code (w, h)} cleanly without unnecessary
+     * reallocations (used by the client direct swapchain path so GUI mouse mapping stays accurate).
+     */
+    public void ensurePixelDimensions(int w, int h) {
+        if (!isValidResolution(w, h)) {
+            return;
+        }
+        synchronized (lock) {
+            if (this.width != w || this.height != h) {
+                allocateInternal(w, h);
+            }
         }
     }
 
@@ -754,7 +770,8 @@ public final class ScreenT4Buffer {
     }
 
     /**
-     * Blits packed 32-bit {@code x8r8g8b8} / {@code 0xXXRRGGBB} pixels (length &gt;= {@code w * h}).
+     * Blits packed 32-bit {@code x8r8g8b8} / {@code 0xXXRRGGBB} pixels (length &gt;= {@code w * h}),
+     * marking each affected {@code 32x32} tile dirty at most once instead of per pixel.
      */
     public void blitXrgb32(int x, int y, int w, int h, int[] xrgb32) {
         if (w <= 0 || h <= 0 || xrgb32 == null || xrgb32.length == 0) {
@@ -768,22 +785,173 @@ public final class ScreenT4Buffer {
             if (x0 >= x1 || y0 >= y1) {
                 return;
             }
-            for (int row = y0; row < y1; row++) {
-                long srcRow = (long) row - (long) y;
-                int dstBase = row * width;
-                for (int col = x0; col < x1; col++) {
-                    long srcIdxL = srcRow * (long) w + ((long) col - (long) x);
-                    if (srcIdxL < 0L || srcIdxL >= (long) xrgb32.length) {
-                        break;
+            int tx0 = x0 >>> 5;
+            int tx1 = (x1 - 1) >>> 5;
+            int ty0 = y0 >>> 5;
+            int ty1 = (y1 - 1) >>> 5;
+            long srcLenL = (long) xrgb32.length;
+            long wL = (long) w;
+            for (int ty = ty0; ty <= ty1; ty++) {
+                int rStart = Math.max(y0, ty << 5);
+                int rEnd = Math.min(y1, (ty + 1) << 5);
+                for (int tx = tx0; tx <= tx1; tx++) {
+                    int cStart = Math.max(x0, tx << 5);
+                    int cEnd = Math.min(x1, (tx + 1) << 5);
+                    boolean tileChanged = false;
+                    for (int row = rStart; row < rEnd; row++) {
+                        long srcRowBase = ((long) row - (long) y) * wL;
+                        int dstBase = row * width;
+                        for (int col = cStart; col < cEnd; col++) {
+                            long srcIdxL = srcRowBase + ((long) col - (long) x);
+                            if (srcIdxL < 0L || srcIdxL >= srcLenL) {
+                                break;
+                            }
+                            int argb = 0xFF00_0000 | (xrgb32[(int) srcIdxL] & 0x00FF_FFFF);
+                            if (pixels[dstBase + col] != argb) {
+                                pixels[dstBase + col] = argb;
+                                tileChanged = true;
+                            }
+                        }
                     }
-                    int argb = 0xFF00_0000 | (xrgb32[(int) srcIdxL] & 0x00FF_FFFF);
-                    if (pixels[dstBase + col] != argb) {
-                        pixels[dstBase + col] = argb;
+                    if (tileChanged) {
                         drawnContent = true;
-                        markTileDirtyLocked(col >>> 5, row >>> 5);
+                        markTileDirtyLocked(tx, ty);
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Atomically commits all dirty {@code 32x32} tiles (or the full frame when {@code fullCopy} is
+     * {@code true}) from an {@code x8r8g8b8} source buffer into this framebuffer under ONE single
+     * {@link #lock} acquisition, eliminating inter-tile tearing windows.
+     *
+     * @return number of tiles processed
+     */
+    public int commitTilesFromXrgb32(int[] srcXrgb, int srcW, int srcH, boolean[] dirtyTileFlags, int tileCols,
+        int tileRows, boolean fullCopy) {
+        if (srcXrgb == null || srcW <= 0 || srcH <= 0 || srcXrgb.length < srcW * srcH) {
+            return 0;
+        }
+        synchronized (lock) {
+            int maxW = Math.min(this.width, srcW);
+            int maxH = Math.min(this.height, srcH);
+            if (maxW <= 0 || maxH <= 0) {
+                return 0;
+            }
+            if (fullCopy) {
+                int copied = 0;
+                int maxTx = Math.min(this.tilesX, (maxW + TILE_SIZE - 1) / TILE_SIZE);
+                int maxTy = Math.min(this.tilesY, (maxH + TILE_SIZE - 1) / TILE_SIZE);
+                for (int ty = 0; ty < maxTy; ty++) {
+                    for (int tx = 0; tx < maxTx; tx++) {
+                        copyTileLocked(tx, ty, srcXrgb, srcW, maxW, maxH);
+                        copied++;
+                    }
+                }
+                return copied;
+            }
+            if (dirtyTileFlags == null || tileCols <= 0 || tileRows <= 0) {
+                return 0;
+            }
+            int limitTx = Math.min(this.tilesX, tileCols);
+            int limitTy = Math.min(this.tilesY, tileRows);
+            int copied = 0;
+            for (int ty = 0; ty < limitTy; ty++) {
+                int rowBase = ty * tileCols;
+                for (int tx = 0; tx < limitTx; tx++) {
+                    int idx = rowBase + tx;
+                    if (idx < dirtyTileFlags.length && dirtyTileFlags[idx]) {
+                        copyTileLocked(tx, ty, srcXrgb, srcW, maxW, maxH);
+                        copied++;
+                    }
+                }
+            }
+            return copied;
+        }
+    }
+
+    /**
+     * Zero-allocation bitset overload of {@link #commitTilesFromXrgb32} committing all tiles whose
+     * bit is set in {@code dirtyTileBits} (or the full frame when {@code fullCopy} is {@code true})
+     * under ONE single {@link #lock} acquisition.
+     *
+     * @return number of tiles processed
+     */
+    public int commitTilesFromXrgb32Bits(int[] srcXrgb, int srcW, int srcH, long[] dirtyTileBits, int tileCols,
+        int tileRows, boolean fullCopy) {
+        if (srcXrgb == null || srcW <= 0 || srcH <= 0 || srcXrgb.length < srcW * srcH) {
+            return 0;
+        }
+        synchronized (lock) {
+            int maxW = Math.min(this.width, srcW);
+            int maxH = Math.min(this.height, srcH);
+            if (maxW <= 0 || maxH <= 0) {
+                return 0;
+            }
+            if (fullCopy) {
+                int copied = 0;
+                int maxTx = Math.min(this.tilesX, (maxW + TILE_SIZE - 1) / TILE_SIZE);
+                int maxTy = Math.min(this.tilesY, (maxH + TILE_SIZE - 1) / TILE_SIZE);
+                for (int ty = 0; ty < maxTy; ty++) {
+                    for (int tx = 0; tx < maxTx; tx++) {
+                        copyTileLocked(tx, ty, srcXrgb, srcW, maxW, maxH);
+                        copied++;
+                    }
+                }
+                return copied;
+            }
+            if (dirtyTileBits == null || tileCols <= 0 || tileRows <= 0) {
+                return 0;
+            }
+            int total = tileCols * tileRows;
+            int words = Math.min(dirtyTileBits.length, (total + 63) >>> 6);
+            int copied = 0;
+            for (int w = 0; w < words; w++) {
+                long word = dirtyTileBits[w];
+                while (word != 0L) {
+                    int bit = Long.numberOfTrailingZeros(word);
+                    word &= word - 1L;
+                    int tileIdx = (w << 6) + bit;
+                    if (tileIdx >= total) {
+                        break;
+                    }
+                    int ty = tileIdx / tileCols;
+                    int tx = tileIdx - ty * tileCols;
+                    if (tx < this.tilesX && ty < this.tilesY) {
+                        copyTileLocked(tx, ty, srcXrgb, srcW, maxW, maxH);
+                        copied++;
+                    }
+                }
+            }
+            return copied;
+        }
+    }
+
+    private void copyTileLocked(int tileX, int tileY, int[] srcPixels, int srcStride, int maxW, int maxH) {
+        int px0 = tileX * TILE_SIZE;
+        int py0 = tileY * TILE_SIZE;
+        int px1 = Math.min(maxW, px0 + TILE_SIZE);
+        int py1 = Math.min(maxH, py0 + TILE_SIZE);
+        if (px0 >= px1 || py0 >= py1) {
+            return;
+        }
+        boolean changed = false;
+        for (int y = py0; y < py1; y++) {
+            int dstRow = y * width;
+            int srcRow = y * srcStride;
+            for (int x = px0; x < px1; x++) {
+                int argb = 0xFF00_0000 | (srcPixels[srcRow + x] & 0x00FF_FFFF);
+                if (pixels[dstRow + x] != argb) {
+                    pixels[dstRow + x] = argb;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            drawnContent = true;
+            markTileDirtyLocked(tileX, tileY);
         }
     }
 
@@ -1132,22 +1300,7 @@ public final class ScreenT4Buffer {
      */
     public void copyFullFrameRgba(ByteBuffer dst) {
         synchronized (lock) {
-            int count = pixels.length;
-            dst.clear();
-            IntBuffer ib = dst.asIntBuffer();
-            if (dst.order() == ByteOrder.LITTLE_ENDIAN) {
-                for (int i = 0; i < count; i++) {
-                    int p = pixels[i];
-                    ib.put(0xFF00_0000 | ((p & 0xFF) << 16) | (p & 0x0000_FF00) | ((p >>> 16) & 0xFF));
-                }
-            } else {
-                for (int i = 0; i < count; i++) {
-                    int p = pixels[i];
-                    ib.put(((p & 0x00FF_FFFF) << 8) | 0xFF);
-                }
-            }
-            dst.position(0);
-            dst.limit(count * 4);
+            packRectRgbaLocked(0, 0, this.width, this.height, dst);
         }
     }
 
@@ -1176,21 +1329,7 @@ public final class ScreenT4Buffer {
             if (dst.capacity() < requiredBytes) {
                 return false;
             }
-            dst.clear();
-            IntBuffer ib = dst.asIntBuffer();
-            if (dst.order() == ByteOrder.LITTLE_ENDIAN) {
-                for (int i = 0; i < count; i++) {
-                    int p = pixels[i];
-                    ib.put(0xFF00_0000 | ((p & 0xFF) << 16) | (p & 0x0000_FF00) | ((p >>> 16) & 0xFF));
-                }
-            } else {
-                for (int i = 0; i < count; i++) {
-                    int p = pixels[i];
-                    ib.put(((p & 0x00FF_FFFF) << 8) | 0xFF);
-                }
-            }
-            dst.position(0);
-            dst.limit(requiredBytes);
+            packRectRgbaLocked(0, 0, this.width, this.height, dst);
             Arrays.fill(dirtyTiles, 0L);
             resetDirtyBandLocked();
             return true;
@@ -1346,21 +1485,24 @@ public final class ScreenT4Buffer {
         int totalPixels = rw * rh;
         dst.clear();
         IntBuffer ib = dst.asIntBuffer();
+        int[] scratch = this.rowScratch;
         if (dst.order() == ByteOrder.LITTLE_ENDIAN) {
             for (int r = 0; r < rh; r++) {
                 int rowBase = (py + r) * width + px;
                 for (int c = 0; c < rw; c++) {
                     int p = pixels[rowBase + c];
-                    ib.put(0xFF00_0000 | ((p & 0xFF) << 16) | (p & 0x0000_FF00) | ((p >>> 16) & 0xFF));
+                    scratch[c] = 0xFF00_0000 | ((p & 0xFF) << 16) | (p & 0x0000_FF00) | ((p >>> 16) & 0xFF);
                 }
+                ib.put(scratch, 0, rw);
             }
         } else {
             for (int r = 0; r < rh; r++) {
                 int rowBase = (py + r) * width + px;
                 for (int c = 0; c < rw; c++) {
                     int p = pixels[rowBase + c];
-                    ib.put(((p & 0x00FF_FFFF) << 8) | 0xFF);
+                    scratch[c] = ((p & 0x00FF_FFFF) << 8) | 0xFF;
                 }
+                ib.put(scratch, 0, rw);
             }
         }
         dst.position(0);

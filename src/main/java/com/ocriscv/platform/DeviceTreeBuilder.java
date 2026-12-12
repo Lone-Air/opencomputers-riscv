@@ -85,7 +85,7 @@ public final class DeviceTreeBuilder {
         /**
          * When {@code true}, emits TianoCore EDK II platform nodes ({@code /flash@20000000},
          * {@code /fw-cfg@10100000}, {@code /soc/rtc@101000}), accurate
-         * {@code riscv,isa = "rv64imafdc_zicsr_zifencei"}, and omits stale direct-boot
+         * {@code riscv,isa = "rv64imafdc_zicsr_zifencei_zba_zbb_zbs"}, and omits stale direct-boot
          * {@code /chosen/bootargs} and {@code linux,initrd-*}.
          */
         public boolean edk2Mode;
@@ -177,8 +177,8 @@ public final class DeviceTreeBuilder {
         }
     }
 
-    public static final String ISA_LEGACY = "rv64imafdc";
-    public static final String ISA_EDK2 = "rv64imafdc_zicsr_zifencei";
+    public static final String ISA_LEGACY = "rv64imafdc_zicsr_zifencei_zba_zbb_zbs";
+    public static final String ISA_EDK2 = "rv64imafdc_zicsr_zifencei_zba_zbb_zbs";
 
     private static final int PHANDLE_CPU_INTC = 1;
     private static final int PHANDLE_PLIC = 2;

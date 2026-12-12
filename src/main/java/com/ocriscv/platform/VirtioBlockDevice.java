@@ -83,10 +83,14 @@ public final class VirtioBlockDevice implements MmioDevice {
     public static final int VIRTIO_BLK_S_UNSUPP = 2;
 
     private static final int VIRTIO_BLK_ID_BYTES = 20;
-    private static final int MAX_SEG_SIZE = 1 << 20;
+    /** Advertised {@code size_max} in VirtIO-blk config space (1 MiB hint for Linux virtio_blk). */
+    private static final int CONFIG_SIZE_MAX = 1 << 20;
+    /** Hard per-descriptor acceptance cap (64 MiB); guests like EDK II VirtioBlkDxe ignore size_max. */
+    private static final int MAX_SEG_SIZE = 64 << 20;
     /** Maximum data segments per request without INDIRECT_DESC: leaves 2 descriptors for header + status. */
     public static final int MAX_SEG_COUNT = QUEUE_NUM_MAX - 2;
-    private static final int MAX_REUSABLE_DMA_BYTES = 64 * 1024;
+    private static final int DMA_CHUNK_SIZE = 64 * 1024;
+    private static final int MAX_REUSABLE_DMA_BYTES = DMA_CHUNK_SIZE;
 
     private static final String NBT_STATUS = "vblkStatus";
     private static final String NBT_DEV_FEAT_SEL = "vblkDevFeatSel";
@@ -401,7 +405,7 @@ public final class VirtioBlockDevice implements MmioDevice {
             return (int) ((capacitySectors >>> (cfgOff * 8)) & 0xFFL);
         }
         if (cfgOff >= 8 && cfgOff < 12) {
-            return (MAX_SEG_SIZE >>> ((cfgOff - 8) * 8)) & 0xFF;
+            return (CONFIG_SIZE_MAX >>> ((cfgOff - 8) * 8)) & 0xFF;
         }
         if (cfgOff >= 12 && cfgOff < 16) {
             return (MAX_SEG_COUNT >>> ((cfgOff - 12) * 8)) & 0xFF;
@@ -708,18 +712,27 @@ public final class VirtioBlockDevice implements MmioDevice {
                     long byteOff = sector * SECTOR_SIZE;
                     for (int i = 1; i < chain.size() - 1; i++) {
                         Descriptor d = chain.get(i);
-                        if (d.len < 0 || d.len > MAX_SEG_SIZE || d.len > backendSize - byteOff) {
+                        if (d.len < 0 || d.len > MAX_SEG_SIZE
+                            || (long) d.len > backendSize - byteOff
+                            || (long) writtenBytes + (long) d.len > (long) Integer.MAX_VALUE - 1L) {
                             reqStatus = VIRTIO_BLK_S_IOERR;
                             break;
                         }
                         if (d.len == 0) {
                             continue;
                         }
-                        byte[] buf = acquireDmaBuffer(d.len);
-                        backend.read(byteOff, buf, 0, d.len);
-                        ram.writeBytes(d.addr, buf, 0, d.len);
-                        byteOff += d.len;
-                        writtenBytes += d.len;
+                        int remaining = d.len;
+                        long guestAddr = d.addr;
+                        while (remaining > 0) {
+                            int chunk = Math.min(remaining, DMA_CHUNK_SIZE);
+                            byte[] buf = acquireDmaBuffer(chunk);
+                            backend.read(byteOff, buf, 0, chunk);
+                            ram.writeBytes(guestAddr, buf, 0, chunk);
+                            byteOff += chunk;
+                            guestAddr += chunk;
+                            remaining -= chunk;
+                            writtenBytes += chunk;
+                        }
                     }
                 }
             } else if (reqType == VIRTIO_BLK_T_OUT) {
@@ -733,17 +746,24 @@ public final class VirtioBlockDevice implements MmioDevice {
                         long byteOff = sector * SECTOR_SIZE;
                         for (int i = 1; i < chain.size() - 1; i++) {
                             Descriptor d = chain.get(i);
-                            if (d.len < 0 || d.len > MAX_SEG_SIZE || d.len > backendSize - byteOff) {
+                            if (d.len < 0 || d.len > MAX_SEG_SIZE || (long) d.len > backendSize - byteOff) {
                                 reqStatus = VIRTIO_BLK_S_IOERR;
                                 break;
                             }
                             if (d.len == 0) {
                                 continue;
                             }
-                            byte[] buf = acquireDmaBuffer(d.len);
-                            readRamBytesInto(d.addr, buf, 0, d.len);
-                            backend.write(byteOff, buf, 0, d.len);
-                            byteOff += d.len;
+                            int remaining = d.len;
+                            long guestAddr = d.addr;
+                            while (remaining > 0) {
+                                int chunk = Math.min(remaining, DMA_CHUNK_SIZE);
+                                byte[] buf = acquireDmaBuffer(chunk);
+                                readRamBytesInto(guestAddr, buf, 0, chunk);
+                                backend.write(byteOff, buf, 0, chunk);
+                                byteOff += chunk;
+                                guestAddr += chunk;
+                                remaining -= chunk;
+                            }
                         }
                     }
                 }

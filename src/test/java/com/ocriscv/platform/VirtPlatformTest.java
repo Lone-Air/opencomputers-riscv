@@ -741,7 +741,7 @@ public class VirtPlatformTest {
         Map<String, byte[]> cpu0 = tree.get("/cpus/cpu@0");
         assertNotNull(cpu0);
         assertEquals("riscv", propStr(cpu0.get("compatible")));
-        assertEquals("rv64imafdc", propStr(cpu0.get("riscv,isa")));
+        assertEquals("rv64imafdc_zicsr_zifencei_zba_zbb_zbs", propStr(cpu0.get("riscv,isa")));
         assertEquals("riscv,sv39", propStr(cpu0.get("mmu-type")));
         assertEquals("okay", propStr(cpu0.get("status")));
 
@@ -1162,5 +1162,120 @@ public class VirtPlatformTest {
         sbi.handle(cpu);
         assertEquals(SbiHandler.SBI_ERR_NOT_SUPPORTED, cpu.getReg(RiscVCpu.REG_A0));
         assertEquals(SbiHandler.FenceKind.NONE, sbi.consumeLastFenceKind());
+    }
+
+    @Test
+    public void testVirtioBlockLargeSegmentStreamingOver1MiB() throws Exception {
+        final int totalLen = 2 * 1024 * 1024; // 2 MiB single-descriptor transfer (> 1 MiB size_max!)
+        final int diskSize = 4 * 1024 * 1024;
+        final int startSector = 16; // byte offset 8192
+
+        RamMemory ram = new RamMemory(RamMemory.RAM_BASE, 8 * 1024 * 1024);
+        PlicDevice plic = new PlicDevice();
+        byte[] diskBytes = new byte[diskSize];
+        for (int i = 0; i < totalLen; i++) {
+            diskBytes[startSector * VirtioBlockDevice.SECTOR_SIZE + i] = (byte) ((i * 31 + 7) & 0xFF);
+        }
+        VirtioBlockDevice.MemoryBlockBackend backend = new VirtioBlockDevice.MemoryBlockBackend(diskBytes, false);
+        VirtioBlockDevice vblk = new VirtioBlockDevice(0, ram, plic, backend);
+
+        // Config space still advertises sane 1 MiB size_max hint while accepting >1 MiB descriptors
+        assertEquals(1 << 20, vblk.read32(VirtioBlockDevice.REG_CONFIG_BASE + 8L));
+
+        long descBase = RamMemory.RAM_BASE + 0x1000L;
+        long availBase = RamMemory.RAM_BASE + 0x2000L;
+        long usedBase = RamMemory.RAM_BASE + 0x3000L;
+        long hdrAddr = RamMemory.RAM_BASE + 0x4000L;
+        long statusAddr = RamMemory.RAM_BASE + 0x4100L;
+        long readBufAddr = RamMemory.RAM_BASE + 0x10_0000L; // 1 MiB offset
+        long writeBufAddr = RamMemory.RAM_BASE + 0x40_0000L; // 4 MiB offset
+
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_SEL, 0);
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_NUM, 16);
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_DESC_LOW, (int) descBase);
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_DESC_HIGH, (int) (descBase >>> 32));
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_DRIVER_LOW, (int) availBase);
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_DRIVER_HIGH, (int) (availBase >>> 32));
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_DEVICE_LOW, (int) usedBase);
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_DEVICE_HIGH, (int) (usedBase >>> 32));
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_READY, 1);
+
+        // 1. Single-descriptor 2 MiB READ (VIRTIO_BLK_T_IN)
+        ram.write32(hdrAddr, VirtioBlockDevice.VIRTIO_BLK_T_IN);
+        ram.write32(hdrAddr + 4L, 0);
+        ram.write64(hdrAddr + 8L, startSector);
+        ram.write8(statusAddr, 0xFF);
+
+        // Desc 0: header
+        ram.write64(descBase, hdrAddr);
+        ram.write32(descBase + 8L, 16);
+        ram.write16(descBase + 12L, VirtioBlockDevice.VRING_DESC_F_NEXT);
+        ram.write16(descBase + 14L, 1);
+        // Desc 1: 2 MiB data buffer (device-writable)
+        ram.write64(descBase + 16L, readBufAddr);
+        ram.write32(descBase + 24L, totalLen);
+        ram.write16(
+            descBase + 28L,
+            VirtioBlockDevice.VRING_DESC_F_NEXT | VirtioBlockDevice.VRING_DESC_F_WRITE);
+        ram.write16(descBase + 30L, 2);
+        // Desc 2: status byte
+        ram.write64(descBase + 32L, statusAddr);
+        ram.write32(descBase + 40L, 1);
+        ram.write16(descBase + 44L, VirtioBlockDevice.VRING_DESC_F_WRITE);
+        ram.write16(descBase + 46L, 0);
+
+        ram.write16(availBase + 4L, 0);
+        ram.write16(availBase + 2L, 1);
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_NOTIFY, 0);
+
+        assertEquals("2 MiB single-descriptor READ must succeed", VirtioBlockDevice.VIRTIO_BLK_S_OK, ram.read8(statusAddr));
+        assertEquals(totalLen + 1, ram.read32(usedBase + 8L));
+        byte[] readBack = ram.readBytes(readBufAddr, totalLen);
+        for (int i = 0; i < totalLen; i++) {
+            assertEquals("Mismatch at read offset " + i, (byte) ((i * 31 + 7) & 0xFF), readBack[i]);
+        }
+
+        // 2. Single-descriptor 2 MiB WRITE (VIRTIO_BLK_T_OUT) at sector 4096 (2 MiB offset)
+        final int writeSector = 4096;
+        byte[] writePattern = new byte[totalLen];
+        for (int i = 0; i < totalLen; i++) {
+            writePattern[i] = (byte) ((i * 17 + 0x5A) & 0xFF);
+        }
+        ram.writeBytes(writeBufAddr, writePattern, 0, totalLen);
+        ram.write32(hdrAddr, VirtioBlockDevice.VIRTIO_BLK_T_OUT);
+        ram.write32(hdrAddr + 4L, 0);
+        ram.write64(hdrAddr + 8L, writeSector);
+        ram.write8(statusAddr, 0xFF);
+
+        ram.write64(descBase + 16L, writeBufAddr);
+        ram.write32(descBase + 24L, totalLen);
+        ram.write16(descBase + 28L, VirtioBlockDevice.VRING_DESC_F_NEXT); // host-read
+        ram.write16(descBase + 30L, 2);
+
+        ram.write16(availBase + 6L, 0);
+        ram.write16(availBase + 2L, 2);
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_NOTIFY, 0);
+
+        assertEquals(
+            "2 MiB single-descriptor WRITE must succeed",
+            VirtioBlockDevice.VIRTIO_BLK_S_OK,
+            ram.read8(statusAddr));
+        byte[] verifyWrite = new byte[totalLen];
+        backend.read((long) writeSector * VirtioBlockDevice.SECTOR_SIZE, verifyWrite, 0, totalLen);
+        assertArrayEquals(writePattern, verifyWrite);
+
+        // 3. Out-of-bounds descriptor past end of disk still returns IOERR cleanly
+        ram.write32(hdrAddr, VirtioBlockDevice.VIRTIO_BLK_T_IN);
+        ram.write64(hdrAddr + 8L, (diskSize / VirtioBlockDevice.SECTOR_SIZE) - 1L);
+        ram.write64(descBase + 16L, readBufAddr);
+        ram.write32(descBase + 24L, 4096);
+        ram.write16(
+            descBase + 28L,
+            VirtioBlockDevice.VRING_DESC_F_NEXT | VirtioBlockDevice.VRING_DESC_F_WRITE);
+        ram.write8(statusAddr, 0xFF);
+        ram.write16(availBase + 8L, 0);
+        ram.write16(availBase + 2L, 3);
+        vblk.write32(VirtioBlockDevice.REG_QUEUE_NOTIFY, 0);
+        assertEquals(VirtioBlockDevice.VIRTIO_BLK_S_IOERR, ram.read8(statusAddr));
     }
 }
