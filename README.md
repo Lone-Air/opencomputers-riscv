@@ -4,6 +4,14 @@
 
 ## 核心特性
 
+- **`v0.16.0` 真实 TianoCore EDK II (`RISCV_VIRT`) UEFI 固件、持久化 NVRAM 与 TCG-JIT PFlash XIP**：
+  - **开箱即用真实 TianoCore EDK II UEFI（`EEPROM (EDK II UEFI)`，魔数 `OCEDK2V1`）**：
+    - 随包内嵌经严格校验的正版 TianoCore EDK II RISC-V 64 固件（`RISCV_VIRT_CODE.fd.gz` + `RISCV_VIRT_VARS.fd.gz`，BSD-2-Clause-Patent 许可，全 VM 共享单份 ~1.5 MiB 稀疏只读代码镜像），完整仿真 QEMU `virt` 双槽 **CFI01 并行 NOR 闪存**（`PFlash0` `0x20000000` 32 MiB RO 代码 / `PFlash1` `0x22000000` 32 MiB RW 持久化 NVRAM）、**`qemu,fw-cfg-mmio`**（`0x10100000`，支持 DMA 与 `etc/boot-menu-wait`）及 **Goldfish RTC**（`0x00101000`，PLIC IRQ 19）。
+    - **合成方式与内存要求**：在创造/NEI 直接获取，或在工作台以 **任意 OpenComputers EEPROM + 红石中继器（Redstone Repeater）** 无序合成（支持空白 EEPROM 或一键升级已有 Lua / RISC-V BIOS / RISC-V Linux EEPROM）。**最低内存要求 `64 MiB`**（未满 64 MiB 将给出明确提示；完整 Linux 发行版推荐 `128 MB ～ 512 MB`）。支持 **零硬盘启动** 直接进入 TianoCore Setup / Boot Manager！
+    - **交互式 TianoCore Setup 菜单（`F2` / `ESC`）与持久化 UEFI NVRAM**：开机启动倒计时期间按 **`F2`** 或 **`ESC`** 进入完整 TianoCore UEFI Setup 界面（Boot Manager / Boot Maintenance Manager / Device Manager），支持管理启动项、修改 `BootOrder`/`Timeout` 等标准 UEFI 变量；所有 CFI01 写/擦操作按机器 UUID 原子持久化至 `<世界存档>/ocriscv/uefi_vars/<machineAddr>.vars`（~500 ms 合并刷盘，关机/重启/保存/区块卸载强制同步刷盘，损坏自动隔离 `.vars.corrupt` 并恢复出厂模板）。若需将某台电脑的 NVRAM 恢复出厂设置，仅需将 EEPROM 数据区写入一次性指令 **`reset-nvram`**（如 `eeprom.setData("reset-nvram")`）并重启，固件重置 NVRAM 后会自动清空该指令。
+    - **原生 x86_64 TCG-JIT PFlash XIP 加速（`jit_fallback_steps == 0`）与全阶段外部快照**：原生 JNI/JIT 引擎直接将 `PFlash0`/`PFlash1` 读阵列模式以 64 KiB 稀疏镜像接入 SoftMMU 与 TCG-JIT（全速就地执行 XIP、0 解释器回退）；支持在 **任意阶段（POST / Setup 界面 / GRUB / Linux，含零硬盘）** 于关服或区块卸载时保存/恢复完整 `.ocsnap` 外部快照（内联原子保存稀疏 NVRAM 并校验固件 CRC32）。
+    - **T4 真彩色 GOP 图形与经典 OC 屏幕无缝体验**：连接 **Tier 4 真彩色显示屏**（`Auto`/`Pixel` 模式 + 任意 OC 显卡）时，EDK II `VirtioGpuDxe` 自动启用图形化 UEFI GOP 输出并在 `ExitBootServices` / Linux 接管后自动复位回退至清晰终端，期间键盘输入始终无缝路由至串口（`F2`/`ESC`/方向键/GRUB 零障碍）；切换 T4 **`Text` 模式**或使用**经典 OC 屏幕**时自动屏蔽 VirtIO-GPU，全程以干净 VT100+ 串口渲染 TianoCore Setup 与 GRUB 菜单。OpenComputers 分析器（Analyzer）实时区分显示 **`EDK II UEFI`（`EDK II UEFI 固件`）** 与 **`Linux (EDK II UEFI)`**。
+    - **配置项（`config/ocriscv.cfg` -> `general`）**：新增 `S:defaultUefiEngine=builtin`（设为 `edk2` 可在内存 `>= 64 MiB` 且检测到 UEFI 启动介质时自动为现有 `EEPROM (RISC-V Linux)` 启用 TianoCore EDK II；`EEPROM (EDK II UEFI)` 始终强制使用 EDK II）与 `I:uefiBootTimeoutSeconds=3`（`0..30` 秒，映射至 `fw_cfg` `etc/boot-menu-wait`）。
 - **`v0.15.0` 真实 Linux SCSI MMC-3/5 光盘刻录机（`/dev/srX`）与 T4 多方块侧面/背面无缝拼接纹理（CTM）**：
   - **真实 Linux SCSI MMC-3/5 光盘刻录（`/dev/srX`，`xorriso` / `growisofs` / `wodim` / `oc-burn`）**：
     - `光盘刻录机`（`ocriscv:optical_burner`）在 SCSI 枚举中**优先排在只读光驱之前**，连接刻录机时始终自动分配 SCSI Target 0（`/dev/sr0`，`/sys/block/sr0/ro == 0`），而普通只读`光驱`（`ocriscv:optical_drive`）依次排在 `/dev/sr1` 及之后（继续严格锁定只读 `ro == 1`，空白盘也以只读空白介质可见，UEFI El Torito 仍扫描全部光驱）；Mode Page `0x2A` 声明 `CD-R`/`CD-RW`/`DVD-R`/`Test Write`，`GET_CONFIGURATION` 完整支持 `CD-R/RW`、`DVD-R/RW` 与 `BD-R/BD-RE`（8.5 GB `EVD-R`/`EVD-RW`）全 9 种介质 Profile。
@@ -55,6 +63,7 @@
   - `EEPROM (RISC-V Linux)`：内置 `OCLINUX1` 引导头，模拟真实虚拟机固件（类似 QEMU + OVMF/EDK2 + VirtIO-Blk）：
     - **真实虚拟机 UEFI 引导主路径**：自动枚举光驱/刻录机中的原始 `.iso`（只读 `VIRTIO_BLK_F_RO`）、**全部已安装的 OpenComputers 托管硬盘**（原版 OC T1/T2/T3 硬盘与本 Mod 的 `128 MB ~ 4 GB` 大容量硬盘，自动按 UUID 挂载为持久化 64 KiB 分块稀疏磁盘 `.svhd`）、**非托管原生块硬盘（`drive` 组件）**以及旧版显式镜像（`virtio-disk.img`/`disk.img`/`rootfs.img`），统一暴露为多槽位 **VirtIO-MMIO v2 块设备**（`0x10001000..0x10008000`，PLIC IRQ `1..8`，`/dev/vda`..`/dev/vdh`）；直接从原始块设备扇区解析 **El Torito（Sector 17，Platform `0xEF`）/ GPT / MBR** 与 **FAT12/16/32 ESP**，优先从可引导光盘启动、无光盘时自动从已安装系统的 UEFI 硬盘（`/EFI/BOOT/BOOTRISCV64.EFI`）启动，原生运行未经修改的 **GNU GRUB 2** 与 Linux PE32+ EFI Stub，在 OC 屏幕上直接呈现真实 GRUB 交互菜单并引导 Linux 内核！
     - **非 UEFI 镜像无缝回退**：对于不含 UEFI ESP 的精简磁盘或 Buildroot 镜像，自动解析 `grub.cfg`/`extlinux.conf` 或动态扫描 `/boot/` 中的 `vmlinuz*`（含 gzip 与 `CONFIG_EFI_ZBOOT` `"zimg"` 容器）、`Image*`、`vmlinux*` 与配套 `initramfs*`/`initrd*` 直启内核。支持创造/NEI 获取或使用 **空 EEPROM + 指南针** 合成。
+  - `EEPROM (EDK II UEFI)`：内置 `OCEDK2V1` 引导头，直接运行正版 **TianoCore EDK II RISC-V 64 UEFI 固件**（`>= 64 MiB` 内存，支持零硬盘启动、`F2`/`ESC` Setup 菜单、持久化 `.vars` NVRAM、一次性 `"reset-nvram"` 重置、VirtIO-GPU GOP 与全阶段 `.ocsnap` 快照）。支持创造/NEI 获取或使用 **任意 OC EEPROM + 红石中继器** 合成。
   - `RiscOS (RISC-V)` 可启动软盘：默认可选的原生 RV64IMAC 交互式微型操作系统（`/boot/kernel.bin`），支持 `help`、`info`（读取真实 `misa/mcycle/minstret` CSR）、`ls`、`cat`、`lsdev`、`beep`、`echo`、`clear`、`reboot`、`shutdown`。支持创造/NEI、软盘循环合成或使用 **空软盘 + 红石火把** 合成。
 - **三方块光学存储生态：光驱（只读）、通电光盘刻录机与通电光盘制造机（`v0.13.0`，CD / DVD / EVD + 服务端 ISO 9660 ROM 压制）**：
   - **`光驱`（`ocriscv:optical_drive` / `optical_drive` 组件，严格只读）**：支持漏斗/管道自动化（`ISidedInventory`）、比较器输出（插盘为 15，空盘为 0）、右键插盘、空手或潜行右键弹出。插盘后将光盘以只读方式挂载为全网络可见（`Visibility.Network`）的 OpenComputers `filesystem` 组件，用于读取数据与 UEFI/Linux 引导启动，**不允许刻录或修改**。
@@ -129,6 +138,8 @@
   - `I:instructionsPerTickSlice=50000`（范围 `1,000` ～ `100,000,000`，`unlimitedExecutionSpeed=false` 时生效）：M-mode 固件/BIOS 单 tick 指令预算。
   - `I:t4ScreenMaxWidth=8` / `I:t4ScreenMaxHeight=6`（范围 `1` ～ `16`）：T4 多方块屏幕允许的最大拼接宽高方块数。
   - `I:t4PixelsPerBlock=512`（范围 `128` ～ `1920`）：T4 多方块自动分辨率的基础像素/方块缩放系数（上限 `1920×1200`）。
+  - `S:defaultUefiEngine=builtin`（可选 `builtin` / `edk2`）：控制 `EEPROM (RISC-V Linux)`（`OCLINUX1`）在内存 `>= 64 MiB` 且存在 UEFI 引导介质时默认使用的 UEFI 引擎（`builtin` 为内置高速 HLE UEFI，`edk2` 为正版 TianoCore EDK II UEFI；`EEPROM (EDK II UEFI)` 始终使用 EDK II）。
+  - `I:uefiBootTimeoutSeconds=3`（范围 `0` ～ `30`，默认 `3`）：通过 `fw_cfg` `etc/boot-menu-wait` 暴露给 TianoCore EDK II 的启动菜单等待秒数。
 - **实测三方多负载对比基准（`v0.12.0` TCG-JIT 零回退引擎，3 引擎位级精确一致）**：
 
 | 测试负载 | 纯 Java 解释器 | JNI C11 解释器 | JNI x86_64 TCG-JIT (`v0.12.0`) | 相对纯 Java 加速 | 实测说明 |
@@ -274,7 +285,7 @@ make -C native
    - 装配 **128 MB ～ 512 MB** 本 Mod 提供的按需分页大容量内存条（UEFI 固件最低 16 MB，官方 Alpine/Debian `riscv64` ISO 推荐 256 MB ～ 512 MB）；
    - 安装显卡、屏幕与键盘（UEFI `ConOut`/`ConIn` 与 Linux `ttyS0` 自动同步 OC 屏幕实际分辨率与 `screen_resized` 事件）；
    - （可选联网）插入 OpenComputers **因特网卡（Internet Card）** 并确保 OC 配置允许联网，系统将自动挂载 `VirtIO-Net`（`eth0`，`10.0.2.15/24`，网关/DNS `10.0.2.2`，支持 `udhcpc`/`dhclient`/`ping`/`dig`/`ntp`/`apk`/`wget`/`curl`）；
-   - 机箱 EEPROM 槽放入 **`EEPROM (RISC-V Linux)`**（合成：`空 EEPROM + 指南针`）。
+   - 机箱 EEPROM 槽放入 **`EEPROM (RISC-V Linux)`**（合成：`空 EEPROM + 指南针`）或 **`EEPROM (EDK II UEFI)`**（真实 TianoCore EDK II 固件，最低 `64 MiB` 内存，支持 `F2`/`ESC` Setup、持久化 NVRAM 与零硬盘启动；合成：`任意 OC EEPROM + 红石中继器`）。
 2. **准备内核与镜像（任选其一）**：
    - **方式一（标准 UEFI 光盘 ISO + OC 硬盘 — 真实虚拟机引导与安装）**：将官方 `riscv64` Linux `.iso`（如 `alpine-standard-*-riscv64.iso`）放入服务端 `config/ocriscv/isos/`，使用 **光盘制造机** 直接压制为只读 `CD-ROM`/`DVD-ROM`/`EVD-ROM`（或刻录至 `-R`/`-RW`）后插入光驱，并在机箱插入任意 OC 硬盘（推荐本 Mod 的 `512 MB ~ 4 GB` 硬盘）。内置 RISC-V64 UEFI 固件会自动将光盘挂载为 VirtIO-SCSI `/dev/sr0`（RO）、OC 硬盘挂载为 VirtIO-Blk `/dev/vda`（RW，持久化至 `<世界存档>/ocriscv/disks/<uuid>.svhd`），按 El Torito / GPT 找到 FAT ESP 并原生运行 **`/EFI/BOOT/BOOTRISCV64.EFI`**（自动为 Live ISO 确保 `console=ttyS0 console=hvc0` 与 `virtio_mmio,virtio_console,virtio_scsi,sr_mod,isofs`）；将系统安装至 `/dev/vda` 并弹出光盘后，下次开机自动从硬盘 UEFI ESP 启动。
    - **终端、鼠标与已有硬盘迁移建议（Linux Guest，v0.14.2）**：

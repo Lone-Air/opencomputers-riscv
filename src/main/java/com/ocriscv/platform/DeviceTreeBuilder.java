@@ -60,6 +60,126 @@ public final class DeviceTreeBuilder {
         }
     }
 
+    /**
+     * Structured machine configuration for {@link #build(Config)}, supporting both legacy
+     * direct-boot / built-in UEFI and genuine TianoCore EDK II UEFI ({@code edk2Mode = true}).
+     */
+    public static final class Config {
+
+        public long ramBase = 0x8000_0000L;
+        public long ramSize;
+        public long initrdStart;
+        public long initrdEnd;
+        public String bootargs;
+        public int virtioBlkCount;
+        public boolean virtioNetEnabled;
+        public boolean virtioConsoleEnabled;
+        public long framebufferBase;
+        public int framebufferWidth;
+        public int framebufferHeight;
+        public boolean virtioInputEnabled;
+        public boolean virtioGpuEnabled;
+        public boolean gfxAccelEnabled;
+        public boolean ocBridgeEnabled;
+        public boolean virtioScsiEnabled;
+        /**
+         * When {@code true}, emits TianoCore EDK II platform nodes ({@code /flash@20000000},
+         * {@code /fw-cfg@10100000}, {@code /soc/rtc@101000}), accurate
+         * {@code riscv,isa = "rv64imafdc_zicsr_zifencei"}, and omits stale direct-boot
+         * {@code /chosen/bootargs} and {@code linux,initrd-*}.
+         */
+        public boolean edk2Mode;
+        public boolean pflashEnabled;
+        public boolean fwCfgEnabled;
+        public boolean goldfishRtcEnabled;
+
+        public Config(long ramBase, long ramSize) {
+            this.ramBase = ramBase;
+            this.ramSize = ramSize;
+        }
+
+        public Config setInitrd(long start, long end) {
+            this.initrdStart = start;
+            this.initrdEnd = end;
+            return this;
+        }
+
+        public Config setBootargs(String bootargs) {
+            this.bootargs = bootargs;
+            return this;
+        }
+
+        public Config setVirtioBlkCount(int count) {
+            this.virtioBlkCount = count;
+            return this;
+        }
+
+        public Config setVirtioNetEnabled(boolean enabled) {
+            this.virtioNetEnabled = enabled;
+            return this;
+        }
+
+        public Config setVirtioConsoleEnabled(boolean enabled) {
+            this.virtioConsoleEnabled = enabled;
+            return this;
+        }
+
+        public Config setFramebuffer(long base, int width, int height) {
+            this.framebufferBase = base;
+            this.framebufferWidth = width;
+            this.framebufferHeight = height;
+            return this;
+        }
+
+        public Config setVirtioInputEnabled(boolean enabled) {
+            this.virtioInputEnabled = enabled;
+            return this;
+        }
+
+        public Config setVirtioGpuEnabled(boolean enabled) {
+            this.virtioGpuEnabled = enabled;
+            return this;
+        }
+
+        public Config setGfxAccelEnabled(boolean enabled) {
+            this.gfxAccelEnabled = enabled;
+            return this;
+        }
+
+        public Config setOcBridgeEnabled(boolean enabled) {
+            this.ocBridgeEnabled = enabled;
+            return this;
+        }
+
+        public Config setVirtioScsiEnabled(boolean enabled) {
+            this.virtioScsiEnabled = enabled;
+            return this;
+        }
+
+        public Config setEdk2Mode(boolean enabled) {
+            this.edk2Mode = enabled;
+            return this;
+        }
+
+        public Config setPflashEnabled(boolean enabled) {
+            this.pflashEnabled = enabled;
+            return this;
+        }
+
+        public Config setFwCfgEnabled(boolean enabled) {
+            this.fwCfgEnabled = enabled;
+            return this;
+        }
+
+        public Config setGoldfishRtcEnabled(boolean enabled) {
+            this.goldfishRtcEnabled = enabled;
+            return this;
+        }
+    }
+
+    public static final String ISA_LEGACY = "rv64imafdc";
+    public static final String ISA_EDK2 = "rv64imafdc_zicsr_zifencei";
+
     private static final int PHANDLE_CPU_INTC = 1;
     private static final int PHANDLE_PLIC = 2;
     private static final int PHANDLE_SYSCON = 3;
@@ -337,12 +457,59 @@ public final class DeviceTreeBuilder {
         int virtioBlkCount, boolean virtioNetEnabled, boolean virtioConsoleEnabled, long framebufferBase,
         int framebufferWidth, int framebufferHeight, boolean virtioInputEnabled, boolean virtioGpuEnabled,
         boolean gfxAccelEnabled, boolean ocBridgeEnabled, boolean virtioScsiEnabled) {
-        if (ramSize < 0L) {
-            throw new IllegalArgumentException("ramSize must be non-negative: " + ramSize);
+        Config config = new Config(ramBase, ramSize);
+        config.initrdStart = initrdStart;
+        config.initrdEnd = initrdEnd;
+        config.bootargs = bootargs;
+        config.virtioBlkCount = virtioBlkCount;
+        config.virtioNetEnabled = virtioNetEnabled;
+        config.virtioConsoleEnabled = virtioConsoleEnabled;
+        config.framebufferBase = framebufferBase;
+        config.framebufferWidth = framebufferWidth;
+        config.framebufferHeight = framebufferHeight;
+        config.virtioInputEnabled = virtioInputEnabled;
+        config.virtioGpuEnabled = virtioGpuEnabled;
+        config.gfxAccelEnabled = gfxAccelEnabled;
+        config.ocBridgeEnabled = ocBridgeEnabled;
+        config.virtioScsiEnabled = virtioScsiEnabled;
+        return build(config);
+    }
+
+    /**
+     * Builds a complete FDT v17 binary {@code .dtb} blob from a structured {@link Config},
+     * supporting both legacy direct-boot / built-in UEFI and genuine TianoCore EDK II UEFI mode.
+     */
+    public static byte[] build(Config config) {
+        if (config == null) {
+            throw new IllegalArgumentException("config must not be null");
         }
-        if (virtioBlkCount < 0) {
-            throw new IllegalArgumentException("virtioBlkCount must be non-negative: " + virtioBlkCount);
+        if (config.ramSize < 0L) {
+            throw new IllegalArgumentException("ramSize must be non-negative: " + config.ramSize);
         }
+        if (config.virtioBlkCount < 0) {
+            throw new IllegalArgumentException("virtioBlkCount must be non-negative: " + config.virtioBlkCount);
+        }
+
+        final long ramBase = config.ramBase;
+        final long ramSize = config.ramSize;
+        final long initrdStart = config.initrdStart;
+        final long initrdEnd = config.initrdEnd;
+        final String bootargs = config.bootargs;
+        final int virtioBlkCount = config.virtioBlkCount;
+        final boolean virtioNetEnabled = config.virtioNetEnabled;
+        final boolean virtioConsoleEnabled = config.virtioConsoleEnabled;
+        final long framebufferBase = config.framebufferBase;
+        final int framebufferWidth = config.framebufferWidth;
+        final int framebufferHeight = config.framebufferHeight;
+        final boolean virtioInputEnabled = config.virtioInputEnabled;
+        final boolean virtioGpuEnabled = config.virtioGpuEnabled;
+        final boolean gfxAccelEnabled = config.gfxAccelEnabled;
+        final boolean ocBridgeEnabled = config.ocBridgeEnabled;
+        final boolean virtioScsiEnabled = config.virtioScsiEnabled;
+        final boolean edk2Mode = config.edk2Mode;
+        final boolean emitPflash = edk2Mode || config.pflashEnabled;
+        final boolean emitFwCfg = edk2Mode || config.fwCfgEnabled;
+        final boolean emitGoldfishRtc = edk2Mode || config.goldfishRtcEnabled;
 
         FdtWriter w = new FdtWriter();
 
@@ -361,11 +528,11 @@ public final class DeviceTreeBuilder {
             w.propU32("#size-cells", 2);
             w.propEmpty("ranges");
         }
-        if (bootargs != null && !bootargs.isEmpty()) {
+        if (!edk2Mode && bootargs != null && !bootargs.isEmpty()) {
             w.propString("bootargs", bootargs);
         }
         w.propString("stdout-path", "/soc/serial@" + Long.toHexString(Uart16550Device.BASE_ADDR));
-        if (initrdEnd > initrdStart) {
+        if (!edk2Mode && initrdEnd > initrdStart) {
             w.propU64("linux,initrd-start", initrdStart);
             w.propU64("linux,initrd-end", initrdEnd);
         }
@@ -394,6 +561,29 @@ public final class DeviceTreeBuilder {
         w.propU64Array("reg", ramBase, ramSize);
         w.endNode();
 
+        // /flash@20000000 (QEMU virt dual-region CFI01 PFlash0 code + PFlash1 vars)
+        if (emitPflash) {
+            w.beginNode("flash@" + Long.toHexString(PFlashCfi01Device.PFLASH0_BASE_ADDR));
+            w.propString("compatible", "cfi-flash");
+            w.propU64Array(
+                "reg",
+                PFlashCfi01Device.PFLASH0_BASE_ADDR,
+                PFlashCfi01Device.DEFAULT_SIZE,
+                PFlashCfi01Device.PFLASH1_BASE_ADDR,
+                PFlashCfi01Device.DEFAULT_SIZE);
+            w.propU32("bank-width", PFlashCfi01Device.BANK_WIDTH);
+            w.endNode();
+        }
+
+        // /fw-cfg@10100000 (QEMU fw_cfg MMIO + DMA)
+        if (emitFwCfg) {
+            w.beginNode("fw-cfg@" + Long.toHexString(QemuFwCfgMmioDevice.BASE_ADDR));
+            w.propString("compatible", "qemu,fw-cfg-mmio");
+            w.propU64Array("reg", QemuFwCfgMmioDevice.BASE_ADDR, QemuFwCfgMmioDevice.SIZE);
+            w.propEmpty("dma-coherent");
+            w.endNode();
+        }
+
         // /cpus
         w.beginNode("cpus");
         w.propU32("#address-cells", 1);
@@ -405,7 +595,7 @@ public final class DeviceTreeBuilder {
         w.propU32("reg", 0);
         w.propString("status", "okay");
         w.propString("compatible", "riscv");
-        w.propString("riscv,isa", "rv64imafdc");
+        w.propString("riscv,isa", edk2Mode ? ISA_EDK2 : ISA_LEGACY);
         w.propString("mmu-type", "riscv,sv39");
 
         w.beginNode("interrupt-controller");
@@ -461,6 +651,16 @@ public final class DeviceTreeBuilder {
         w.propU64Array("reg", SysconDevice.BASE_ADDR, SysconDevice.SIZE);
         w.propU32("phandle", PHANDLE_SYSCON);
         w.endNode();
+
+        // /soc/rtc@101000 (Goldfish RTC, PLIC IRQ 19)
+        if (emitGoldfishRtc) {
+            w.beginNode("rtc@" + Long.toHexString(GoldfishRtcDevice.BASE_ADDR));
+            w.propString("compatible", "google,goldfish-rtc");
+            w.propU64Array("reg", GoldfishRtcDevice.BASE_ADDR, GoldfishRtcDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", GoldfishRtcDevice.IRQ_NUM);
+            w.endNode();
+        }
 
         // /soc/virtio_mmio@10001000 ...
         for (int i = 0; i < virtioBlkCount; i++) {

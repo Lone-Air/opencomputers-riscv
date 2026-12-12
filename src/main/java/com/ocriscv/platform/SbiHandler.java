@@ -1,6 +1,9 @@
 package com.ocriscv.platform;
 
+import java.util.List;
+
 import com.ocriscv.cpu.CsrFile;
+import com.ocriscv.cpu.MemoryBus;
 import com.ocriscv.cpu.Mmu;
 import com.ocriscv.cpu.NativeExecutionSession;
 import com.ocriscv.cpu.RamMemory;
@@ -45,6 +48,8 @@ public final class SbiHandler {
 
     // SBI spec & implementation identity
     public static final long SBI_SPEC_VERSION_1_0 = 0x0100_0000L;
+    public static final long SBI_SPEC_VERSION_2_0 = 0x0200_0000L;
+    public static final long SBI_SPEC_VERSION = SBI_SPEC_VERSION_2_0;
     public static final long SBI_IMPL_ID = 0x4F43_5256L; // "OCRV"
     public static final long SBI_IMPL_VERSION = 0x0001_0000L;
 
@@ -230,7 +235,7 @@ public final class SbiHandler {
 
     private void handleBase(RiscVCpu cpu, long fid, long a0) {
         if (fid == 0L) {
-            setReturn(cpu, SBI_SUCCESS, SBI_SPEC_VERSION_1_0);
+            setReturn(cpu, SBI_SUCCESS, SBI_SPEC_VERSION);
         } else if (fid == 1L) {
             setReturn(cpu, SBI_SUCCESS, SBI_IMPL_ID);
         } else if (fid == 2L) {
@@ -348,8 +353,10 @@ public final class SbiHandler {
                 return;
             }
             RamMemory ram = cpu.getRam();
-            long offset = a1 - ram.getBaseAddress();
-            if (offset < 0L || a0 > ram.getSizeBytes() || offset > ram.getSizeBytes() - a0) {
+            MemoryBus bus = cpu.getBus();
+            boolean inRam = ram != null && isRangeWithin(a1, a0, ram.getBaseAddress(), ram.getSizeBytes());
+            boolean inPFlash = !inRam && isRangeWithinPFlash(bus, a1, a0);
+            if (!inRam && !inPFlash) {
                 setReturn(cpu, SBI_ERR_INVALID_ADDRESS, 0L);
                 return;
             }
@@ -359,7 +366,12 @@ public final class SbiHandler {
             try {
                 while (written < toWrite) {
                     int step = Math.min(chunkBuf.length, toWrite - written);
-                    ram.readBytes(a1 + (long) written, chunkBuf, 0, step);
+                    if (inRam) {
+                        ram.readBytes(a1 + (long) written, chunkBuf, 0, step);
+                    } else {
+                        byte[] busChunk = bus.readBytes(a1 + (long) written, step);
+                        System.arraycopy(busChunk, 0, chunkBuf, 0, step);
+                    }
                     if (uart != null) {
                         for (int i = 0; i < step; i++) {
                             uart.writeTxByte(chunkBuf[i] & 0xFF);
@@ -426,6 +438,28 @@ public final class SbiHandler {
         } else {
             setReturn(cpu, SBI_ERR_NOT_SUPPORTED, 0L);
         }
+    }
+
+    private static boolean isRangeWithin(long addr, long len, long base, long size) {
+        if (len < 0L || size <= 0L) {
+            return false;
+        }
+        long offset = addr - base;
+        return offset >= 0L && len <= size && offset <= size - len;
+    }
+
+    private static boolean isRangeWithinPFlash(MemoryBus bus, long addr, long len) {
+        if (!(bus instanceof PhysicalBus)) {
+            return false;
+        }
+        List<MmioDevice> devices = ((PhysicalBus) bus).getDevices();
+        for (int i = 0; i < devices.size(); i++) {
+            MmioDevice dev = devices.get(i);
+            if (dev instanceof PFlashCfi01Device && isRangeWithin(addr, len, dev.getBaseAddress(), dev.getSize())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static long readMachineCsr(RiscVCpu cpu, int csr) {

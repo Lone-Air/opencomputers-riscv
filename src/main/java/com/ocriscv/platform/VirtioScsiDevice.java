@@ -691,6 +691,8 @@ public final class VirtioScsiDevice implements MmioDevice {
     private int configGeneration;
     private int senseSize = DEFAULT_SENSE_SIZE;
     private int cdbSize = DEFAULT_CDB_SIZE;
+    private int rawSenseSizeConfig = DEFAULT_SENSE_SIZE;
+    private int rawCdbSizeConfig = DEFAULT_CDB_SIZE;
     private boolean eventsMissed;
 
     private volatile GuestEjectListener guestEjectListener;
@@ -1151,12 +1153,35 @@ public final class VirtioScsiDevice implements MmioDevice {
 
     @Override
     public void write8(long offset, int value) {
-        // VirtIO-MMIO control registers are 32-bit; config space writable fields are 32-bit.
+        synchronized (this) {
+            writeConfigByteLocked(offset, value & 0xFF);
+        }
     }
 
     @Override
     public void write16(long offset, int value) {
-        // VirtIO-MMIO control registers are 32-bit.
+        synchronized (this) {
+            writeConfigByteLocked(offset, value & 0xFF);
+            writeConfigByteLocked(offset + 1L, (value >>> 8) & 0xFF);
+        }
+    }
+
+    private void writeConfigByteLocked(long offset, int byteVal) {
+        if (offset >= REG_CONFIG_BASE + 20L && offset < REG_CONFIG_BASE + 24L) {
+            int shift = (int) ((offset - (REG_CONFIG_BASE + 20L)) * 8L);
+            rawSenseSizeConfig = (rawSenseSizeConfig & ~(0xFF << shift)) | ((byteVal & 0xFF) << shift);
+            if (rawSenseSizeConfig >= FIXED_SENSE_LEN && rawSenseSizeConfig <= 256) {
+                senseSize = rawSenseSizeConfig;
+            }
+            return;
+        }
+        if (offset >= REG_CONFIG_BASE + 24L && offset < REG_CONFIG_BASE + 28L) {
+            int shift = (int) ((offset - (REG_CONFIG_BASE + 24L)) * 8L);
+            rawCdbSizeConfig = (rawCdbSizeConfig & ~(0xFF << shift)) | ((byteVal & 0xFF) << shift);
+            if (rawCdbSizeConfig >= 16 && rawCdbSizeConfig <= 256) {
+                cdbSize = rawCdbSizeConfig;
+            }
+        }
     }
 
     @Override
@@ -1165,6 +1190,7 @@ public final class VirtioScsiDevice implements MmioDevice {
         synchronized (this) {
             if (offset == REG_CONFIG_BASE + 20L) {
                 // Driver may configure sense_size (clamped safely to [18, 256]).
+                rawSenseSizeConfig = value;
                 if (value >= FIXED_SENSE_LEN && value <= 256) {
                     senseSize = value;
                 }
@@ -1172,6 +1198,7 @@ public final class VirtioScsiDevice implements MmioDevice {
             }
             if (offset == REG_CONFIG_BASE + 24L) {
                 // Driver may configure cdb_size (clamped safely to [16, 256]).
+                rawCdbSizeConfig = value;
                 if (value >= 16 && value <= 256) {
                     cdbSize = value;
                 }
@@ -1630,6 +1657,8 @@ public final class VirtioScsiDevice implements MmioDevice {
         if (lunId != 0) {
             if (opcode == CDB_INQUIRY) {
                 executeInquiryUnsupportedLun(cdb, inStream, respHdrLen, dataInCap, res);
+            } else if (opcode == CDB_REQUEST_SENSE) {
+                executeRequestSenseUnsupportedLun(cdb, inStream, respHdrLen, dataInCap, res);
             } else {
                 res.setCheckCondition(
                     SENSE_ILLEGAL_REQUEST,
@@ -2040,6 +2069,18 @@ public final class VirtioScsiDevice implements MmioDevice {
         data[7] = (byte) (FIXED_SENSE_LEN - 8);
         data[12] = (byte) (asc & 0xFF);
         data[13] = (byte) (ascq & 0xFF);
+        writeDataInPayload(data, allocLen, inStream, respHdrLen, dataInCap, res);
+    }
+
+    private void executeRequestSenseUnsupportedLun(byte[] cdb, DescStream inStream, int respHdrLen, long dataInCap,
+        CmdResult res) throws TrapException {
+        int allocLen = cdb[4] & 0xFF;
+        byte[] data = new byte[FIXED_SENSE_LEN];
+        data[0] = 0x70;
+        data[2] = (byte) (SENSE_ILLEGAL_REQUEST & 0x0F);
+        data[7] = (byte) (FIXED_SENSE_LEN - 8);
+        data[12] = (byte) (ASC_LUN_NOT_SUPPORTED & 0xFF);
+        data[13] = 0x00;
         writeDataInPayload(data, allocLen, inStream, respHdrLen, dataInCap, res);
     }
 
@@ -3791,6 +3832,8 @@ public final class VirtioScsiDevice implements MmioDevice {
         interruptStatus = 0;
         senseSize = DEFAULT_SENSE_SIZE;
         cdbSize = DEFAULT_CDB_SIZE;
+        rawSenseSizeConfig = DEFAULT_SENSE_SIZE;
+        rawCdbSizeConfig = DEFAULT_CDB_SIZE;
         eventsMissed = false;
         pendingEvents.clear();
         pendingGuestEjects.clear();
@@ -3849,12 +3892,14 @@ public final class VirtioScsiDevice implements MmioDevice {
             int s = nbt.getInteger(NBT_SENSE_SIZE);
             if (s >= FIXED_SENSE_LEN && s <= 256) {
                 senseSize = s;
+                rawSenseSizeConfig = s;
             }
         }
         if (nbt.hasKey(NBT_CDB_SIZE)) {
             int c = nbt.getInteger(NBT_CDB_SIZE);
             if (c >= 16 && c <= 256) {
                 cdbSize = c;
+                rawCdbSizeConfig = c;
             }
         }
         eventsMissed = nbt.getBoolean(NBT_EVENTS_MISSED);

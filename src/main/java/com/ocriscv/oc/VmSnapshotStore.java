@@ -39,6 +39,7 @@ import com.ocriscv.OcRiscVMod;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.platform.FramebufferDevice;
 import com.ocriscv.platform.GfxAccelDevice;
+import com.ocriscv.storage.UefiNvramStore;
 
 /**
  * Atomic, streaming, crash-safe external VM snapshot store ({@code <worldSave>/ocriscv/snapshots/<uuid>.ocsnap}).
@@ -86,9 +87,20 @@ public final class VmSnapshotStore {
     public static final int SCSI_INLINE_SLOT_BASE = 1000;
     /** Reserved inline payload slot ID for full {@link GfxAccelDevice} external snapshot pixel buffers. */
     public static final int GFX_ACCEL_INLINE_SLOT = 2000;
+    /** Reserved inline payload slot ID for sparse TianoCore EDK II PFlash1 NVRAM state. */
+    public static final int PFLASH1_NVRAM_INLINE_SLOT = UefiNvramStore.PFLASH1_NVRAM_INLINE_SLOT;
     /** Optional backward-compatible metadata keys for the split VirtIO-Input tablet/pointer device (IRQ 18). */
     public static final String NBT_HAS_VIRTIO_INPUT_POINTER = "hasVirtioInputPointer";
     public static final String NBT_VIRTIO_INPUT_POINTER = "virtioInputPointer";
+    /** Optional backward-compatible metadata keys for TianoCore EDK II UEFI platform state (v0.16.0+). */
+    public static final String NBT_EDK2_MODE = "edk2Mode";
+    public static final String NBT_EDK2_OS_ENTERED = "edk2OsEntered";
+    public static final String NBT_EDK2_FIRMWARE_CRC32 = "edk2FirmwareCrc32";
+    public static final String NBT_EDK2_NVRAM_FILE_NAME = "edk2NvramFileName";
+    public static final String NBT_PFLASH0 = "pflash0";
+    public static final String NBT_PFLASH1 = "pflash1";
+    public static final String NBT_FW_CFG = "fwCfg";
+    public static final String NBT_GOLDFISH_RTC = "goldfishRtc";
 
     private static volatile File snapshotDirOverride;
 

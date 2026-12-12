@@ -955,7 +955,13 @@ public final class VirtioGpuDevice implements MmioDevice {
             VirtQueue q = selectedQueue();
             if (q != null) {
                 q.ready = (value != 0);
-                if (!q.ready) {
+                if (q.ready) {
+                    if (q.num <= 0) {
+                        // QEMU initializes virtqueue num = QUEUE_NUM_MAX on reset; EDK II
+                        // VirtioGpuDxe uses GetQueueNumMax() without writing REG_QUEUE_NUM.
+                        q.num = QUEUE_NUM_MAX;
+                    }
+                } else {
                     q.lastAvailIdx = 0;
                     q.lastUsedIdx = 0;
                 }
@@ -1671,6 +1677,7 @@ public final class VirtioGpuDevice implements MmioDevice {
         scanoutY = 0;
         scanoutW = 0;
         scanoutH = 0;
+        scanoutHasVisiblePixels = false;
         hasDirtyRegion = false;
         fullDirty = false;
         configureDirtyBitsetLocked(0, 0);
@@ -1776,6 +1783,9 @@ public final class VirtioGpuDevice implements MmioDevice {
         scanoutH = nbt.getInteger(NBT_SCANOUT_H);
         for (int i = 0; i < NUM_QUEUES; i++) {
             queues[i].load(nbt, i);
+            if (queues[i].ready && queues[i].num <= 0) {
+                queues[i].num = QUEUE_NUM_MAX;
+            }
         }
 
         if (nbt.hasKey(NBT_RESOURCES)) {

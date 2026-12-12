@@ -29,6 +29,13 @@ public final class OcRiscVConfig {
     public static final String DISK_FLUSH_MODE_STRICT = "STRICT";
     public static final String DEFAULT_DISK_FLUSH_MODE = DISK_FLUSH_MODE_COALESCED;
 
+    public static final String UEFI_ENGINE_BUILTIN = "builtin";
+    public static final String UEFI_ENGINE_EDK2 = "edk2";
+    public static final String DEFAULT_UEFI_ENGINE = UEFI_ENGINE_BUILTIN;
+    public static final int DEFAULT_UEFI_BOOT_TIMEOUT_SECONDS = 3;
+    public static final int MIN_UEFI_BOOT_TIMEOUT_SECONDS = 0;
+    public static final int MAX_UEFI_BOOT_TIMEOUT_SECONDS = 30;
+
     public static final int DEFAULT_T4_SCREEN_MAX_WIDTH = 8;
     public static final int DEFAULT_T4_SCREEN_MAX_HEIGHT = 6;
     public static final int MIN_T4_SCREEN_MAX_DIM = 1;
@@ -62,6 +69,8 @@ public final class OcRiscVConfig {
     public static int t4ScreenMaxWidth = DEFAULT_T4_SCREEN_MAX_WIDTH;
     public static int t4ScreenMaxHeight = DEFAULT_T4_SCREEN_MAX_HEIGHT;
     public static int t4PixelsPerBlock = DEFAULT_T4_PIXELS_PER_BLOCK;
+    public static String defaultUefiEngine = DEFAULT_UEFI_ENGINE;
+    public static int uefiBootTimeoutSeconds = DEFAULT_UEFI_BOOT_TIMEOUT_SECONDS;
 
     private OcRiscVConfig() {}
 
@@ -97,6 +106,27 @@ public final class OcRiscVConfig {
             return DISK_FLUSH_MODE_STRICT;
         }
         return DISK_FLUSH_MODE_COALESCED;
+    }
+
+    public static String normalizeUefiEngine(String raw) {
+        if (UEFI_ENGINE_EDK2.equalsIgnoreCase(raw)) {
+            return UEFI_ENGINE_EDK2;
+        }
+        return UEFI_ENGINE_BUILTIN;
+    }
+
+    public static boolean isEdk2DefaultUefiEngine() {
+        return UEFI_ENGINE_EDK2.equalsIgnoreCase(defaultUefiEngine);
+    }
+
+    public static int getUefiBootTimeoutSecondsClamped() {
+        return Math.max(
+            MIN_UEFI_BOOT_TIMEOUT_SECONDS,
+            Math.min(MAX_UEFI_BOOT_TIMEOUT_SECONDS, uefiBootTimeoutSeconds));
+    }
+
+    public static int getUefiBootTimeoutMillis() {
+        return getUefiBootTimeoutSecondsClamped() * 1000;
     }
 
     public static void synchronizeConfiguration(File configFile) {
@@ -216,6 +246,22 @@ public final class OcRiscVConfig {
             MIN_T4_PIXELS_PER_BLOCK,
             MAX_T4_PIXELS_PER_BLOCK,
             "Target base pixels per block for Tier 4 Screen multiblock auto-resolution scaling (clamped to <= 1920x1200, default: 512).");
+
+        String rawUefiEngine = cfg.getString(
+            "defaultUefiEngine",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_UEFI_ENGINE,
+            "Default UEFI firmware engine for EEPROM (RISC-V Linux) ('OCLINUX1') when RAM >= 64 MiB and UEFI media is present: 'builtin' (default fast HLE UEFI) or 'edk2' (opt-in TianoCore EDK II UEFI). EEPROM (EDK II UEFI) ('OCEDK2V1') always uses TianoCore EDK II.",
+            new String[] { UEFI_ENGINE_BUILTIN, UEFI_ENGINE_EDK2 });
+        defaultUefiEngine = normalizeUefiEngine(rawUefiEngine);
+
+        uefiBootTimeoutSeconds = cfg.getInt(
+            "uefiBootTimeoutSeconds",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_UEFI_BOOT_TIMEOUT_SECONDS,
+            MIN_UEFI_BOOT_TIMEOUT_SECONDS,
+            MAX_UEFI_BOOT_TIMEOUT_SECONDS,
+            "Boot menu wait timeout in seconds exposed to TianoCore EDK II UEFI via fw_cfg etc/boot-menu-wait (0..30, default: 3).");
 
         boolean migrated = false;
         if (readConfigVersion < CURRENT_CONFIG_VERSION) {

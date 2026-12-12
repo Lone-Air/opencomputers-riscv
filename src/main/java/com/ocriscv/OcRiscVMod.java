@@ -93,6 +93,7 @@ public class OcRiscVMod {
     public static final String BIOS_RESOURCE_PATH = "/assets/" + MODID + "/roms/riscv_bios.bin";
     public static final String BIOS_EEPROM_NAME = "EEPROM (RISC-V BIOS)";
     public static final String LINUX_BOOT_EEPROM_NAME = "EEPROM (RISC-V Linux)";
+    public static final String EDK2_UEFI_EEPROM_NAME = "EEPROM (EDK II UEFI)";
     public static final String RISCOS_FLOPPY_NAME = "RiscOS (RISC-V)";
     public static final String LIBOC_SDK_FLOPPY_NAME = "OC-RISC-V C SDK (liboc)";
 
@@ -251,6 +252,7 @@ public class OcRiscVMod {
 
         registerBuiltInBios();
         registerLinuxBootEeprom();
+        registerEdk2UefiEeprom();
         registerRiscOsFloppy();
         registerLibocSdkFloppy();
         registerOpticalAndStorageRecipes();
@@ -273,6 +275,7 @@ public class OcRiscVMod {
         serverStopping = true;
         RiscVArchitecture.markAllActiveVmChunksModifiedForShutdown();
         RiscVArchitecture.beginAutosaveCooperativeYield(10_000_000_000L);
+        RiscVArchitecture.flushAllUefiNvramOnServerThread(true);
         SparseDiskBlockBackend.flushAllCoalescedSyncs();
     }
 
@@ -281,6 +284,7 @@ public class OcRiscVMod {
         serverStopping = false;
         ScreenT4Packets.clearServerTasks();
         RiscVArchitecture.endAutosaveCooperativeYield();
+        RiscVArchitecture.flushAllUefiNvramOnServerThread(true);
         SparseDiskBlockBackend.flushAllCoalescedSyncs();
     }
 
@@ -356,6 +360,7 @@ public class OcRiscVMod {
                 RiscVArchitecture.flushAllPendingConsolesOnServerThread();
                 RiscVArchitecture.drainAllOcBridgesOnServerThread();
                 RiscVArchitecture.syncAllScsiStorageOnServerThread();
+                RiscVArchitecture.flushAllUefiNvramOnServerThread(false);
             }
         }
 
@@ -400,6 +405,25 @@ public class OcRiscVMod {
                     linuxEeprom.copy(),
                     emptyEeprom,
                     new ItemStack(net.minecraft.init.Items.compass));
+            }
+        }
+    }
+
+    private void registerEdk2UefiEeprom() {
+        byte[] magic = RiscVArchitecture.EDK2_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII);
+        ItemStack edk2Eeprom = Items.registerEEPROM(EDK2_UEFI_EEPROM_NAME, magic, null, false);
+        LOG.info("Registered OpenComputers EEPROM '{}' ({} bytes)", EDK2_UEFI_EEPROM_NAME, magic.length);
+
+        ItemInfo baseEeprom = Items.get("eeprom");
+        if (edk2Eeprom != null && baseEeprom != null) {
+            ItemStack anyEeprom = baseEeprom.createItemStack(1);
+            if (anyEeprom != null) {
+                // Shapeless recipe matches ANY OC EEPROM (blank, Lua BIOS, RISC-V BIOS, or RISC-V Linux)
+                // because Minecraft ShapelessRecipes matches Item + metadata damage while ignoring NBT.
+                GameRegistry.addShapelessRecipe(
+                    edk2Eeprom.copy(),
+                    anyEeprom,
+                    new ItemStack(net.minecraft.init.Items.repeater));
             }
         }
     }

@@ -529,12 +529,12 @@ public class VirtPlatformTest {
         long startPc = ram.getBaseAddress();
         cpu.reset(startPc);
 
-        // Base: get spec version (1.0)
+        // Base: get spec version (2.0)
         cpu.setReg(RiscVCpu.REG_A7, SbiHandler.EID_BASE);
         cpu.setReg(RiscVCpu.REG_A6, 0L);
         assertEquals(SbiHandler.Action.CONTINUE, sbi.handle(cpu));
         assertEquals(SbiHandler.SBI_SUCCESS, cpu.getReg(RiscVCpu.REG_A0));
-        assertEquals(SbiHandler.SBI_SPEC_VERSION_1_0, cpu.getReg(RiscVCpu.REG_A1));
+        assertEquals(SbiHandler.SBI_SPEC_VERSION_2_0, cpu.getReg(RiscVCpu.REG_A1));
         assertEquals(startPc + 4L, cpu.getPc());
 
         // Base: probe supported & unsupported extensions

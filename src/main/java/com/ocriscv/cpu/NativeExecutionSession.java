@@ -6,6 +6,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 import com.ocriscv.platform.ClintDevice;
 import com.ocriscv.platform.MmioDevice;
+import com.ocriscv.platform.PFlashCfi01Device;
 import com.ocriscv.platform.PhysicalBus;
 import com.ocriscv.platform.PlicDevice;
 import com.ocriscv.platform.SysconDevice;
@@ -78,6 +79,9 @@ public final class NativeExecutionSession implements AutoCloseable {
     }
 
     private final Object vramLock = new Object();
+    private final Object pflashLock = new Object();
+    private final PFlashCfi01Device[] attachedPFlash = new PFlashCfi01Device[NativeCpuBridge.MAX_PFLASH_SLOTS];
+    private final PFlashCfi01Device.PFlashMirrorListener[] attachedPFlashListeners = new PFlashCfi01Device.PFlashMirrorListener[NativeCpuBridge.MAX_PFLASH_SLOTS];
     private final HandleGuard handleGuard;
 
     // Reusable per-session scratch arrays to avoid heap allocation in hot execution slices.
@@ -119,6 +123,11 @@ public final class NativeExecutionSession implements AutoCloseable {
         handleGuard.lock.writeLock()
             .lock();
         try {
+            synchronized (pflashLock) {
+                for (int s = 0; s < NativeCpuBridge.MAX_PFLASH_SLOTS; s++) {
+                    detachPFlashListenerLocked(s);
+                }
+            }
             synchronized (vramLock) {
                 long h = handleGuard.handle;
                 if (h != 0L) {
@@ -347,6 +356,179 @@ public final class NativeExecutionSession implements AutoCloseable {
             handleGuard.lock.readLock()
                 .unlock();
         }
+    }
+
+    /**
+     * Attaches a {@link PFlashCfi01Device} to native read-array mirror slot {@code slot}
+     * ({@code 0} = PFlash0 firmware ROM, {@code 1} = PFlash1 NVRAM), populating sparse 64 KiB
+     * chunks and registering a {@link PFlashCfi01Device.PFlashMirrorListener} to keep the native
+     * SoftMMU and TCG-JIT coherent across CFI mode switches, erases, and writes.
+     */
+    public void attachPFlash(final int slot, PFlashCfi01Device device) {
+        validatePFlashSlot(slot);
+        if (device == null) {
+            detachPFlash(slot);
+            return;
+        }
+        if (!NativeLoader.isAvailable()) {
+            return;
+        }
+        // Strict lock order: device monitor -> handleGuard.lock -> pflashLock (prevents AB-BA deadlock).
+        synchronized (device) {
+            int sizeBytes = device.getSizeBytes();
+            int numChunks = sizeBytes >>> 16;
+            byte[] defaultFills = new byte[numChunks];
+            for (int c = 0; c < numChunks; c++) {
+                int firstPage = c * PFlashCfi01Device.PAGES_PER_64K;
+                boolean uniform = device.isPageUniform(firstPage);
+                byte fill = uniform ? device.readRawByte(firstPage << PFlashCfi01Device.PAGE_SHIFT) : (byte) 0xFF;
+                if (uniform) {
+                    for (int k = 1; k < PFlashCfi01Device.PAGES_PER_64K; k++) {
+                        int p = firstPage + k;
+                        if (!device.isPageUniform(p) || device.readRawByte(p << PFlashCfi01Device.PAGE_SHIFT) != fill) {
+                            uniform = false;
+                            break;
+                        }
+                    }
+                }
+                defaultFills[c] = uniform ? fill : (byte) 0xFF;
+            }
+            boolean initialArrayMode = device.isArrayMode();
+
+            handleGuard.lock.readLock()
+                .lock();
+            try {
+                synchronized (pflashLock) {
+                    final long h = handleGuard.handle;
+                    if (h == 0L) {
+                        return;
+                    }
+                    detachPFlashListenerLocked(slot);
+                    NativeCpuBridge.configurePFlash(h, slot, device.getBaseAddress(), sizeBytes, defaultFills);
+                    device.visit64kChunks(new PFlashCfi01Device.Page64kVisitor() {
+
+                        @Override
+                        public void visitChunk64k(int chunkIndex, int offset, boolean uniform, byte fillByte,
+                            byte[] data) {
+                            if (!uniform && data != null) {
+                                NativeCpuBridge.patchPFlash(h, slot, offset, data, 0, data.length);
+                            }
+                        }
+                    });
+                    if (!initialArrayMode) {
+                        NativeCpuBridge.setPFlashArrayMode(h, slot, false);
+                    }
+                    PFlashCfi01Device.PFlashMirrorListener listener = createPFlashMirrorListener(slot);
+                    attachedPFlash[slot] = device;
+                    attachedPFlashListeners[slot] = listener;
+                    device.setMirrorListener(listener);
+                }
+            } finally {
+                handleGuard.lock.readLock()
+                    .unlock();
+            }
+        }
+    }
+
+    /**
+     * Detaches any {@link PFlashCfi01Device} from native mirror slot {@code slot}, clears its
+     * mirror listener, and releases the native slot backing chunks.
+     */
+    public void detachPFlash(int slot) {
+        validatePFlashSlot(slot);
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            synchronized (pflashLock) {
+                detachPFlashListenerLocked(slot);
+                long h = handleGuard.handle;
+                if (h != 0L) {
+                    NativeCpuBridge.configurePFlash(h, slot, 0L, 0L, null);
+                }
+            }
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    private static void validatePFlashSlot(int slot) {
+        if (slot < 0 || slot >= NativeCpuBridge.MAX_PFLASH_SLOTS) {
+            throw new IllegalArgumentException(
+                "PFlash slot out of range [0.." + (NativeCpuBridge.MAX_PFLASH_SLOTS - 1) + "]: " + slot);
+        }
+    }
+
+    private void detachPFlashListenerLocked(int slot) {
+        PFlashCfi01Device prev = attachedPFlash[slot];
+        PFlashCfi01Device.PFlashMirrorListener prevListener = attachedPFlashListeners[slot];
+        attachedPFlash[slot] = null;
+        attachedPFlashListeners[slot] = null;
+        if (prev != null && prev.getMirrorListener() == prevListener) {
+            prev.setMirrorListener(null);
+        }
+    }
+
+    private PFlashCfi01Device.PFlashMirrorListener createPFlashMirrorListener(final int slot) {
+        return new PFlashCfi01Device.PFlashMirrorListener() {
+
+            @Override
+            public void onArrayModeChanged(boolean arrayMode) {
+                handleGuard.lock.readLock()
+                    .lock();
+                try {
+                    synchronized (pflashLock) {
+                        long h = handleGuard.handle;
+                        if (h != 0L && attachedPFlashListeners[slot] == this) {
+                            NativeCpuBridge.setPFlashArrayMode(h, slot, arrayMode);
+                        }
+                    }
+                } finally {
+                    handleGuard.lock.readLock()
+                        .unlock();
+                }
+            }
+
+            @Override
+            public void onBytesModified(int offset, byte[] data) {
+                if (data == null || data.length == 0) {
+                    return;
+                }
+                handleGuard.lock.readLock()
+                    .lock();
+                try {
+                    synchronized (pflashLock) {
+                        long h = handleGuard.handle;
+                        if (h != 0L && attachedPFlashListeners[slot] == this) {
+                            NativeCpuBridge.patchPFlash(h, slot, offset, data, 0, data.length);
+                        }
+                    }
+                } finally {
+                    handleGuard.lock.readLock()
+                        .unlock();
+                }
+            }
+
+            @Override
+            public void onRangeFilled(int offset, int len, byte fillByte) {
+                if (len <= 0) {
+                    return;
+                }
+                handleGuard.lock.readLock()
+                    .lock();
+                try {
+                    synchronized (pflashLock) {
+                        long h = handleGuard.handle;
+                        if (h != 0L && attachedPFlashListeners[slot] == this) {
+                            NativeCpuBridge.fillPFlash(h, slot, offset, len, fillByte);
+                        }
+                    }
+                } finally {
+                    handleGuard.lock.readLock()
+                        .unlock();
+                }
+            }
+        };
     }
 
     private void packCpuState(RiscVCpu cpu) {

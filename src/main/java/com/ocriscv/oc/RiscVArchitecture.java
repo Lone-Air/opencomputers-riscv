@@ -37,6 +37,7 @@ import net.minecraft.world.gen.ChunkProviderServer;
 
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
+import com.ocriscv.cpu.CsrFile;
 import com.ocriscv.cpu.ElfLoader;
 import com.ocriscv.cpu.NativeCpuBridge;
 import com.ocriscv.cpu.NativeExecutionSession;
@@ -61,12 +62,16 @@ import com.ocriscv.optical.TileEntityOpticalBurner;
 import com.ocriscv.optical.TileEntityOpticalDrive;
 import com.ocriscv.platform.ClintDevice;
 import com.ocriscv.platform.DeviceTreeBuilder;
+import com.ocriscv.platform.Edk2FirmwareAssets;
 import com.ocriscv.platform.FramebufferDevice;
 import com.ocriscv.platform.GfxAccelDevice;
+import com.ocriscv.platform.GoldfishRtcDevice;
 import com.ocriscv.platform.OcFloppyBlockBackend;
 import com.ocriscv.platform.OpticalScsiMediaBackend;
+import com.ocriscv.platform.PFlashCfi01Device;
 import com.ocriscv.platform.PhysicalBus;
 import com.ocriscv.platform.PlicDevice;
+import com.ocriscv.platform.QemuFwCfgMmioDevice;
 import com.ocriscv.platform.SbiHandler;
 import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.platform.SysconDevice;
@@ -79,6 +84,7 @@ import com.ocriscv.platform.VirtioInputDevice;
 import com.ocriscv.platform.VirtioNetDevice;
 import com.ocriscv.platform.VirtioOcBridgeDevice;
 import com.ocriscv.platform.VirtioScsiDevice;
+import com.ocriscv.storage.UefiNvramStore;
 
 import li.cil.oc.api.Driver;
 import li.cil.oc.api.driver.Item;
@@ -108,8 +114,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     public static final String ARCHITECTURE_NAME = "RISC-V (RV64GC)";
     public static final String LINUX_BOOT_MAGIC_STRING = "OCLINUX1";
+    public static final String EDK2_BOOT_MAGIC_STRING = "OCEDK2V1";
+    public static final long MIN_EDK2_RAM_BYTES = 64L * 1024L * 1024L;
+    private static final long EDK2_DTB_TOP_OFFSET = 0x20_0000L;
+    private static final long NVRAM_COALESCE_NANOS = 500_000_000L;
 
     private static final byte[] LINUX_BOOT_MAGIC = LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] EDK2_BOOT_MAGIC = EDK2_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII);
     private static final String NBT_ROOT = "ocRiscV";
     private static final int MAX_STRING_ARG_LEN = 64 * 1024;
     private static final int MAX_INVOKE_ARGS_LEN = 256 * 1024;
@@ -193,6 +204,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         private final String fallbackReason;
         private final boolean linuxMode;
         private final boolean uefiActive;
+        private final boolean edk2Mode;
         private final double recentMips;
         private final double dutyCyclePercent;
         private final long totalSteps;
@@ -210,6 +222,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 fallbackReason,
                 linuxMode,
                 uefiActive,
+                false,
                 recentMips,
                 0.0,
                 totalSteps,
@@ -228,6 +241,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 fallbackReason,
                 linuxMode,
                 uefiActive,
+                false,
                 recentMips,
                 dutyCyclePercent,
                 totalSteps,
@@ -241,10 +255,30 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         public ExecutionDiagnostics(ExecutionMode mode, String fallbackReason, boolean linuxMode, boolean uefiActive,
             double recentMips, double dutyCyclePercent, long totalSteps, long jitExecSteps, long jitFallbackSteps,
             long jitVmExitSteps, int jitTbCount, long jitFlushCount) {
+            this(
+                mode,
+                fallbackReason,
+                linuxMode,
+                uefiActive,
+                false,
+                recentMips,
+                dutyCyclePercent,
+                totalSteps,
+                jitExecSteps,
+                jitFallbackSteps,
+                jitVmExitSteps,
+                jitTbCount,
+                jitFlushCount);
+        }
+
+        public ExecutionDiagnostics(ExecutionMode mode, String fallbackReason, boolean linuxMode, boolean uefiActive,
+            boolean edk2Mode, double recentMips, double dutyCyclePercent, long totalSteps, long jitExecSteps,
+            long jitFallbackSteps, long jitVmExitSteps, int jitTbCount, long jitFlushCount) {
             this.mode = mode;
             this.fallbackReason = fallbackReason;
             this.linuxMode = linuxMode;
             this.uefiActive = uefiActive;
+            this.edk2Mode = edk2Mode;
             this.recentMips = recentMips;
             this.dutyCyclePercent = dutyCyclePercent;
             this.totalSteps = totalSteps;
@@ -270,6 +304,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         public boolean isUefiActive() {
             return uefiActive;
+        }
+
+        public boolean isEdk2Mode() {
+            return edk2Mode;
         }
 
         public double getRecentMips() {
@@ -769,7 +807,34 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 MachineHost host = arch.machine.host();
                 if (host != null && host.world() == world) {
                     arch.flushVirtioBlocks(true);
+                    arch.flushUefiNvram(true);
                 }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * Flushes dirty EDK II UEFI NVRAM ({@code PFlash1} -&gt; {@code <worldSave>/ocriscv/uefi_vars/*.vars})
+     * across all active RISC-V machines. When {@code forceSync} is {@code false}, coalesces writes
+     * for {@value #NVRAM_COALESCE_NANOS} ns (~500 ms) after the most recent CFI write/erase; when
+     * {@code true}, persists all dirty NVRAM synchronously immediately.
+     */
+    public static void flushAllUefiNvramOnServerThread(boolean forceSync) {
+        List<RiscVArchitecture> snapshot;
+        synchronized (ACTIVE_ARCHITECTURES) {
+            expungeStaleArchitecturesLocked();
+            if (ACTIVE_ARCHITECTURES.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<RiscVArchitecture>(ACTIVE_ARCHITECTURES.values());
+        }
+        for (int i = 0; i < snapshot.size(); i++) {
+            RiscVArchitecture arch = snapshot.get(i);
+            if (arch == null || !arch.edk2Mode) {
+                continue;
+            }
+            try {
+                arch.flushUefiNvram(forceSync);
             } catch (Throwable ignored) {}
         }
     }
@@ -801,6 +866,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private volatile boolean virtioConsoleLastTx;
     private SbiHandler sbiHandler;
     private volatile UefiFirmware uefiFirmware;
+    private PFlashCfi01Device pflash0;
+    private PFlashCfi01Device pflash1;
+    private QemuFwCfgMmioDevice fwCfg;
+    private GoldfishRtcDevice goldfishRtc;
+    private volatile File edk2NvramFile;
+    private volatile String edk2NvramFileName;
+    private final Object edk2NvramIoLock = new Object();
     private volatile OcConsoleBridge consoleBridge;
     private final List<VirtioBlockDevice> virtioBlocks = new ArrayList<VirtioBlockDevice>();
     private final List<VmSnapshotStore.BlockSlotMeta> virtioBlockMetas = new ArrayList<VmSnapshotStore.BlockSlotMeta>();
@@ -867,6 +939,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private long installedMemoryBytes;
     private boolean initialized;
     private volatile boolean linuxMode;
+    private volatile boolean edk2Mode;
+    private volatile boolean edk2OsEntered;
 
     private final Object telemetryLock = new Object();
     private volatile ExecutionMode activeExecutionMode = ExecutionMode.JAVA_INTERPRETER;
@@ -998,12 +1072,62 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return linuxMode;
     }
 
+    public boolean isEdk2Mode() {
+        return edk2Mode;
+    }
+
+    public boolean isEdk2OsEntered() {
+        return edk2OsEntered;
+    }
+
+    /**
+     * Returns {@code true} while genuine TianoCore EDK II UEFI is executing pre-OS firmware /
+     * bootloader code in low-half VA ({@code (pc & (1L << 63)) == 0L}) prior to the guest OS
+     * kernel jumping into high-half VA ({@code 0xFFFF_FF...}).
+     *
+     * <p>
+     * Unlike {@code satp == 0}, this remains accurate throughout DXE, BDS, Setup TUI, and GRUB2
+     * after {@code CpuDxeRiscV64} enables identity-mapped Sv39 paging, and stays permanently
+     * {@code false} once Linux enters high-half VA (even when Linux later runs U-mode user processes
+     * in low VA).
+     */
+    public boolean isEdk2PreOsActive() {
+        if (!this.edk2Mode || this.edk2OsEntered) {
+            return false;
+        }
+        RiscVCpu c = this.cpu;
+        return c != null && (c.getPc() & (1L << 63)) == 0L;
+    }
+
     public boolean isUefiActive() {
+        if (this.edk2Mode) {
+            return isEdk2PreOsActive();
+        }
         return uefiFirmware != null && !uefiFirmware.isBootServicesExited();
     }
 
     public UefiFirmware getUefiFirmware() {
         return uefiFirmware;
+    }
+
+    public PFlashCfi01Device getPFlash0() {
+        return pflash0;
+    }
+
+    public PFlashCfi01Device getPFlash1() {
+        return pflash1;
+    }
+
+    public QemuFwCfgMmioDevice getFwCfg() {
+        return fwCfg;
+    }
+
+    public GoldfishRtcDevice getGoldfishRtc() {
+        return goldfishRtc;
+    }
+
+    public File getEdk2NvramFile() {
+        return edk2NvramFile;
     }
 
     public RiscVCpu getCpu() {
@@ -1191,6 +1315,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 activeFallbackReason,
                 linuxMode,
                 isUefiActive(),
+                edk2Mode,
                 recentMips,
                 dutyPct,
                 totalStepsExecuted,
@@ -1352,7 +1477,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (uefi != null && !uefi.isBootServicesExited()) {
             return false;
         }
-        if (this.linuxMode) {
+        if (this.linuxMode || this.edk2Mode) {
             return true;
         }
         long allocatedRamBytes = (long) localCpu.getRam()
@@ -1366,6 +1491,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private void initPlatform(RamMemory ram) {
         detachScreenT4Display(true);
+        detachEdk2Devices(false);
         closeNativeSession();
         detachOcBridge();
         closeVirtioBlocks();
@@ -1524,6 +1650,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         if (virtioOcBridge != null) {
             virtioOcBridge.poll();
+        }
+        if (goldfishRtc != null) {
+            goldfishRtc.tick();
         }
     }
 
@@ -2084,7 +2213,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         VirtioConsoleDevice hvc = this.virtioConsole;
         Uart16550Device u = this.uart;
-        boolean routeToHvc = hvc != null && hvc.isDriverReady()
+        boolean routeToHvc = !isEdk2PreOsActive() && hvc != null
+            && hvc.isDriverReady()
             && hvc.hasTxActivity()
             && (virtioConsoleLastTx || u == null || !u.isRxIrqEnabled());
         int rxCapacity;
@@ -2299,7 +2429,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private OcConsoleBridge.ReplySink getActiveConsoleSink(final boolean deferNativeRam) {
         final VirtioConsoleDevice hvc = this.virtioConsole;
         final Uart16550Device u = this.uart;
-        boolean routeToHvc = hvc != null && hvc.isDriverReady()
+        boolean routeToHvc = !isEdk2PreOsActive() && hvc != null
+            && hvc.isDriverReady()
             && hvc.hasTxActivity()
             && (virtioConsoleLastTx || u == null || !u.isRxIrqEnabled());
         if (routeToHvc) {
@@ -2731,6 +2862,120 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
+    private File resolveOrEnsureEdk2NvramFile() {
+        File existing = this.edk2NvramFile;
+        if (existing != null) {
+            return existing;
+        }
+        File dir = UefiNvramStore.resolveNvramDirectory(collectAttachedHostFiles());
+        if (dir == null) {
+            return null;
+        }
+        String name = this.edk2NvramFileName;
+        if (name == null || name.isEmpty()) {
+            name = UefiNvramStore.buildNvramFileName(resolveMachineAddress());
+        }
+        File resolved = UefiNvramStore.resolveSafeNvramFile(dir, name);
+        if (resolved == null) {
+            name = UefiNvramStore.buildNvramFileName(resolveMachineAddress());
+            resolved = UefiNvramStore.resolveSafeNvramFile(dir, name);
+        }
+        if (resolved != null) {
+            this.edk2NvramFileName = name;
+            this.edk2NvramFile = resolved;
+        }
+        return resolved;
+    }
+
+    /**
+     * Persists dirty EDK II {@code PFlash1} NVRAM state atomically to
+     * {@code <worldSave>/ocriscv/uefi_vars/<sanitizedMachineAddr>.vars}.
+     *
+     * <p>
+     * Dirty-gated: returns {@code false} immediately when {@code PFlash1} has no unwritten
+     * CFI01 writes/erases. When {@code forceSync} is {@code false}, coalesces writes for ~500 ms
+     * after the last CFI mutation to avoid per-write fsync churn during Setup/BDS bursts.
+     */
+    public boolean flushUefiNvram(boolean forceSync) {
+        PFlashCfi01Device nv = this.pflash1;
+        if (!this.edk2Mode || nv == null || !nv.isDirty()) {
+            return false;
+        }
+        if (!forceSync) {
+            long elapsed = System.nanoTime() - nv.getLastDirtyNanos();
+            if (elapsed < NVRAM_COALESCE_NANOS) {
+                return false;
+            }
+        }
+        File target = resolveOrEnsureEdk2NvramFile();
+        if (target == null) {
+            return false;
+        }
+        synchronized (edk2NvramIoLock) {
+            if (!nv.isDirty()) {
+                return false;
+            }
+            try {
+                UefiNvramStore.saveAtomic(target, nv);
+                return true;
+            } catch (IOException e) {
+                OcRiscVMod.LOG.warn(
+                    "Failed to persist UEFI NVRAM '{}' for machine {}: {}",
+                    target,
+                    resolveMachineAddress(),
+                    e.getMessage());
+                return false;
+            }
+        }
+    }
+
+    private void detachEdk2Devices(boolean flushNvram) {
+        if (flushNvram) {
+            flushUefiNvram(true);
+        }
+        NativeExecutionSession session = this.nativeSession;
+        if (session != null && session.isOpen()) {
+            session.detachPFlash(0);
+            session.detachPFlash(1);
+        }
+        this.pflash0 = null;
+        this.pflash1 = null;
+        this.fwCfg = null;
+        this.goldfishRtc = null;
+        this.edk2NvramFile = null;
+        this.edk2NvramFileName = null;
+        this.edk2Mode = false;
+        this.edk2OsEntered = false;
+        OcConsoleBridge bridge = this.consoleBridge;
+        if (bridge != null) {
+            bridge.setAllowGuestWindowResize(false);
+        }
+    }
+
+    /**
+     * Detects the one-way low-VA -&gt; high-VA ({@code 0xFFFF_FF...}) OS kernel takeover transition
+     * under EDK II UEFI, latching {@link #edk2OsEntered} and clearing any stale firmware
+     * {@code VirtioGpuDxe} scanout before Linux probes {@code virtio-gpu.ko}.
+     */
+    private void updateEdk2OsTransition() {
+        if (!this.edk2Mode || this.edk2OsEntered) {
+            return;
+        }
+        RiscVCpu c = this.cpu;
+        if (c != null && (c.getPc() & (1L << 63)) != 0L) {
+            this.edk2OsEntered = true;
+            OcConsoleBridge bridge = this.consoleBridge;
+            if (bridge != null) {
+                bridge.restorePhysicalSize();
+                this.pendingConsoleResolutionSync = true;
+            }
+            VirtioGpuDevice gpu = this.virtioGpu;
+            if (gpu != null && gpu.hasActiveScanout()) {
+                gpu.reset();
+            }
+        }
+    }
+
     private static void flushBackend(VirtioBlockDevice.BlockBackend backend, boolean forceSync) {
         if (backend == null || backend.isReadOnly()) {
             return;
@@ -2851,10 +3096,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     public void close() {
         clearPendingPasteQueues(true);
         unregisterActiveArchitecture(this.machine, this);
-        // Ensure any dirty virtual disk buffers are synchronously persisted before teardown.
+        // Ensure any dirty virtual disk buffers and UEFI NVRAM are synchronously persisted before teardown.
         flushVirtioBlocks(true);
+        flushUefiNvram(true);
         detachScreenT4Display(
             !(pendingUnloadSnapshot || snapshotWrittenThisLifecycle || OcRiscVMod.isServerStopping()));
+        detachEdk2Devices(false);
         closeNativeSession();
         detachOcBridge();
         closeVirtioBlocks();
@@ -2929,7 +3176,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     pendingSync.result = machine.invoke(pendingSync.address, "get", new Object[0]);
                     break;
                 case LINUX_BOOT_SCAN:
-                    pendingSync.linuxScan = performLinuxBootScan(pendingSync.address, pendingSync.cmdlineOverride);
+                    pendingSync.linuxScan = performLinuxBootScan(
+                        pendingSync.address,
+                        pendingSync.cmdlineOverride,
+                        pendingSync.forceEdk2);
                     break;
                 case RESTORE_SNAPSHOT:
                     tryRestorePendingExternalSnapshot(pendingSync.finalRestoreAttempt);
@@ -3424,6 +3674,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 if (!unlimited) {
                     remaining -= chunkSteps;
                 }
+                updateEdk2OsTransition();
                 long nowNanos = System.nanoTime();
                 clint.advanceFromWallClock(nowNanos, chunkSteps > 0 ? 1L : 0L, cpu.getCsrs());
                 drainLinuxSignals();
@@ -3498,6 +3749,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     return finishLinuxShutdown(reboot);
                 }
 
+                updateEdk2OsTransition();
                 long nowNanos = System.nanoTime();
                 clint.advanceFromWallClock(nowNanos, res.stepsExecuted > 0 ? 1L : 0L, cpu.getCsrs());
                 drainLinuxSignals();
@@ -3685,11 +3937,17 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
 
             // Detect live T4 screen resolution changes (multiblock expand/shrink, GUI Res button, OC setResolution,
-            // or snapshot/world reload).
+            // or snapshot/world reload). Compare physical dimensions and gate textDimMismatch on
+            // !isGuestWindowResized() so EDK II XTWINOPS 8 virtual buffers (e.g. 240x56) never cause
+            // 20 Hz full-frame repaints on a static screen.
             int resGen = t4Buf.getResolutionGeneration();
-            boolean textDimMismatch = !hasClassicDisplay
-                && (bridge.getWidth() != t4Buf.getTextColumns() || bridge.getHeight() != t4Buf.getTextRows());
-            boolean resChanged = (resGen != this.lastScreenT4ResGen) || textDimMismatch;
+            int t4Cols = t4Buf.getTextColumns();
+            int t4Rows = t4Buf.getTextRows();
+            boolean physDimMismatch = !hasClassicDisplay
+                && (bridge.getPhysicalWidth() != t4Cols || bridge.getPhysicalHeight() != t4Rows);
+            boolean textDimMismatch = !hasClassicDisplay && !bridge.isGuestWindowResized()
+                && (bridge.getWidth() != t4Cols || bridge.getHeight() != t4Rows);
+            boolean resChanged = (resGen != this.lastScreenT4ResGen) || physDimMismatch || textDimMismatch;
             if (resChanged) {
                 this.lastScreenT4ResGen = resGen;
                 if (!hasClassicDisplay) {
@@ -3714,6 +3972,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 }
             }
 
+            updateEdk2OsTransition();
             int mode = t4Buf.getDisplayMode();
             boolean uefiActive = isUefiActive();
             boolean gfxActive = (gfx != null && gfx.hasPresentedFrame());
@@ -3845,6 +4104,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private ExecutionResult finishLinuxShutdown(boolean reboot) {
         clearPendingPasteQueues(false);
         flushVirtioBlocks(true);
+        flushUefiNvram(true);
         drainUartToConsole();
         OcConsoleBridge bridge = this.consoleBridge;
         if (bridge != null && bridge.hasDirtyRows()) {
@@ -4335,6 +4595,22 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return true;
     }
 
+    private static boolean startsWithEdk2BootMagic(byte[] image) {
+        if (image == null || image.length < EDK2_BOOT_MAGIC.length) {
+            return false;
+        }
+        for (int i = 0; i < EDK2_BOOT_MAGIC.length; i++) {
+            if (image[i] != EDK2_BOOT_MAGIC[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static boolean isResetNvramDirective(String eepromDataText) {
+        return eepromDataText != null && "reset-nvram".equalsIgnoreCase(eepromDataText.trim());
+    }
+
     private ExecutionResult finishBootFromEeprom(PendingSync completed) {
         if (completed.error != null) {
             return new ExecutionResult.Error("failed to read EEPROM: " + errorMessage(completed.error));
@@ -4351,6 +4627,23 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         if (image.length == 0) {
             return new ExecutionResult.Error("EEPROM is empty");
+        }
+
+        // Path B0: EEPROM (EDK II UEFI) magic "OCEDK2V1" -> genuine TianoCore EDK II UEFI firmware.
+        if (startsWithEdk2BootMagic(image)) {
+            long ramBytes = (cpu != null && cpu.getRam() != null) ? cpu.getRam()
+                .getSizeBytes() : this.memoryBytes;
+            if (ramBytes < MIN_EDK2_RAM_BYTES) {
+                long installedMiB = ramBytes / (1024L * 1024L);
+                return new ExecutionResult.Error(
+                    "EDK II UEFI requires at least 64 MiB RAM (installed: " + installedMiB
+                        + " MiB). Install a 64 MB+ Memory module.");
+            }
+            if (!Edk2FirmwareAssets.isAvailable()) {
+                return new ExecutionResult.Error("TianoCore EDK II firmware ROM assets are missing");
+            }
+            this.pendingSync = PendingSync.edk2BootScan(completed.address);
+            return new ExecutionResult.SynchronizedCall();
         }
 
         // Path B: EEPROM (RISC-V Linux Boot) magic "OCLINUX1" -> scan attached disks/optical drives on server thread.
@@ -4402,6 +4695,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         // Standard M-mode BIOS / ELF64 / Raw binary boot path (100% backward-compatible).
         try {
+            detachEdk2Devices(false);
             closeVirtioBlocks();
             this.linuxMode = false;
             cpu.getRam()
@@ -4426,7 +4720,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
-    private LinuxScanResult performLinuxBootScan(String eepromAddr, String eepromCmdline) {
+    private LinuxScanResult performLinuxBootScan(String eepromAddr, String eepromCmdline, boolean forceEdk2) {
         // Probe attached Tier 4 TrueColor Screen ("screen_t4") on the synchronized server thread
         // (strictly gated on an OC "gpu" or "riscv_gpu" being connected to this machine).
         TileEntityScreenT4 probedScreenT4 = hasAnyGpuForT4() ? findAttachedScreenT4() : null;
@@ -4479,6 +4773,18 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         List<UnmanagedDriveSpec> unmanagedDrives = collectUnmanagedDrivesOnServerThread();
         String eepromDataCmdline = readEepromDataCmdlineOnServerThread(eepromAddr);
+        boolean resetEdk2Nvram = false;
+        if (isResetNvramDirective(eepromDataCmdline)) {
+            boolean edk2Eligible = forceEdk2 || (OcRiscVConfig.isEdk2DefaultUefiEngine() && cpu != null
+                && cpu.getRam() != null
+                && cpu.getRam()
+                    .getSizeBytes() >= MIN_EDK2_RAM_BYTES);
+            if (edk2Eligible) {
+                resetEdk2Nvram = true;
+                clearEepromDataOnServerThread(eepromAddr);
+                eepromDataCmdline = null;
+            }
+        }
 
         DeferredBootScanPlan plan = new DeferredBootScanPlan(
             opticalDrives,
@@ -4490,7 +4796,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             eepromCmdline,
             eepromDataCmdline,
             activeNetPolicy,
-            probedScreenT4);
+            probedScreenT4,
+            forceEdk2,
+            resetEdk2Nvram);
         if (!hasNonDirectFs) {
             // Defer all host disk I/O (.svhd L1/L2 open, ISO/GPT/FAT32 UEFI scan, and direct-boot
             // kernel/initramfs reads) off the Minecraft main server thread onto the OC worker thread.
@@ -4540,6 +4848,15 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return null;
     }
 
+    private void clearEepromDataOnServerThread(String eepromAddr) {
+        if (eepromAddr == null || machine == null) {
+            return;
+        }
+        try {
+            machine.invoke(eepromAddr, "setData", new Object[] { new byte[0] });
+        } catch (Throwable ignored) {}
+    }
+
     private LinuxScanResult executeLinuxBootScan(DeferredBootScanPlan plan) {
         List<File> opticalIsoFiles = plan.opticalIsoFiles;
         List<BootFsView> fsViews = new ArrayList<BootFsView>(plan.fsViews);
@@ -4571,12 +4888,38 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 openedMetas,
                 openedScsiTargets);
 
+            // Genuine TianoCore EDK II UEFI Boot Path (EEPROM "OCEDK2V1" supports 0-disk boot into Setup/BDS!).
+            if (plan.forceEdk2) {
+                ownershipTransferred = true;
+                return LinuxScanResult.edk2(
+                    openedBackends,
+                    openedMetas,
+                    openedScsiTargets,
+                    activeNetPolicy,
+                    plan.screenT4,
+                    plan.resetEdk2Nvram);
+            }
+
             // Primary Real-VM Boot Path: scan raw block & SCSI optical sectors for El Torito / GPT / MBR ->
             // FAT ESP -> /EFI/BOOT/BOOTRISCV64.EFI and boot natively through RISC-V64 UEFI Boot Services!
             if (cpu.getRam()
                 .getSizeBytes() >= UefiFirmware.MIN_UEFI_RAM_BYTES) {
                 UefiFirmware.BootCandidate uefiCandidate = UefiFirmware.findBootableEfi(vmDrives);
                 if (uefiCandidate != null) {
+                    // Opt-in config upgrade: defaultUefiEngine == "edk2" upgrades "OCLINUX1" to genuine
+                    // TianoCore EDK II when RAM >= 64 MiB and UEFI boot media is present.
+                    if (OcRiscVConfig.isEdk2DefaultUefiEngine() && cpu.getRam()
+                        .getSizeBytes() >= MIN_EDK2_RAM_BYTES
+                        && Edk2FirmwareAssets.isAvailable()) {
+                        ownershipTransferred = true;
+                        return LinuxScanResult.edk2(
+                            openedBackends,
+                            openedMetas,
+                            openedScsiTargets,
+                            activeNetPolicy,
+                            plan.screenT4,
+                            plan.resetEdk2Nvram);
+                    }
                     ownershipTransferred = true;
                     return LinuxScanResult.uefi(
                         uefiCandidate,
@@ -6442,6 +6785,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return new ExecutionResult.Error(
                 "no Linux kernel found (UEFI /EFI/BOOT/BOOTRISCV64.EFI, /boot/vmlinuz*, /boot/Image*, or /boot/vmlinux*)");
         }
+        if (scan.edk2Boot) {
+            try {
+                activateEdk2Boot(
+                    scan.backends,
+                    scan.blockMetas,
+                    scan.scsiTargets,
+                    scan.netPolicy,
+                    scan.screenT4,
+                    scan.resetEdk2Nvram);
+                return null;
+            } catch (Throwable t) {
+                detachEdk2Devices(false);
+                detachScreenT4Display(true);
+                detachOcBridge();
+                closeVirtioNet();
+                closeBackendsQuietly(scan.backends);
+                closeInitialScsiTargetsQuietly(scan.scsiTargets);
+                return new ExecutionResult.Error("EDK II UEFI boot error: " + errorMessage(t));
+            }
+        }
         if (scan.uefiCandidate != null) {
             try {
                 activateUefiBoot(
@@ -6558,10 +6921,182 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         physicalBus.registerDevice(scsi);
     }
 
+    private void activateEdk2Boot(List<VirtioBlockDevice.BlockBackend> newBackends,
+        List<VmSnapshotStore.BlockSlotMeta> newMetas, List<InitialScsiTarget> newScsiTargets,
+        OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4, boolean resetNvram) throws IOException {
+        long ramSize = cpu.getRam()
+            .getSizeBytes();
+        if (ramSize < MIN_EDK2_RAM_BYTES) {
+            long installedMiB = ramSize / (1024L * 1024L);
+            throw new IllegalArgumentException(
+                "EDK II UEFI requires at least 64 MiB RAM (installed: " + installedMiB
+                    + " MiB). Install a 64 MB+ Memory module.");
+        }
+        clearPendingPasteQueues(false);
+        detachEdk2Devices(false);
+        this.uefiFirmware = null;
+
+        closeVirtioBlocks();
+        if (newBackends != null) {
+            for (int i = 0; i < newBackends.size(); i++) {
+                VirtioBlockDevice dev = new VirtioBlockDevice(i, cpu.getRam(), plic, newBackends.get(i));
+                virtioBlocks.add(dev);
+                VmSnapshotStore.BlockSlotMeta meta = (newMetas != null && i < newMetas.size()) ? newMetas.get(i)
+                    : inferBlockSlotMeta(i, dev);
+                virtioBlockMetas.add(meta);
+                recordBootVirtioBlkMeta(meta);
+                physicalBus.registerDevice(dev);
+            }
+        }
+        attachVirtioScsiController(newScsiTargets);
+        deleteExistingSnapshotForMachine();
+        attachVirtioNetIfAllowed(netPolicy);
+        TileEntityScreenT4 gatedScreenT4 = hasAnyGpuForT4() ? screenT4 : null;
+        attachScreenT4Display(gatedScreenT4);
+        attachGraphicsAcceleratorIfPresent(gatedScreenT4);
+        attachOcBridgeIfPresent();
+
+        syscon.reset();
+        clint.reset();
+        plic.reset();
+        uart.reset();
+        consoleBridge.reset();
+        consoleBridge.setAllowGuestWindowResize(true);
+        if (virtioConsole != null) {
+            virtioConsole.reset();
+            virtioConsole.setSize(consoleBridge.getWidth(), consoleBridge.getHeight());
+        }
+        virtioConsoleLastTx = false;
+        wireConsoleAndUart();
+
+        TileEntityScreenT4 activeT4 = this.attachedScreenT4;
+        int t4Mode = (activeT4 != null) ? activeT4.getBuffer()
+            .getDisplayMode() : ScreenT4Buffer.MODE_AUTO;
+        boolean exposeVirtioGpu = (this.virtioGpu != null) && (t4Mode != ScreenT4Buffer.MODE_TEXT);
+
+        // Mount QEMU-virt-compatible TianoCore EDK II hardware devices:
+        // PFlash0 (0x2000_0000 RO code), PFlash1 (0x2200_0000 RW persistent NVRAM),
+        // QemuFwCfgMmio (0x1010_0000), and Goldfish RTC (0x0010_1000, PLIC IRQ 19).
+        PFlashCfi01Device codeFlash = Edk2FirmwareAssets.createCodeFlashDevice();
+        PFlashCfi01Device varsFlash = Edk2FirmwareAssets.createPristineVarsFlashDevice();
+        File nvramDir = UefiNvramStore.resolveNvramDirectory(collectAttachedHostFiles());
+        String nvramName = UefiNvramStore.buildNvramFileName(resolveMachineAddress());
+        File nvramFile = UefiNvramStore.resolveSafeNvramFile(nvramDir, nvramName);
+        if (resetNvram) {
+            Edk2FirmwareAssets.resetToPristineVars(varsFlash);
+            if (nvramFile != null) {
+                try {
+                    UefiNvramStore.saveAtomic(nvramFile, varsFlash);
+                } catch (IOException e) {
+                    OcRiscVMod.LOG.warn(
+                        "Failed persisting reset UEFI NVRAM '{}' for machine {}: {}",
+                        nvramFile,
+                        resolveMachineAddress(),
+                        e.getMessage());
+                }
+            }
+            OcRiscVMod.LOG.info("Reset UEFI NVRAM to pristine template for machine {}.", resolveMachineAddress());
+        } else {
+            UefiNvramStore.loadOrInit(nvramFile, varsFlash);
+        }
+        QemuFwCfgMmioDevice cfgDev = new QemuFwCfgMmioDevice(
+            cpu.getRam(),
+            OcRiscVConfig.getUefiBootTimeoutMillis(),
+            !exposeVirtioGpu);
+        GoldfishRtcDevice rtcDev = new GoldfishRtcDevice(plic);
+
+        this.pflash0 = codeFlash;
+        this.pflash1 = varsFlash;
+        this.fwCfg = cfgDev;
+        this.goldfishRtc = rtcDev;
+        this.edk2NvramFileName = nvramName;
+        this.edk2NvramFile = nvramFile;
+        this.edk2Mode = true;
+        this.edk2OsEntered = false;
+
+        physicalBus.registerDevice(codeFlash);
+        physicalBus.registerDevice(varsFlash);
+        physicalBus.registerDevice(cfgDev);
+        physicalBus.registerDevice(rtcDev);
+
+        // Build QEMU-virt EDK II DTB placed at RAM_BASE + RAM_SIZE - 0x20_0000
+        // (0x83E0_0000 @ 64M, 0x87E0_0000 @ 128M, 0x8FE0_0000 @ 256M).
+        long ramBase = cpu.getRam()
+            .getBaseAddress();
+        long dtbAddr = ramBase + ramSize - EDK2_DTB_TOP_OFFSET;
+        DeviceTreeBuilder.Config dtbCfg = new DeviceTreeBuilder.Config(ramBase, ramSize).setEdk2Mode(true)
+            .setPflashEnabled(true)
+            .setFwCfgEnabled(true)
+            .setGoldfishRtcEnabled(true)
+            .setVirtioBlkCount(virtioBlocks.size())
+            .setVirtioNetEnabled(this.virtioNet != null)
+            .setVirtioConsoleEnabled(this.virtioConsole != null)
+            .setVirtioInputEnabled(this.virtioInput != null || this.virtioInputPointer != null)
+            .setVirtioGpuEnabled(exposeVirtioGpu)
+            .setGfxAccelEnabled(this.gfxAccel != null)
+            .setOcBridgeEnabled(this.virtioOcBridge != null)
+            .setVirtioScsiEnabled(this.virtioScsi != null);
+        if (this.framebuffer != null) {
+            dtbCfg.setFramebuffer(
+                this.framebuffer.getBaseAddress(),
+                this.framebuffer.getWidth(),
+                this.framebuffer.getHeight());
+        }
+        byte[] dtbBytes = DeviceTreeBuilder.build(dtbCfg);
+        cpu.getRam()
+            .clear();
+        try {
+            cpu.getRam()
+                .writeBytes(dtbAddr, dtbBytes, 0, dtbBytes.length);
+        } catch (TrapException e) {
+            throw new IOException("Failed writing EDK II DTB at 0x" + Long.toHexString(dtbAddr), e);
+        }
+
+        // Exact OpenSBI -> TianoCore EDK II SecCoreNative S-mode entry state at PFlash0 (0x2000_0000).
+        cpu.reset(PFlashCfi01Device.PFLASH0_BASE_ADDR);
+        cpu.setPrivilege(RiscVCpu.PRIV_S);
+        cpu.setHostSbiEnabled(true);
+        cpu.setReg(RiscVCpu.REG_A0, 0L);
+        cpu.setReg(RiscVCpu.REG_A1, dtbAddr);
+        CsrFile csrs = cpu.getCsrs();
+        csrs.setMisa(CsrFile.MISA_RV64GC);
+        csrs.setSatp(0L);
+        csrs.setMstatus(0x8000_0002_0000_6000L);
+        csrs.setMie(0L);
+        csrs.setScounteren(0x2L);
+        csrs.setMcounteren(0x7L);
+        csrs.setMedeleg(0xB1FFL);
+        csrs.setMideleg(CsrFile.MIP_SSIP | CsrFile.MIP_STIP | CsrFile.MIP_SEIP);
+
+        if (this.installedMemoryBytes > this.memoryBytes) {
+            OcRiscVMod.LOG.warn(
+                "Installed RAM ({} MiB) clamped to {} MiB by config/ocriscv.cfg (maxRamMiB).",
+                this.installedMemoryBytes / (1024L * 1024L),
+                this.memoryBytes / (1024L * 1024L));
+        }
+
+        // Attach PFlash0 (slot 0) and PFlash1 (slot 1) to NativeExecutionSession BEFORE starting execution
+        // so EDK II runs XIP at full x86_64 TCG-JIT speed (jit_fallback_steps == 0)!
+        if (nativeSession != null && nativeSession.isOpen()) {
+            nativeSession.attachPFlash(0, codeFlash);
+            nativeSession.attachPFlash(1, varsFlash);
+        }
+        clint.attachCsrs(cpu.getCsrs());
+        plic.updateCsrs(cpu.getCsrs());
+        syncCpuToNativeIfActive();
+
+        this.waitingForSignal = false;
+        this.bufferedSignal = null;
+        this.pendingOverflowResult = null;
+        this.linuxMode = true;
+        this.initialized = true;
+    }
+
     private void activateUefiBoot(UefiFirmware.BootCandidate candidate, List<UefiFirmware.DriveDescriptor> drives,
         List<VirtioBlockDevice.BlockBackend> newBackends, List<VmSnapshotStore.BlockSlotMeta> newMetas,
         List<InitialScsiTarget> newScsiTargets, OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4) {
         clearPendingPasteQueues(false);
+        detachEdk2Devices(false);
         if (newBackends != null) {
             closeVirtioBlocks();
             for (int i = 0; i < newBackends.size(); i++) {
@@ -6647,6 +7182,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         List<VmSnapshotStore.BlockSlotMeta> newMetas, List<InitialScsiTarget> newScsiTargets,
         OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4) {
         clearPendingPasteQueues(false);
+        detachEdk2Devices(false);
         this.uefiFirmware = null;
         if (newBackends != null) {
             closeVirtioBlocks();
@@ -8696,6 +9232,45 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         // Capture ALL attached VirtIO-Blk slots with exact MMIO state + post-flush backing fingerprints.
         NBTTagList blockList = new NBTTagList();
         List<VmSnapshotStore.InlineBlockPayload> inlineBlocks = new ArrayList<VmSnapshotStore.InlineBlockPayload>();
+        if (edk2Mode) {
+            meta.setBoolean(VmSnapshotStore.NBT_EDK2_MODE, true);
+            meta.setBoolean(VmSnapshotStore.NBT_EDK2_OS_ENTERED, edk2OsEntered);
+            try {
+                meta.setLong(VmSnapshotStore.NBT_EDK2_FIRMWARE_CRC32, Edk2FirmwareAssets.getCodeFirmwareCrc32());
+            } catch (IOException e) {
+                OcRiscVMod.LOG.warn(
+                    "Cannot write external EDK II VM snapshot for machine {}: failed reading firmware CRC32 ({}).",
+                    machineAddr,
+                    e.getMessage());
+                return null;
+            }
+            if (edk2NvramFileName != null && !edk2NvramFileName.isEmpty()) {
+                meta.setString(VmSnapshotStore.NBT_EDK2_NVRAM_FILE_NAME, edk2NvramFileName);
+            }
+            if (pflash0 != null) {
+                meta.setTag(VmSnapshotStore.NBT_PFLASH0, pflash0.saveState());
+            }
+            if (pflash1 != null) {
+                meta.setTag(VmSnapshotStore.NBT_PFLASH1, pflash1.saveState());
+                try {
+                    byte[] nvramSparse = UefiNvramStore.encodeSparseBytes(pflash1);
+                    inlineBlocks.add(
+                        new VmSnapshotStore.InlineBlockPayload(UefiNvramStore.PFLASH1_NVRAM_INLINE_SLOT, nvramSparse));
+                } catch (IOException e) {
+                    OcRiscVMod.LOG.warn(
+                        "Cannot write external EDK II VM snapshot for machine {}: failed encoding PFlash1 NVRAM ({}).",
+                        machineAddr,
+                        e.getMessage());
+                    return null;
+                }
+            }
+            if (fwCfg != null) {
+                meta.setTag(VmSnapshotStore.NBT_FW_CFG, fwCfg.saveState());
+            }
+            if (goldfishRtc != null) {
+                meta.setTag(VmSnapshotStore.NBT_GOLDFISH_RTC, goldfishRtc.saveState());
+            }
+        }
         for (int i = 0; i < virtioBlocks.size(); i++) {
             VirtioBlockDevice dev = virtioBlocks.get(i);
             if (dev == null) {
@@ -8967,7 +9542,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             pointerTag.setBoolean(NBT_COLD_BOOT_ON_RELOAD, false);
             pointerTag.setString(NBT_EXT_SNAPSHOT_ID, res.snapshotId);
             pointerTag.setString(NBT_EXT_SNAPSHOT_FILE, res.snapshotFile.getName());
-            if (consoleBridge != null) {
+            if (shouldPersistConsoleInChunkNbt()) {
                 NBTTagCompound consoleTag = new NBTTagCompound();
                 consoleBridge.save(consoleTag);
                 pointerTag.setTag("console", consoleTag);
@@ -8984,6 +9559,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private void resetToColdBootState(NBTTagCompound optionalConsoleSource) {
         clearPendingPasteQueues(false);
+        detachEdk2Devices(false);
         closeVirtioBlocks();
         detachScreenT4Display(true);
         detachOcBridge();
@@ -9084,6 +9660,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         final Map<Integer, li.cil.oc.api.fs.FileSystem> scsiFloppyFsByTarget = new HashMap<Integer, li.cil.oc.api.fs.FileSystem>();
         final FramebufferDevice[] restoredFb = new FramebufferDevice[1];
         final byte[][] restoredGfxPixels = new byte[1][];
+        final byte[][] restoredPFlash1Bytes = new byte[1][];
         boolean ownershipTransferred = false;
 
         try {
@@ -9097,6 +9674,32 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     @Override
                     public VmSnapshotStore.PrepareStatus prepareFromMetadata(NBTTagCompound metadata,
                         List<VmSnapshotStore.BlockSlotMeta> slots, StringBuilder rejectReasonOut) {
+                        if (metadata.getBoolean(VmSnapshotStore.NBT_EDK2_MODE)) {
+                            if (!Edk2FirmwareAssets.isAvailable()) {
+                                rejectReasonOut.append("EDK II firmware assets unavailable");
+                                return VmSnapshotStore.PrepareStatus.REJECT;
+                            }
+                            if (!metadata.hasKey(VmSnapshotStore.NBT_EDK2_FIRMWARE_CRC32)) {
+                                rejectReasonOut.append("missing EDK II firmware CRC32 in snapshot");
+                                return VmSnapshotStore.PrepareStatus.REJECT;
+                            }
+                            try {
+                                long savedCrc = metadata.getLong(VmSnapshotStore.NBT_EDK2_FIRMWARE_CRC32);
+                                long currentCrc = Edk2FirmwareAssets.getCodeFirmwareCrc32();
+                                if (savedCrc != currentCrc) {
+                                    rejectReasonOut.append(
+                                        String.format(
+                                            "EDK II firmware CRC32 mismatch (snapshot=0x%08x current=0x%08x)",
+                                            savedCrc,
+                                            currentCrc));
+                                    return VmSnapshotStore.PrepareStatus.REJECT;
+                                }
+                            } catch (IOException e) {
+                                rejectReasonOut.append("failed validating EDK II firmware CRC32: ")
+                                    .append(e.getMessage());
+                                return VmSnapshotStore.PrepareStatus.REJECT;
+                            }
+                        }
                         NBTTagList blockTagList = metadata.hasKey("virtioBlocks")
                             ? metadata.getTagList("virtioBlocks", 10)
                             : null;
@@ -9521,6 +10124,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                             restoredGfxPixels[0] = imageBytes;
                             return;
                         }
+                        if (slotIndex == UefiNvramStore.PFLASH1_NVRAM_INLINE_SLOT) {
+                            restoredPFlash1Bytes[0] = imageBytes;
+                            return;
+                        }
                         if (slotIndex >= VmSnapshotStore.SCSI_INLINE_SLOT_BASE) {
                             int target = slotIndex - VmSnapshotStore.SCSI_INLINE_SLOT_BASE;
                             if (target < 0 || target >= VirtioScsiDevice.MAX_TARGETS) {
@@ -9614,7 +10221,62 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
             NBTTagCompound meta = res.metadata;
 
+            if (meta.getBoolean(VmSnapshotStore.NBT_EDK2_MODE) && meta.hasKey(VmSnapshotStore.NBT_PFLASH1)
+                && restoredPFlash1Bytes[0] == null) {
+                OcRiscVMod.LOG.warn(
+                    "Rejecting external EDK II VM snapshot {} (missing inline PFlash1 NVRAM payload); falling back to clean cold boot.",
+                    snapFile.getName());
+                VmSnapshotStore.deleteQuietly(snapFile);
+                resetToColdBootState(pending.consoleFallbackTag);
+                return false;
+            }
+
+            // Reconstruct EDK II platform devices (PFlash0/PFlash1/FwCfg/GoldfishRtc) before mutating bus state
+            // so any I/O or decode failure cleanly rejects the snapshot without partial corruption.
+            PFlashCfi01Device restoredPf0 = null;
+            PFlashCfi01Device restoredPf1 = null;
+            QemuFwCfgMmioDevice restoredFwCfg = null;
+            GoldfishRtcDevice restoredRtc = null;
+            String restoredNvramName = null;
+            File restoredNvramFile = null;
+            boolean restoredEdk2Mode = meta.getBoolean(VmSnapshotStore.NBT_EDK2_MODE);
+            if (restoredEdk2Mode) {
+                try {
+                    restoredPf0 = Edk2FirmwareAssets.createCodeFlashDevice();
+                    if (meta.hasKey(VmSnapshotStore.NBT_PFLASH0)) {
+                        restoredPf0.loadState(meta.getCompoundTag(VmSnapshotStore.NBT_PFLASH0));
+                    }
+                    restoredPf1 = Edk2FirmwareAssets.createPristineVarsFlashDevice();
+                    if (restoredPFlash1Bytes[0] != null) {
+                        UefiNvramStore.decodeSparseBytes(restoredPFlash1Bytes[0], restoredPf1, false);
+                    }
+                    if (meta.hasKey(VmSnapshotStore.NBT_PFLASH1)) {
+                        restoredPf1.loadState(meta.getCompoundTag(VmSnapshotStore.NBT_PFLASH1));
+                    }
+                    restoredFwCfg = new QemuFwCfgMmioDevice(
+                        cpu.getRam(),
+                        OcRiscVConfig.getUefiBootTimeoutMillis(),
+                        !meta.getBoolean("hasVirtioGpu"));
+                    if (meta.hasKey(VmSnapshotStore.NBT_FW_CFG)) {
+                        restoredFwCfg.loadState(meta.getCompoundTag(VmSnapshotStore.NBT_FW_CFG));
+                    }
+                    restoredRtc = new GoldfishRtcDevice(plic);
+                    if (meta.hasKey(VmSnapshotStore.NBT_GOLDFISH_RTC)) {
+                        restoredRtc.loadState(meta.getCompoundTag(VmSnapshotStore.NBT_GOLDFISH_RTC));
+                    }
+                } catch (IOException e) {
+                    OcRiscVMod.LOG.warn(
+                        "Rejecting external EDK II VM snapshot {} (failed restoring EDK II devices: {}); falling back to clean cold boot.",
+                        snapFile.getName(),
+                        e.getMessage());
+                    VmSnapshotStore.deleteQuietly(snapFile);
+                    resetToColdBootState(pending.consoleFallbackTag);
+                    return false;
+                }
+            }
+
             // Attach restored devices cleanly onto PhysicalBus.
+            detachEdk2Devices(false);
             closeVirtioBlocks();
             detachScreenT4Display(false);
             detachOcBridge();
@@ -9779,8 +10441,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             if (uart != null && meta.hasKey("uart")) {
                 uart.load(meta.getCompoundTag("uart"));
             }
-            if (consoleBridge != null && meta.hasKey("console")) {
-                consoleBridge.load(meta.getCompoundTag("console"));
+            boolean restoredEdk2OsEntered = restoredEdk2Mode
+                && (meta.getBoolean(VmSnapshotStore.NBT_EDK2_OS_ENTERED) || ((cpu.getPc() & (1L << 63)) != 0L));
+            if (consoleBridge != null) {
+                if (meta.hasKey("console")) {
+                    consoleBridge.load(meta.getCompoundTag("console"));
+                }
+                consoleBridge.setAllowGuestWindowResize(restoredEdk2Mode && !restoredEdk2OsEntered);
             }
             if (virtioConsole != null) {
                 if (meta.hasKey("virtioConsole")) {
@@ -9861,6 +10528,43 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             this.snapshotWrittenThisLifecycle = false;
             this.lastWrittenSnapshotPointer = null;
 
+            if (restoredEdk2Mode) {
+                File nvDir = UefiNvramStore.resolveNvramDirectory(collectAttachedHostFiles());
+                String savedNvName = meta.hasKey(VmSnapshotStore.NBT_EDK2_NVRAM_FILE_NAME)
+                    ? meta.getString(VmSnapshotStore.NBT_EDK2_NVRAM_FILE_NAME)
+                    : null;
+                if (savedNvName == null || savedNvName.isEmpty()) {
+                    savedNvName = UefiNvramStore.buildNvramFileName(resolveMachineAddress());
+                }
+                File resolvedNv = UefiNvramStore.resolveSafeNvramFile(nvDir, savedNvName);
+                if (resolvedNv == null) {
+                    savedNvName = UefiNvramStore.buildNvramFileName(resolveMachineAddress());
+                    resolvedNv = UefiNvramStore.resolveSafeNvramFile(nvDir, savedNvName);
+                }
+                restoredNvramName = savedNvName;
+                restoredNvramFile = resolvedNv;
+
+                this.pflash0 = restoredPf0;
+                this.pflash1 = restoredPf1;
+                this.fwCfg = restoredFwCfg;
+                this.goldfishRtc = restoredRtc;
+                this.edk2NvramFileName = restoredNvramName;
+                this.edk2NvramFile = restoredNvramFile;
+                this.edk2Mode = true;
+                this.edk2OsEntered = restoredEdk2OsEntered;
+
+                physicalBus.registerDevice(restoredPf0);
+                physicalBus.registerDevice(restoredPf1);
+                physicalBus.registerDevice(restoredFwCfg);
+                physicalBus.registerDevice(restoredRtc);
+
+                // Attach PFlash0 & PFlash1 to NativeExecutionSession BEFORE syncCpuToNativeIfActive()!
+                if (nativeSession != null && nativeSession.isOpen()) {
+                    nativeSession.attachPFlash(0, restoredPf0);
+                    nativeSession.attachPFlash(1, restoredPf1);
+                }
+            }
+
             if (nativeSession != null && nativeSession.isOpen()) {
                 nativeSession.setJitEnabled(OcRiscVConfig.enableNativeJit);
                 synchronized (telemetryLock) {
@@ -9926,6 +10630,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return false;
     }
 
+    private boolean shouldPersistConsoleInChunkNbt() {
+        OcConsoleBridge bridge = this.consoleBridge;
+        return bridge != null && !bridge.isGuestWindowResized()
+            && (bridge.getWidth() * bridge.getHeight() <= 160 * 50);
+    }
+
     @Override
     public void save(NBTTagCompound nbt) {
         if (cpu == null) {
@@ -9944,7 +10654,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             pointerTag.setBoolean(NBT_COLD_BOOT_ON_RELOAD, false);
             pointerTag.setString(NBT_EXT_SNAPSHOT_ID, pending.snapshotId);
             pointerTag.setString(NBT_EXT_SNAPSHOT_FILE, pending.fileName);
-            if (consoleBridge != null) {
+            if (shouldPersistConsoleInChunkNbt()) {
                 NBTTagCompound consoleTag = new NBTTagCompound();
                 consoleBridge.save(consoleTag);
                 pointerTag.setTag("console", consoleTag);
@@ -9975,13 +10685,15 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         // .ocsnap file while keeping Minecraft chunk NBT < 2 KiB!
         boolean hasExternalDevices = !virtioBlocks.isEmpty() || hasAttachedScsiTargets()
             || uefiFirmware != null
+            || edk2Mode
             || hasT4DisplayDevices()
             || virtioOcBridge != null;
         if (shutdownOrUnload && initialized
-            && (linuxMode || allocatedRamBytes > (long) MAX_INLINE_NBT_RAM_BYTES)
+            && (linuxMode || edk2Mode || allocatedRamBytes > (long) MAX_INLINE_NBT_RAM_BYTES)
             && (uefiFirmware == null || uefiFirmware.isBootServicesExited())) {
             pullCpuFromNativeIfActive();
             flushVirtioBlocks(true);
+            flushUefiNvram(true);
             NBTTagCompound extPointer = tryWriteExternalSnapshot();
             if (extPointer != null) {
                 this.pendingUnloadSnapshot = false;
@@ -10010,6 +10722,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         // 2. Routine 45-second world autosave (zero-lag fast path) or fallback when external
         // snapshot storage is unavailable / VM is pre-ExitBootServices.
         flushVirtioBlocks(shutdownOrUnload);
+        flushUefiNvram(true);
         this.pendingUnloadSnapshot = false;
 
         NBTTagCompound tag = new NBTTagCompound();
@@ -10025,7 +10738,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             tag.setBoolean("initialized", false);
             tag.setBoolean("linuxMode", false);
             tag.setBoolean(NBT_COLD_BOOT_ON_RELOAD, true);
-            if (consoleBridge != null) {
+            if (shouldPersistConsoleInChunkNbt()) {
                 NBTTagCompound consoleTag = new NBTTagCompound();
                 consoleBridge.save(consoleTag);
                 tag.setTag("console", consoleTag);
@@ -10155,6 +10868,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return;
         }
 
+        detachEdk2Devices(false);
         initialized = tag.getBoolean("initialized");
         linuxMode = tag.getBoolean("linuxMode");
         waitingForSignal = tag.getBoolean("waitingForSignal");
@@ -10183,8 +10897,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (uart != null && tag.hasKey("uart")) {
             uart.load(tag.getCompoundTag("uart"));
         }
-        if (consoleBridge != null && tag.hasKey("console")) {
-            consoleBridge.load(tag.getCompoundTag("console"));
+        if (consoleBridge != null) {
+            if (tag.hasKey("console")) {
+                consoleBridge.load(tag.getCompoundTag("console"));
+            }
+            consoleBridge.setAllowGuestWindowResize(false);
         }
         if (virtioConsole != null) {
             if (tag.hasKey("virtioConsole")) {
@@ -10581,11 +11298,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         final String eepromDataCmdline;
         final OcInternetAccessPolicy activeNetPolicy;
         final TileEntityScreenT4 screenT4;
+        final boolean forceEdk2;
+        final boolean resetEdk2Nvram;
 
         DeferredBootScanPlan(List<OpticalDriveSpec> opticalDrives, List<File> opticalIsoFiles,
             List<DiskDriveSpec> diskDrives, List<BootFsView> fsViews, String tmpAddr,
             List<UnmanagedDriveSpec> unmanagedDrives, String eepromCmdline, String eepromDataCmdline,
-            OcInternetAccessPolicy activeNetPolicy, TileEntityScreenT4 screenT4) {
+            OcInternetAccessPolicy activeNetPolicy, TileEntityScreenT4 screenT4, boolean forceEdk2,
+            boolean resetEdk2Nvram) {
             this.opticalDrives = opticalDrives;
             this.opticalIsoFiles = opticalIsoFiles;
             this.diskDrives = diskDrives;
@@ -10596,6 +11316,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             this.eepromDataCmdline = eepromDataCmdline;
             this.activeNetPolicy = activeNetPolicy;
             this.screenT4 = screenT4;
+            this.forceEdk2 = forceEdk2;
+            this.resetEdk2Nvram = resetEdk2Nvram;
         }
     }
 
@@ -10612,11 +11334,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         final List<InitialScsiTarget> scsiTargets;
         final OcInternetAccessPolicy netPolicy;
         final TileEntityScreenT4 screenT4;
+        final boolean edk2Boot;
+        final boolean resetEdk2Nvram;
 
         private LinuxScanResult(DeferredBootScanPlan deferredPlan, UefiFirmware.BootCandidate uefiCandidate,
             List<UefiFirmware.DriveDescriptor> drives, byte[] kernelBytes, byte[] initrdBytes, String cmdline,
             List<VirtioBlockDevice.BlockBackend> backends, List<VmSnapshotStore.BlockSlotMeta> blockMetas,
-            List<InitialScsiTarget> scsiTargets, OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4) {
+            List<InitialScsiTarget> scsiTargets, OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4,
+            boolean edk2Boot, boolean resetEdk2Nvram) {
             this.deferredPlan = deferredPlan;
             this.uefiCandidate = uefiCandidate;
             this.drives = drives;
@@ -10628,6 +11353,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             this.scsiTargets = scsiTargets != null ? scsiTargets : Collections.<InitialScsiTarget>emptyList();
             this.netPolicy = netPolicy;
             this.screenT4 = screenT4;
+            this.edk2Boot = edk2Boot;
+            this.resetEdk2Nvram = resetEdk2Nvram;
         }
 
         static LinuxScanResult deferred(DeferredBootScanPlan plan) {
@@ -10642,7 +11369,28 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 Collections.<VmSnapshotStore.BlockSlotMeta>emptyList(),
                 Collections.<InitialScsiTarget>emptyList(),
                 plan.activeNetPolicy,
-                plan.screenT4);
+                plan.screenT4,
+                false,
+                false);
+        }
+
+        static LinuxScanResult edk2(List<VirtioBlockDevice.BlockBackend> backends,
+            List<VmSnapshotStore.BlockSlotMeta> blockMetas, List<InitialScsiTarget> scsiTargets,
+            OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4, boolean resetEdk2Nvram) {
+            return new LinuxScanResult(
+                null,
+                null,
+                null,
+                null,
+                null,
+                null,
+                backends,
+                blockMetas,
+                scsiTargets,
+                netPolicy,
+                screenT4,
+                true,
+                resetEdk2Nvram);
         }
 
         static LinuxScanResult uefi(UefiFirmware.BootCandidate candidate, List<UefiFirmware.DriveDescriptor> drives,
@@ -10659,7 +11407,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 blockMetas,
                 scsiTargets,
                 netPolicy,
-                screenT4);
+                screenT4,
+                false,
+                false);
         }
 
         static LinuxScanResult direct(byte[] kernelBytes, byte[] initrdBytes, String cmdline,
@@ -10676,7 +11426,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 blockMetas,
                 scsiTargets,
                 netPolicy,
-                screenT4);
+                screenT4,
+                false,
+                false);
         }
     }
 
@@ -10704,6 +11456,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         final boolean shutdownAfterFlush;
         final boolean rebootAfterFlush;
         final boolean finalRestoreAttempt;
+        final boolean forceEdk2;
 
         Object[] result;
         LinuxScanResult linuxScan;
@@ -10711,7 +11464,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         private PendingSync(Kind kind, String address, String screenAddress, String cmdlineOverride, Value value,
             String method, Object[] args, long outPtr, long outCap, boolean sleepAfterFlush, boolean shutdownAfterFlush,
-            boolean rebootAfterFlush, boolean finalRestoreAttempt) {
+            boolean rebootAfterFlush, boolean finalRestoreAttempt, boolean forceEdk2) {
             this.kind = kind;
             this.address = address;
             this.screenAddress = screenAddress;
@@ -10725,6 +11478,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             this.shutdownAfterFlush = shutdownAfterFlush;
             this.rebootAfterFlush = rebootAfterFlush;
             this.finalRestoreAttempt = finalRestoreAttempt;
+            this.forceEdk2 = forceEdk2;
         }
 
         static PendingSync bootEeprom(String eepromAddr) {
@@ -10738,6 +11492,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 new Object[0],
                 0L,
                 0L,
+                false,
                 false,
                 false,
                 false,
@@ -10758,7 +11513,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 false,
                 false,
                 false,
+                false,
                 false);
+        }
+
+        static PendingSync edk2BootScan(String eepromAddr) {
+            return new PendingSync(
+                Kind.LINUX_BOOT_SCAN,
+                eepromAddr,
+                null,
+                null,
+                null,
+                null,
+                null,
+                0L,
+                0L,
+                false,
+                false,
+                false,
+                false,
+                true);
         }
 
         static PendingSync restoreSnapshot(boolean finalAttempt) {
@@ -10775,7 +11549,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 false,
                 false,
                 false,
-                finalAttempt);
+                finalAttempt,
+                false);
         }
 
         static PendingSync flushConsole(String gpuAddr, String screenAddr, boolean sleepAfterFlush) {
@@ -10790,6 +11565,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 0L,
                 0L,
                 sleepAfterFlush,
+                false,
                 false,
                 false,
                 false);
@@ -10809,6 +11585,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 false,
                 true,
                 reboot,
+                false,
                 false);
         }
 
@@ -10826,6 +11603,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 false,
                 false,
                 false,
+                false,
                 false);
         }
 
@@ -10840,6 +11618,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 args,
                 outPtr,
                 outCap,
+                false,
                 false,
                 false,
                 false,

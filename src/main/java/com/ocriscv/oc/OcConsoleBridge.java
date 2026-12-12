@@ -169,6 +169,10 @@ public final class OcConsoleBridge {
 
     private int width;
     private int height;
+    private int physicalWidth;
+    private int physicalHeight;
+    private boolean allowGuestWindowResize;
+    private boolean guestWindowResized;
     private char[][] cells;
     private int[][] fgColors;
     private int[][] bgColors;
@@ -244,6 +248,7 @@ public final class OcConsoleBridge {
     private boolean csiInSubParam;
     private char csiPrefix;
     private char csiIntermediate;
+    private boolean csiInvalid;
     private int charsetTarget;
     private final StringBuilder oscBuf = new StringBuilder(64);
     private final StringBuilder dcsBuf = new StringBuilder(64);
@@ -260,6 +265,8 @@ public final class OcConsoleBridge {
     private volatile boolean gpuBound;
     private String boundGpuAddr;
     private volatile String boundScreenAddr;
+    private int boundGpuWidth;
+    private int boundGpuHeight;
     private int lastGpuFg = -1;
     private int lastGpuBg = -1;
     private int prevRenderedCursorX = -1;
@@ -284,6 +291,8 @@ public final class OcConsoleBridge {
         int clampedW = clamp(width, 1, MAX_WIDTH);
         int clampedH = clamp(height, 1, MAX_HEIGHT);
         synchronized (gridLock) {
+            this.physicalWidth = clampedW;
+            this.physicalHeight = clampedH;
             allocateGridLocked(clampedW, clampedH);
             resetLocked();
         }
@@ -313,6 +322,7 @@ public final class OcConsoleBridge {
 
     private void resetLocked() {
         this.usingAltScreen = false;
+        this.guestWindowResized = false;
         this.savedMainCells = null;
         this.savedMainFgColors = null;
         this.savedMainBgColors = null;
@@ -410,56 +420,99 @@ public final class OcConsoleBridge {
     }
 
     /**
+     * Enables or disables guest-initiated {@code XTWINOPS 8} ({@code ESC[8;<rows>;<cols>t})
+     * virtual canvas resizing (used during TianoCore EDK II pre-OS so wide {@code UiApp} menus
+     * never wrap and scroll off an 80x25 OC screen).
+     */
+    public void setAllowGuestWindowResize(boolean allow) {
+        synchronized (gridLock) {
+            this.allowGuestWindowResize = allow;
+            if (allow && (this.physicalWidth <= 0 || this.physicalHeight <= 0)) {
+                this.physicalWidth = this.width;
+                this.physicalHeight = this.height;
+            }
+            if (!allow) {
+                this.guestWindowResized = false;
+            }
+        }
+    }
+
+    /**
+     * Restores the console buffer from any guest-initiated {@code XTWINOPS 8} virtual size back to
+     * the underlying physical display dimensions (called when EDK II hands off to the OS kernel).
+     */
+    public void restorePhysicalSize() {
+        synchronized (gridLock) {
+            this.allowGuestWindowResize = false;
+            this.guestWindowResized = false;
+            int targetW = (this.physicalWidth > 0) ? this.physicalWidth : DEFAULT_WIDTH;
+            int targetH = (this.physicalHeight > 0) ? this.physicalHeight : DEFAULT_HEIGHT;
+            resizeLocked(targetW, targetH);
+        }
+    }
+
+    /**
      * Resizes the terminal grid while preserving existing visible content from the top-left corner.
      */
     public void resize(int newWidth, int newHeight) {
         synchronized (gridLock) {
             int clampedW = clamp(newWidth, 1, MAX_WIDTH);
             int clampedH = clamp(newHeight, 1, MAX_HEIGHT);
-            if (clampedW == this.width && clampedH == this.height) {
+            this.physicalWidth = clampedW;
+            this.physicalHeight = clampedH;
+            if (this.guestWindowResized) {
                 return;
             }
-            char[][] oldCells = this.cells;
-            int[][] oldFg = this.fgColors;
-            int[][] oldBg = this.bgColors;
-            int oldW = this.width;
-            int oldH = this.height;
-
-            allocateGridLocked(clampedW, clampedH);
-            copyGridInto(oldCells, oldFg, oldBg, oldW, oldH, cells, fgColors, bgColors, clampedW, clampedH);
-            Arrays.fill(dirtyRows, true);
-
-            if (usingAltScreen && savedMainCells != null) {
-                char[][] newMainCells = new char[clampedH][clampedW];
-                int[][] newMainFg = new int[clampedH][clampedW];
-                int[][] newMainBg = new int[clampedH][clampedW];
-                copyGridInto(
-                    savedMainCells,
-                    savedMainFgColors,
-                    savedMainBgColors,
-                    savedMainWidth,
-                    savedMainHeight,
-                    newMainCells,
-                    newMainFg,
-                    newMainBg,
-                    clampedW,
-                    clampedH);
-                savedMainCells = newMainCells;
-                savedMainFgColors = newMainFg;
-                savedMainBgColors = newMainBg;
-                savedMainWidth = clampedW;
-                savedMainHeight = clampedH;
-            }
-
-            this.cursorX = clamp(this.cursorX, 0, clampedW - 1);
-            this.cursorY = clamp(this.cursorY, 0, clampedH - 1);
-            this.savedCursorX = clamp(this.savedCursorX, 0, clampedW - 1);
-            this.savedCursorY = clamp(this.savedCursorY, 0, clampedH - 1);
-            this.pendingWrap = false;
-            this.prevRenderedCursorX = -1;
-            this.prevRenderedCursorY = -1;
-            this.prevRenderedCursorVisible = false;
+            resizeLocked(clampedW, clampedH);
         }
+    }
+
+    private void resizeLocked(int newWidth, int newHeight) {
+        int clampedW = clamp(newWidth, 1, MAX_WIDTH);
+        int clampedH = clamp(newHeight, 1, MAX_HEIGHT);
+        if (clampedW == this.width && clampedH == this.height) {
+            return;
+        }
+        char[][] oldCells = this.cells;
+        int[][] oldFg = this.fgColors;
+        int[][] oldBg = this.bgColors;
+        int oldW = this.width;
+        int oldH = this.height;
+
+        allocateGridLocked(clampedW, clampedH);
+        copyGridInto(oldCells, oldFg, oldBg, oldW, oldH, cells, fgColors, bgColors, clampedW, clampedH);
+        Arrays.fill(dirtyRows, true);
+
+        if (usingAltScreen && savedMainCells != null) {
+            char[][] newMainCells = new char[clampedH][clampedW];
+            int[][] newMainFg = new int[clampedH][clampedW];
+            int[][] newMainBg = new int[clampedH][clampedW];
+            copyGridInto(
+                savedMainCells,
+                savedMainFgColors,
+                savedMainBgColors,
+                savedMainWidth,
+                savedMainHeight,
+                newMainCells,
+                newMainFg,
+                newMainBg,
+                clampedW,
+                clampedH);
+            savedMainCells = newMainCells;
+            savedMainFgColors = newMainFg;
+            savedMainBgColors = newMainBg;
+            savedMainWidth = clampedW;
+            savedMainHeight = clampedH;
+        }
+
+        this.cursorX = clamp(this.cursorX, 0, clampedW - 1);
+        this.cursorY = clamp(this.cursorY, 0, clampedH - 1);
+        this.savedCursorX = clamp(this.savedCursorX, 0, clampedW - 1);
+        this.savedCursorY = clamp(this.savedCursorY, 0, clampedH - 1);
+        this.pendingWrap = false;
+        this.prevRenderedCursorX = -1;
+        this.prevRenderedCursorY = -1;
+        this.prevRenderedCursorVisible = false;
     }
 
     private static void copyGridInto(char[][] srcCells, int[][] srcFg, int[][] srcBg, int srcW, int srcH,
@@ -553,6 +606,30 @@ public final class OcConsoleBridge {
     public int getHeight() {
         synchronized (gridLock) {
             return height;
+        }
+    }
+
+    public int getPhysicalWidth() {
+        synchronized (gridLock) {
+            return physicalWidth;
+        }
+    }
+
+    public int getPhysicalHeight() {
+        synchronized (gridLock) {
+            return physicalHeight;
+        }
+    }
+
+    public boolean isGuestWindowResized() {
+        synchronized (gridLock) {
+            return guestWindowResized;
+        }
+    }
+
+    public boolean isAllowGuestWindowResize() {
+        synchronized (gridLock) {
+            return allowGuestWindowResize;
         }
     }
 
@@ -992,6 +1069,7 @@ public final class OcConsoleBridge {
                 csiInSubParam = false;
                 csiPrefix = 0;
                 csiIntermediate = 0;
+                csiInvalid = false;
                 break;
             case ']':
                 oscBuf.setLength(0);
@@ -1119,8 +1197,16 @@ public final class OcConsoleBridge {
             }
             return;
         }
+        // DEL (0x7F) is ignored within CSI sequences per ECMA-48 / VT500.
+        if (b == 0x7F) {
+            return;
+        }
 
         if (b >= '0' && b <= '9') {
+            if (csiIntermediate != 0) {
+                csiInvalid = true;
+                return;
+            }
             csiHasCurrentParam = true;
             if (csiCurrentParam < 10000) {
                 csiCurrentParam = csiCurrentParam * 10 + (b - '0');
@@ -1129,19 +1215,29 @@ public final class OcConsoleBridge {
         }
 
         if (b == ':') {
+            if (csiIntermediate != 0) {
+                csiInvalid = true;
+                return;
+            }
             pushCsiSubParamDelimiter();
             return;
         }
 
         if (b == ';') {
+            if (csiIntermediate != 0) {
+                csiInvalid = true;
+                return;
+            }
             pushCsiParam();
             return;
         }
 
         if (b >= 0x3C && b <= 0x3F) {
             // Private/secondary parameter prefix bytes ('<', '=', '>', '?').
-            if (csiParamCount == 0 && !csiHasCurrentParam && !csiInSubParam && csiPrefix == 0) {
+            if (csiParamCount == 0 && !csiHasCurrentParam && !csiInSubParam && csiPrefix == 0 && csiIntermediate == 0) {
                 csiPrefix = (char) b;
+            } else {
+                csiInvalid = true;
             }
             return;
         }
@@ -1150,15 +1246,19 @@ public final class OcConsoleBridge {
             // Intermediate bytes (e.g. '!' for DECSTR, '$' for DECRQM, ' ' for DECSCUSR).
             if (csiIntermediate == 0) {
                 csiIntermediate = (char) b;
+            } else {
+                csiInvalid = true;
             }
             return;
         }
 
         if (b >= 0x40 && b <= 0x7E) {
-            if (csiHasCurrentParam || csiParamCount > 0 || csiInSubParam) {
-                pushCsiParam();
+            if (!csiInvalid) {
+                if (csiHasCurrentParam || csiParamCount > 0 || csiInSubParam) {
+                    pushCsiParam();
+                }
+                executeCsi((char) b);
             }
-            executeCsi((char) b);
             parserState = ParserState.NORMAL;
             return;
         }
@@ -1421,7 +1521,20 @@ public final class OcConsoleBridge {
             }
             case 't': { // XTWINOPS: window manipulation / size query
                 int op = csiParamRaw(0, 0);
-                if (op == 14) {
+                if (op == 8 && allowGuestWindowResize) {
+                    // XTWINOPS 8: Resize text area to <rows> x <cols> (e.g. EDK II TerminalDxe
+                    // ESC[8;056;240t so wide UiApp menus never wrap and scroll off an 80x25 screen).
+                    int reqRows = csiParamRaw(1, 0);
+                    int reqCols = csiParamRaw(2, 0);
+                    if (reqRows >= 16 && reqCols >= 40) {
+                        if (physicalWidth <= 0 || physicalHeight <= 0) {
+                            physicalWidth = this.width;
+                            physicalHeight = this.height;
+                        }
+                        guestWindowResized = true;
+                        resizeLocked(reqCols, reqRows);
+                    }
+                } else if (op == 14) {
                     // Report text area size in pixels (standard 8x16 character cell): ESC[4;<heightPx>;<widthPx>t
                     emitTerminalReply("\033[4;" + (height * 16) + ";" + (width * 8) + "t");
                 } else if (op == 16) {
@@ -2225,15 +2338,17 @@ public final class OcConsoleBridge {
                 drawCur = this.renderCursor && this.cursorVisible;
             }
 
+            final int flushW = (boundGpuWidth > 0) ? Math.min(w, boundGpuWidth) : w;
+            final int flushH = (boundGpuHeight > 0) ? Math.min(h, boundGpuHeight) : h;
             boolean copyPerformed = false;
             int nextRowToFlush = 0;
             try {
-                if (useCopyScroll) {
+                if (useCopyScroll && snapScroll < flushH) {
                     Object[] copyRes = machine.invoke(
                         gpuAddr,
                         "copy",
-                        new Object[] { Integer.valueOf(1), Integer.valueOf(snapScroll + 1), Integer.valueOf(w),
-                            Integer.valueOf(h - snapScroll), Integer.valueOf(0), Integer.valueOf(-snapScroll) });
+                        new Object[] { Integer.valueOf(1), Integer.valueOf(snapScroll + 1), Integer.valueOf(flushW),
+                            Integer.valueOf(flushH - snapScroll), Integer.valueOf(0), Integer.valueOf(-snapScroll) });
                     boolean copyOk = copyRes != null && copyRes.length >= 1 && Boolean.TRUE.equals(copyRes[0]);
                     if (copyOk) {
                         copyPerformed = true;
@@ -2241,7 +2356,7 @@ public final class OcConsoleBridge {
                         // Fallback when a GPU or mock does not confirm copy(): repaint all rows cleanly.
                         synchronized (gridLock) {
                             if (this.gridGeneration == snapGen && this.width == w && this.height == h) {
-                                for (int y = 0; y < h; y++) {
+                                for (int y = 0; y < flushH; y++) {
                                     if (!snapDirtyRows[y]) {
                                         System.arraycopy(cells[y], 0, snapCells[y], 0, w);
                                         System.arraycopy(fgColors[y], 0, snapFgColors[y], 0, w);
@@ -2255,7 +2370,7 @@ public final class OcConsoleBridge {
                     }
                 }
 
-                for (int y = 0; y < h; y++) {
+                for (int y = 0; y < flushH; y++) {
                     nextRowToFlush = y;
                     if (!snapDirtyRows[y]) {
                         continue;
@@ -2264,7 +2379,7 @@ public final class OcConsoleBridge {
                         machine,
                         gpuAddr,
                         y,
-                        w,
+                        flushW,
                         snapCells[y],
                         snapFgColors[y],
                         snapBgColors[y],
@@ -2543,6 +2658,8 @@ public final class OcConsoleBridge {
         if (effectiveW <= 0 || effectiveH <= 0) {
             return false;
         }
+        this.boundGpuWidth = effectiveW;
+        this.boundGpuHeight = effectiveH;
         resize(effectiveW, effectiveH);
         return true;
     }
@@ -3091,6 +3208,9 @@ public final class OcConsoleBridge {
             synchronized (gridLock) {
                 nbt.setInteger("width", width);
                 nbt.setInteger("height", height);
+                nbt.setInteger("physicalWidth", physicalWidth);
+                nbt.setInteger("physicalHeight", physicalHeight);
+                nbt.setBoolean("guestWindowResized", guestWindowResized);
                 nbt.setInteger("cursorX", cursorX);
                 nbt.setInteger("cursorY", cursorY);
                 nbt.setBoolean("pendingWrap", pendingWrap);
@@ -3195,6 +3315,13 @@ public final class OcConsoleBridge {
                 int savedH = clamp(nbt.getInteger("height"), 1, MAX_HEIGHT);
                 allocateGridLocked(savedW, savedH);
                 resetLocked();
+                int savedPhysW = nbt.hasKey("physicalWidth") ? clamp(nbt.getInteger("physicalWidth"), 1, MAX_WIDTH)
+                    : savedW;
+                int savedPhysH = nbt.hasKey("physicalHeight") ? clamp(nbt.getInteger("physicalHeight"), 1, MAX_HEIGHT)
+                    : savedH;
+                this.physicalWidth = savedPhysW;
+                this.physicalHeight = savedPhysH;
+                this.guestWindowResized = nbt.hasKey("guestWindowResized") && nbt.getBoolean("guestWindowResized");
 
                 cursorX = clamp(nbt.getInteger("cursorX"), 0, width - 1);
                 cursorY = clamp(nbt.getInteger("cursorY"), 0, height - 1);

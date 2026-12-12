@@ -70,6 +70,9 @@ public final class NativeCpuBridge {
     public static final int OUT_IDX_MMIO_WRITE_VAL = 6;
     public static final int OUT_IDX_NEW_MTIME = 7;
 
+    // Maximum number of sparse 64 KiB PFlash read-array mirror slots (PFlash0 = 0, PFlash1 = 1).
+    public static final int MAX_PFLASH_SLOTS = 2;
+
     private NativeCpuBridge() {}
 
     // Lifecycle & memory management
@@ -154,4 +157,42 @@ public final class NativeCpuBridge {
     public static native void nativeWriteVramPixels(long handle, int[] srcPixels, boolean markDirty, boolean hasWrites);
 
     public static native boolean nativeDrainVramDirtyTiles(long handle, int[] dstPixels, long[] outDirtyBits);
+
+    // Native sparse 64 KiB PFlash0/PFlash1 read-array mirror (zero VM-exit read & XIP)
+    public static native void nativeConfigurePFlash(long handle, int slot, long base, long size,
+        byte[] defaultFillPer64k);
+
+    public static native void nativeSetPFlashArrayMode(long handle, int slot, boolean arrayMode);
+
+    public static native void nativePatchPFlash(long handle, int slot, int offset, byte[] data, int dataOff, int len);
+
+    public static native void nativeFillPFlash(long handle, int slot, int offset, int len, byte fillByte);
+
+    public static void configurePFlash(long handle, int slot, long base, long size, byte[] defaultFillPer64k) {
+        if (handle == 0L || !NativeLoader.isAvailable()) {
+            return;
+        }
+        nativeConfigurePFlash(handle, slot, base, size, defaultFillPer64k);
+    }
+
+    public static void setPFlashArrayMode(long handle, int slot, boolean arrayMode) {
+        if (handle == 0L || !NativeLoader.isAvailable()) {
+            return;
+        }
+        nativeSetPFlashArrayMode(handle, slot, arrayMode);
+    }
+
+    public static void patchPFlash(long handle, int slot, int offset, byte[] data, int dataOff, int len) {
+        if (handle == 0L || !NativeLoader.isAvailable()) {
+            return;
+        }
+        nativePatchPFlash(handle, slot, offset, data, dataOff, len);
+    }
+
+    public static void fillPFlash(long handle, int slot, int offset, int len, byte fillByte) {
+        if (handle == 0L || !NativeLoader.isAvailable()) {
+            return;
+        }
+        nativeFillPFlash(handle, slot, offset, len, fillByte);
+    }
 }

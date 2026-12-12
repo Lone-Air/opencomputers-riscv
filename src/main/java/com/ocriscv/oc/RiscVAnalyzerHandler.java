@@ -304,6 +304,10 @@ public final class RiscVAnalyzerHandler {
     }
 
     private static String guestLangKey(RiscVArchitecture.ExecutionDiagnostics diag) {
+        if (diag.isEdk2Mode()) {
+            return diag.isUefiActive() ? "chat.ocriscv.analyzer.guest.edk2_uefi"
+                : "chat.ocriscv.analyzer.guest.linux_edk2";
+        }
         if (diag.isUefiActive()) {
             return "chat.ocriscv.analyzer.guest.uefi";
         }
