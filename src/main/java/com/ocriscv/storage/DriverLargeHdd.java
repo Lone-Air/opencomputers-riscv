@@ -33,6 +33,7 @@ public class DriverLargeHdd extends DriverItem implements HostAware {
     public static final String NODE_TAG = "node";
     public static final String ADDRESS_TAG = "address";
     public static final String LABEL_TAG = "oc:fs.label";
+    public static final String IMAGE_TAG = "ocriscv:image";
     public static final String FS_TAG = "fs";
     public static final String CAPACITY_USED_TAG = "capacity.used";
     public static final String HDD_ACCESS_SOUND = "opencomputers:hdd_access";
@@ -181,6 +182,68 @@ public class DriverLargeHdd extends DriverItem implements HostAware {
         }
         String label = data.getString(LABEL_TAG);
         return label != null && !label.isEmpty() ? label : null;
+    }
+
+    /**
+     * Persists a truncated OpenComputers filesystem label ({@code <= 16} chars) onto
+     * {@code oc:data.oc:fs.label}.
+     */
+    public static void setLabel(ItemStack stack, String label) {
+        if (stack == null) {
+            return;
+        }
+        NBTTagCompound data = getOrCreateDataTag(stack);
+        if (label == null || label.isEmpty()) {
+            if (data.hasKey(LABEL_TAG)) {
+                data.removeTag(LABEL_TAG);
+            }
+            return;
+        }
+        String trimmed = label.length() > MAX_LABEL_LENGTH ? label.substring(0, MAX_LABEL_LENGTH) : label;
+        data.setString(LABEL_TAG, trimmed);
+    }
+
+    /**
+     * Non-mutating read of the virtual disk image flashed onto this HDD via the Data Downloader
+     * ({@code oc:data.ocriscv:image}).
+     */
+    public static String getImageName(ItemStack stack) {
+        NBTTagCompound data = getDataTagOrNull(stack);
+        if (data == null || !data.hasKey(IMAGE_TAG)) {
+            return null;
+        }
+        String img = data.getString(IMAGE_TAG);
+        return img != null && !img.isEmpty() ? img : null;
+    }
+
+    /**
+     * Records (or clears when {@code null}/empty) the flashed virtual disk image filename on
+     * {@code oc:data.ocriscv:image}.
+     */
+    public static void setImageName(ItemStack stack, String imageName) {
+        if (stack == null) {
+            return;
+        }
+        NBTTagCompound data = getOrCreateDataTag(stack);
+        if (imageName == null || imageName.isEmpty()) {
+            if (data.hasKey(IMAGE_TAG)) {
+                data.removeTag(IMAGE_TAG);
+            }
+            return;
+        }
+        data.setString(IMAGE_TAG, imageName);
+    }
+
+    /**
+     * Ensures {@code stack} has a valid persistent UUID in {@code oc:data.node.address} and
+     * returns it.
+     */
+    public static String ensureAddress(ItemStack stack) {
+        if (stack == null) {
+            return null;
+        }
+        NBTTagCompound data = getOrCreateDataTag(stack);
+        return getOrCreateAddress(data);
     }
 
     /**

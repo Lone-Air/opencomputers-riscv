@@ -20,7 +20,6 @@ import org.lwjgl.opengl.GL11;
 import com.ocriscv.display.PacketScreenT4Clipboard;
 import com.ocriscv.display.PacketScreenT4Control;
 import com.ocriscv.display.PacketScreenT4Input;
-import com.ocriscv.display.PacketScreenT4SyncRequest;
 import com.ocriscv.display.ScreenT4Buffer;
 import com.ocriscv.display.ScreenT4Packets;
 import com.ocriscv.display.TileEntityScreenT4;
@@ -100,7 +99,9 @@ public class GuiScreenT4 extends GuiScreen {
         TileEntityScreenT4 orig = this.screen.getOrigin();
         if (orig != null && !orig.isUnloadedOrInvalid() && orig != this.screen) {
             this.screen = orig;
+            ScreenT4ClientHandler.setActiveGuiOrigin(orig);
             this.clientTexture = ScreenT4ClientHandler.getOrCreateTexture(orig);
+            ScreenT4ClientHandler.sendStreamAckForOrigin(orig, true, true);
         }
         return this.screen;
     }
@@ -147,10 +148,10 @@ public class GuiScreenT4 extends GuiScreen {
         this.buttonList.add(btnFilter);
         this.buttonList.add(btnClose);
 
+        ScreenT4ClientHandler.setActiveGuiOrigin(orig);
         ScreenT4Packets.getChannel()
             .sendToServer(PacketScreenT4Input.guiState(orig.xCoord, orig.yCoord, orig.zCoord, true));
-        ScreenT4Packets.getChannel()
-            .sendToServer(new PacketScreenT4SyncRequest(orig.xCoord, orig.yCoord, orig.zCoord, true));
+        ScreenT4ClientHandler.sendStreamAckForOrigin(orig, true, !orig.hasClientReceivedTile());
     }
 
     private void releaseAllHeldKeys(TileEntityScreenT4 orig) {
@@ -186,9 +187,12 @@ public class GuiScreenT4 extends GuiScreen {
                 }
                 heldButtonsMask = 0;
             }
+            ScreenT4ClientHandler.clearActiveGuiOrigin(orig);
             ScreenT4Packets.getChannel()
                 .sendToServer(PacketScreenT4Input.guiState(orig.xCoord, orig.yCoord, orig.zCoord, false));
+            ScreenT4ClientHandler.sendStreamAckForOrigin(orig, false, false);
         } else {
+            ScreenT4ClientHandler.clearActiveGuiOrigin(null);
             heldButtonsMask = 0;
         }
         super.onGuiClosed();

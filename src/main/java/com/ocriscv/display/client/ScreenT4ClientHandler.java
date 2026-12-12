@@ -14,8 +14,10 @@ import net.minecraft.world.World;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.world.WorldEvent;
 
+import com.ocriscv.display.PacketScreenT4StreamAck;
 import com.ocriscv.display.PacketScreenT4SyncRequest;
 import com.ocriscv.display.ScreenT4Packets;
+import com.ocriscv.display.ScreenT4StreamCodec;
 import com.ocriscv.display.TileEntityScreenT4;
 
 import cpw.mods.fml.client.registry.ClientRegistry;
@@ -38,6 +40,37 @@ import cpw.mods.fml.relauncher.SideOnly;
 public final class ScreenT4ClientHandler {
 
     private static final int MAX_PENDING_TILE_PACKETS = 512;
+    private static final int MAX_PENDING_STREAM_CHUNKS = 1024;
+
+    private static final class PendingStreamChunk {
+
+        final int x;
+        final int y;
+        final int z;
+        final int streamEpoch;
+        final int frameSeq;
+        final int width;
+        final int height;
+        final int chunkIdx;
+        final int chunkCount;
+        final byte flags;
+        final byte[] payload;
+
+        PendingStreamChunk(int x, int y, int z, int streamEpoch, int frameSeq, int width, int height, int chunkIdx,
+            int chunkCount, byte flags, byte[] payload) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.streamEpoch = streamEpoch;
+            this.frameSeq = frameSeq;
+            this.width = width;
+            this.height = height;
+            this.chunkIdx = chunkIdx;
+            this.chunkCount = chunkCount;
+            this.flags = flags;
+            this.payload = payload;
+        }
+    }
 
     private static final class PendingTilePacket {
 
@@ -61,10 +94,14 @@ public final class ScreenT4ClientHandler {
     }
 
     private static final Map<TileEntityScreenT4, ScreenT4ClientTexture> TEXTURES = new IdentityHashMap<TileEntityScreenT4, ScreenT4ClientTexture>();
+    private static final Map<TileEntityScreenT4, ScreenT4StreamCodec.FrameReassembler> STREAM_REASSEMBLERS = new IdentityHashMap<TileEntityScreenT4, ScreenT4StreamCodec.FrameReassembler>();
     private static final Object DISPOSE_LOCK = new Object();
     private static final List<ScreenT4ClientTexture> PENDING_DISPOSE = new ArrayList<ScreenT4ClientTexture>();
     private static final ConcurrentLinkedQueue<PendingTilePacket> PENDING_TILE_PACKETS = new ConcurrentLinkedQueue<PendingTilePacket>();
     private static final AtomicInteger PENDING_TILE_PACKET_COUNT = new AtomicInteger();
+    private static final ConcurrentLinkedQueue<PendingStreamChunk> PENDING_STREAM_CHUNKS = new ConcurrentLinkedQueue<PendingStreamChunk>();
+    private static final AtomicInteger PENDING_STREAM_CHUNK_COUNT = new AtomicInteger();
+    private static TileEntityScreenT4 activeGuiOrigin;
     private static boolean hooksRegistered;
 
     private ScreenT4ClientHandler() {}
@@ -90,6 +127,195 @@ public final class ScreenT4ClientHandler {
      */
     public static Object createGui(TileEntityScreenT4 screen) {
         return new GuiScreenT4(screen);
+    }
+
+    /**
+     * Records the currently open {@link GuiScreenT4} origin on the client so Stream V3 ACKs report
+     * {@link PacketScreenT4StreamAck#FLAG_GUI_OPEN} accurately.
+     */
+    public static void setActiveGuiOrigin(TileEntityScreenT4 orig) {
+        activeGuiOrigin = (orig != null) ? orig.getOrigin() : null;
+    }
+
+    /**
+     * Clears the active {@link GuiScreenT4} origin on GUI close.
+     */
+    public static void clearActiveGuiOrigin(TileEntityScreenT4 orig) {
+        if (orig == null || activeGuiOrigin == orig || activeGuiOrigin == orig.getOrigin()) {
+            activeGuiOrigin = null;
+        }
+    }
+
+    public static boolean isGuiOpenFor(TileEntityScreenT4 orig) {
+        return orig != null && activeGuiOrigin != null && activeGuiOrigin == orig.getOrigin();
+    }
+
+    /**
+     * Sends a Stream V3 ACK/opt-in/keyframe-request packet for {@code orig} using its current
+     * reassembler epoch &amp; sequence numbers.
+     */
+    public static void sendStreamAckForOrigin(TileEntityScreenT4 orig, boolean guiOpen, boolean wantKeyframe) {
+        if (orig == null || orig.isUnloadedOrInvalid()) {
+            return;
+        }
+        TileEntityScreenT4 resolved = orig.getOrigin();
+        ScreenT4StreamCodec.FrameReassembler reassembler = STREAM_REASSEMBLERS.get(resolved);
+        int epoch = (reassembler != null) ? reassembler.getActiveEpoch() : 0;
+        int seq = (reassembler != null) ? reassembler.getLastAppliedSeq() : 0;
+        byte flags = PacketScreenT4StreamAck.FLAG_STREAM_V3;
+        if (guiOpen) {
+            flags |= PacketScreenT4StreamAck.FLAG_GUI_OPEN;
+        }
+        if (wantKeyframe) {
+            flags |= PacketScreenT4StreamAck.FLAG_WANT_KEYFRAME;
+        }
+        ScreenT4Packets.getChannel()
+            .sendToServer(
+                new PacketScreenT4StreamAck(resolved.xCoord, resolved.yCoord, resolved.zCoord, epoch, seq, flags, 0));
+    }
+
+    /**
+     * Handles an incoming {@link com.ocriscv.display.PacketScreenT4StreamChunk} from the Netty
+     * client IO thread by queueing it for safe reassembly &amp; atomic commit on the Minecraft
+     * client main/render thread.
+     */
+    public static void handleStreamChunk(int x, int y, int z, int streamEpoch, int frameSeq, int width, int height,
+        int chunkIdx, int chunkCount, byte flags, byte[] payload) {
+        if (payload == null || payload.length == 0) {
+            return;
+        }
+        while (PENDING_STREAM_CHUNK_COUNT.get() >= MAX_PENDING_STREAM_CHUNKS) {
+            if (PENDING_STREAM_CHUNKS.poll() != null) {
+                PENDING_STREAM_CHUNK_COUNT.decrementAndGet();
+            } else {
+                break;
+            }
+        }
+        PENDING_STREAM_CHUNKS.add(
+            new PendingStreamChunk(x, y, z, streamEpoch, frameSeq, width, height, chunkIdx, chunkCount, flags, payload));
+        PENDING_STREAM_CHUNK_COUNT.incrementAndGet();
+    }
+
+    /**
+     * Drains queued incoming Stream V3 chunks strictly on the client main/render thread,
+     * reassembling frames tear-free and sending immediate ACKs or keyframe recovery requests.
+     */
+    public static void drainPendingStreamChunks() {
+        Minecraft mc = Minecraft.getMinecraft();
+        World world = (mc != null) ? mc.theWorld : null;
+        long nowNanos = System.nanoTime();
+        PendingStreamChunk pkt;
+        while ((pkt = PENDING_STREAM_CHUNKS.poll()) != null) {
+            PENDING_STREAM_CHUNK_COUNT.decrementAndGet();
+            if (world == null || !world.blockExists(pkt.x, pkt.y, pkt.z)) {
+                continue;
+            }
+            TileEntity te = world.getTileEntity(pkt.x, pkt.y, pkt.z);
+            if (!(te instanceof TileEntityScreenT4) || ((TileEntityScreenT4) te).isUnloadedOrInvalid()) {
+                continue;
+            }
+            TileEntityScreenT4 orig = ((TileEntityScreenT4) te).getOrigin();
+            if (orig == null || orig.isUnloadedOrInvalid()) {
+                continue;
+            }
+            ScreenT4StreamCodec.FrameReassembler reassembler = STREAM_REASSEMBLERS.get(orig);
+            if (reassembler == null) {
+                reassembler = new ScreenT4StreamCodec.FrameReassembler();
+                STREAM_REASSEMBLERS.put(orig, reassembler);
+            }
+            ScreenT4StreamCodec.ReassemblyOutcome outcome = reassembler.onChunk(
+                orig.getBuffer(),
+                pkt.streamEpoch,
+                pkt.frameSeq,
+                pkt.width,
+                pkt.height,
+                pkt.chunkIdx,
+                pkt.chunkCount,
+                pkt.flags,
+                pkt.payload,
+                nowNanos);
+            if (outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_ACK_FRAME) {
+                orig.markClientStreamFrameApplied(outcome.frameSeq);
+                byte ackFlags = PacketScreenT4StreamAck.FLAG_STREAM_V3;
+                if (isGuiOpenFor(orig)) {
+                    ackFlags |= PacketScreenT4StreamAck.FLAG_GUI_OPEN;
+                }
+                ScreenT4Packets.getChannel()
+                    .sendToServer(
+                        new PacketScreenT4StreamAck(
+                            orig.xCoord,
+                            orig.yCoord,
+                            orig.zCoord,
+                            outcome.streamEpoch,
+                            outcome.frameSeq,
+                            ackFlags,
+                            0));
+            } else if (outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_WANT_KEYFRAME) {
+                byte nackFlags = (byte) (PacketScreenT4StreamAck.FLAG_STREAM_V3
+                    | PacketScreenT4StreamAck.FLAG_WANT_KEYFRAME);
+                if (isGuiOpenFor(orig)) {
+                    nackFlags |= PacketScreenT4StreamAck.FLAG_GUI_OPEN;
+                }
+                ScreenT4Packets.getChannel()
+                    .sendToServer(
+                        new PacketScreenT4StreamAck(
+                            orig.xCoord,
+                            orig.yCoord,
+                            orig.zCoord,
+                            outcome.streamEpoch,
+                            outcome.frameSeq,
+                            nackFlags,
+                            0));
+            }
+        }
+    }
+
+    private static void checkPendingStreamTimeouts() {
+        if (STREAM_REASSEMBLERS.isEmpty()) {
+            return;
+        }
+        Minecraft mc = Minecraft.getMinecraft();
+        long nowNanos = System.nanoTime();
+        Iterator<Map.Entry<TileEntityScreenT4, ScreenT4StreamCodec.FrameReassembler>> it = STREAM_REASSEMBLERS
+            .entrySet()
+            .iterator();
+        while (it.hasNext()) {
+            Map.Entry<TileEntityScreenT4, ScreenT4StreamCodec.FrameReassembler> entry = it.next();
+            TileEntityScreenT4 orig = entry.getKey();
+            if (orig == null || orig.isUnloadedOrInvalid() || !orig.isOrigin()) {
+                it.remove();
+                continue;
+            }
+            if (mc != null && mc.thePlayer != null) {
+                double distSq = orig
+                    .getDistanceSqToMultiBlock(mc.thePlayer.posX, mc.thePlayer.posY, mc.thePlayer.posZ);
+                if (distSq > PacketScreenT4SyncRequest.MAX_SYNC_DIST_SQ) {
+                    // Out of server sync range (even when TESR is culled): reset sync & reassembler state.
+                    orig.resetClientSyncState();
+                    it.remove();
+                    continue;
+                }
+            }
+            ScreenT4StreamCodec.ReassemblyOutcome outcome = entry.getValue()
+                .checkIncompleteTimeout(nowNanos);
+            if (outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_WANT_KEYFRAME) {
+                byte nackFlags = (byte) (PacketScreenT4StreamAck.FLAG_STREAM_V3
+                    | PacketScreenT4StreamAck.FLAG_WANT_KEYFRAME);
+                if (isGuiOpenFor(orig)) {
+                    nackFlags |= PacketScreenT4StreamAck.FLAG_GUI_OPEN;
+                }
+                ScreenT4Packets.getChannel()
+                    .sendToServer(
+                        new PacketScreenT4StreamAck(
+                            orig.xCoord,
+                            orig.yCoord,
+                            orig.zCoord,
+                            outcome.streamEpoch,
+                            outcome.frameSeq,
+                            nackFlags,
+                            0));
+            }
+        }
     }
 
     /**
@@ -139,6 +365,7 @@ public final class ScreenT4ClientHandler {
     public static ScreenT4ClientTexture getOrCreateTexture(TileEntityScreenT4 screen) {
         drainPendingDisposals();
         drainPendingTilePackets();
+        drainPendingStreamChunks();
         pruneInvalidatedTextures();
 
         TileEntityScreenT4 orig = screen.getOrigin();
@@ -151,14 +378,14 @@ public final class ScreenT4ClientHandler {
         if (mc != null && mc.thePlayer != null) {
             double distSq = orig.getDistanceSqToMultiBlock(mc.thePlayer.posX, mc.thePlayer.posY, mc.thePlayer.posZ);
             if (distSq > PacketScreenT4SyncRequest.MAX_SYNC_DIST_SQ) {
-                // Out of server sync range: clear sync state so walking back in range triggers a fresh sync.
+                // Out of server sync range: clear sync & stream state so walking back in range requests a fresh keyframe.
                 orig.resetClientSyncState();
+                STREAM_REASSEMBLERS.remove(orig);
             } else {
                 long nowMs = System.currentTimeMillis();
                 if (orig.shouldRequestClientSync(nowMs)) {
                     orig.markClientSyncRequested(nowMs);
-                    ScreenT4Packets.getChannel()
-                        .sendToServer(new PacketScreenT4SyncRequest(orig.xCoord, orig.yCoord, orig.zCoord, true));
+                    sendStreamAckForOrigin(orig, isGuiOpenFor(orig), true);
                 }
             }
         }
@@ -172,6 +399,10 @@ public final class ScreenT4ClientHandler {
     public static void onTileEntityUnloaded(TileEntityScreenT4 screen) {
         if (screen == null) {
             return;
+        }
+        STREAM_REASSEMBLERS.remove(screen);
+        if (activeGuiOrigin == screen) {
+            activeGuiOrigin = null;
         }
         ScreenT4ClientTexture removed = TEXTURES.remove(screen);
         if (removed != null) {
@@ -188,6 +419,12 @@ public final class ScreenT4ClientHandler {
             PENDING_TILE_PACKET_COUNT.decrementAndGet();
         }
         PENDING_TILE_PACKET_COUNT.set(0);
+        while (PENDING_STREAM_CHUNKS.poll() != null) {
+            PENDING_STREAM_CHUNK_COUNT.decrementAndGet();
+        }
+        PENDING_STREAM_CHUNK_COUNT.set(0);
+        STREAM_REASSEMBLERS.clear();
+        activeGuiOrigin = null;
         Iterator<Map.Entry<TileEntityScreenT4, ScreenT4ClientTexture>> it = TEXTURES.entrySet()
             .iterator();
         while (it.hasNext()) {
@@ -248,6 +485,10 @@ public final class ScreenT4ClientHandler {
                 || !te.isOrigin()
                 || (activeWorld != null && te.getWorldObj() != activeWorld)) {
                 ScreenT4ClientTexture tex = entry.getValue();
+                STREAM_REASSEMBLERS.remove(te);
+                if (activeGuiOrigin == te) {
+                    activeGuiOrigin = null;
+                }
                 it.remove();
                 if (contextReady) {
                     tex.dispose();
@@ -275,10 +516,13 @@ public final class ScreenT4ClientHandler {
             }
             if (event.phase == TickEvent.Phase.START) {
                 drainPendingTilePackets();
+                drainPendingStreamChunks();
                 return;
             }
             if (event.phase == TickEvent.Phase.END) {
                 drainPendingTilePackets();
+                drainPendingStreamChunks();
+                checkPendingStreamTimeouts();
                 drainPendingDisposals();
                 Minecraft mc = Minecraft.getMinecraft();
                 if (mc == null || mc.theWorld == null) {

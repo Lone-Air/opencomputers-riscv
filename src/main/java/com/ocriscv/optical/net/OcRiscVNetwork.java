@@ -1,6 +1,8 @@
 package com.ocriscv.optical.net;
 
 import com.ocriscv.display.ScreenT4Packets;
+import com.ocriscv.storage.net.PacketDataDownloaderAction;
+import com.ocriscv.storage.net.PacketDataDownloaderSync;
 
 import cpw.mods.fml.common.network.NetworkRegistry;
 import cpw.mods.fml.common.network.simpleimpl.SimpleNetworkWrapper;
@@ -17,6 +19,8 @@ public final class OcRiscVNetwork {
 
     public static final int PACKET_ID_DISC_MAKER_ACTION = 6;
     public static final int PACKET_ID_DISC_MAKER_SYNC = 7;
+    public static final int PACKET_ID_DATA_DOWNLOADER_ACTION = 11;
+    public static final int PACKET_ID_DATA_DOWNLOADER_SYNC = 12;
 
     private static boolean initialized;
 
@@ -39,6 +43,16 @@ public final class OcRiscVNetwork {
             PacketDiscMakerSync.Handler.class,
             PacketDiscMakerSync.class,
             PACKET_ID_DISC_MAKER_SYNC,
+            Side.CLIENT);
+        INSTANCE.registerMessage(
+            PacketDataDownloaderAction.Handler.class,
+            PacketDataDownloaderAction.class,
+            PACKET_ID_DATA_DOWNLOADER_ACTION,
+            Side.SERVER);
+        INSTANCE.registerMessage(
+            PacketDataDownloaderSync.Handler.class,
+            PacketDataDownloaderSync.class,
+            PACKET_ID_DATA_DOWNLOADER_SYNC,
             Side.CLIENT);
     }
 }

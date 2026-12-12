@@ -8,6 +8,8 @@ import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.optical.TileEntityOpticalBurner;
 import com.ocriscv.optical.TileEntityOpticalDiscMaker;
 import com.ocriscv.optical.net.PacketDiscMakerSync;
+import com.ocriscv.storage.TileEntityDataDownloader;
+import com.ocriscv.storage.net.PacketDataDownloaderSync;
 
 /**
  * Common (dedicated-server-safe) Forge sided proxy for OpenComputers RISC-V.
@@ -50,6 +52,21 @@ public class CommonProxy {
     }
 
     /**
+     * Creates the client-side {@code GuiDataDownloader} (returns {@code null} on dedicated servers).
+     */
+    public Object createDataDownloaderGui(EntityPlayer player, TileEntityDataDownloader downloader) {
+        return null;
+    }
+
+    /**
+     * Applies a received {@link PacketDataDownloaderSync} on the client (no-op on dedicated servers).
+     */
+    public void handleDataDownloaderSync(int x, int y, int z, String activeImage, String status,
+        List<PacketDataDownloaderSync.DiskImageInfo> images) {
+        // No-op on dedicated server.
+    }
+
+    /**
      * Creates the client-side {@code GuiScreenT4} (returns {@code null} on dedicated servers).
      */
     public Object createScreenT4Gui(TileEntityScreenT4 screen) {
@@ -60,6 +77,15 @@ public class CommonProxy {
      * Applies a received Tier 4 Screen tile delta packet on the client (no-op on dedicated servers).
      */
     public void handleScreenT4TilePacket(int x, int y, int z, int width, int height, int seq, byte[] payload) {
+        // No-op on dedicated server.
+    }
+
+    /**
+     * Applies a received Tier 4 Screen Stream V3 chunk packet on the client (no-op on dedicated
+     * servers).
+     */
+    public void handleScreenT4StreamChunk(int x, int y, int z, int streamEpoch, int frameSeq, int width, int height,
+        int chunkIdx, int chunkCount, byte flags, byte[] payload) {
         // No-op on dedicated server.
     }
 

@@ -22,6 +22,7 @@ import com.ocriscv.display.BlockScreenT4;
 import com.ocriscv.display.DriverGraphicsAccelerator;
 import com.ocriscv.display.ItemGraphicsAccelerator;
 import com.ocriscv.display.ScreenT4Packets;
+import com.ocriscv.display.ScreenT4StreamExecutor;
 import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.oc.DriverOcBridgeCard;
 import com.ocriscv.oc.ItemOcBridgeCard;
@@ -40,12 +41,16 @@ import com.ocriscv.optical.TileEntityOpticalDrive;
 import com.ocriscv.optical.gui.OcRiscVGuiHandler;
 import com.ocriscv.optical.net.OcRiscVNetwork;
 import com.ocriscv.platform.SparseDiskBlockBackend;
+import com.ocriscv.storage.BlockDataDownloader;
 import com.ocriscv.storage.DriverLargeHdd;
 import com.ocriscv.storage.DriverLargeMemory;
 import com.ocriscv.storage.HddTier;
+import com.ocriscv.storage.ItemBlockDataDownloader;
 import com.ocriscv.storage.ItemLargeHdd;
 import com.ocriscv.storage.ItemLargeMemory;
 import com.ocriscv.storage.RamTier;
+import com.ocriscv.storage.ServerDiskRegistry;
+import com.ocriscv.storage.TileEntityDataDownloader;
 
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Mod;
@@ -100,6 +105,7 @@ public class OcRiscVMod {
     public static BlockOpticalDrive blockOpticalDrive;
     public static BlockOpticalBurner blockOpticalBurner;
     public static BlockOpticalDiscMaker blockOpticalDiscMaker;
+    public static BlockDataDownloader blockDataDownloader;
     public static BlockScreenT4 blockScreenT4;
     public static ItemOpticalDisc itemOpticalDisc;
     public static ItemLargeHdd itemLargeHdd;
@@ -185,6 +191,7 @@ public class OcRiscVMod {
     public void preInit(FMLPreInitializationEvent event) {
         OcRiscVConfig.synchronizeConfiguration(event.getSuggestedConfigurationFile());
         ServerIsoRegistry.init(event.getModConfigurationDirectory());
+        ServerDiskRegistry.init(event.getModConfigurationDirectory());
 
         blockOpticalDrive = new BlockOpticalDrive();
         GameRegistry.registerBlock(blockOpticalDrive, "optical_drive");
@@ -197,6 +204,10 @@ public class OcRiscVMod {
         blockOpticalDiscMaker = new BlockOpticalDiscMaker();
         GameRegistry.registerBlock(blockOpticalDiscMaker, ItemBlockDiscMaker.class, "disc_maker");
         GameRegistry.registerTileEntity(TileEntityOpticalDiscMaker.class, MODID + ":disc_maker");
+
+        blockDataDownloader = new BlockDataDownloader();
+        GameRegistry.registerBlock(blockDataDownloader, ItemBlockDataDownloader.class, "data_downloader");
+        GameRegistry.registerTileEntity(TileEntityDataDownloader.class, MODID + ":data_downloader");
 
         blockScreenT4 = new BlockScreenT4();
         GameRegistry.registerBlock(blockScreenT4, "screen_t4");
@@ -268,11 +279,13 @@ public class OcRiscVMod {
     public void onServerStarting(FMLServerStartingEvent event) {
         serverStopping = false;
         RiscVArchitecture.endAutosaveCooperativeYield();
+        TileEntityDataDownloader.cleanupOrphanedTempFiles();
     }
 
     @Mod.EventHandler
     public void onServerStopping(FMLServerStoppingEvent event) {
         serverStopping = true;
+        TileEntityDataDownloader.shutdownAllDownloads();
         RiscVArchitecture.markAllActiveVmChunksModifiedForShutdown();
         RiscVArchitecture.beginAutosaveCooperativeYield(10_000_000_000L);
         RiscVArchitecture.flushAllUefiNvramOnServerThread(true);
@@ -282,7 +295,9 @@ public class OcRiscVMod {
     @Mod.EventHandler
     public void onServerStopped(FMLServerStoppedEvent event) {
         serverStopping = false;
+        TileEntityDataDownloader.shutdownAllDownloads();
         ScreenT4Packets.clearServerTasks();
+        ScreenT4StreamExecutor.shutdown();
         RiscVArchitecture.endAutosaveCooperativeYield();
         RiscVArchitecture.flushAllUefiNvramOnServerThread(true);
         SparseDiskBlockBackend.flushAllCoalescedSyncs();
@@ -579,6 +594,24 @@ public class OcRiscVMod {
             'K',
             capacitor);
 
+        // Data Downloader (powered multi-format virtual hard disk flasher)
+        Object baseHdd = ocOrFallback("hdd1", Blocks.iron_block);
+        GameRegistry.addShapedRecipe(
+            new ItemStack(blockDataDownloader),
+            "ICI",
+            "HPH",
+            "IKI",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'C',
+            chip2,
+            'H',
+            Blocks.hopper,
+            'P',
+            baseHdd,
+            'K',
+            capacitor);
+
         // Progressive High-Capacity Hard Disk Drives (128 MB .. 4 GB)
         ItemStack hdd128 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_128);
         ItemStack hdd256 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_256);
@@ -586,7 +619,6 @@ public class OcRiscVMod {
         ItemStack hdd1g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_1);
         ItemStack hdd4g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_4);
 
-        Object baseHdd = ocOrFallback("hdd1", Blocks.iron_block);
         GameRegistry.addShapedRecipe(
             hdd128.copy(),
             "IRI",

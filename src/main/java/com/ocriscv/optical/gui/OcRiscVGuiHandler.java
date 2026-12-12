@@ -13,6 +13,9 @@ import com.ocriscv.optical.TileEntityOpticalDiscMaker;
 import com.ocriscv.optical.net.OcRiscVNetwork;
 import com.ocriscv.optical.net.PacketDiscMakerSync;
 import com.ocriscv.optical.net.PacketIsoListSync;
+import com.ocriscv.storage.TileEntityDataDownloader;
+import com.ocriscv.storage.gui.ContainerDataDownloader;
+import com.ocriscv.storage.net.PacketDataDownloaderSync;
 
 import cpw.mods.fml.common.network.IGuiHandler;
 
@@ -24,6 +27,7 @@ public class OcRiscVGuiHandler implements IGuiHandler {
     public static final int GUI_OPTICAL_BURNER = 1;
     public static final int GUI_SCREEN_T4 = ScreenT4Packets.GUI_SCREEN_T4;
     public static final int GUI_DISC_MAKER = 3;
+    public static final int GUI_DATA_DOWNLOADER = 4;
 
     @Override
     public Object getServerGuiElement(int id, EntityPlayer player, World world, int x, int y, int z) {
@@ -46,6 +50,17 @@ public class OcRiscVGuiHandler implements IGuiHandler {
                         .sendTo(PacketDiscMakerSync.fromServer(maker, maker.getLastStatus()), (EntityPlayerMP) player);
                 }
                 return new ContainerOpticalDiscMaker(player.inventory, maker);
+            }
+        } else if (id == GUI_DATA_DOWNLOADER) {
+            TileEntity te = world.getTileEntity(x, y, z);
+            if (te instanceof TileEntityDataDownloader) {
+                TileEntityDataDownloader downloader = (TileEntityDataDownloader) te;
+                if (player instanceof EntityPlayerMP) {
+                    OcRiscVNetwork.INSTANCE.sendTo(
+                        PacketDataDownloaderSync.fromServer(downloader, downloader.getLastStatus()),
+                        (EntityPlayerMP) player);
+                }
+                return new ContainerDataDownloader(player.inventory, downloader);
             }
         }
         return null;
@@ -73,6 +88,11 @@ public class OcRiscVGuiHandler implements IGuiHandler {
             TileEntity te = world.getTileEntity(x, y, z);
             if (te instanceof TileEntityOpticalDiscMaker) {
                 return OcRiscVMod.proxy.createDiscMakerGui(player, (TileEntityOpticalDiscMaker) te);
+            }
+        } else if (id == GUI_DATA_DOWNLOADER) {
+            TileEntity te = world.getTileEntity(x, y, z);
+            if (te instanceof TileEntityDataDownloader) {
+                return OcRiscVMod.proxy.createDataDownloaderGui(player, (TileEntityDataDownloader) te);
             }
         }
         return null;

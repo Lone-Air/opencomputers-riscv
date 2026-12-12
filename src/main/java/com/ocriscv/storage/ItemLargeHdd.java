@@ -79,6 +79,11 @@ public class ItemLargeHdd extends Item {
             tooltip.add(EnumChatFormatting.YELLOW + "Label: " + EnumChatFormatting.WHITE + label);
         }
 
+        String imageName = DriverLargeHdd.getImageName(stack);
+        if (imageName != null && !imageName.isEmpty()) {
+            tooltip.add(EnumChatFormatting.AQUA + "Image: " + EnumChatFormatting.WHITE + imageName);
+        }
+
         tooltip.add(EnumChatFormatting.GRAY + "Capacity: " + EnumChatFormatting.WHITE + tier.getDisplayCapacity());
         tooltip.add(
             EnumChatFormatting.GRAY + "Slot: " + EnumChatFormatting.AQUA + "HDD (Tier " + tier.getDisplayTier() + ")");
@@ -113,7 +118,7 @@ public class ItemLargeHdd extends Item {
         return HddTier.fromMeta(stack.getItemDamage());
     }
 
-    static String formatByteSize(long bytes) {
+    public static String formatByteSize(long bytes) {
         if (bytes < 1024L) {
             return bytes + " B";
         }

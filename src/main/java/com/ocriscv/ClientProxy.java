@@ -11,6 +11,9 @@ import com.ocriscv.optical.TileEntityOpticalDiscMaker;
 import com.ocriscv.optical.gui.GuiOpticalBurner;
 import com.ocriscv.optical.gui.GuiOpticalDiscMaker;
 import com.ocriscv.optical.net.PacketDiscMakerSync;
+import com.ocriscv.storage.TileEntityDataDownloader;
+import com.ocriscv.storage.gui.GuiDataDownloader;
+import com.ocriscv.storage.net.PacketDataDownloaderSync;
 
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
@@ -44,6 +47,17 @@ public class ClientProxy extends CommonProxy {
     }
 
     @Override
+    public Object createDataDownloaderGui(EntityPlayer player, TileEntityDataDownloader downloader) {
+        return new GuiDataDownloader(player.inventory, downloader);
+    }
+
+    @Override
+    public void handleDataDownloaderSync(int x, int y, int z, String activeImage, String status,
+        List<PacketDataDownloaderSync.DiskImageInfo> images) {
+        GuiDataDownloader.handleServerSync(x, y, z, activeImage, status, images);
+    }
+
+    @Override
     public Object createScreenT4Gui(TileEntityScreenT4 screen) {
         return ScreenT4ClientHandler.createGui(screen);
     }
@@ -51,6 +65,23 @@ public class ClientProxy extends CommonProxy {
     @Override
     public void handleScreenT4TilePacket(int x, int y, int z, int width, int height, int seq, byte[] payload) {
         ScreenT4ClientHandler.handleTilePacket(x, y, z, width, height, seq, payload);
+    }
+
+    @Override
+    public void handleScreenT4StreamChunk(int x, int y, int z, int streamEpoch, int frameSeq, int width, int height,
+        int chunkIdx, int chunkCount, byte flags, byte[] payload) {
+        ScreenT4ClientHandler.handleStreamChunk(
+            x,
+            y,
+            z,
+            streamEpoch,
+            frameSeq,
+            width,
+            height,
+            chunkIdx,
+            chunkCount,
+            flags,
+            payload);
     }
 
     @Override

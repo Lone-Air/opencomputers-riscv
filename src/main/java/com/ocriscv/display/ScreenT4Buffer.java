@@ -121,9 +121,12 @@ public final class ScreenT4Buffer {
     private int totalTiles;
     private int[] pixels;
     private long[] dirtyTiles;
+    private long[] streamDirtyTiles;
     private long[] refinedPendingTiles;
     private long[] sentTileHashes;
     private boolean[] sentTileHashValid;
+    private int dirtyMinY = Integer.MAX_VALUE;
+    private int dirtyMaxY = -1;
     private int sequence;
     private int resolutionGeneration;
     private int displayMode = MODE_AUTO;
@@ -161,9 +164,12 @@ public final class ScreenT4Buffer {
         Arrays.fill(this.pixels, 0xFF00_0000);
         int words = Math.max(1, (this.totalTiles + 63) >>> 6);
         this.dirtyTiles = new long[words];
+        this.streamDirtyTiles = new long[words];
         this.refinedPendingTiles = new long[words];
         this.sentTileHashes = new long[this.totalTiles];
         this.sentTileHashValid = new boolean[this.totalTiles];
+        this.dirtyMinY = Integer.MAX_VALUE;
+        this.dirtyMaxY = -1;
         this.resolutionGeneration++;
         markAllDirtyLocked();
     }
@@ -352,12 +358,34 @@ public final class ScreenT4Buffer {
     // Dirty tile bitset helpers (caller holds lock)
     // -------------------------------------------------------------------------
 
+    private void expandDirtyBandLocked(int y0, int y1Exclusive) {
+        int clampedStart = Math.max(0, y0);
+        int clampedEnd = Math.min(height, y1Exclusive) - 1;
+        if (clampedStart <= clampedEnd) {
+            if (clampedStart < dirtyMinY) {
+                dirtyMinY = clampedStart;
+            }
+            if (clampedEnd > dirtyMaxY) {
+                dirtyMaxY = clampedEnd;
+            }
+        }
+    }
+
+    private void resetDirtyBandLocked() {
+        dirtyMinY = Integer.MAX_VALUE;
+        dirtyMaxY = -1;
+    }
+
     private void markTileDirtyLocked(int tileX, int tileY) {
         if (tileX < 0 || tileX >= tilesX || tileY < 0 || tileY >= tilesY) {
             return;
         }
         int idx = tileY * tilesX + tileX;
-        dirtyTiles[idx >>> 6] |= (1L << (idx & 63));
+        long mask = 1L << (idx & 63);
+        dirtyTiles[idx >>> 6] |= mask;
+        streamDirtyTiles[idx >>> 6] |= mask;
+        int py0 = tileY * TILE_SIZE;
+        expandDirtyBandLocked(py0, py0 + TILE_SIZE);
     }
 
     private void markRectDirtyLocked(int x0, int y0, int x1, int y1) {
@@ -372,20 +400,28 @@ public final class ScreenT4Buffer {
             int rowBase = ty * tilesX;
             for (int tx = tx0; tx <= tx1; tx++) {
                 int idx = rowBase + tx;
-                dirtyTiles[idx >>> 6] |= (1L << (idx & 63));
+                long mask = 1L << (idx & 63);
+                dirtyTiles[idx >>> 6] |= mask;
+                streamDirtyTiles[idx >>> 6] |= mask;
             }
         }
+        expandDirtyBandLocked(y0, y1);
     }
 
     private void markAllDirtyLocked() {
         int fullWords = totalTiles >>> 6;
         for (int i = 0; i < fullWords; i++) {
             dirtyTiles[i] = -1L;
+            streamDirtyTiles[i] = -1L;
         }
         int rem = totalTiles & 63;
         if (rem > 0 && fullWords < dirtyTiles.length) {
-            dirtyTiles[fullWords] = (1L << rem) - 1L;
+            long mask = (1L << rem) - 1L;
+            dirtyTiles[fullWords] = mask;
+            streamDirtyTiles[fullWords] = mask;
         }
+        dirtyMinY = 0;
+        dirtyMaxY = height - 1;
     }
 
     public void markAllDirty() {
@@ -505,7 +541,103 @@ public final class ScreenT4Buffer {
                     }
                 }
             }
+            if (count > 0) {
+                boolean anyRemaining = false;
+                for (int i = 0; i < dirtyTiles.length; i++) {
+                    if (dirtyTiles[i] != 0L) {
+                        anyRemaining = true;
+                        break;
+                    }
+                }
+                if (!anyRemaining) {
+                    resetDirtyBandLocked();
+                }
+            }
             return count == cap ? temp : Arrays.copyOf(temp, count);
+        }
+    }
+
+    /**
+     * Atomically copies and clears the independent Stream V3 dirty-tile bitset so per-client
+     * streaming encoders observe every newly dirtied tile even when legacy viewers also drain
+     * {@link #dirtyTiles}.
+     *
+     * @return a newly allocated or resized array containing the drained dirty tile bitset, or
+     *         {@code null} if no tiles were dirtied since the last drain.
+     */
+    public long[] drainStreamDirtyBits(long[] reuse) {
+        synchronized (lock) {
+            boolean any = false;
+            for (int i = 0; i < streamDirtyTiles.length; i++) {
+                if (streamDirtyTiles[i] != 0L) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) {
+                return null;
+            }
+            long[] out = (reuse != null && reuse.length == streamDirtyTiles.length) ? reuse
+                : new long[streamDirtyTiles.length];
+            System.arraycopy(streamDirtyTiles, 0, out, 0, streamDirtyTiles.length);
+            Arrays.fill(streamDirtyTiles, 0L);
+            return out;
+        }
+    }
+
+    /**
+     * Clears legacy dirty tile tracking without touching {@code streamDirtyTiles} (used when only
+     * Stream V3 clients are attached so legacy bitset does not accumulate stale bits), and
+     * invalidates legacy sent-tile hash / refinement state so future legacy viewers never skip
+     * modified tiles against stale hashes.
+     */
+    public void clearLegacyDirtyTiles() {
+        synchronized (lock) {
+            Arrays.fill(dirtyTiles, 0L);
+            Arrays.fill(refinedPendingTiles, 0L);
+            Arrays.fill(sentTileHashValid, false);
+            resetDirtyBandLocked();
+        }
+    }
+
+    /**
+     * Takes a fast raw {@code 0xFFRRGGBB} pixel snapshot under a brief lock acquisition for
+     * off-thread Stream V3 encoding. Writes {@code [width, height, resolutionGeneration]} into
+     * {@code outMeta3} if non-null (length &gt;= 3).
+     */
+    public int[] snapshotPixelsForStream(int[] reusePixels, int[] outMeta3) {
+        synchronized (lock) {
+            int len = pixels.length;
+            int[] dst = (reusePixels != null && reusePixels.length == len) ? reusePixels : new int[len];
+            System.arraycopy(pixels, 0, dst, 0, len);
+            if (outMeta3 != null && outMeta3.length >= 3) {
+                outMeta3[0] = this.width;
+                outMeta3[1] = this.height;
+                outMeta3[2] = this.resolutionGeneration;
+            }
+            return dst;
+        }
+    }
+
+    /**
+     * Writes the inclusive modified scanline range {@code [dirtyMinY, dirtyMaxY]} into
+     * {@code outMinMax2} (length &gt;= 2) and returns {@code true} if at least one scanline is
+     * dirty.
+     */
+    public boolean getDirtyBandBounds(int[] outMinMax2) {
+        synchronized (lock) {
+            if (dirtyMinY > dirtyMaxY || dirtyMinY < 0 || dirtyMaxY >= height) {
+                if (outMinMax2 != null && outMinMax2.length >= 2) {
+                    outMinMax2[0] = -1;
+                    outMinMax2[1] = -1;
+                }
+                return false;
+            }
+            if (outMinMax2 != null && outMinMax2.length >= 2) {
+                outMinMax2[0] = dirtyMinY;
+                outMinMax2[1] = dirtyMaxY;
+            }
+            return true;
         }
     }
 
@@ -1060,6 +1192,102 @@ public final class ScreenT4Buffer {
             dst.position(0);
             dst.limit(requiredBytes);
             Arrays.fill(dirtyTiles, 0L);
+            resetDirtyBandLocked();
+            return true;
+        }
+    }
+
+    /**
+     * Atomically packs full-width scanlines {@code [minY .. maxY]} (inclusive) into {@code dst}
+     * (tightly packed 32-bit RGBA, {@code GL_UNPACK_ROW_LENGTH = 0}, 4-byte aligned) and clears
+     * dirty tile bits and dirty scanline bounds.
+     */
+    public boolean copyBandRgbaAndClearDirty(int minY, int maxY, ByteBuffer dst) {
+        if (dst == null) {
+            return false;
+        }
+        synchronized (lock) {
+            int y0 = Math.max(0, minY);
+            int y1 = Math.min(this.height - 1, maxY);
+            if (y0 > y1) {
+                return false;
+            }
+            int bandH = y1 - y0 + 1;
+            int requiredBytes = this.width * bandH * 4;
+            if (dst.capacity() < requiredBytes) {
+                return false;
+            }
+            packRectRgbaLocked(0, y0, this.width, bandH, dst);
+            Arrays.fill(dirtyTiles, 0L);
+            resetDirtyBandLocked();
+            return true;
+        }
+    }
+
+    /**
+     * Atomically reads the current dirty scanline band {@code [dirtyMinY .. dirtyMaxY]}, packs it
+     * tightly into {@code dst} for a single-call {@code glTexSubImage2D(0, dirtyMinY, w, dirtyH)},
+     * and clears dirty tile bits &amp; band bounds under one {@link #lock} acquisition.
+     *
+     * <p>
+     * Writes {@code [width, height, resolutionGeneration, dirtyMinY, dirtyMaxY]} into
+     * {@code outBandMeta5} (length &gt;= 5). Returns {@code false} without clearing dirty bits if
+     * nothing is dirty ({@code dirtyMinY == -1}) or if {@code dst} lacks capacity.
+     */
+    public boolean copyDirtyBandRgbaAndClearDirty(ByteBuffer dst, int[] outBandMeta5) {
+        if (dst == null) {
+            return false;
+        }
+        synchronized (lock) {
+            int y0 = this.dirtyMinY;
+            int y1 = this.dirtyMaxY;
+            boolean hasBand = (y0 <= y1 && y0 >= 0 && y1 < this.height);
+            if (!hasBand) {
+                // Fallback: if dirtyTiles has bits set (e.g. from promoteLossyTilesForRefinement),
+                // compute exact scanline bounds from dirtyTiles.
+                int minTy = Integer.MAX_VALUE;
+                int maxTy = -1;
+                for (int w = 0; w < dirtyTiles.length; w++) {
+                    long word = dirtyTiles[w];
+                    while (word != 0L) {
+                        int bit = Long.numberOfTrailingZeros(word);
+                        word &= ~(1L << bit);
+                        int tid = (w << 6) + bit;
+                        if (tid < totalTiles) {
+                            int ty = tid / tilesX;
+                            if (ty < minTy) {
+                                minTy = ty;
+                            }
+                            if (ty > maxTy) {
+                                maxTy = ty;
+                            }
+                        }
+                    }
+                }
+                if (minTy <= maxTy) {
+                    y0 = minTy * TILE_SIZE;
+                    y1 = Math.min(this.height - 1, (maxTy + 1) * TILE_SIZE - 1);
+                    hasBand = true;
+                }
+            }
+            if (outBandMeta5 != null && outBandMeta5.length >= 5) {
+                outBandMeta5[0] = this.width;
+                outBandMeta5[1] = this.height;
+                outBandMeta5[2] = this.resolutionGeneration;
+                outBandMeta5[3] = hasBand ? y0 : -1;
+                outBandMeta5[4] = hasBand ? y1 : -1;
+            }
+            if (!hasBand) {
+                return false;
+            }
+            int bandH = y1 - y0 + 1;
+            int requiredBytes = this.width * bandH * 4;
+            if (dst.capacity() < requiredBytes) {
+                return false;
+            }
+            packRectRgbaLocked(0, y0, this.width, bandH, dst);
+            Arrays.fill(dirtyTiles, 0L);
+            resetDirtyBandLocked();
             return true;
         }
     }
@@ -2073,6 +2301,242 @@ public final class ScreenT4Buffer {
             applied++;
         }
         return applied;
+    }
+
+    /**
+     * Atomically applies a pre-validated Stream V3 op stream under {@link #lock} (tear-free!) and
+     * returns {@code [appliedOps, dirtyMinY, dirtyMaxY]}.
+     */
+    int[] applyValidatedStreamV3Ops(int frameWidth, int frameHeight, byte[] raw, int rawLen, int declaredOpCount) {
+        synchronized (lock) {
+            boolean resized = (this.width != frameWidth || this.height != frameHeight);
+            if (resized) {
+                allocateInternal(frameWidth, frameHeight);
+            }
+            int minY = resized ? 0 : Integer.MAX_VALUE;
+            int maxY = resized ? (this.height - 1) : -1;
+            int pos = ScreenT4StreamCodec.STREAM_HEADER_BYTES;
+            boolean streaming = (declaredOpCount == ScreenT4StreamCodec.STREAMING_OP_COUNT_SENTINEL);
+            int applied = 0;
+
+            while (streaming ? (pos < rawLen) : (applied < declaredOpCount)) {
+                int op = raw[pos++] & 0xFF;
+                switch (op) {
+                    case ScreenT4StreamCodec.OP_COPY_RECT: {
+                        int sx = ((raw[pos] & 0xFF) << 8) | (raw[pos + 1] & 0xFF);
+                        int sy = ((raw[pos + 2] & 0xFF) << 8) | (raw[pos + 3] & 0xFF);
+                        int rw = ((raw[pos + 4] & 0xFF) << 8) | (raw[pos + 5] & 0xFF);
+                        int rh = ((raw[pos + 6] & 0xFF) << 8) | (raw[pos + 7] & 0xFF);
+                        int dx = ((raw[pos + 8] & 0xFF) << 8) | (raw[pos + 9] & 0xFF);
+                        int dy = ((raw[pos + 10] & 0xFF) << 8) | (raw[pos + 11] & 0xFF);
+                        pos += 12;
+
+                        copyRectPixelsLocked(sx, sy, rw, rh, dx, dy);
+                        drawnContent = true;
+                        markRectDirtyLocked(dx, dy, dx + rw, dy + rh);
+                        if (dy < minY) {
+                            minY = dy;
+                        }
+                        int endY = dy + rh - 1;
+                        if (endY > maxY) {
+                            maxY = endY;
+                        }
+                        break;
+                    }
+                    case ScreenT4StreamCodec.OP_SOLID_TILE: {
+                        int tx = raw[pos++] & 0xFF;
+                        int ty = raw[pos++] & 0xFF;
+                        int red = raw[pos++] & 0xFF;
+                        int green = raw[pos++] & 0xFF;
+                        int blue = raw[pos++] & 0xFF;
+                        int px = tx * TILE_SIZE;
+                        int py = ty * TILE_SIZE;
+                        int tw = Math.min(TILE_SIZE, width - px);
+                        int th = Math.min(TILE_SIZE, height - py);
+                        int argb = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
+                        for (int r = 0; r < th; r++) {
+                            int dstRow = (py + r) * width + px;
+                            Arrays.fill(pixels, dstRow, dstRow + tw, argb);
+                        }
+                        drawnContent = true;
+                        markTileDirtyLocked(tx, ty);
+                        if (py < minY) {
+                            minY = py;
+                        }
+                        int endY = py + th - 1;
+                        if (endY > maxY) {
+                            maxY = endY;
+                        }
+                        break;
+                    }
+                    case ScreenT4StreamCodec.OP_PALETTE_TILE: {
+                        int tx = raw[pos++] & 0xFF;
+                        int ty = raw[pos++] & 0xFF;
+                        int count = (raw[pos++] & 0xFF) + 1;
+                        int px = tx * TILE_SIZE;
+                        int py = ty * TILE_SIZE;
+                        int tw = Math.min(TILE_SIZE, width - px);
+                        int th = Math.min(TILE_SIZE, height - py);
+                        int palBase = pos;
+                        pos += count * 3;
+                        if (count <= 16) {
+                            int totalPx = tw * th;
+                            int pIdx = 0;
+                            for (int r = 0; r < th; r++) {
+                                int dstRow = (py + r) * width + px;
+                                for (int c = 0; c < tw; c++) {
+                                    int b = raw[pos + (pIdx >>> 1)] & 0xFF;
+                                    int idx = ((pIdx & 1) == 0) ? (b >>> 4) : (b & 0x0F);
+                                    int po = palBase + idx * 3;
+                                    int red = raw[po] & 0xFF;
+                                    int green = raw[po + 1] & 0xFF;
+                                    int blue = raw[po + 2] & 0xFF;
+                                    pixels[dstRow + c] = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
+                                    pIdx++;
+                                }
+                            }
+                            pos += (totalPx + 1) >>> 1;
+                        } else {
+                            for (int r = 0; r < th; r++) {
+                                int dstRow = (py + r) * width + px;
+                                for (int c = 0; c < tw; c++) {
+                                    int idx = raw[pos++] & 0xFF;
+                                    int po = palBase + idx * 3;
+                                    int red = raw[po] & 0xFF;
+                                    int green = raw[po + 1] & 0xFF;
+                                    int blue = raw[po + 2] & 0xFF;
+                                    pixels[dstRow + c] = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
+                                }
+                            }
+                        }
+                        drawnContent = true;
+                        markTileDirtyLocked(tx, ty);
+                        if (py < minY) {
+                            minY = py;
+                        }
+                        int endY = py + th - 1;
+                        if (endY > maxY) {
+                            maxY = endY;
+                        }
+                        break;
+                    }
+                    case ScreenT4StreamCodec.OP_DELTA_XOR_DEFLATE: {
+                        int tx = raw[pos++] & 0xFF;
+                        int ty = raw[pos++] & 0xFF;
+                        int px = tx * TILE_SIZE;
+                        int py = ty * TILE_SIZE;
+                        int tw = Math.min(TILE_SIZE, width - px);
+                        int th = Math.min(TILE_SIZE, height - py);
+                        for (int r = 0; r < th; r++) {
+                            int dstRow = (py + r) * width + px;
+                            for (int c = 0; c < tw; c++) {
+                                int xr = raw[pos++] & 0xFF;
+                                int xg = raw[pos++] & 0xFF;
+                                int xb = raw[pos++] & 0xFF;
+                                int prev = pixels[dstRow + c];
+                                int xorRgb = (xr << 16) | (xg << 8) | xb;
+                                pixels[dstRow + c] = 0xFF00_0000 | ((prev ^ xorRgb) & 0x00FF_FFFF);
+                            }
+                        }
+                        drawnContent = true;
+                        markTileDirtyLocked(tx, ty);
+                        if (py < minY) {
+                            minY = py;
+                        }
+                        int endY = py + th - 1;
+                        if (endY > maxY) {
+                            maxY = endY;
+                        }
+                        break;
+                    }
+                    case ScreenT4StreamCodec.OP_RAW_DEFLATE: {
+                        int tx = raw[pos++] & 0xFF;
+                        int ty = raw[pos++] & 0xFF;
+                        int px = tx * TILE_SIZE;
+                        int py = ty * TILE_SIZE;
+                        int tw = Math.min(TILE_SIZE, width - px);
+                        int th = Math.min(TILE_SIZE, height - py);
+                        for (int r = 0; r < th; r++) {
+                            int dstRow = (py + r) * width + px;
+                            for (int c = 0; c < tw; c++) {
+                                int red = raw[pos++] & 0xFF;
+                                int green = raw[pos++] & 0xFF;
+                                int blue = raw[pos++] & 0xFF;
+                                pixels[dstRow + c] = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
+                            }
+                        }
+                        drawnContent = true;
+                        markTileDirtyLocked(tx, ty);
+                        if (py < minY) {
+                            minY = py;
+                        }
+                        int endY = py + th - 1;
+                        if (endY > maxY) {
+                            maxY = endY;
+                        }
+                        break;
+                    }
+                    case ScreenT4StreamCodec.OP_RGB565_FAST: {
+                        int tx = raw[pos++] & 0xFF;
+                        int ty = raw[pos++] & 0xFF;
+                        int px = tx * TILE_SIZE;
+                        int py = ty * TILE_SIZE;
+                        int tw = Math.min(TILE_SIZE, width - px);
+                        int th = Math.min(TILE_SIZE, height - py);
+                        for (int r = 0; r < th; r++) {
+                            int dstRow = (py + r) * width + px;
+                            for (int c = 0; c < tw; c++) {
+                                int v = (raw[pos++] & 0xFF) | ((raw[pos++] & 0xFF) << 8);
+                                int r5 = (v >>> 11) & 0x1F;
+                                int g6 = (v >>> 5) & 0x3F;
+                                int b5 = v & 0x1F;
+                                int red = (r5 << 3) | (r5 >>> 2);
+                                int green = (g6 << 2) | (g6 >>> 4);
+                                int blue = (b5 << 3) | (b5 >>> 2);
+                                pixels[dstRow + c] = 0xFF00_0000 | (red << 16) | (green << 8) | blue;
+                            }
+                        }
+                        drawnContent = true;
+                        markTileDirtyLocked(tx, ty);
+                        if (py < minY) {
+                            minY = py;
+                        }
+                        int endY = py + th - 1;
+                        if (endY > maxY) {
+                            maxY = endY;
+                        }
+                        break;
+                    }
+                    default:
+                        return new int[] { -1, -1, -1 };
+                }
+                applied++;
+            }
+            return new int[] { applied, (minY <= maxY) ? minY : -1, (minY <= maxY) ? maxY : -1 };
+        }
+    }
+
+    private void copyRectPixelsLocked(int sx, int sy, int rw, int rh, int dx, int dy) {
+        if (sx == dx && sy == dy) {
+            return;
+        }
+        if (dy > sy) {
+            for (int row = rh - 1; row >= 0; row--) {
+                System.arraycopy(pixels, (sy + row) * width + sx, pixels, (dy + row) * width + dx, rw);
+            }
+        } else if (dy < sy || dx <= sx) {
+            for (int row = 0; row < rh; row++) {
+                System.arraycopy(pixels, (sy + row) * width + sx, pixels, (dy + row) * width + dx, rw);
+            }
+        } else {
+            for (int row = 0; row < rh; row++) {
+                int sBase = (sy + row) * width + sx;
+                int dBase = (dy + row) * width + dx;
+                for (int c = rw - 1; c >= 0; c--) {
+                    pixels[dBase + c] = pixels[sBase + c];
+                }
+            }
+        }
     }
 
     private static int inflateBoundedPooled(CodecScratch scratch, byte[] compressed, int maxBytes) {

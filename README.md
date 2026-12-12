@@ -4,6 +4,13 @@
 
 ## 核心特性
 
+- **`v0.17.0` T4 Stream V3 高速流式图形管线 + 通电数据下载器（`ocriscv:data_downloader`）与 8 种主流虚拟硬盘镜像支持**：
+  - **T4 Stream V3 异步流式推流管线（`ScreenT4StreamCodec` / `ScreenT4StreamExecutor` / `PacketScreenT4StreamChunk` & `Ack`）**：
+    - 在 T4 真彩色显示屏上引入端到端流式帧编码与服务端异步编码线程池，自动识别高帧率动画/桌面视频与静态桌面画面，以分片流（Packet ID `9`/`10`）+ 客户端实时回执窗口流控（ACK）消除高分辨率（最高 `1920×1200`）场景下的主线程编码卡顿与网络拥塞，并保持客户端纹理增量上传零卡顿与服务端关服自动清理。
+  - **通电数据下载器（`ocriscv:data_downloader` / `data_downloader` 组件）与 8 种纯 Java 虚拟硬盘镜像刷写**：
+    - **一键刷写主流虚拟机镜像到 OC 大容量硬盘**：将虚拟硬盘镜像放入服务端 `config/ocriscv/disks/` 目录，接入 OC 电网（`8000` OC 缓存，启动耗电 `200 OC`，运行 `20 OC/tick`，欠电自动暂停并在复电后无缝续传），插入任意 **OC 大容量硬盘（`128 MB ～ 4 GB`）** 即可通过交互式 GUI（显示格式徽章、虚拟容量与磁盘占用、绿/红容量适配标识、实时进度条与 `MB/s` 速度）或 OC 组件 API 后台异步刷写至 `<世界存档>/ocriscv/disks/<uuid>.svhd`。
+    - **纯 Java 8 零外部依赖原生解析 8 种虚拟硬盘格式（O(1) 稀疏跳过 + 严格安全校验）**：原生支持 **`.svhd`**（OC 稀疏磁盘）、**`.raw`/`.img`**（平铺镜像）、**`.img.gz`/`.raw.gz`**（GZIP 流式解压 + 实时防 Zip-Bomb 容量熔断）、**`.qcow2`**（v2/v3 标准/零簇与 bit-62 zlib 压缩簇）、**`.vhd`**（Fixed & Dynamic + 校验和 + 位图）、**`.vhdx`**（CRC32C Castagnoli 校验 + 交错 BAT + 脏日志拒绝）、**`.vmdk`**（`monolithicSparse`、`streamOptimized` zlib 压缩颗粒及安全同目录 `monolithicFlat`）与 **`.vdi`**（v1.1 Dynamic & Fixed），全格式保留目标 HDD 完整虚拟容量且输出保持高度稀疏，并严格拒绝所有外部父盘/差分盘、路径穿越与符号链接逃逸。
+    - **原子提交与无损回滚**：下载期间严格锁定槽位与漏斗交互，先写入 `.svhd.downloading.<jobId>.tmp` 临时文件并 `FD.sync()`，完工瞬间在主线程原子替换目标 `.svhd` 并写入 HDD 持久 UUID、卷标与刷写镜像名（显示于硬盘物品 Tooltip）；若取消、破坏方块、卸载区块或关闭服务端，则立即中止工作线程并清理 `.tmp`，原有 `.svhd` 数据 100% 完好无损。
 - **`v0.16.0` 真实 TianoCore EDK II (`RISCV_VIRT`) UEFI 固件、持久化 NVRAM 与 TCG-JIT PFlash XIP**：
   - **开箱即用真实 TianoCore EDK II UEFI（`EEPROM (EDK II UEFI)`，魔数 `OCEDK2V1`）**：
     - 随包内嵌经严格校验的正版 TianoCore EDK II RISC-V 64 固件（`RISCV_VIRT_CODE.fd.gz` + `RISCV_VIRT_VARS.fd.gz`，BSD-2-Clause-Patent 许可，全 VM 共享单份 ~1.5 MiB 稀疏只读代码镜像），完整仿真 QEMU `virt` 双槽 **CFI01 并行 NOR 闪存**（`PFlash0` `0x20000000` 32 MiB RO 代码 / `PFlash1` `0x22000000` 32 MiB RW 持久化 NVRAM）、**`qemu,fw-cfg-mmio`**（`0x10100000`，支持 DMA 与 `etc/boot-menu-wait`）及 **Goldfish RTC**（`0x00101000`，PLIC IRQ 19）。
@@ -234,6 +241,30 @@ make -C native
 3. **RISC-V 自定义内容刻录与克隆**：
    - 在 **光盘制造机** 压制 `Alpine-RV 3.20 Live CD` 并放入 **光驱**，另造一张空白 `CD-R`/`DVD-R`/`EVD-RW` 放入通电的 **光盘刻录机**，连入同一 RISC-V 计算机的 OC 网络。
    - 开机后执行 `cdinfo` 查看光驱与刻录机能量/状态，输入 `burn /notes.txt hello risc-v` 刻录单个文件，或输入 `burnclone` 将当前可启动系统克隆到空白光盘；随后 `finalize` 封盘并 `eject` 取出即可带到其他 RISC-V 计算机启动。
+
+### 通电数据下载器（`data_downloader`）与 8 种虚拟硬盘镜像格式
+
+**数据下载器**（`ocriscv:data_downloader`，合成：上行 `铁锭 + T2 芯片 + 铁锭`、中行 `漏斗 + T1 硬盘 + 漏斗`、下行 `铁锭 + 电容 + 铁锭`）需接入 OC 电网（`8000` OC 能量缓存），可将服务端 `config/ocriscv/disks/` 目录下的主流虚拟硬盘镜像流式转换并原子写入 **OC 大容量硬盘（`128 MB ～ 4 GB`）** 的持久化稀疏虚拟磁盘（`<世界存档>/ocriscv/disks/<uuid>.svhd`），刷写完毕后直接插入 RISC-V 电脑机箱/服务器即可通过 VirtIO-Blk（`/dev/vda`）引导或挂载。
+
+| 格式扩展名 | 徽章 | 支持特性与安全限制 |
+|---|---|---|
+| `.svhd` | `SVHD` | 原生 `OCSVHD1` v1 稀疏镜像，L1/L2 越界校验，O(1) 稀疏跳过 |
+| `.raw` / `.img` | `RAW` | 平铺原始镜像，按 64 KiB 分块跳过全零区 |
+| `.img.gz` / `.raw.gz` | `GZ` | 流式 `GZIPInputStream` 解压，实时防 Zip-Bomb（超出目标硬盘容量立即熔断） |
+| `.qcow2` | `QCOW2` | v2/v3 标准簇、零簇与 bit-62 zlib 压缩簇；拒绝 `backing_file`、加密及不兼容 v3 扩展（`corrupt`/`external_data_file`/`zstd`/`extended_l2`） |
+| `.vhd` | `VHD` | `conectix` 尾块校验和，支持 Fixed (`2`) & Dynamic (`3` `cxsparse` + BAT + 位图)；拒绝 Differencing (`4`) |
+| `.vhdx` | `VHDX` | CRC32C Castagnoli 校验最高序号头、Region/Metadata 表与交错 BAT；拒绝未重放脏日志与 `HasParent` 差分盘 |
+| `.vmdk` | `VMDK` | `KDMV` `monolithicSparse` / `streamOptimized`（zlib 压缩颗粒 + 尾头回退）及同目录单 Extent `monolithicFlat`（自动隐藏 `-flat.vmdk`）；拒绝 `parentFileNameHint` 与路径穿越 |
+| `.vdi` | `VDI` | VirtualBox v1.1 Dynamic (`1`) & Fixed (`2`)，O(1) 跳过 `FREE`/`ZERO` 块；拒绝 Undo (`3`) / Diff (`4`) 与父盘 UUID |
+
+**`data_downloader` OC 组件 API**：
+
+| 方法 | 说明 |
+|---|---|
+| `listImages(): table` | 列出 `config/ocriscv/disks/` 下全部有效/无效镜像及其 `name`、`format`、`virtualSize`、`fileSize`、`exactSize`、`valid` |
+| `getStatus(): table` | 返回当前下载状态（`busy`、`paused`、`state`、`status`、`image`、`progress`、`processedBytes`、`totalBytes`、`writtenBytes`、`speedBytesPerSec`、`energy`、`maxEnergy`、`hasHdd`、`hddCapacity`、`hddLabel`、`hddImage`） |
+| `startDownload(name: string): boolean, string` | 启动异步镜像下载（启动扣电 `200 OC`，运行 `20 OC/tick`，欠电自动暂停并保留进度） |
+| `cancel(): boolean, string` | 取消当前下载，立即清理 `.tmp` 并保持硬盘原有 `.svhd` 完好无损 |
 
 ## 启动约定（Guest ABI）
 

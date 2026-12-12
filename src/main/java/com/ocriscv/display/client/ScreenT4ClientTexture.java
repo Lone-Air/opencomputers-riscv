@@ -1,7 +1,6 @@
 package com.ocriscv.display.client;
 
 import java.nio.ByteBuffer;
-import java.util.List;
 
 import net.minecraft.client.renderer.texture.TextureUtil;
 
@@ -34,10 +33,8 @@ import cpw.mods.fml.relauncher.SideOnly;
 @SideOnly(Side.CLIENT)
 public final class ScreenT4ClientTexture {
 
-    private final ByteBuffer tileUploadBuf = BufferUtils
-        .createByteBuffer(ScreenT4Buffer.TILE_SIZE * ScreenT4Buffer.TILE_SIZE * 4);
-    private final int[] tileRectScratch = new int[4];
     private final int[] fullMetaScratch = new int[3];
+    private final int[] bandMetaScratch = new int[5];
     private final AngelicaRenderCompat.PixelUnpackGuard unpackGuard = new AngelicaRenderCompat.PixelUnpackGuard();
 
     private ByteBuffer fullUploadBuf;
@@ -164,93 +161,58 @@ public final class ScreenT4ClientTexture {
             return;
         }
 
-        int totalTiles = buffer.getTotalTiles();
-        int[] dirty = buffer.drainDirtyTileIndices(totalTiles);
-        if (dirty.length == 0) {
-            return;
-        }
-
-        List<int[]> rects = ScreenT4Buffer.coalesceDirtyTiles(dirty, buffer.getTilesX(), buffer.getTilesY(), w, h);
-        if (rects.isEmpty()) {
-            return;
-        }
-
-        // Single full-frame coalesced upload when dirty area exceeds 65%
-        if (rects.size() == 1) {
-            int[] only = rects.get(0);
-            if (only[0] == 0 && only[1] == 0 && only[2] == w && only[3] == h) {
-                uploadFullSubImage(buffer, w, h);
-                return;
+        // Single-call dirty-band glTexSubImage2D upload (zero per-frame heap allocs, GL_UNPACK_ROW_LENGTH=0,
+        // 4-byte-aligned rows, 1 Vulkan copy pass per frame — 100% Angelica OpenGL & Vulkan safe!).
+        ByteBuffer bandBuf = ensureFullUploadBuffer(w, h);
+        if (!buffer.copyDirtyBandRgbaAndClearDirty(bandBuf, bandMetaScratch)) {
+            int curW = bandMetaScratch[0];
+            int curH = bandMetaScratch[1];
+            int curGen = bandMetaScratch[2];
+            int minY = bandMetaScratch[3];
+            if (curGen != lastResGen || curW != texWidth || curH != texHeight) {
+                reallocateTexture(buffer, curW, curH, curGen);
+            } else if (minY >= 0 && curW > 0 && curH > 0) {
+                bandBuf = ensureFullUploadBuffer(curW, curH);
+                if (buffer.copyDirtyBandRgbaAndClearDirty(bandBuf, bandMetaScratch)) {
+                    uploadBandSubImage(buffer, bandBuf, bandMetaScratch);
+                }
             }
+            return;
         }
 
+        uploadBandSubImage(buffer, bandBuf, bandMetaScratch);
+    }
+
+    private void uploadBandSubImage(ScreenT4Buffer buffer, ByteBuffer bandBuf, int[] meta) {
+        int copiedW = meta[0];
+        int copiedH = meta[1];
+        int copiedGen = meta[2];
+        int dirtyMinY = meta[3];
+        int dirtyMaxY = meta[4];
+        if (copiedGen != lastResGen || copiedW != texWidth || copiedH != texHeight) {
+            reallocateTexture(buffer, copiedW, copiedH, copiedGen);
+            return;
+        }
+        if (dirtyMinY < 0 || dirtyMaxY < dirtyMinY || dirtyMaxY >= texHeight) {
+            return;
+        }
+        int dirtyH = dirtyMaxY - dirtyMinY + 1;
+        int expectedBytes = copiedW * dirtyH * 4;
+        if (bandBuf.remaining() < expectedBytes) {
+            return;
+        }
         unpackGuard.begin();
         try {
-            if (dirty.length <= 8) {
-                // Fast individual tile path (zero heap allocation, <= 4 KiB per tile)
-                for (int i = 0; i < dirty.length; i++) {
-                    if (buffer.getResolutionGeneration() != lastResGen) {
-                        break;
-                    }
-                    if (!buffer.copyTileRgba(dirty[i], tileUploadBuf, tileRectScratch)) {
-                        continue;
-                    }
-                    int rx = tileRectScratch[0];
-                    int ry = tileRectScratch[1];
-                    int rw = tileRectScratch[2];
-                    int rh = tileRectScratch[3];
-                    if (rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || rx + rw > texWidth || ry + rh > texHeight) {
-                        continue;
-                    }
-                    if (tileUploadBuf.remaining() < rw * rh * 4) {
-                        continue;
-                    }
-                    GL11.glTexSubImage2D(
-                        GL11.GL_TEXTURE_2D,
-                        0,
-                        rx,
-                        ry,
-                        rw,
-                        rh,
-                        GL11.GL_RGBA,
-                        GL11.GL_UNSIGNED_BYTE,
-                        tileUploadBuf);
-                }
-            } else {
-                // Coalesced horizontal-strip / dirty-bbox uploads (<= 8 GL copy commands, zero-copy Vulkan safe!)
-                for (int i = 0; i < rects.size(); i++) {
-                    if (buffer.getResolutionGeneration() != lastResGen) {
-                        break;
-                    }
-                    int[] rect = rects.get(i);
-                    int rx = rect[0];
-                    int ry = rect[1];
-                    int rw = rect[2];
-                    int rh = rect[3];
-                    if (rx < 0 || ry < 0 || rw <= 0 || rh <= 0 || rx + rw > texWidth || ry + rh > texHeight) {
-                        continue;
-                    }
-                    int neededBytes = rw * rh * 4;
-                    ByteBuffer uploadBuf = (neededBytes <= tileUploadBuf.capacity()) ? tileUploadBuf
-                        : ensureFullUploadBuffer(rw, rh);
-                    if (!buffer.copyRectRgba(rx, ry, rw, rh, uploadBuf)) {
-                        continue;
-                    }
-                    if (uploadBuf.remaining() < neededBytes) {
-                        continue;
-                    }
-                    GL11.glTexSubImage2D(
-                        GL11.GL_TEXTURE_2D,
-                        0,
-                        rx,
-                        ry,
-                        rw,
-                        rh,
-                        GL11.GL_RGBA,
-                        GL11.GL_UNSIGNED_BYTE,
-                        uploadBuf);
-                }
-            }
+            GL11.glTexSubImage2D(
+                GL11.GL_TEXTURE_2D,
+                0,
+                0,
+                dirtyMinY,
+                copiedW,
+                dirtyH,
+                GL11.GL_RGBA,
+                GL11.GL_UNSIGNED_BYTE,
+                bandBuf);
         } finally {
             unpackGuard.end();
         }
