@@ -39,10 +39,12 @@ import net.minecraft.world.World;
 import net.minecraftforge.common.DimensionManager;
 
 import com.ocriscv.OcRiscVMod;
+import com.ocriscv.oc.RiscVArchitecture;
 import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.storage.disk.DiskImageProbeResult;
 import com.ocriscv.storage.disk.VirtualDiskImageFactory;
 import com.ocriscv.storage.disk.VirtualDiskImageReader;
+import com.ocriscv.storage.net.PacketDataDownloaderSync;
 
 import li.cil.oc.api.Network;
 import li.cil.oc.api.detail.Builder;
@@ -61,11 +63,12 @@ import li.cil.oc.api.network.Visibility;
  * <p>
  * Connects to the OpenComputers network as the {@code "data_downloader"} component with an
  * {@value #ENERGY_CAPACITY} OC energy buffer. Accepts strictly {@link ItemLargeHdd} drives
- * ({@code 128 MB .. 4 GB}) in slot {@code 0}, locks slot/hopper insertion &amp; extraction while
- * active, streams any of the 8 supported virtual disk formats off-thread into a temporary sparse
+ * ({@code 128 MB .. 64 GB}) in slot {@code 0} or targets any network-connected OpenComputers RAID
+ * (up to {@code 192 GB}), locks slot/hopper insertion &amp; extraction while active, streams any of
+ * the 8 supported virtual disk formats off-thread into a temporary sparse
  * {@code .svhd.downloading.<jobId>.tmp} file, gates execution on OC power ({@value #START_COST} OC
  * start, {@value #TICK_ENERGY_COST} OC/tick with automatic pause/resume), and commits atomically on
- * the Minecraft server thread onto {@code <worldSave>/ocriscv/disks/<uuid>.svhd} and the HDD's NBT.
+ * the Minecraft server thread onto {@code <worldSave>/ocriscv/disks/<uuid>.svhd}.
  */
 public class TileEntityDataDownloader extends TileEntity implements Environment, ISidedInventory {
 
@@ -82,6 +85,9 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
     public static final int STATE_DOWNLOADING = 1;
     public static final int STATE_PAUSED_POWER = 2;
 
+    /** Target ID denoting the local HDD inserted in slot {@code 0}. */
+    public static final String TARGET_LOCAL_HDD = "";
+
     private static final int WORKER_THREADS = 2;
     private static final int SVHD_STREAM_CACHE_CHUNKS = 16;
     private static final long ABORT_WAIT_MS = 2000L;
@@ -93,10 +99,12 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
     private static final String NBT_LOADED = "loaded";
     private static final String NBT_STATE = "state";
     private static final String NBT_ACTIVE_IMAGE = "activeImage";
+    private static final String NBT_ACTIVE_TARGET = "activeTarget";
 
     private static final AtomicLong NEXT_JOB_ID = new AtomicLong(1L);
     private static final AtomicInteger THREAD_COUNTER = new AtomicInteger(1);
     private static final Object POOL_LOCK = new Object();
+    private static final Object TARGET_RESERVATION_LOCK = new Object();
     private static volatile ExecutorService downloadExecutor;
     private static final Set<TileEntityDataDownloader> ACTIVE_DOWNLOADERS = Collections
         .newSetFromMap(new ConcurrentHashMap<TileEntityDataDownloader, Boolean>());
@@ -118,6 +126,7 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
     private int clientProgressPercent;
     private int clientSpeedKibPerSec;
     private String clientActiveImage = "";
+    private String clientActiveTargetId = "";
     private String clientStatus = "Ready";
 
     private static final class DownloadJob {
@@ -125,11 +134,14 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         final long jobId;
         final String imageName;
         final File sourceFile;
+        final boolean raidTarget;
+        final String targetId;
         final String targetUuid;
         final long targetCapacityBytes;
         final File targetSvhdFile;
         final File tempSvhdFile;
         final AtomicBoolean cancelFlag = new AtomicBoolean(false);
+        final AtomicBoolean workerStarted = new AtomicBoolean(false);
 
         volatile boolean powerPaused;
         volatile long processedVirtualBytes;
@@ -145,11 +157,14 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         long lastSpeedSampleNs;
         long lastSpeedSampleBytes;
 
-        DownloadJob(long jobId, String imageName, File sourceFile, String targetUuid, long targetCapacityBytes,
-            File targetSvhdFile, File tempSvhdFile, long initialTotalVirtualBytes) {
+        DownloadJob(long jobId, String imageName, File sourceFile, boolean raidTarget, String targetId,
+            String targetUuid, long targetCapacityBytes, File targetSvhdFile, File tempSvhdFile,
+            long initialTotalVirtualBytes) {
             this.jobId = jobId;
             this.imageName = imageName;
             this.sourceFile = sourceFile;
+            this.raidTarget = raidTarget;
+            this.targetId = targetId != null ? targetId : TARGET_LOCAL_HDD;
             this.targetUuid = targetUuid;
             this.targetCapacityBytes = targetCapacityBytes;
             this.targetSvhdFile = targetSvhdFile;
@@ -420,12 +435,97 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         return Math.max(0L, job.speedBytesPerSec);
     }
 
+    /**
+     * Returns {@code true} if any active {@link TileEntityDataDownloader} is currently streaming a
+     * virtual disk image targeting {@code targetUuid}. Used by
+     * {@link com.ocriscv.oc.RiscVArchitecture} to avoid hot-attaching a RAID or HDD mid-download.
+     */
+    public static boolean isTargetUuidDownloading(String targetUuid) {
+        if (targetUuid == null || targetUuid.isEmpty() || ACTIVE_DOWNLOADERS.isEmpty()) {
+            return false;
+        }
+        for (TileEntityDataDownloader downloader : ACTIVE_DOWNLOADERS) {
+            DownloadJob job = downloader.activeJob;
+            if (job != null && targetUuid.equals(job.targetUuid)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAnotherDownloaderTargeting(TileEntityDataDownloader self, String targetUuid) {
+        if (targetUuid == null || targetUuid.isEmpty()) {
+            return false;
+        }
+        for (TileEntityDataDownloader downloader : ACTIVE_DOWNLOADERS) {
+            if (downloader == self) {
+                continue;
+            }
+            DownloadJob job = downloader.activeJob;
+            if (job != null && targetUuid.equals(job.targetUuid)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Enumerates all OpenComputers RAID blocks currently connected to this Data Downloader's OC
+     * network (including incomplete {@code < 3/3} RAIDs).
+     */
+    public List<OcRaidHelper.RaidDescriptor> discoverConnectedRaids() {
+        return OcRaidHelper.enumerateConnectedRaids(downloaderNode);
+    }
+
+    /**
+     * Builds side-safe wire descriptors for all connected OpenComputers RAID blocks, including live
+     * VM-in-use detection.
+     */
+    public List<PacketDataDownloaderSync.RaidTargetInfo> buildRaidTargetInfoList() {
+        List<OcRaidHelper.RaidDescriptor> raids = discoverConnectedRaids();
+        if (raids.isEmpty()) {
+            return Collections.emptyList();
+        }
+        File disksDir = resolveWorldDisksDir();
+        int limit = Math.min(raids.size(), PacketDataDownloaderSync.MAX_RAIDS);
+        List<PacketDataDownloaderSync.RaidTargetInfo> out = new ArrayList<PacketDataDownloaderSync.RaidTargetInfo>(
+            limit);
+        for (int i = 0; i < limit; i++) {
+            OcRaidHelper.RaidDescriptor desc = raids.get(i);
+            boolean inUse = false;
+            if (desc.ready && !desc.raidFsUuid.isEmpty()) {
+                File svhdFile = disksDir != null ? new File(disksDir, desc.raidFsUuid + ".svhd") : null;
+                inUse = RiscVArchitecture.isDiskInUseByRunningVm(desc.raidFsUuid, svhdFile);
+            }
+            out.add(
+                new PacketDataDownloaderSync.RaidTargetInfo(
+                    desc.raidFsUuid,
+                    desc.label,
+                    desc.totalCapacityBytes,
+                    desc.filledSlots,
+                    desc.ready,
+                    inUse,
+                    desc.x,
+                    desc.y,
+                    desc.z));
+        }
+        return out;
+    }
+
     public String getActiveImageName() {
         if (worldObj != null && worldObj.isRemote) {
             return clientActiveImage != null ? clientActiveImage : "";
         }
         DownloadJob job = activeJob;
         return job != null ? job.imageName : "";
+    }
+
+    public String getActiveTargetId() {
+        if (worldObj != null && worldObj.isRemote) {
+            return clientActiveTargetId != null ? clientActiveTargetId : TARGET_LOCAL_HDD;
+        }
+        DownloadJob job = activeJob;
+        return job != null ? job.targetId : TARGET_LOCAL_HDD;
     }
 
     public String getSelectedImageName() {
@@ -487,23 +587,79 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         this.clientActiveImage = image != null ? image : "";
     }
 
+    public void setClientActiveTargetId(String targetId) {
+        this.clientActiveTargetId = targetId != null ? targetId : TARGET_LOCAL_HDD;
+    }
+
     // -------------------------------------------------------------------------
     // Core Download Lifecycle (GUI + OC Component API)
     // -------------------------------------------------------------------------
 
     /**
      * Starts an asynchronous download of {@code imageName} from {@link ServerDiskRegistry} onto the
-     * currently inserted {@link ItemLargeHdd}.
+     * currently inserted {@link ItemLargeHdd} (slot {@code 0}).
      *
      * @return {@code null} on success, or an error reason string on rejection
      */
     public String startDownload(String imageName) {
+        return startDownload(imageName, TARGET_LOCAL_HDD);
+    }
+
+    /**
+     * Starts an asynchronous download of {@code imageName} from {@link ServerDiskRegistry} onto
+     * either the local {@link ItemLargeHdd} in slot {@code 0} ({@code targetId == "" / null / "local"})
+     * or a network-connected OpenComputers RAID identified by its {@code raidFsUuid}.
+     *
+     * @return {@code null} on success, or an error reason string on rejection
+     */
+    public String startDownload(String imageName, String targetId) {
         if (activeJob != null) {
             return "Download already in progress";
         }
-        if (hddStack == null || !isLargeHdd(hddStack)) {
-            return "Insert an OC Large HDD (128 MB - 4 GB) first";
+        String normalizedTarget = normalizeTargetId(targetId);
+        boolean isRaidTarget = !normalizedTarget.isEmpty();
+
+        long capacityBytes;
+        String targetUuid;
+        String targetDisplay;
+        if (!isRaidTarget) {
+            if (hddStack == null || !isLargeHdd(hddStack)) {
+                return "Insert an OC Large HDD (128 MB - 64 GB) or select a connected OC RAID";
+            }
+            HddTier tier = ItemLargeHdd.getTier(hddStack);
+            capacityBytes = tier.getCapacityBytes();
+            targetDisplay = tier.getDisplayCapacity();
+            // Preserve existing HDD UUID if present, otherwise allocate a fresh UUID (committed on success only)
+            String existingAddr = DriverLargeHdd.getAddress(hddStack);
+            targetUuid = DriverLargeHdd.isValidUuid(existingAddr) ? existingAddr
+                : UUID.randomUUID()
+                    .toString();
+        } else {
+            OcRaidHelper.RaidDescriptor matchedRaid = null;
+            List<OcRaidHelper.RaidDescriptor> raids = discoverConnectedRaids();
+            for (int i = 0; i < raids.size(); i++) {
+                OcRaidHelper.RaidDescriptor desc = raids.get(i);
+                if (normalizedTarget.equals(desc.raidFsUuid)) {
+                    matchedRaid = desc;
+                    break;
+                }
+            }
+            if (matchedRaid == null) {
+                return "Connected OC RAID not found: " + normalizedTarget;
+            }
+            if (!matchedRaid.ready) {
+                return "OC RAID is incomplete (" + matchedRaid.filledSlots + "/3 HDDs)";
+            }
+            if (matchedRaid.totalCapacityBytes <= 0L
+                || matchedRaid.totalCapacityBytes > SparseDiskBlockBackend.MAX_CAPACITY_BYTES) {
+                return "OC RAID capacity out of supported range: "
+                    + ItemLargeHdd.formatByteSize(matchedRaid.totalCapacityBytes);
+            }
+            capacityBytes = matchedRaid.totalCapacityBytes;
+            targetUuid = matchedRaid.raidFsUuid;
+            targetDisplay = ItemLargeHdd.formatByteSize(capacityBytes) + " RAID";
         }
+
         if (imageName == null || imageName.trim()
             .isEmpty()) {
             return "No disk image selected";
@@ -517,12 +673,12 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         if (!probe.valid) {
             return "Invalid disk image: " + probe.errorReason;
         }
-        HddTier tier = ItemLargeHdd.getTier(hddStack);
-        long capacityBytes = tier.getCapacityBytes();
         if (probe.exactSize && probe.virtualSizeBytes > capacityBytes) {
             return "Image (" + ItemLargeHdd.formatByteSize(probe.virtualSizeBytes)
-                + ") exceeds HDD capacity ("
-                + tier.getDisplayCapacity()
+                + ") exceeds "
+                + (isRaidTarget ? "RAID" : "HDD")
+                + " capacity ("
+                + targetDisplay
                 + ")";
         }
         if (!hasPower(START_COST)) {
@@ -537,34 +693,43 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
             return "Failed to create world disks directory";
         }
 
-        // Preserve existing HDD UUID if present, otherwise allocate a fresh UUID (committed on success only)
-        String existingAddr = DriverLargeHdd.getAddress(hddStack);
-        String targetUuid = DriverLargeHdd.isValidUuid(existingAddr) ? existingAddr
-            : UUID.randomUUID()
-                .toString();
-
-        if (!consumePower(START_COST)) {
-            return "Insufficient OC power (need " + Math.round(START_COST) + " OC)";
+        File targetSvhd = new File(disksDir, targetUuid + ".svhd");
+        if (RiscVArchitecture.isDiskInUseByRunningVm(targetUuid, targetSvhd)) {
+            return "Target disk is currently mounted by a running RISC-V VM";
         }
 
-        long jobId = NEXT_JOB_ID.getAndIncrement();
-        File targetSvhd = new File(disksDir, targetUuid + ".svhd");
-        File tempSvhd = new File(disksDir, targetUuid + ".svhd.downloading." + jobId + ".tmp");
+        final DownloadJob job;
+        synchronized (TARGET_RESERVATION_LOCK) {
+            if (activeJob != null) {
+                return "Download already in progress";
+            }
+            if (isAnotherDownloaderTargeting(this, targetUuid)) {
+                return "Target disk is already being downloaded by another Data Downloader";
+            }
+            if (!consumePower(START_COST)) {
+                return "Insufficient OC power (need " + Math.round(START_COST) + " OC)";
+            }
 
-        final DownloadJob job = new DownloadJob(
-            jobId,
-            cleanName,
-            sourceFile,
-            targetUuid,
-            capacityBytes,
-            targetSvhd,
-            tempSvhd,
-            probe.virtualSizeBytes);
+            long jobId = NEXT_JOB_ID.getAndIncrement();
+            File tempSvhd = new File(disksDir, targetUuid + ".svhd.downloading." + jobId + ".tmp");
+            job = new DownloadJob(
+                jobId,
+                cleanName,
+                sourceFile,
+                isRaidTarget,
+                isRaidTarget ? targetUuid : TARGET_LOCAL_HDD,
+                targetUuid,
+                capacityBytes,
+                targetSvhd,
+                tempSvhd,
+                probe.virtualSizeBytes);
 
-        this.selectedImageName = cleanName;
-        this.activeJob = job;
-        this.lastStatus = "Downloading: " + cleanName;
-        ACTIVE_DOWNLOADERS.add(this);
+            this.selectedImageName = cleanName;
+            this.activeJob = job;
+            this.lastStatus = (isRaidTarget ? "Downloading to RAID: " : "Downloading: ") + cleanName;
+            ACTIVE_DOWNLOADERS.add(this);
+        }
+
         markDirty();
         syncBlockUpdate();
         notifyComparator();
@@ -580,7 +745,7 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         } catch (RuntimeException e) {
             this.activeJob = null;
             ACTIVE_DOWNLOADERS.remove(this);
-            deleteQuietly(tempSvhd);
+            deleteQuietly(job.tempSvhdFile);
             this.lastStatus = "Error: worker pool unavailable";
             markDirty();
             syncBlockUpdate();
@@ -589,8 +754,23 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         return null;
     }
 
+    private static String normalizeTargetId(String targetId) {
+        if (targetId == null) {
+            return TARGET_LOCAL_HDD;
+        }
+        String trimmed = targetId.trim();
+        if (trimmed.isEmpty() || "local".equalsIgnoreCase(trimmed) || "hdd".equalsIgnoreCase(trimmed)) {
+            return TARGET_LOCAL_HDD;
+        }
+        return trimmed;
+    }
+
     public String startDownloadFromGui(String imageName) {
-        String err = startDownload(imageName);
+        return startDownloadFromGui(imageName, TARGET_LOCAL_HDD);
+    }
+
+    public String startDownloadFromGui(String imageName, String targetId) {
+        String err = startDownload(imageName, targetId);
         if (err != null) {
             this.lastStatus = err;
             syncBlockUpdate();
@@ -639,6 +819,9 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         if (fut != null) {
             fut.cancel(true);
         }
+        if (fut != null && fut.isDone() && job.workerStarted.compareAndSet(false, true)) {
+            job.workerFinished = true;
+        }
         long deadline = System.currentTimeMillis() + ABORT_WAIT_MS;
         while (!job.workerFinished && System.currentTimeMillis() < deadline) {
             try {
@@ -654,6 +837,9 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
     }
 
     private static void runDownloadWorker(final DownloadJob job) {
+        if (!job.workerStarted.compareAndSet(false, true)) {
+            return;
+        }
         VirtualDiskImageReader reader = null;
         SparseDiskBlockBackend dst = null;
         try {
@@ -744,22 +930,58 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         if (job == null) {
             return;
         }
+        // If cancelled before the executor worker ever started, claim workerStarted atomically so
+        // the job finishes immediately instead of waiting forever for a cancelled FutureTask.
+        if (!job.workerFinished && job.cancelFlag.get() && job.future != null && job.future.isDone()) {
+            if (job.workerStarted.compareAndSet(false, true)) {
+                job.workerFinished = true;
+            }
+        }
         if (job.workerFinished) {
-            activeJob = null;
-            ACTIVE_DOWNLOADERS.remove(this);
-            if (job.workerSucceeded && !job.cancelFlag.get() && hddStack != null && isLargeHdd(hddStack)) {
-                commitCompletedJob(job);
+            if (job.workerSucceeded && !job.cancelFlag.get()) {
+                if (job.raidTarget || (hddStack != null && isLargeHdd(hddStack))) {
+                    // Keep activeJob / ACTIVE_DOWNLOADERS holding the UUID reservation through moveAtomically().
+                    commitCompletedJob(job);
+                } else {
+                    activeJob = null;
+                    ACTIVE_DOWNLOADERS.remove(this);
+                    deleteQuietly(job.tempSvhdFile);
+                    lastStatus = "Error: HDD removed before commit";
+                    markDirty();
+                    syncBlockUpdate();
+                    notifyComparator();
+                }
             } else {
+                activeJob = null;
+                ACTIVE_DOWNLOADERS.remove(this);
                 deleteQuietly(job.tempSvhdFile);
-                if (job.cancelFlag.get()) {
+                if (job.workerError != null && !job.workerError.isEmpty()) {
+                    lastStatus = "Error: " + job.workerError;
+                } else if (job.cancelFlag.get()) {
                     lastStatus = "Download cancelled";
                 } else {
-                    lastStatus = "Error: " + (job.workerError != null ? job.workerError : "Download failed");
+                    lastStatus = "Error: Download failed";
                 }
                 markDirty();
                 syncBlockUpdate();
                 notifyComparator();
             }
+            return;
+        }
+
+        // Live RAID validity guard: abort immediately if the RAID disconnects, is broken, or loses an HDD.
+        if (job.raidTarget && !job.cancelFlag.get() && !OcRaidHelper.isRaidStillValid(downloaderNode, job.targetUuid)) {
+            job.workerError = "OC RAID disconnected or drive removed";
+            job.cancelFlag.set(true);
+            job.powerPaused = false;
+            Future<?> fut = job.future;
+            if (fut != null) {
+                fut.cancel(true);
+            }
+            lastStatus = "Error: OC RAID disconnected or drive removed";
+            markDirty();
+            syncBlockUpdate();
+            notifyComparator();
             return;
         }
 
@@ -776,7 +998,7 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
                 job.powerPaused = false;
                 job.lastSpeedSampleNs = System.nanoTime();
                 job.lastSpeedSampleBytes = job.processedVirtualBytes;
-                lastStatus = "Downloading: " + job.imageName;
+                lastStatus = (job.raidTarget ? "Downloading to RAID: " : "Downloading: ") + job.imageName;
                 syncBlockUpdate();
             }
         }
@@ -784,31 +1006,61 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
 
     private void commitCompletedJob(DownloadJob job) {
         try {
-            moveAtomically(job.tempSvhdFile, job.targetSvhdFile);
-            // Commit persistent UUID, truncated filesystem label (<= 16 chars), and image name onto HDD NBT
-            NBTTagCompound data = DriverLargeHdd.getOrCreateDataTag(hddStack);
-            NBTTagCompound nodeTag = data.hasKey(DriverLargeHdd.NODE_TAG)
-                ? data.getCompoundTag(DriverLargeHdd.NODE_TAG)
-                : new NBTTagCompound();
-            nodeTag.setString(DriverLargeHdd.ADDRESS_TAG, job.targetUuid);
-            data.setTag(DriverLargeHdd.NODE_TAG, nodeTag);
-
-            String label = deriveLabelFromFilename(job.imageName);
-            DriverLargeHdd.setLabel(hddStack, label);
-            DriverLargeHdd.setImageName(hddStack, job.imageName);
-
-            lastStatus = "Flashed: " + job.imageName;
-            if (worldObj != null && !worldObj.isRemote) {
-                worldObj.playSoundEffect(xCoord + 0.5D, yCoord + 0.5D, zCoord + 0.5D, "random.orb", 0.6F, 1.2F);
+            // Re-verify active VM and live RAID state right before atomic file move (zero race window)
+            if (RiscVArchitecture.isDiskInUseByRunningVm(job.targetUuid, job.targetSvhdFile)) {
+                deleteQuietly(job.tempSvhdFile);
+                lastStatus = "Error: Target disk is mounted by a running RISC-V VM";
+                return;
             }
-        } catch (IOException e) {
-            deleteQuietly(job.tempSvhdFile);
-            lastStatus = "Commit failed: " + e.getMessage();
-            OcRiscVMod.LOG.warn("Failed to atomically commit downloaded SVHD image {}", job.imageName, e);
+
+            OcRaidHelper.RaidDescriptor liveRaid = null;
+            if (job.raidTarget) {
+                liveRaid = OcRaidHelper.findConnectedRaidByUuid(downloaderNode, job.targetUuid);
+                if (liveRaid == null) {
+                    deleteQuietly(job.tempSvhdFile);
+                    lastStatus = "Error: OC RAID disconnected or drive removed";
+                    return;
+                }
+            } else if (hddStack == null || !isLargeHdd(hddStack)) {
+                deleteQuietly(job.tempSvhdFile);
+                lastStatus = "Error: HDD removed before commit";
+                return;
+            }
+
+            try {
+                moveAtomically(job.tempSvhdFile, job.targetSvhdFile);
+                String label = deriveLabelFromFilename(job.imageName);
+                if (job.raidTarget) {
+                    OcRaidHelper.setRaidLabel(liveRaid.raidHost, label);
+                    lastStatus = "Flashed RAID: " + job.imageName;
+                } else {
+                    // Commit persistent UUID, truncated filesystem label (<= 16 chars), and image name onto HDD NBT
+                    NBTTagCompound data = DriverLargeHdd.getOrCreateDataTag(hddStack);
+                    NBTTagCompound nodeTag = data.hasKey(DriverLargeHdd.NODE_TAG)
+                        ? data.getCompoundTag(DriverLargeHdd.NODE_TAG)
+                        : new NBTTagCompound();
+                    nodeTag.setString(DriverLargeHdd.ADDRESS_TAG, job.targetUuid);
+                    data.setTag(DriverLargeHdd.NODE_TAG, nodeTag);
+
+                    DriverLargeHdd.setLabel(hddStack, label);
+                    DriverLargeHdd.setImageName(hddStack, job.imageName);
+                    lastStatus = "Flashed: " + job.imageName;
+                }
+                if (worldObj != null && !worldObj.isRemote) {
+                    worldObj.playSoundEffect(xCoord + 0.5D, yCoord + 0.5D, zCoord + 0.5D, "random.orb", 0.6F, 1.2F);
+                }
+            } catch (IOException e) {
+                deleteQuietly(job.tempSvhdFile);
+                lastStatus = "Commit failed: " + e.getMessage();
+                OcRiscVMod.LOG.warn("Failed to atomically commit downloaded SVHD image {}", job.imageName, e);
+            }
+        } finally {
+            activeJob = null;
+            ACTIVE_DOWNLOADERS.remove(this);
+            markDirty();
+            syncBlockUpdate();
+            notifyComparator();
         }
-        markDirty();
-        syncBlockUpdate();
-        notifyComparator();
     }
 
     private static void moveAtomically(File src, File dst) throws IOException {
@@ -1012,7 +1264,60 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         return new Object[] { result };
     }
 
-    @Callback(doc = "function():table -- Returns current downloader status, HDD info, progress, speed, and energy.")
+    @Callback(
+        doc = "function():table -- Lists available download targets (local HDD slot and connected OpenComputers RAIDs).")
+    public Object[] listTargets(Context context, Arguments args) {
+        List<Map<String, Object>> result = new ArrayList<Map<String, Object>>();
+        File disksDir = resolveWorldDisksDir();
+
+        // Target 0: Local HDD slot
+        Map<String, Object> local = new LinkedHashMap<String, Object>();
+        boolean hasLocal = hddStack != null && isLargeHdd(hddStack);
+        String localAddr = hasLocal ? DriverLargeHdd.getAddress(hddStack) : null;
+        boolean localInUse = false;
+        if (hasLocal && DriverLargeHdd.isValidUuid(localAddr)) {
+            File localFile = disksDir != null ? new File(disksDir, localAddr + ".svhd") : null;
+            localInUse = RiscVArchitecture.isDiskInUseByRunningVm(localAddr, localFile);
+        }
+        local.put("id", TARGET_LOCAL_HDD);
+        local.put("type", "local_hdd");
+        local.put("present", Boolean.valueOf(hasLocal));
+        local.put("ready", Boolean.valueOf(hasLocal && !localInUse));
+        local.put("capacity", Long.valueOf(getInsertedHddCapacityBytes()));
+        local.put("label", getInsertedHddLabel());
+        local.put("image", getInsertedHddImageName());
+        local.put("inUseByVm", Boolean.valueOf(localInUse));
+        result.add(local);
+
+        // Connected OC RAIDs
+        List<OcRaidHelper.RaidDescriptor> raids = discoverConnectedRaids();
+        for (int i = 0; i < raids.size(); i++) {
+            OcRaidHelper.RaidDescriptor desc = raids.get(i);
+            boolean inUse = false;
+            if (desc.ready && !desc.raidFsUuid.isEmpty()) {
+                File svhd = disksDir != null ? new File(disksDir, desc.raidFsUuid + ".svhd") : null;
+                inUse = RiscVArchitecture.isDiskInUseByRunningVm(desc.raidFsUuid, svhd);
+            }
+            Map<String, Object> row = new LinkedHashMap<String, Object>();
+            row.put("id", desc.raidFsUuid);
+            row.put("type", "raid");
+            row.put("present", Boolean.TRUE);
+            row.put("ready", Boolean.valueOf(desc.ready && !inUse));
+            row.put("raidReady", Boolean.valueOf(desc.ready));
+            row.put("filledSlots", Integer.valueOf(desc.filledSlots));
+            row.put("capacity", Long.valueOf(desc.totalCapacityBytes));
+            row.put("label", desc.label);
+            row.put("x", Integer.valueOf(desc.x));
+            row.put("y", Integer.valueOf(desc.y));
+            row.put("z", Integer.valueOf(desc.z));
+            row.put("inUseByVm", Boolean.valueOf(inUse));
+            result.add(row);
+        }
+        return new Object[] { result };
+    }
+
+    @Callback(
+        doc = "function():table -- Returns current downloader status, target info, HDD info, progress, speed, and energy.")
     public Object[] getStatus(Context context, Arguments args) {
         Map<String, Object> info = new LinkedHashMap<String, Object>();
         DownloadJob job = activeJob;
@@ -1021,6 +1326,8 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         info.put("state", Integer.valueOf(getMachineState()));
         info.put("status", getLastStatus());
         info.put("image", job != null ? job.imageName : "");
+        info.put("targetId", job != null ? job.targetId : TARGET_LOCAL_HDD);
+        info.put("targetType", job == null ? "none" : (job.raidTarget ? "raid" : "local_hdd"));
         info.put("progress", Integer.valueOf(getProgressPercent()));
         info.put("processedBytes", Long.valueOf(job != null ? job.processedVirtualBytes : 0L));
         info.put("totalBytes", Long.valueOf(job != null ? job.totalVirtualBytes : 0L));
@@ -1032,13 +1339,19 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         info.put("hddCapacity", Long.valueOf(getInsertedHddCapacityBytes()));
         info.put("hddLabel", getInsertedHddLabel());
         info.put("hddImage", getInsertedHddImageName());
+        info.put("raidCount", Integer.valueOf(discoverConnectedRaids().size()));
         return new Object[] { info };
     }
 
-    @Callback(doc = "function(name:string):boolean, string -- Starts downloading a server disk image onto the HDD.")
+    @Callback(
+        doc = "function(name:string[, targetId:string]):boolean, string -- Starts downloading a server disk image onto the local HDD or a connected OC RAID.")
     public Object[] startDownload(Context context, Arguments args) {
         String name = args != null ? args.checkString(0) : null;
-        String err = startDownload(name);
+        String target = TARGET_LOCAL_HDD;
+        if (args != null && args.count() >= 2 && args.checkAny(1) != null) {
+            target = args.optString(1, TARGET_LOCAL_HDD);
+        }
+        String err = startDownload(name, target);
         if (err != null) {
             return new Object[] { Boolean.FALSE, err };
         }
@@ -1104,6 +1417,7 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         tag.setBoolean(NBT_LOADED, hddStack != null);
         tag.setInteger(NBT_STATE, getMachineState());
         tag.setString(NBT_ACTIVE_IMAGE, getActiveImageName());
+        tag.setString(NBT_ACTIVE_TARGET, getActiveTargetId());
         tag.setString(NBT_STATUS, getLastStatus());
         return new S35PacketUpdateTileEntity(xCoord, yCoord, zCoord, 0, tag);
     }
@@ -1117,6 +1431,7 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
         clientLoaded = tag.getBoolean(NBT_LOADED);
         clientState = tag.getInteger(NBT_STATE);
         clientActiveImage = tag.getString(NBT_ACTIVE_IMAGE);
+        clientActiveTargetId = tag.getString(NBT_ACTIVE_TARGET);
         clientStatus = tag.getString(NBT_STATUS);
         if (worldObj != null) {
             worldObj.markBlockForUpdate(xCoord, yCoord, zCoord);

@@ -25,23 +25,31 @@ public class PacketDataDownloaderAction implements IMessage {
     public static final int ACTION_CANCEL = 2;
 
     public static final int MAX_IMAGE_NAME_LEN = 256;
+    public static final int MAX_TARGET_ID_LEN = 64;
 
     private int action;
     private int x;
     private int y;
     private int z;
     private String imageName;
+    private String targetId;
 
     public PacketDataDownloaderAction() {
         this.imageName = "";
+        this.targetId = "";
     }
 
     public PacketDataDownloaderAction(int action, int x, int y, int z, String imageName) {
+        this(action, x, y, z, imageName, "");
+    }
+
+    public PacketDataDownloaderAction(int action, int x, int y, int z, String imageName, String targetId) {
         this.action = action;
         this.x = x;
         this.y = y;
         this.z = z;
-        this.imageName = clampString(imageName);
+        this.imageName = clampString(imageName, MAX_IMAGE_NAME_LEN);
+        this.targetId = clampString(targetId, MAX_TARGET_ID_LEN);
     }
 
     public int getAction() {
@@ -64,13 +72,18 @@ public class PacketDataDownloaderAction implements IMessage {
         return imageName;
     }
 
+    public String getTargetId() {
+        return targetId;
+    }
+
     @Override
     public void fromBytes(ByteBuf buf) {
         this.action = buf.readByte();
         this.x = buf.readInt();
         this.y = buf.readInt();
         this.z = buf.readInt();
-        this.imageName = clampString(readBoundedUtf8(buf, MAX_IMAGE_NAME_LEN));
+        this.imageName = clampString(readBoundedUtf8(buf, MAX_IMAGE_NAME_LEN), MAX_IMAGE_NAME_LEN);
+        this.targetId = buf.isReadable() ? clampString(readBoundedUtf8(buf, MAX_TARGET_ID_LEN), MAX_TARGET_ID_LEN) : "";
     }
 
     @Override
@@ -79,7 +92,8 @@ public class PacketDataDownloaderAction implements IMessage {
         buf.writeInt(this.x);
         buf.writeInt(this.y);
         buf.writeInt(this.z);
-        ByteBufUtils.writeUTF8String(buf, clampString(this.imageName));
+        ByteBufUtils.writeUTF8String(buf, clampString(this.imageName, MAX_IMAGE_NAME_LEN));
+        ByteBufUtils.writeUTF8String(buf, clampString(this.targetId, MAX_TARGET_ID_LEN));
     }
 
     static String readBoundedUtf8(ByteBuf buf, int maxChars) {
@@ -90,19 +104,19 @@ public class PacketDataDownloaderAction implements IMessage {
         int utfLen = ByteBufUtils.readVarInt(buf, 2);
         int maxBytes = maxChars * 4;
         if (utfLen < 0 || utfLen > maxBytes || utfLen > buf.readableBytes()) {
-            // Rewind safely and skip malformed tail to prevent OOM allocation
-            buf.readerIndex(Math.min(buf.writerIndex(), readerIdx + buf.readableBytes()));
+            // Discard entire remaining malformed tail so subsequent isReadable() checks never read trailing garbage
+            buf.readerIndex(buf.writerIndex());
             return "";
         }
         buf.readerIndex(readerIdx);
         return ByteBufUtils.readUTF8String(buf);
     }
 
-    private static String clampString(String s) {
+    private static String clampString(String s, int maxLen) {
         if (s == null) {
             return "";
         }
-        return s.length() > MAX_IMAGE_NAME_LEN ? s.substring(0, MAX_IMAGE_NAME_LEN) : s;
+        return s.length() > maxLen ? s.substring(0, maxLen) : s;
     }
 
     public static final class Handler implements IMessageHandler<PacketDataDownloaderAction, IMessage> {
@@ -137,7 +151,7 @@ public class PacketDataDownloaderAction implements IMessage {
                     status = downloader.isBusy() ? downloader.getLastStatus() : "Refreshed disk image list";
                     break;
                 case ACTION_START:
-                    status = downloader.startDownloadFromGui(message.imageName);
+                    status = downloader.startDownloadFromGui(message.imageName, message.targetId);
                     break;
                 case ACTION_CANCEL:
                     status = downloader.cancelDownload();

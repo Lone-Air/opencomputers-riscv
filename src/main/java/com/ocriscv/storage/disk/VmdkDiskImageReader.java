@@ -365,7 +365,7 @@ public final class VmdkDiskImageReader implements VirtualDiskImageReader {
             throw new IOException("VMDK flat extent path traversal rejected: " + extentName);
         }
         if (extentSectors > VirtualDiskIO.MAX_VIRTUAL_SIZE_BYTES / SECTOR_SIZE) {
-            throw new IOException("VMDK flat extent exceeds 64 GiB limit");
+            throw new IOException("VMDK flat extent exceeds 256 GiB limit");
         }
         long virtualSize = extentSectors * (long) SECTOR_SIZE;
         VirtualDiskIO.validateVirtualSize(virtualSize, "VMDK");

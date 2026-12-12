@@ -52,9 +52,9 @@ public class ClientProxy extends CommonProxy {
     }
 
     @Override
-    public void handleDataDownloaderSync(int x, int y, int z, String activeImage, String status,
-        List<PacketDataDownloaderSync.DiskImageInfo> images) {
-        GuiDataDownloader.handleServerSync(x, y, z, activeImage, status, images);
+    public void handleDataDownloaderSync(int x, int y, int z, String activeImage, String activeTargetId, String status,
+        List<PacketDataDownloaderSync.DiskImageInfo> images, List<PacketDataDownloaderSync.RaidTargetInfo> raids) {
+        GuiDataDownloader.handleServerSync(x, y, z, activeImage, activeTargetId, status, images, raids);
     }
 
     @Override

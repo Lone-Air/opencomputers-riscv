@@ -17,7 +17,8 @@ import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 
 /**
- * Multi-tier high-capacity OpenComputers hard disk drive item (128 MB, 256 MB, 512 MB, 1 GB, and 4 GB).
+ * Multi-tier high-capacity OpenComputers hard disk drive item (128 MB, 256 MB, 512 MB, 1 GB, 4 GB,
+ * 8 GB, 16 GB, 32 GB, and 64 GB).
  *
  * <p>
  * Plugs into standard OpenComputers {@code Slot.HDD} bays in Computer Cases, Servers, Robots, Tablets, and RAIDs.

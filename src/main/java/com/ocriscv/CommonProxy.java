@@ -61,8 +61,8 @@ public class CommonProxy {
     /**
      * Applies a received {@link PacketDataDownloaderSync} on the client (no-op on dedicated servers).
      */
-    public void handleDataDownloaderSync(int x, int y, int z, String activeImage, String status,
-        List<PacketDataDownloaderSync.DiskImageInfo> images) {
+    public void handleDataDownloaderSync(int x, int y, int z, String activeImage, String activeTargetId, String status,
+        List<PacketDataDownloaderSync.DiskImageInfo> images, List<PacketDataDownloaderSync.RaidTargetInfo> raids) {
         // No-op on dedicated server.
     }
 

@@ -8,6 +8,8 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import java.io.File;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -17,6 +19,8 @@ import net.minecraft.nbt.NBTTagCompound;
 
 import org.junit.Test;
 
+import com.ocriscv.platform.SparseDiskBlockBackend;
+
 import li.cil.oc.api.driver.item.Slot;
 import li.cil.oc.api.network.EnvironmentHost;
 
@@ -24,14 +28,19 @@ public class LargeHddTest {
 
     @Test
     public void testHddTierCapacitiesUse64BitLongs() {
-        assertEquals(5, HddTier.values().length);
+        assertEquals(9, HddTier.values().length);
 
         assertEquals(134217728L, HddTier.MB_128.getCapacityBytes());
         assertEquals(268435456L, HddTier.MB_256.getCapacityBytes());
         assertEquals(536870912L, HddTier.MB_512.getCapacityBytes());
         assertEquals(1073741824L, HddTier.GB_1.getCapacityBytes());
         assertEquals(4294967296L, HddTier.GB_4.getCapacityBytes());
+        assertEquals(8589934592L, HddTier.GB_8.getCapacityBytes());
+        assertEquals(17179869184L, HddTier.GB_16.getCapacityBytes());
+        assertEquals(34359738368L, HddTier.GB_32.getCapacityBytes());
+        assertEquals(68719476736L, HddTier.GB_64.getCapacityBytes());
         assertTrue(HddTier.GB_4.getCapacityBytes() > Integer.MAX_VALUE);
+        assertTrue(HddTier.GB_64.getCapacityBytes() > Integer.MAX_VALUE);
     }
 
     @Test
@@ -76,11 +85,51 @@ public class LargeHddTest {
         assertEquals(8, HddTier.GB_4.getSpeed());
         assertEquals("ocriscv:hdd_4g", HddTier.GB_4.getTextureName());
 
+        assertEquals(5, HddTier.GB_8.getMeta());
+        assertEquals("8g", HddTier.GB_8.getId());
+        assertEquals("8 GB", HddTier.GB_8.getDisplayCapacity());
+        assertEquals(2, HddTier.GB_8.getOcTier());
+        assertEquals(3, HddTier.GB_8.getDisplayTier());
+        assertEquals(8, HddTier.GB_8.getSpeed());
+        assertEquals("ocriscv:hdd_8g", HddTier.GB_8.getTextureName());
+
+        assertEquals(6, HddTier.GB_16.getMeta());
+        assertEquals("16g", HddTier.GB_16.getId());
+        assertEquals("16 GB", HddTier.GB_16.getDisplayCapacity());
+        assertEquals(2, HddTier.GB_16.getOcTier());
+        assertEquals(3, HddTier.GB_16.getDisplayTier());
+        assertEquals(9, HddTier.GB_16.getSpeed());
+        assertEquals("ocriscv:hdd_16g", HddTier.GB_16.getTextureName());
+
+        assertEquals(7, HddTier.GB_32.getMeta());
+        assertEquals("32g", HddTier.GB_32.getId());
+        assertEquals("32 GB", HddTier.GB_32.getDisplayCapacity());
+        assertEquals(2, HddTier.GB_32.getOcTier());
+        assertEquals(3, HddTier.GB_32.getDisplayTier());
+        assertEquals(10, HddTier.GB_32.getSpeed());
+        assertEquals("ocriscv:hdd_32g", HddTier.GB_32.getTextureName());
+
+        assertEquals(8, HddTier.GB_64.getMeta());
+        assertEquals("64g", HddTier.GB_64.getId());
+        assertEquals("64 GB", HddTier.GB_64.getDisplayCapacity());
+        assertEquals(2, HddTier.GB_64.getOcTier());
+        assertEquals(3, HddTier.GB_64.getDisplayTier());
+        assertEquals(12, HddTier.GB_64.getSpeed());
+        assertEquals("ocriscv:hdd_64g", HddTier.GB_64.getTextureName());
+
         assertSame(HddTier.MB_128, HddTier.fromMeta(-1));
         assertSame(HddTier.MB_128, HddTier.fromMeta(99));
         assertSame(HddTier.GB_4, HddTier.fromMeta(4));
+        assertSame(HddTier.GB_8, HddTier.fromMeta(5));
+        assertSame(HddTier.GB_16, HddTier.fromMeta(6));
+        assertSame(HddTier.GB_32, HddTier.fromMeta(7));
+        assertSame(HddTier.GB_64, HddTier.fromMeta(8));
 
         assertSame(HddTier.GB_4, HddTier.fromId("4g"));
+        assertSame(HddTier.GB_8, HddTier.fromId("8G"));
+        assertSame(HddTier.GB_16, HddTier.fromId("16g"));
+        assertSame(HddTier.GB_32, HddTier.fromId("32G"));
+        assertSame(HddTier.GB_64, HddTier.fromId("64g"));
         assertSame(HddTier.GB_1, HddTier.fromId("1G"));
         assertSame(HddTier.MB_128, HddTier.fromId("unknown"));
         assertSame(HddTier.MB_128, HddTier.fromId(null));
@@ -94,7 +143,7 @@ public class LargeHddTest {
 
         List<ItemStack> subItems = new ArrayList<ItemStack>();
         item.getSubItems(item, item.getCreativeTab(), subItems);
-        assertEquals(5, subItems.size());
+        assertEquals(9, subItems.size());
 
         for (HddTier tier : HddTier.values()) {
             ItemStack stack = ItemLargeHdd.createStack(item, tier);
@@ -104,6 +153,72 @@ public class LargeHddTest {
 
         assertEquals("512 B", ItemLargeHdd.formatByteSize(512L));
         assertEquals("4.00 GB", ItemLargeHdd.formatByteSize(HddTier.GB_4.getCapacityBytes()));
+        assertEquals("64.00 GB", ItemLargeHdd.formatByteSize(HddTier.GB_64.getCapacityBytes()));
+        assertEquals("192.00 GB", ItemLargeHdd.formatByteSize(3L * HddTier.GB_64.getCapacityBytes()));
+    }
+
+    @Test
+    public void testSparseDisk192GiBCreationAndHighOffsetReadWrite() throws Exception {
+        File tmpDir = Files.createTempDirectory("ocriscv_192g_test_")
+            .toFile();
+        File svhd = new File(tmpDir, "raid_192g.svhd");
+        long cap192GiB = 3L * HddTier.GB_64.getCapacityBytes();
+        assertTrue(cap192GiB <= SparseDiskBlockBackend.MAX_CAPACITY_BYTES);
+
+        long offLow = 4096L;
+        long offMid = 100L * 1024L * 1024L * 1024L + 8192L; // > 100 GiB!
+        long offTail = cap192GiB - 4096L;
+
+        byte[] patLow = new byte[4096];
+        byte[] patMid = new byte[4096];
+        byte[] patTail = new byte[4096];
+        for (int i = 0; i < 4096; i++) {
+            patLow[i] = (byte) ((i * 13 + 7) & 0xFF);
+            patMid[i] = (byte) ((i * 29 + 0x5A) & 0xFF);
+            patTail[i] = (byte) ((i * 43 + 0xA5) & 0xFF);
+        }
+
+        try {
+            SparseDiskBlockBackend writer = new SparseDiskBlockBackend(svhd, cap192GiB, false);
+            try {
+                assertEquals(cap192GiB, writer.getSizeBytes());
+                writer.write(offLow, patLow, 0, patLow.length);
+                writer.write(offMid, patMid, 0, patMid.length);
+                writer.write(offTail, patTail, 0, patTail.length);
+                writer.flushSync();
+            } finally {
+                writer.close();
+            }
+
+            // 192 GiB logical disk with 3 written regions must remain tiny (< 1 MiB) on host filesystem
+            assertTrue("192 GiB sparse file should be < 1 MiB, was " + svhd.length(), svhd.length() < 1024L * 1024L);
+
+            SparseDiskBlockBackend reader = new SparseDiskBlockBackend(svhd, cap192GiB, true);
+            try {
+                assertEquals(cap192GiB, reader.getSizeBytes());
+                byte[] buf = new byte[4096];
+
+                reader.read(offLow, buf, 0, buf.length);
+                org.junit.Assert.assertArrayEquals(patLow, buf);
+
+                reader.read(offMid, buf, 0, buf.length);
+                org.junit.Assert.assertArrayEquals(patMid, buf);
+
+                reader.read(offTail, buf, 0, buf.length);
+                org.junit.Assert.assertArrayEquals(patTail, buf);
+
+                // Unallocated high offset reads back all zeros
+                reader.read(150L * 1024L * 1024L * 1024L, buf, 0, buf.length);
+                for (int i = 0; i < buf.length; i++) {
+                    assertEquals(0, buf[i]);
+                }
+            } finally {
+                reader.close();
+            }
+        } finally {
+            svhd.delete();
+            tmpDir.delete();
+        }
     }
 
     @Test

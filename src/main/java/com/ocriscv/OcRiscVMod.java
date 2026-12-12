@@ -612,12 +612,16 @@ public class OcRiscVMod {
             'K',
             capacitor);
 
-        // Progressive High-Capacity Hard Disk Drives (128 MB .. 4 GB)
+        // Progressive High-Capacity Hard Disk Drives (128 MB .. 64 GB)
         ItemStack hdd128 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_128);
         ItemStack hdd256 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_256);
         ItemStack hdd512 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_512);
         ItemStack hdd1g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_1);
         ItemStack hdd4g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_4);
+        ItemStack hdd8g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_8);
+        ItemStack hdd16g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_16);
+        ItemStack hdd32g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_32);
+        ItemStack hdd64g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_64);
 
         GameRegistry.addShapedRecipe(
             hdd128.copy(),
@@ -686,6 +690,62 @@ public class OcRiscVMod {
             hdd1g.copy(),
             'C',
             chip3);
+
+        GameRegistry.addShapedRecipe(
+            hdd8g.copy(),
+            "DCD",
+            "H H",
+            "DBD",
+            'D',
+            net.minecraft.init.Items.diamond,
+            'C',
+            chip3,
+            'H',
+            hdd4g.copy(),
+            'B',
+            Blocks.emerald_block);
+
+        GameRegistry.addShapedRecipe(
+            hdd16g.copy(),
+            "ECE",
+            "H H",
+            "EBE",
+            'E',
+            net.minecraft.init.Items.emerald,
+            'C',
+            chip3,
+            'H',
+            hdd8g.copy(),
+            'B',
+            Blocks.diamond_block);
+
+        GameRegistry.addShapedRecipe(
+            hdd32g.copy(),
+            "BCB",
+            "H H",
+            "BEB",
+            'B',
+            Blocks.diamond_block,
+            'C',
+            chip3,
+            'H',
+            hdd16g.copy(),
+            'E',
+            Blocks.emerald_block);
+
+        GameRegistry.addShapedRecipe(
+            hdd64g.copy(),
+            "ECE",
+            "HNH",
+            "ECE",
+            'E',
+            Blocks.emerald_block,
+            'C',
+            chip3,
+            'H',
+            hdd32g.copy(),
+            'N',
+            net.minecraft.init.Items.nether_star);
 
         // Progressive High-Capacity Memory Sticks (16 MB .. 512 MB)
         ItemStack ram16 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_16);

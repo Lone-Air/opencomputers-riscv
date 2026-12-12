@@ -17,7 +17,7 @@ import com.ocriscv.platform.SparseDiskBlockBackend;
  * <p>
  * Probes the GZIP deflate magic ({@code 0x1F 0x8B 0x08}) and 32-bit trailer {@code ISIZE} hint
  * ({@code exactSize = false}). During conversion, strictly enforces anti-zip-bomb bounds by
- * aborting immediately if decompressed bytes exceed {@code maxTargetBytes} or 64 GiB.
+ * aborting immediately if decompressed bytes exceed {@code maxTargetBytes} or 256 GiB.
  */
 public final class GzipDiskImageReader implements VirtualDiskImageReader {
 

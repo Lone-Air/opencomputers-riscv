@@ -14,7 +14,7 @@ import com.ocriscv.platform.SparseDiskBlockBackend;
  */
 final class VirtualDiskIO {
 
-    static final long MAX_VIRTUAL_SIZE_BYTES = 64L * 1024L * 1024L * 1024L; // 64 GiB
+    static final long MAX_VIRTUAL_SIZE_BYTES = 256L * 1024L * 1024L * 1024L; // 256 GiB
     static final int CHUNK_SIZE = 64 * 1024; // 64 KiB
     private static final int PAUSE_POLL_MS = 50;
 
@@ -64,7 +64,7 @@ final class VirtualDiskIO {
     static void validateVirtualSize(long virtualSizeBytes, String formatLabel) throws IOException {
         if (virtualSizeBytes <= 0L || virtualSizeBytes > MAX_VIRTUAL_SIZE_BYTES) {
             throw new IOException(
-                formatLabel + " virtual disk size out of supported range (1 .. 64 GiB): " + virtualSizeBytes);
+                formatLabel + " virtual disk size out of supported range (1 .. 256 GiB): " + virtualSizeBytes);
         }
     }
 

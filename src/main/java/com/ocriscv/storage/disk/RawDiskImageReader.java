@@ -29,7 +29,7 @@ public final class RawDiskImageReader implements VirtualDiskImageReader {
         long len = file.length();
         if (len <= 0L || len > VirtualDiskIO.MAX_VIRTUAL_SIZE_BYTES) {
             return DiskImageProbeResult
-                .invalid(DiskImageFormat.RAW, "Raw disk image size out of range (1 .. 64 GiB): " + len);
+                .invalid(DiskImageFormat.RAW, "Raw disk image size out of range (1 .. 256 GiB): " + len);
         }
         return DiskImageProbeResult.ok(DiskImageFormat.RAW, len, true);
     }

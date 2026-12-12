@@ -27,8 +27,9 @@ import cpw.mods.fml.relauncher.SideOnly;
  * <p>
  * Streams server-hosted virtual hard disk images ({@code .svhd}, {@code .raw}/{@code .img},
  * {@code .img.gz}/{@code .raw.gz}, {@code .qcow2}, {@code .vhd}, {@code .vhdx}, {@code .vmdk},
- * {@code .vdi}) asynchronously onto inserted {@link ItemLargeHdd} drives (128 MB .. 4 GB) as
- * crash-safe sparse {@code .svhd} virtual disks under {@code <worldSave>/ocriscv/disks/}.
+ * {@code .vdi}) asynchronously onto inserted {@link ItemLargeHdd} drives (128 MB .. 64 GB) or
+ * network-connected OpenComputers RAIDs (up to 192 GB) as crash-safe sparse {@code .svhd} virtual
+ * disks under {@code <worldSave>/ocriscv/disks/}.
  *
  * <p>
  * Metadata bits {@code 0..2} store the horizontal facing ({@code 2}=North, {@code 3}=South,

@@ -8,7 +8,7 @@
   - **T4 Stream V3 异步流式推流管线（`ScreenT4StreamCodec` / `ScreenT4StreamExecutor` / `PacketScreenT4StreamChunk` & `Ack`）**：
     - 在 T4 真彩色显示屏上引入端到端流式帧编码与服务端异步编码线程池，自动识别高帧率动画/桌面视频与静态桌面画面，以分片流（Packet ID `9`/`10`）+ 客户端实时回执窗口流控（ACK）消除高分辨率（最高 `1920×1200`）场景下的主线程编码卡顿与网络拥塞，并保持客户端纹理增量上传零卡顿与服务端关服自动清理。
   - **通电数据下载器（`ocriscv:data_downloader` / `data_downloader` 组件）与 8 种纯 Java 虚拟硬盘镜像刷写**：
-    - **一键刷写主流虚拟机镜像到 OC 大容量硬盘**：将虚拟硬盘镜像放入服务端 `config/ocriscv/disks/` 目录，接入 OC 电网（`8000` OC 缓存，启动耗电 `200 OC`，运行 `20 OC/tick`，欠电自动暂停并在复电后无缝续传），插入任意 **OC 大容量硬盘（`128 MB ～ 4 GB`）** 即可通过交互式 GUI（显示格式徽章、虚拟容量与磁盘占用、绿/红容量适配标识、实时进度条与 `MB/s` 速度）或 OC 组件 API 后台异步刷写至 `<世界存档>/ocriscv/disks/<uuid>.svhd`。
+    - **一键刷写主流虚拟机镜像到 OC 大容量硬盘与 OC RAID 阵列**：将虚拟硬盘镜像放入服务端 `config/ocriscv/disks/` 目录，接入 OC 电网（`8000` OC 缓存，启动耗电 `200 OC`，运行 `20 OC/tick`，欠电自动暂停并在复电后无缝续传），插入任意 **OC 大容量硬盘（`128 MB ～ 64 GB`）** 或直接选择同网络 **OpenComputers RAID 阵列（最高 `3×64 GB = 192 GB`，无需占用本地硬盘槽）** 即可通过交互式 GUI（支持 `<`/`>` 切换目标、显示格式徽章、64 位虚拟容量与磁盘占用、绿/红容量适配标识、`VM Busy`/`Incomplete` 保护提示、实时进度条与 `MB/s` 速度）或 OC 组件 API 后台异步刷写至 `<世界存档>/ocriscv/disks/<uuid>.svhd`。
     - **纯 Java 8 零外部依赖原生解析 8 种虚拟硬盘格式（O(1) 稀疏跳过 + 严格安全校验）**：原生支持 **`.svhd`**（OC 稀疏磁盘）、**`.raw`/`.img`**（平铺镜像）、**`.img.gz`/`.raw.gz`**（GZIP 流式解压 + 实时防 Zip-Bomb 容量熔断）、**`.qcow2`**（v2/v3 标准/零簇与 bit-62 zlib 压缩簇）、**`.vhd`**（Fixed & Dynamic + 校验和 + 位图）、**`.vhdx`**（CRC32C Castagnoli 校验 + 交错 BAT + 脏日志拒绝）、**`.vmdk`**（`monolithicSparse`、`streamOptimized` zlib 压缩颗粒及安全同目录 `monolithicFlat`）与 **`.vdi`**（v1.1 Dynamic & Fixed），全格式保留目标 HDD 完整虚拟容量且输出保持高度稀疏，并严格拒绝所有外部父盘/差分盘、路径穿越与符号链接逃逸。
     - **原子提交与无损回滚**：下载期间严格锁定槽位与漏斗交互，先写入 `.svhd.downloading.<jobId>.tmp` 临时文件并 `FD.sync()`，完工瞬间在主线程原子替换目标 `.svhd` 并写入 HDD 持久 UUID、卷标与刷写镜像名（显示于硬盘物品 Tooltip）；若取消、破坏方块、卸载区块或关闭服务端，则立即中止工作线程并清理 `.tmp`，原有 `.svhd` 数据 100% 完好无损。
 - **`v0.16.0` 真实 TianoCore EDK II (`RISCV_VIRT`) UEFI 固件、持久化 NVRAM 与 TCG-JIT PFlash XIP**：
@@ -103,11 +103,12 @@
   - **TinyCore-RV 15 Rescue CD**（`builtin:tinycore_rv`）：绿白配色救援光盘（`tc@tinycore-rv:~$ `），适合快速维护与光盘刻录。
   - **Debian-RV 12 Minimal Live CD**（`builtin:debian_rv`）：红白配色 Debian 精简终端（`root@debian-rv:~# `）。
   - 全部三款 Live CD 均为真实编译的 RV64IMAC+Zicsr 原生内核（<= 28 KiB，兼容 192 KiB 内存与 T1/T2/T3 显卡），内置命令：`help`、`uname [-a]`、`dmesg`、`free`、`uptime`、`ls`、`cat`、`lsblk`/`lsdev`、`cdinfo`（同时展示只读 `optical_drive` 与通电 `optical_burner` 状态/能量/进度/ISO 名）、`isolist`（列出服务端 `config/ocriscv/isos/` 可刻录镜像及大小）、`burniso <filename>`（命令行触发通电 ISO 刻录）、`burn <path> <text>`、`burnclone`（将当前启动的 Live CD 内核与配置克隆到刻录机中的可写 CD/DVD/EVD 光盘）、`erase`、`finalize`、`eject`、`neofetch`、`memtest`、`clear`、`echo`、`beep`、`reboot`、`poweroff`。
-- **大容量 OpenComputers 硬盘（128 MB ～ 4 GB）与 RISC-V VM 硬盘原生兼容**：
-  - 提供 **128 MB**（Tier 1）、**256 MB / 512 MB**（Tier 2）、**1 GB / 4 GB**（Tier 3）五档硬盘，直接插入原版 OC 机箱、服务器、机器人、平板与 RAID 的 `Slot.HDD` 槽位。
-  - 全链路使用 64 位 `long` 容量计算（`4 GB = 4,294,967,296 B` 无 32 位溢出），支持持久化 UUID 与卷标。
-  - **RISC-V VM 模式全硬盘自动挂载（`/dev/vd*`）**：
-    - **托管 OC 硬盘（`filesystem` 组件）**：所有容量 `>= 1 MiB` 的可写宿主机存档硬盘（含原版 OC T1/T2/T3 1/2/4 MB 硬盘与本 Mod 128 MB ～ 4 GB 大容量硬盘，正确兼容 GTNH OC `BufferedFileSystem.fileRoot()` 与 `ReadWriteFileSystem.root()`）无需手动放置 `.img` 文件，开机会自动按硬盘持久 UUID 在 `<世界存档>/ocriscv/disks/<uuid>.svhd` 分配并挂载为可读写 **VirtIO-Blk** 硬盘；换插到其他电脑自动携带全部系统与数据，且不污染 OC Lua 文件列表或 `Capacity` 统计。自动排除易失 `tmpfs`、只读光盘/战利品软盘及 `< 1 MiB` 软盘。
+- **大容量 OpenComputers 硬盘（128 MB ～ 64 GB）与 OpenComputers RAID（最高 192 GB）原生兼容**：
+  - 提供 **128 MB**（Tier 1）、**256 MB / 512 MB**（Tier 2）、**1 GB / 4 GB / 8 GB / 16 GB / 32 GB / 64 GB**（Tier 3）九档硬盘，直接插入原版 OC 机箱、服务器、机器人、平板与 RAID 的 `Slot.HDD` 槽位。
+  - 全链路使用 64 位 `long` 容量计算（最高支持 **256 GiB** 稀疏虚拟磁盘，完整绕过 OpenComputers 1.13.3 `Raid` 对 `>= 4 GB` 硬盘的 `l2i` 32 位截断 Bug，原生支持 `3×64 GB = 192 GB` 同构/混插 RAID 阵列引导与热插拔挂载），支持持久化 UUID 与卷标。
+  - **双向并发安全保护**：禁止数据下载器覆盖已被运行中 RISC-V VM 挂载的硬盘或 RAID（启动与原子提交前双重校验），同时阻止多台数据下载器并发写入同一目标 UUID、并在下载中途 RAID 断网或拔盘时立即取消并清理 `.tmp`。
+  - **RISC-V VM 模式全硬盘与 RAID 自动挂载（`/dev/vd*`）**：
+    - **托管 OC 硬盘与 OC RAID（`filesystem` 组件）**：所有容量 `>= 1 MiB` 的可写宿主机存档硬盘及同网 3/3 OpenComputers RAID（含原版 OC T1/T2/T3 1/2/4 MB 硬盘与本 Mod `128 MB ～ 64 GB` 大容量硬盘，最高 `192 GB` RAID，正确兼容 GTNH OC `BufferedFileSystem.fileRoot()` 与 `ReadWriteFileSystem.root()`）无需手动放置 `.img` 文件，开机会自动按持久 UUID 在 `<世界存档>/ocriscv/disks/<uuid>.svhd` 分配并挂载为可读写 **VirtIO-Blk** 硬盘；换插到其他电脑或搬移 RAID 方块自动携带全部系统与数据，且不污染 OC Lua 文件列表或 `Capacity` 统计。自动排除易失 `tmpfs`、只读光盘/战利品软盘及 `< 1 MiB` 软盘。
     - **非托管 OC 硬盘（`drive` 组件，如扳手切换为 Unmanaged 模式的硬盘）**：自动直连其底层扇区数据与锁定只读状态暴露为 VirtIO-Blk 设备，支持 `VIRTIO_BLK_T_FLUSH` 与世界保存时持久刷盘。
     - **高速断电安全稀疏虚拟磁盘（`SparseDiskBlockBackend` / `.svhd`）**：采用两级 L1/L2 + 64 KiB 按需分配块与全零块自动回收设计，内置 **16 MiB（256 × 64 KiB）LRU 块缓存**（按块精确追踪非零字节计数，消除部分写零的 64 KiB 回读放大与热点 ext4 元数据系统调用）及脏页合并异步 `FD.sync()`（`diskFlushMode=COALESCED`，约每 250 ms 后台合并刷盘，`close()` / 世界保存 / 关机重启始终强制同步 `FD.sync()`；亦支持 `STRICT` 模式），即使在 4 GB 硬盘上执行 GPT 分区也仅占用 **< 256 KiB** 宿主机空间，跨 Windows NTFS / Linux / macOS 兼具高 IOPS 与完全二进制兼容；同时完全向后兼容已有 `/virtio-disk.img`、`/disk.img`、`/rootfs.img` 原始镜像。
     - **统一 `VirtIO-SCSI` 存储热插拔与热换盘（`v0.14.0`，`0x10010000` IRQ 17）**：
@@ -244,7 +245,7 @@ make -C native
 
 ### 通电数据下载器（`data_downloader`）与 8 种虚拟硬盘镜像格式
 
-**数据下载器**（`ocriscv:data_downloader`，合成：上行 `铁锭 + T2 芯片 + 铁锭`、中行 `漏斗 + T1 硬盘 + 漏斗`、下行 `铁锭 + 电容 + 铁锭`）需接入 OC 电网（`8000` OC 能量缓存），可将服务端 `config/ocriscv/disks/` 目录下的主流虚拟硬盘镜像流式转换并原子写入 **OC 大容量硬盘（`128 MB ～ 4 GB`）** 的持久化稀疏虚拟磁盘（`<世界存档>/ocriscv/disks/<uuid>.svhd`），刷写完毕后直接插入 RISC-V 电脑机箱/服务器即可通过 VirtIO-Blk（`/dev/vda`）引导或挂载。
+**数据下载器**（`ocriscv:data_downloader`，合成：上行 `铁锭 + T2 芯片 + 铁锭`、中行 `漏斗 + T1 硬盘 + 漏斗`、下行 `铁锭 + 电容 + 铁锭`）需接入 OC 电网（`8000` OC 能量缓存），可将服务端 `config/ocriscv/disks/` 目录下的主流虚拟硬盘镜像流式转换并原子写入 **OC 大容量硬盘（`128 MB ～ 64 GB`）** 或同网络 **OpenComputers RAID 阵列（最高 `3×64 GB = 192 GB`）** 的持久化稀疏虚拟磁盘（`<世界存档>/ocriscv/disks/<uuid>.svhd`），刷写完毕后直接插入/连接至 RISC-V 电脑机箱或服务器即可通过 VirtIO-Blk（`/dev/vda`）引导或通过 VirtIO-SCSI 热挂载。
 
 | 格式扩展名 | 徽章 | 支持特性与安全限制 |
 |---|---|---|
@@ -262,9 +263,10 @@ make -C native
 | 方法 | 说明 |
 |---|---|
 | `listImages(): table` | 列出 `config/ocriscv/disks/` 下全部有效/无效镜像及其 `name`、`format`、`virtualSize`、`fileSize`、`exactSize`、`valid` |
-| `getStatus(): table` | 返回当前下载状态（`busy`、`paused`、`state`、`status`、`image`、`progress`、`processedBytes`、`totalBytes`、`writtenBytes`、`speedBytesPerSec`、`energy`、`maxEnergy`、`hasHdd`、`hddCapacity`、`hddLabel`、`hddImage`） |
-| `startDownload(name: string): boolean, string` | 启动异步镜像下载（启动扣电 `200 OC`，运行 `20 OC/tick`，欠电自动暂停并保留进度） |
-| `cancel(): boolean, string` | 取消当前下载，立即清理 `.tmp` 并保持硬盘原有 `.svhd` 完好无损 |
+| `listTargets(): table` | 列出全部可用刷写目标（本地槽位 HDD 与同网连接的 OpenComputers RAID 阵列，含 `id`、`type`、`ready`、`filledSlots`、`capacity`、`label`、`x/y/z`、`inUseByVm`） |
+| `getStatus(): table` | 返回当前下载状态（`busy`、`paused`、`state`、`status`、`image`、`targetId`、`targetType`、`progress`、`processedBytes`、`totalBytes`、`writtenBytes`、`speedBytesPerSec`、`energy`、`maxEnergy`、`hasHdd`、`hddCapacity`、`hddLabel`、`hddImage`、`raidCount`） |
+| `startDownload(name: string[, targetId: string]): boolean, string` | 启动异步镜像下载（省略 `targetId` 或传 `""`/`"local"` 刷写本地 HDD；传入 RAID UUID 直接刷写同网 RAID；启动扣电 `200 OC`，运行 `20 OC/tick`，欠电自动暂停并保留进度） |
+| `cancel(): boolean, string` | 取消当前下载，立即清理 `.tmp` 并保持目标原有 `.svhd` 完好无损 |
 
 ## 启动约定（Guest ABI）
 

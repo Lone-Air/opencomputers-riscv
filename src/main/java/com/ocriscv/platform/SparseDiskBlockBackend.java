@@ -61,8 +61,8 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
     /** Coalescing window for background {@code FD.sync()} calls in {@code COALESCED} mode. */
     public static final long COALESCED_SYNC_INTERVAL_MS = 250L;
 
-    /** Maximum logical disk capacity supported (64 GiB) to bound L1 metadata safely. */
-    public static final long MAX_CAPACITY_BYTES = 64L * 1024L * 1024L * 1024L;
+    /** Maximum logical disk capacity supported (256 GiB) to bound L1 metadata safely (supports 3x64 GiB RAIDs). */
+    public static final long MAX_CAPACITY_BYTES = 256L * 1024L * 1024L * 1024L;
 
     /** Per-thread cumulative nanoseconds spent inside synchronous {@code FD.sync()} calls (for MIPS telemetry). */
     private static final ThreadLocal<long[]> THREAD_SYNC_NANOS = new ThreadLocal<long[]>() {
@@ -236,7 +236,7 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
      * the specified 64-bit logical capacity and default 16 MiB LRU chunk cache.
      *
      * @param file          backing host file (parent directories are created automatically when writable)
-     * @param capacityBytes logical capacity in bytes when creating a new image (must be positive and &lt;= 64 GiB)
+     * @param capacityBytes logical capacity in bytes when creating a new image (must be positive and &lt;= 256 GiB)
      * @param readOnly      whether writes are rejected
      */
     public SparseDiskBlockBackend(File file, long capacityBytes, boolean readOnly) throws IOException {

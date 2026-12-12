@@ -23,6 +23,7 @@ import com.ocriscv.storage.TileEntityDataDownloader;
 import com.ocriscv.storage.net.PacketDataDownloaderAction;
 import com.ocriscv.storage.net.PacketDataDownloaderSync;
 import com.ocriscv.storage.net.PacketDataDownloaderSync.DiskImageInfo;
+import com.ocriscv.storage.net.PacketDataDownloaderSync.RaidTargetInfo;
 
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
@@ -43,6 +44,15 @@ public class GuiDataDownloader extends GuiContainer {
     private static final int BTN_REFRESH = 2;
     private static final int BTN_SCROLL_UP = 3;
     private static final int BTN_SCROLL_DOWN = 4;
+    private static final int BTN_TARGET_PREV = 5;
+    private static final int BTN_TARGET_NEXT = 6;
+
+    private static final int TARGET_PREV_X = 36;
+    private static final int TARGET_BOX_X = 49;
+    private static final int TARGET_BOX_Y = 21;
+    private static final int TARGET_BOX_W = 112;
+    private static final int TARGET_BOX_H = 22;
+    private static final int TARGET_NEXT_X = 163;
 
     private static final int PROGRESS_X = 10;
     private static final int PROGRESS_Y = 48;
@@ -65,8 +75,12 @@ public class GuiDataDownloader extends GuiContainer {
 
     private final TileEntityDataDownloader downloader;
     private final List<DiskImageInfo> images = new ArrayList<DiskImageInfo>();
+    private final List<RaidTargetInfo> raids = new ArrayList<RaidTargetInfo>();
 
     private String selectedImageName = "";
+    private String selectedTargetId = TileEntityDataDownloader.TARGET_LOCAL_HDD;
+    private int selectedTargetIndex; // 0 = Local HDD, 1..raids.size() = connected OC RAIDs
+    private boolean userPickedTarget;
     private String syncedStatus = "Ready";
     private int scrollOffset;
 
@@ -74,6 +88,8 @@ public class GuiDataDownloader extends GuiContainer {
     private FlatButton btnRefresh;
     private FlatButton btnScrollUp;
     private FlatButton btnScrollDown;
+    private FlatButton btnTargetPrev;
+    private FlatButton btnTargetNext;
 
     public GuiDataDownloader(InventoryPlayer playerInv, TileEntityDataDownloader downloader) {
         super(new ContainerDataDownloader(playerInv, downloader));
@@ -85,19 +101,24 @@ public class GuiDataDownloader extends GuiContainer {
         if (active != null && !active.isEmpty()) {
             this.selectedImageName = active;
         }
+        String activeTarget = downloader.getActiveTargetId();
+        if (activeTarget != null && !activeTarget.isEmpty()) {
+            this.selectedTargetId = activeTarget;
+        }
     }
 
     /**
      * Client-only handler invoked via {@code ClientProxy.handleDataDownloaderSync(...)} on S2C sync.
      */
-    public static void handleServerSync(int x, int y, int z, String activeImage, String status,
-        List<DiskImageInfo> entries) {
+    public static void handleServerSync(int x, int y, int z, String activeImage, String activeTargetId, String status,
+        List<DiskImageInfo> entries, List<RaidTargetInfo> raidEntries) {
         Minecraft mc = Minecraft.getMinecraft();
         if (mc != null && mc.theWorld != null) {
             TileEntity te = mc.theWorld.getTileEntity(x, y, z);
             if (te instanceof TileEntityDataDownloader) {
                 TileEntityDataDownloader tile = (TileEntityDataDownloader) te;
                 tile.setClientActiveImage(activeImage);
+                tile.setClientActiveTargetId(activeTargetId);
                 if (status != null && !status.isEmpty()) {
                     tile.setClientStatus(status);
                 }
@@ -106,21 +127,59 @@ public class GuiDataDownloader extends GuiContainer {
         if (mc != null && mc.currentScreen instanceof GuiDataDownloader) {
             GuiDataDownloader gui = (GuiDataDownloader) mc.currentScreen;
             if (gui.downloader.xCoord == x && gui.downloader.yCoord == y && gui.downloader.zCoord == z) {
-                gui.applyServerSync(activeImage, status, entries);
+                gui.applyServerSync(activeImage, activeTargetId, status, entries, raidEntries);
             }
         }
     }
 
-    private void applyServerSync(String activeImage, String status, List<DiskImageInfo> entries) {
+    private void applyServerSync(String activeImage, String activeTargetId, String status, List<DiskImageInfo> entries,
+        List<RaidTargetInfo> raidEntries) {
         images.clear();
         if (entries != null) {
             images.addAll(entries);
+        }
+        raids.clear();
+        if (raidEntries != null) {
+            raids.addAll(raidEntries);
         }
         if (activeImage != null && !activeImage.isEmpty()) {
             selectedImageName = activeImage;
         } else if (findRowIndex(selectedImageName) < 0) {
             selectedImageName = images.isEmpty() ? "" : images.get(0).name;
         }
+
+        // Reconcile target selection (active download target > explicit user choice > sensible default)
+        if (activeTargetId != null && !activeTargetId.isEmpty()) {
+            int rIdx = findRaidIndexByUuid(activeTargetId);
+            if (rIdx >= 0) {
+                selectedTargetIndex = rIdx + 1;
+                selectedTargetId = raids.get(rIdx).raidUuid;
+            } else {
+                selectedTargetIndex = 0;
+                selectedTargetId = TileEntityDataDownloader.TARGET_LOCAL_HDD;
+            }
+        } else if (selectedTargetIndex > 0) {
+            int rIdx = findRaidIndexByUuid(selectedTargetId);
+            if (rIdx >= 0) {
+                selectedTargetIndex = rIdx + 1;
+                selectedTargetId = raids.get(rIdx).raidUuid;
+            } else if (selectedTargetIndex <= raids.size()) {
+                selectedTargetId = raids.get(selectedTargetIndex - 1).raidUuid;
+            } else {
+                selectedTargetIndex = 0;
+                selectedTargetId = TileEntityDataDownloader.TARGET_LOCAL_HDD;
+            }
+        } else if (!userPickedTarget) {
+            ItemStack hdd = downloader.getStackInSlot(TileEntityDataDownloader.SLOT_HDD);
+            if ((hdd == null || !TileEntityDataDownloader.isLargeHdd(hdd)) && !raids.isEmpty()) {
+                int preferred = findFirstReadyRaidIndex();
+                if (preferred >= 0) {
+                    selectedTargetIndex = preferred + 1;
+                    selectedTargetId = raids.get(preferred).raidUuid;
+                }
+            }
+        }
+
         int maxScroll = Math.max(0, images.size() - LIST_VISIBLE_ROWS);
         if (scrollOffset > maxScroll) {
             scrollOffset = maxScroll;
@@ -140,6 +199,8 @@ public class GuiDataDownloader extends GuiContainer {
         int left = this.guiLeft;
         int top = this.guiTop;
 
+        btnTargetPrev = new FlatButton(BTN_TARGET_PREV, left + TARGET_PREV_X, top + 22, 11, 20, "<");
+        btnTargetNext = new FlatButton(BTN_TARGET_NEXT, left + TARGET_NEXT_X, top + 22, 11, 20, ">");
         btnDownloadCancel = new FlatButton(
             BTN_DOWNLOAD_CANCEL,
             left + 178,
@@ -151,6 +212,8 @@ public class GuiDataDownloader extends GuiContainer {
         btnRefresh = new FlatButton(BTN_REFRESH, left + 221, top + LIST_Y + 25, 17, 22, "R");
         btnScrollDown = new FlatButton(BTN_SCROLL_DOWN, left + 221, top + LIST_Y + 50, 17, 22, "v");
 
+        this.buttonList.add(btnTargetPrev);
+        this.buttonList.add(btnTargetNext);
         this.buttonList.add(btnDownloadCancel);
         this.buttonList.add(btnScrollUp);
         this.buttonList.add(btnRefresh);
@@ -172,6 +235,14 @@ public class GuiDataDownloader extends GuiContainer {
             if (active != null && !active.isEmpty()) {
                 selectedImageName = active;
             }
+            String activeTarget = downloader.getActiveTargetId();
+            if (activeTarget != null && !activeTarget.isEmpty()) {
+                int rIdx = findRaidIndexByUuid(activeTarget);
+                if (rIdx >= 0) {
+                    selectedTargetIndex = rIdx + 1;
+                    selectedTargetId = raids.get(rIdx).raidUuid;
+                }
+            }
         }
         updateButtonStates();
     }
@@ -185,6 +256,13 @@ public class GuiDataDownloader extends GuiContainer {
         btnScrollUp.enabled = scrollOffset > 0;
         btnScrollDown.enabled = scrollOffset < maxScroll;
         btnRefresh.enabled = true;
+        boolean canCycleTarget = !busy && !raids.isEmpty();
+        if (btnTargetPrev != null) {
+            btnTargetPrev.enabled = canCycleTarget;
+        }
+        if (btnTargetNext != null) {
+            btnTargetNext.enabled = canCycleTarget;
+        }
 
         if (busy) {
             btnDownloadCancel.displayString = tr("gui.ocriscv.data_downloader.cancel", "Cancel");
@@ -197,9 +275,42 @@ public class GuiDataDownloader extends GuiContainer {
         }
     }
 
-    private boolean canStartSelected() {
+    private RaidTargetInfo getSelectedRaid() {
+        if (selectedTargetIndex <= 0 || selectedTargetIndex > raids.size()) {
+            return null;
+        }
+        return raids.get(selectedTargetIndex - 1);
+    }
+
+    private String getEffectiveTargetId() {
+        RaidTargetInfo raid = getSelectedRaid();
+        return raid != null ? raid.raidUuid : TileEntityDataDownloader.TARGET_LOCAL_HDD;
+    }
+
+    private long getActiveTargetCapacityBytes() {
+        RaidTargetInfo raid = getSelectedRaid();
+        if (raid != null) {
+            return raid.capacityBytes;
+        }
         ItemStack hdd = downloader.getStackInSlot(TileEntityDataDownloader.SLOT_HDD);
-        if (hdd == null || !TileEntityDataDownloader.isLargeHdd(hdd)) {
+        if (hdd != null && TileEntityDataDownloader.isLargeHdd(hdd)) {
+            return ItemLargeHdd.getTier(hdd)
+                .getCapacityBytes();
+        }
+        return 0L;
+    }
+
+    private boolean isActiveTargetReady() {
+        RaidTargetInfo raid = getSelectedRaid();
+        if (raid != null) {
+            return raid.ready && !raid.inUseByVm && raid.capacityBytes > 0L;
+        }
+        ItemStack hdd = downloader.getStackInSlot(TileEntityDataDownloader.SLOT_HDD);
+        return hdd != null && TileEntityDataDownloader.isLargeHdd(hdd);
+    }
+
+    private boolean canStartSelected() {
+        if (!isActiveTargetReady()) {
             return false;
         }
         if (downloader.getEnergyStored() < TileEntityDataDownloader.START_COST) {
@@ -209,9 +320,11 @@ public class GuiDataDownloader extends GuiContainer {
         if (selected == null || !selected.valid) {
             return false;
         }
-        long hddCap = ItemLargeHdd.getTier(hdd)
-            .getCapacityBytes();
-        return !selected.exactSize || selected.virtualSizeBytes <= hddCap;
+        long targetCap = getActiveTargetCapacityBytes();
+        if (targetCap <= 0L) {
+            return false;
+        }
+        return !selected.exactSize || selected.virtualSizeBytes <= targetCap;
     }
 
     @Override
@@ -227,6 +340,10 @@ public class GuiDataDownloader extends GuiContainer {
             }
         } else if (button.id == BTN_REFRESH) {
             sendAction(PacketDataDownloaderAction.ACTION_REFRESH);
+        } else if (button.id == BTN_TARGET_PREV) {
+            cycleTarget(-1);
+        } else if (button.id == BTN_TARGET_NEXT) {
+            cycleTarget(1);
         } else if (button.id == BTN_SCROLL_UP) {
             if (scrollOffset > 0) {
                 scrollOffset--;
@@ -239,6 +356,44 @@ public class GuiDataDownloader extends GuiContainer {
                 updateButtonStates();
             }
         }
+    }
+
+    private void cycleTarget(int delta) {
+        int totalTargets = 1 + raids.size();
+        if (totalTargets <= 1) {
+            selectedTargetIndex = 0;
+            selectedTargetId = TileEntityDataDownloader.TARGET_LOCAL_HDD;
+            return;
+        }
+        userPickedTarget = true;
+        selectedTargetIndex = (selectedTargetIndex + delta) % totalTargets;
+        if (selectedTargetIndex < 0) {
+            selectedTargetIndex += totalTargets;
+        }
+        selectedTargetId = getEffectiveTargetId();
+        updateButtonStates();
+    }
+
+    private int findRaidIndexByUuid(String uuid) {
+        if (uuid == null || uuid.isEmpty()) {
+            return -1;
+        }
+        for (int i = 0; i < raids.size(); i++) {
+            if (uuid.equals(raids.get(i).raidUuid)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private int findFirstReadyRaidIndex() {
+        for (int i = 0; i < raids.size(); i++) {
+            RaidTargetInfo r = raids.get(i);
+            if (r.ready && !r.inUseByVm) {
+                return i;
+            }
+        }
+        return raids.isEmpty() ? -1 : 0;
     }
 
     @Override
@@ -288,7 +443,8 @@ public class GuiDataDownloader extends GuiContainer {
                 downloader.xCoord,
                 downloader.yCoord,
                 downloader.zCoord,
-                selectedImageName != null ? selectedImageName : ""));
+                selectedImageName != null ? selectedImageName : "",
+                getEffectiveTargetId()));
     }
 
     private int findRowIndex(String name) {
@@ -336,8 +492,8 @@ public class GuiDataDownloader extends GuiContainer {
             slotAccent);
         drawSlotBox(left + ContainerDataDownloader.HDD_SLOT_X, top + ContainerDataDownloader.HDD_SLOT_Y);
 
-        // HDD info panel
-        drawRecessedBox(left + 36, top + 21, 138, 22);
+        // Target selector info panel (Local HDD or connected OC RAID)
+        drawRecessedBox(left + TARGET_BOX_X, top + TARGET_BOX_Y, TARGET_BOX_W, TARGET_BOX_H);
 
         // Progress bar
         int progress = downloader.getProgressPercent();
@@ -414,30 +570,63 @@ public class GuiDataDownloader extends GuiContainer {
         int titleX = (xSize - fontRendererObj.getStringWidth(title)) / 2;
         fontRendererObj.drawStringWithShadow(title, titleX, 4, 0xFFE6ECF5);
 
-        // Inserted HDD info readout
-        ItemStack hdd = downloader.getStackInSlot(TileEntityDataDownloader.SLOT_HDD);
-        long hddCapBytes = 0L;
-        if (hdd != null && TileEntityDataDownloader.isLargeHdd(hdd)) {
-            HddTier tier = ItemLargeHdd.getTier(hdd);
-            hddCapBytes = tier.getCapacityBytes();
-            String hddLine1 = "HDD: " + tier.getDisplayCapacity() + " (Tier " + tier.getDisplayTier() + ")";
-            String lbl = DriverLargeHdd.getLabel(hdd);
-            String flashed = DriverLargeHdd.getImageName(hdd);
-            String hddLine2;
-            if (flashed != null && !flashed.isEmpty()) {
-                hddLine2 = "Img: " + flashed;
-            } else if (lbl != null && !lbl.isEmpty()) {
-                hddLine2 = "Label: " + lbl;
+        // Selected target readout (Local HDD slot or connected OC RAID)
+        RaidTargetInfo selectedRaid = getSelectedRaid();
+        long targetCapBytes = getActiveTargetCapacityBytes();
+        int targetTextX = TARGET_BOX_X + 3;
+        int targetMaxW = TARGET_BOX_W - 6;
+        if (selectedRaid != null) {
+            String capStr = selectedRaid.capacityBytes > 0L ? formatCompactRaidCapacity(selectedRaid.capacityBytes)
+                : "0 B";
+            String badge;
+            int line1Color;
+            if (!selectedRaid.ready) {
+                badge = tr("gui.ocriscv.data_downloader.raid_incomplete", "Incomplete") + " "
+                    + selectedRaid.filledSlots
+                    + "/3";
+                line1Color = 0xFFFFB74D;
+            } else if (selectedRaid.inUseByVm) {
+                badge = tr("gui.ocriscv.data_downloader.raid_vm_busy", "VM Busy");
+                line1Color = 0xFFFF6B6B;
             } else {
-                hddLine2 = tr("gui.ocriscv.data_downloader.hdd_blank", "Blank / Ready");
+                badge = tr("gui.ocriscv.data_downloader.raid_ready", "Ready");
+                line1Color = 0xFF55E07B;
             }
-            fontRendererObj.drawString(fontRendererObj.trimStringToWidth(hddLine1, 132), 39, 23, 0xFF8BE2FF);
-            fontRendererObj.drawString(fontRendererObj.trimStringToWidth(hddLine2, 132), 39, 33, 0xFFB8C6D8);
+            String line1 = "RAID " + capStr + " [" + badge + "]";
+            String lbl = (selectedRaid.label != null && !selectedRaid.label.isEmpty()) ? selectedRaid.label : "raid";
+            String line2 = lbl + " (" + selectedRaid.x + "," + selectedRaid.y + "," + selectedRaid.z + ")";
+            fontRendererObj.drawString(fontRendererObj.trimStringToWidth(line1, targetMaxW), targetTextX, 23, line1Color);
+            fontRendererObj
+                .drawString(fontRendererObj.trimStringToWidth(line2, targetMaxW), targetTextX, 33, 0xFFB8C6D8);
         } else {
-            String noHdd = tr("gui.ocriscv.data_downloader.no_hdd", "Insert OC Large HDD");
-            String sub = tr("gui.ocriscv.data_downloader.hdd_range", "128 MB - 4 GB");
-            fontRendererObj.drawString(fontRendererObj.trimStringToWidth(noHdd, 132), 39, 23, 0xFFFFB74D);
-            fontRendererObj.drawString(fontRendererObj.trimStringToWidth(sub, 132), 39, 33, 0xFF7B8798);
+            ItemStack hdd = downloader.getStackInSlot(TileEntityDataDownloader.SLOT_HDD);
+            if (hdd != null && TileEntityDataDownloader.isLargeHdd(hdd)) {
+                HddTier tier = ItemLargeHdd.getTier(hdd);
+                String hddLine1 = "HDD: " + tier.getDisplayCapacity() + " (T" + tier.getDisplayTier() + ")";
+                String lbl = DriverLargeHdd.getLabel(hdd);
+                String flashed = DriverLargeHdd.getImageName(hdd);
+                String hddLine2;
+                if (flashed != null && !flashed.isEmpty()) {
+                    hddLine2 = "Img: " + flashed;
+                } else if (lbl != null && !lbl.isEmpty()) {
+                    hddLine2 = "Label: " + lbl;
+                } else {
+                    hddLine2 = tr("gui.ocriscv.data_downloader.hdd_blank", "Blank / Ready");
+                }
+                fontRendererObj
+                    .drawString(fontRendererObj.trimStringToWidth(hddLine1, targetMaxW), targetTextX, 23, 0xFF8BE2FF);
+                fontRendererObj
+                    .drawString(fontRendererObj.trimStringToWidth(hddLine2, targetMaxW), targetTextX, 33, 0xFFB8C6D8);
+            } else {
+                String noHdd = tr("gui.ocriscv.data_downloader.no_hdd", "Insert OC Large HDD");
+                String sub = !raids.isEmpty()
+                    ? tr("gui.ocriscv.data_downloader.use_raid_hint", "Or click > for RAID") + " (" + raids.size() + ")"
+                    : tr("gui.ocriscv.data_downloader.hdd_range", "128 MB - 64 GB (+RAID)");
+                fontRendererObj
+                    .drawString(fontRendererObj.trimStringToWidth(noHdd, targetMaxW), targetTextX, 23, 0xFFFFB74D);
+                fontRendererObj
+                    .drawString(fontRendererObj.trimStringToWidth(sub, targetMaxW), targetTextX, 33, 0xFF7B8798);
+            }
         }
 
         // Progress bar text + live speed
@@ -502,10 +691,10 @@ public class GuiDataDownloader extends GuiContainer {
                 if (!info.valid) {
                     fitPart = invalidStr;
                     fitColor = 0xFFFF5E5E;
-                } else if (hddCapBytes <= 0L) {
+                } else if (targetCapBytes <= 0L) {
                     fitPart = sizePart;
                     fitColor = 0xFFAAB6C6;
-                } else if (!info.exactSize || info.virtualSizeBytes <= hddCapBytes) {
+                } else if (!info.exactSize || info.virtualSizeBytes <= targetCapBytes) {
                     fitPart = sizePart + " " + fitsStr;
                     fitColor = 0xFF55E07B;
                 } else {
@@ -528,14 +717,45 @@ public class GuiDataDownloader extends GuiContainer {
 
         // Hover tooltips
         if (mc != null && mc.thePlayer != null && mc.thePlayer.inventory.getItemStack() == null) {
-            drawHoverTooltips(mouseX - this.guiLeft, mouseY - this.guiTop, hddCapBytes);
+            drawHoverTooltips(mouseX - this.guiLeft, mouseY - this.guiTop, targetCapBytes, selectedRaid);
         }
     }
 
-    private void drawHoverTooltips(int relX, int relY, long hddCapBytes) {
+    private void drawHoverTooltips(int relX, int relY, long targetCapBytes, RaidTargetInfo selectedRaid) {
+        if (relX >= TARGET_BOX_X && relX < TARGET_BOX_X + TARGET_BOX_W
+            && relY >= TARGET_BOX_Y
+            && relY < TARGET_BOX_Y + TARGET_BOX_H) {
+            List<String> lines = new ArrayList<String>(5);
+            if (selectedRaid != null) {
+                lines.add("\u00a7bOpenComputers RAID");
+                lines.add(
+                    "\u00a77Capacity: \u00a7f" + ItemLargeHdd.formatByteSize(selectedRaid.capacityBytes)
+                        + " ("
+                        + selectedRaid.filledSlots
+                        + "/3 HDDs)");
+                lines.add("\u00a77Label: \u00a7f" + (selectedRaid.label.isEmpty() ? "raid" : selectedRaid.label));
+                lines.add(
+                    "\u00a77Coords: \u00a7f(" + selectedRaid.x + ", " + selectedRaid.y + ", " + selectedRaid.z + ")");
+                if (!selectedRaid.ready) {
+                    lines.add("\u00a7eInsert all 3 HDDs to enable RAID flashing");
+                } else if (selectedRaid.inUseByVm) {
+                    lines.add("\u00a7cMounted by a running RISC-V VM (shut down VM first)");
+                } else {
+                    lines.add("\u00a7aReady for direct RAID download");
+                }
+            } else {
+                lines.add("\u00a7bLocal HDD Slot");
+                lines.add("\u00a77Supports OC Large HDDs (128 MB - 64 GB)");
+                if (!raids.isEmpty()) {
+                    lines.add("\u00a7a" + raids.size() + " connected OC RAID(s) available (click < / >)");
+                }
+            }
+            drawHoveringText(lines, relX, relY, fontRendererObj);
+            return;
+        }
         if (relX >= 221 && relX < 238 && relY >= LIST_Y + 25 && relY < LIST_Y + 47) {
             List<String> lines = new ArrayList<String>(1);
-            lines.add(tr("gui.ocriscv.data_downloader.refresh", "Refresh disk image list"));
+            lines.add(tr("gui.ocriscv.data_downloader.refresh", "Refresh disk image & RAID list"));
             drawHoveringText(lines, relX, relY, fontRendererObj);
             return;
         }
@@ -544,6 +764,7 @@ public class GuiDataDownloader extends GuiContainer {
             int idx = scrollOffset + row;
             if (idx >= 0 && idx < images.size()) {
                 DiskImageInfo info = images.get(idx);
+                String targetName = selectedRaid != null ? "selected RAID" : "inserted HDD";
                 List<String> lines = new ArrayList<String>(4);
                 lines.add("\u00a7f" + info.name);
                 lines.add("\u00a77Format: \u00a7b" + info.formatBadge);
@@ -553,13 +774,18 @@ public class GuiDataDownloader extends GuiContainer {
                         + ItemLargeHdd.formatByteSize(info.fileSizeBytes));
                 if (!info.valid) {
                     lines.add("\u00a7cError: " + info.errorReason);
-                } else if (hddCapBytes > 0L) {
+                } else if (targetCapBytes > 0L) {
                     if (!info.exactSize) {
-                        lines.add("\u00a7eStreaming size checked live against HDD limit");
-                    } else if (info.virtualSizeBytes <= hddCapBytes) {
-                        lines.add("\u00a7aFits inserted HDD (" + ItemLargeHdd.formatByteSize(hddCapBytes) + ")");
+                        lines.add("\u00a7eStreaming size checked live against target limit");
+                    } else if (info.virtualSizeBytes <= targetCapBytes) {
+                        lines.add(
+                            "\u00a7aFits " + targetName + " (" + ItemLargeHdd.formatByteSize(targetCapBytes) + ")");
                     } else {
-                        lines.add("\u00a7cToo large for inserted HDD (" + ItemLargeHdd.formatByteSize(hddCapBytes) + ")");
+                        lines.add(
+                            "\u00a7cToo large for " + targetName
+                                + " ("
+                                + ItemLargeHdd.formatByteSize(targetCapBytes)
+                                + ")");
                     }
                 }
                 drawHoveringText(lines, relX, relY, fontRendererObj);
@@ -651,6 +877,16 @@ public class GuiDataDownloader extends GuiContainer {
             return StatCollector.translateToLocal(key);
         }
         return fallback;
+    }
+
+    private static String formatCompactRaidCapacity(long bytes) {
+        if (bytes >= (1L << 30) && (bytes & ((1L << 30) - 1L)) == 0L) {
+            return (bytes >>> 30) + " GB";
+        }
+        if (bytes >= (1L << 20) && (bytes & ((1L << 20) - 1L)) == 0L) {
+            return (bytes >>> 20) + " MB";
+        }
+        return ItemLargeHdd.formatByteSize(bytes);
     }
 
     private static final class FlatButton extends GuiButton {
