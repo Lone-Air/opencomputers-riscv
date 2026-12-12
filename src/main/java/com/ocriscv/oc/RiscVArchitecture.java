@@ -84,9 +84,11 @@ import com.ocriscv.platform.VirtioInputDevice;
 import com.ocriscv.platform.VirtioNetDevice;
 import com.ocriscv.platform.VirtioOcBridgeDevice;
 import com.ocriscv.platform.VirtioScsiDevice;
+import com.ocriscv.storage.DriverLargeHdd;
 import com.ocriscv.storage.OcRaidHelper;
 import com.ocriscv.storage.TileEntityDataDownloader;
 import com.ocriscv.storage.UefiNvramStore;
+import com.ocriscv.storage.disk.GptImageRepair;
 
 import li.cil.oc.api.Driver;
 import li.cil.oc.api.driver.Item;
@@ -4680,11 +4682,131 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         synchronized (components) {
             for (Map.Entry<String, String> entry : components.entrySet()) {
                 if (wantedType.equals(entry.getValue())) {
-                    result.add(entry.getKey());
+                    String key = entry.getKey();
+                    if (key != null) {
+                        result.add(key);
+                    }
                 }
             }
         }
+        Collections.sort(result);
         return result;
+    }
+
+    /**
+     * Builds a deterministic physical bay index map ({@code componentAddress -> slotOrder}) by
+     * iterating {@link MachineHost#internalComponents()} on the Minecraft server thread.
+     * Works for both {@link com.ocriscv.storage.ItemLargeHdd} and vanilla OpenComputers
+     * {@code HardDiskDrive} items (both store their UUID at {@code oc:data.node.address}).
+     */
+    private Map<String, Integer> buildInternalBayOrderOnServerThread() {
+        Map<String, Integer> bayOrder = new HashMap<String, Integer>();
+        if (machine == null || machine.host() == null) {
+            return bayOrder;
+        }
+        Iterable<ItemStack> internal = machine.host()
+            .internalComponents();
+        if (internal == null) {
+            return bayOrder;
+        }
+        int idx = 0;
+        for (ItemStack stack : internal) {
+            if (stack != null) {
+                String addr = extractComponentAddressFromStack(stack);
+                if (addr != null && !addr.isEmpty() && !bayOrder.containsKey(addr)) {
+                    bayOrder.put(addr, Integer.valueOf(idx));
+                }
+            }
+            idx++;
+        }
+        return bayOrder;
+    }
+
+    static String extractComponentAddressFromStack(ItemStack stack) {
+        String addr = DriverLargeHdd.getAddress(stack);
+        if (addr != null && !addr.isEmpty()) {
+            return addr;
+        }
+        if (stack == null || !stack.hasTagCompound()) {
+            return null;
+        }
+        NBTTagCompound root = stack.getTagCompound();
+        if (root == null || !root.hasKey(DriverLargeHdd.OC_DATA_TAG)) {
+            return null;
+        }
+        NBTTagCompound data = root.getCompoundTag(DriverLargeHdd.OC_DATA_TAG);
+        if (data != null && data.hasKey("oc:node")) {
+            NBTTagCompound ocNode = data.getCompoundTag("oc:node");
+            if (ocNode != null && ocNode.hasKey(DriverLargeHdd.ADDRESS_TAG)) {
+                String alt = ocNode.getString(DriverLargeHdd.ADDRESS_TAG);
+                if (alt != null && !alt.isEmpty()) {
+                    return alt;
+                }
+            }
+        }
+        return null;
+    }
+
+    static List<String> orderAddressesByInternalBayThenUuid(List<String> addresses,
+        final Map<String, Integer> internalBayOrder, String tmpAddr) {
+        List<String> ordered = new ArrayList<String>(addresses.size());
+        boolean hasTmp = false;
+        for (int i = 0; i < addresses.size(); i++) {
+            String addr = addresses.get(i);
+            if (addr == null) {
+                continue;
+            }
+            if (tmpAddr != null && tmpAddr.equals(addr)) {
+                hasTmp = true;
+            } else {
+                ordered.add(addr);
+            }
+        }
+        Collections.sort(ordered, new Comparator<String>() {
+
+            @Override
+            public int compare(String a, String b) {
+                Integer bayA = (internalBayOrder != null) ? internalBayOrder.get(a) : null;
+                Integer bayB = (internalBayOrder != null) ? internalBayOrder.get(b) : null;
+                if (bayA != null && bayB != null) {
+                    int cmp = Integer.compare(bayA.intValue(), bayB.intValue());
+                    return cmp != 0 ? cmp : a.compareTo(b);
+                }
+                if (bayA != null) {
+                    return -1;
+                }
+                if (bayB != null) {
+                    return 1;
+                }
+                return a.compareTo(b);
+            }
+        });
+        if (hasTmp) {
+            ordered.add(tmpAddr);
+        }
+        return ordered;
+    }
+
+    private static void autoHealGptOnOpen(SparseDiskBlockBackend backend, File svhdFile, String fsAddr) {
+        if (backend == null || backend.isReadOnly()) {
+            return;
+        }
+        try {
+            GptImageRepair.RepairResult result = GptImageRepair.autoHealIfSafeOnOpen(backend);
+            if (result.repaired) {
+                OcRiscVMod.LOG.info(
+                    "Auto-healed GPT on sparse HDD {} ({}): {}",
+                    svhdFile != null ? svhdFile.getName() : "<unknown>",
+                    fsAddr != null ? fsAddr : "<unknown>",
+                    result.summary);
+            }
+        } catch (IOException e) {
+            OcRiscVMod.LOG.warn(
+                "Skipped GPT auto-heal on sparse HDD {} ({}): {}",
+                svhdFile != null ? svhdFile.getName() : "<unknown>",
+                fsAddr != null ? fsAddr : "<unknown>",
+                e.getMessage());
+        }
     }
 
     private static boolean startsWithLinuxBootMagic(byte[] image) {
@@ -4839,18 +4961,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         probedNetPolicy.probeInternetComponent();
         OcInternetAccessPolicy activeNetPolicy = probedNetPolicy.isNetworkingEnabled() ? probedNetPolicy : null;
 
+        Map<String, Integer> internalBayOrder = buildInternalBayOrderOnServerThread();
         List<String> allFs = findComponentsOfType("filesystem");
         String tmpAddr = machine.tmpAddress();
-        List<String> orderedFsAddrs = new ArrayList<String>(allFs.size());
-        for (int i = 0; i < allFs.size(); i++) {
-            String fs = allFs.get(i);
-            if (tmpAddr == null || !tmpAddr.equals(fs)) {
-                orderedFsAddrs.add(fs);
-            }
-        }
-        if (tmpAddr != null && allFs.contains(tmpAddr)) {
-            orderedFsAddrs.add(tmpAddr);
-        }
+        List<String> orderedFsAddrs = orderAddressesByInternalBayThenUuid(allFs, internalBayOrder, tmpAddr);
 
         List<OpticalDriveSpec> opticalDrives = collectOpticalDrivesOnServerThread();
         List<File> opticalIsoFiles = new ArrayList<File>();
@@ -4875,7 +4989,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             fsViews.add(createBootFsViewOnServerThread(fsAddr, directFs, tryGetComponentLabel(fsAddr)));
         }
 
-        List<UnmanagedDriveSpec> unmanagedDrives = collectUnmanagedDrivesOnServerThread();
+        List<UnmanagedDriveSpec> unmanagedDrives = collectUnmanagedDrivesOnServerThread(internalBayOrder);
         String eepromDataCmdline = readEepromDataCmdlineOnServerThread(eepromAddr);
         boolean resetEdk2Nvram = false;
         if (isResetNvramDirective(eepromDataCmdline)) {
@@ -4911,9 +5025,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return executeLinuxBootScan(plan);
     }
 
-    private List<UnmanagedDriveSpec> collectUnmanagedDrivesOnServerThread() {
+    private List<UnmanagedDriveSpec> collectUnmanagedDrivesOnServerThread(Map<String, Integer> internalBayOrder) {
         List<UnmanagedDriveSpec> result = new ArrayList<UnmanagedDriveSpec>();
-        List<String> driveAddrs = findComponentsOfType("drive");
+        List<String> driveAddrs = orderAddressesByInternalBayThenUuid(
+            findComponentsOfType("drive"),
+            internalBayOrder,
+            null);
         Set<String> seenDrives = new HashSet<String>();
         for (int i = 0; i < driveAddrs.size() && result.size() < MAX_VIRTIO_BLK_DEVICES; i++) {
             String driveAddr = driveAddrs.get(i);
@@ -5441,10 +5558,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         String key = canonicalOrAbsPath(svhdFile);
                         if (seenFiles.add(key)) {
                             try {
-                                VirtioBlockDevice.BlockBackend backend = new SparseDiskBlockBackend(
+                                SparseDiskBlockBackend sparseBackend = new SparseDiskBlockBackend(
                                     svhdFile,
                                     sectorAlignedBytes,
                                     false);
+                                autoHealGptOnOpen(sparseBackend, svhdFile, view.fsAddr);
+                                VirtioBlockDevice.BlockBackend backend = sparseBackend;
                                 int slot = outBackends.size();
                                 String defaultPrefix = view.isRaid ? "OC-RAID" : "OC-HDD";
                                 String label = formatHddDriveLabel(view.fsAddr, view.label, defaultPrefix);
@@ -8232,7 +8351,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         String key = canonicalOrAbsPath(svhdFile);
                         if (!boundHddPaths.contains(key)) {
                             try {
-                                backend = new SparseDiskBlockBackend(svhdFile, sectorAlignedBytes, false);
+                                SparseDiskBlockBackend sparseBackend = new SparseDiskBlockBackend(
+                                    svhdFile,
+                                    sectorAlignedBytes,
+                                    false);
+                                autoHealGptOnOpen(sparseBackend, svhdFile, fsAddr);
+                                backend = sparseBackend;
                                 backingKind = VmSnapshotStore.BackingKind.HDD_SVHD;
                                 hostPathKey = key;
                             } catch (IOException ignored) {}

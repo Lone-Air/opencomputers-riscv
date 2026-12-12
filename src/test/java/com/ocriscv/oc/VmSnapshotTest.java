@@ -1027,8 +1027,9 @@ public class VmSnapshotTest {
         assertTrue(extHddDir.mkdirs());
 
         NBTTagCompound savedNbt = new NBTTagCompound();
-        // Phase 1: Boot VM with an ISO optical_drive (target 0), an EMPTY optical_drive (target 1),
-        // and a hot-added external SCSI HDD (target 16), then save shutdown snapshot!
+        // Phase 1: Boot VM with an EMPTY optical_drive ("opt-empty", target 0), an ISO optical_drive ("opt-iso",
+        // target 1; external addresses sort lexicographically by UUID), and a hot-added external SCSI HDD (target 16),
+        // then save shutdown snapshot!
         SnapSimEnv env1 = new SnapSimEnv(
             machineUuid,
             RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
@@ -1046,18 +1047,23 @@ public class VmSnapshotTest {
             env1.addHostFilesystem("ext-hdd-1", extHddDir, 4L * 1024L * 1024L, "ext-hdd-1");
             arch1.syncScsiStorageOnServerThread(true);
             assertNotNull(
-                "Target 0 (CDROM_ISO) must be attached",
+                "Target 0 (EMPTY optical) must be attached",
                 arch1.getVirtioScsi()
                     .getTarget(0));
-            assertTrue(
-                "Target 0 must have ISO media",
+            assertFalse(
+                "Target 0 (EMPTY optical) must have no media",
                 arch1.getVirtioScsi()
                     .getTarget(0)
                     .hasMedia());
             assertNotNull(
-                "Target 1 (EMPTY optical) must be attached",
+                "Target 1 (CDROM_ISO) must be attached",
                 arch1.getVirtioScsi()
                     .getTarget(1));
+            assertTrue(
+                "Target 1 must have ISO media",
+                arch1.getVirtioScsi()
+                    .getTarget(1)
+                    .hasMedia());
             assertNotNull(
                 "Target 16 (HDD_SVHD) must be attached",
                 arch1.getVirtioScsi()
@@ -1107,12 +1113,16 @@ public class VmSnapshotTest {
             arch2.syncScsiStorageOnServerThread(true);
             VirtioScsiDevice scsi2 = arch2.getVirtioScsi();
             assertNotNull(scsi2);
-            assertNotNull("Target 0 (CDROM_ISO) must NOT be hot-unplugged after resume", scsi2.getTarget(0));
-            assertTrue(
-                "Target 0 ISO media must remain mounted",
+            assertNotNull("Target 0 (EMPTY optical) must NOT be hot-unplugged after resume", scsi2.getTarget(0));
+            assertFalse(
+                "Target 0 (EMPTY optical) must remain empty",
                 scsi2.getTarget(0)
                     .hasMedia());
-            assertNotNull("Target 1 (EMPTY optical) must NOT be hot-unplugged after resume", scsi2.getTarget(1));
+            assertNotNull("Target 1 (CDROM_ISO) must NOT be hot-unplugged after resume", scsi2.getTarget(1));
+            assertTrue(
+                "Target 1 ISO media must remain mounted",
+                scsi2.getTarget(1)
+                    .hasMedia());
             assertNotNull(
                 "Target 16 (HDD_SVHD) must NOT be hot-unplugged after resume",
                 scsi2.getTarget(VirtioScsiDevice.HDD_TARGET_START));

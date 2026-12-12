@@ -20,12 +20,15 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 
@@ -587,19 +590,20 @@ public class HddCompatTest {
                 hdd1.getBackend()
                     .getSizeBytes());
 
-            assertFalse(
-                hdd2.getBackend()
-                    .isReadOnly());
-            assertEquals(
-                2L * 1024L * 1024L,
-                hdd2.getBackend()
-                    .getSizeBytes());
-
+            // Deterministic UUID ordering places unmanagedRoUuid ("88888888-...") before unmanagedRwUuid ("99999999-...").
             assertTrue(
-                hdd3.getBackend()
+                hdd2.getBackend()
                     .isReadOnly());
             assertEquals(
                 1024L * 1024L,
+                hdd2.getBackend()
+                    .getSizeBytes());
+
+            assertFalse(
+                hdd3.getBackend()
+                    .isReadOnly());
+            assertEquals(
+                2L * 1024L * 1024L,
                 hdd3.getBackend()
                     .getSizeBytes());
 
@@ -639,9 +643,9 @@ public class HddCompatTest {
 
             // Verify writing through unmanaged drive backend updates Drive.data() and flushes to savePath!
             byte[] marker = "UNMANAGED_DRIVE_PERSIST".getBytes(StandardCharsets.US_ASCII);
-            hdd2.getBackend()
+            hdd3.getBackend()
                 .write(512L, marker, 0, marker.length);
-            hdd2.getBackend()
+            hdd3.getBackend()
                 .flush();
             assertArrayEquals(marker, Arrays.copyOfRange(rwDrive.data(), 512, 512 + marker.length));
             assertTrue("Expected unmanaged drive savePath persisted", unmanagedSaveFile.isFile());
@@ -650,7 +654,7 @@ public class HddCompatTest {
 
             // Close architecture -> all FDs and backends closed cleanly.
             VirtioBlockDevice.BlockBackend svhdBackendRef = hdd0.getBackend();
-            VirtioBlockDevice.BlockBackend driveBackendRef = hdd2.getBackend();
+            VirtioBlockDevice.BlockBackend driveBackendRef = hdd3.getBackend();
             arch.close();
             assertEquals(0, arch.getVirtioBlockCount());
             assertReadThrows(svhdBackendRef, 0L, 512);
@@ -1852,5 +1856,50 @@ public class HddCompatTest {
                 }
             };
         }
+    }
+
+    @Test
+    public void testDeterministicMultiHddInternalBayAndExternalUuidOrdering() {
+        String bay0Uuid = "ffff0000-0000-4000-8000-000000000001";
+        String bay1Uuid = "0000aaaa-0000-4000-8000-000000000002";
+        String extLowUuid = "00000001-0000-4000-8000-000000000003";
+        String extHighUuid = "55555555-0000-4000-8000-000000000004";
+        String tmpUuid = "00000000-0000-4000-8000-000000000000";
+
+        Item dummyItem = new Item();
+        ItemStack bay0Stack = makeOcHddStack(dummyItem, "node", bay0Uuid);
+        ItemStack bay1Stack = makeOcHddStack(dummyItem, "node", bay1Uuid);
+        ItemStack altNodeStack = makeOcHddStack(dummyItem, "oc:node", "12345678-0000-4000-8000-000000000005");
+
+        assertEquals(bay0Uuid, RiscVArchitecture.extractComponentAddressFromStack(bay0Stack));
+        assertEquals(bay1Uuid, RiscVArchitecture.extractComponentAddressFromStack(bay1Stack));
+        assertEquals(
+            "12345678-0000-4000-8000-000000000005",
+            RiscVArchitecture.extractComponentAddressFromStack(altNodeStack));
+
+        Map<String, Integer> internalBayOrder = new HashMap<String, Integer>();
+        internalBayOrder.put(bay0Uuid, Integer.valueOf(0));
+        internalBayOrder.put(bay1Uuid, Integer.valueOf(1));
+
+        // Intentionally scramble input order (tmpfs first, external lowest UUID second, Bay 1 before Bay 0).
+        List<String> input = Arrays.asList(tmpUuid, extHighUuid, bay1Uuid, extLowUuid, bay0Uuid);
+        List<String> ordered = RiscVArchitecture.orderAddressesByInternalBayThenUuid(input, internalBayOrder, tmpUuid);
+
+        assertEquals(
+            "Expected Bay 0 -> Bay 1 -> external UUIDs sorted -> tmpfs last",
+            Arrays.asList(bay0Uuid, bay1Uuid, extLowUuid, extHighUuid, tmpUuid),
+            ordered);
+    }
+
+    private static ItemStack makeOcHddStack(Item item, String nodeTagName, String uuid) {
+        ItemStack stack = new ItemStack(item);
+        NBTTagCompound root = new NBTTagCompound();
+        NBTTagCompound data = new NBTTagCompound();
+        NBTTagCompound node = new NBTTagCompound();
+        node.setString("address", uuid);
+        data.setTag(nodeTagName, node);
+        root.setTag("oc:data", data);
+        stack.setTagCompound(root);
+        return stack;
     }
 }

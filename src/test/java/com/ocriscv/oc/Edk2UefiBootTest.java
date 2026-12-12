@@ -16,14 +16,18 @@ import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
+import java.util.zip.CRC32;
 
+import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
@@ -54,6 +58,7 @@ import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioGpuDevice;
 import com.ocriscv.platform.VirtioScsiDevice;
 import com.ocriscv.storage.UefiNvramStore;
+import com.ocriscv.storage.disk.GptImageRepair;
 
 import li.cil.oc.api.fs.FileSystem;
 import li.cil.oc.api.fs.Handle;
@@ -1301,18 +1306,289 @@ public class Edk2UefiBootTest {
     }
 
     // -------------------------------------------------------------------------
-    // Real RV64 PE32+ EFI Applications & Spec-Compliant FAT12 / El Torito Builders
+    // Test 7 (Bug #1): 8-Entry LiberNT-Style 4 GiB GPT (Corrupt Primary + Valid Backup at 4 GiB EOF
+    //                  + Missing PMBR) Flashed onto 8 GiB .svhd -> GptImageRepair -> Live EDK II Boot!
     // -------------------------------------------------------------------------
 
-    /**
-     * Builds a real RV64 PE32+ UEFI application for TianoCore EDK II that prints
-     * {@code "EDK2-ELTORITO-ISO-OK\r\n"} via {@code ConOut->OutputString} and then calls
-     * {@code RuntimeServices->ResetSystem(EfiResetShutdown)} (triggering {@code ResetSystemRuntimeDxe}
-     * -&gt; {@code SBI SRST} shutdown).
-     */
+    @Test
+    public void testLiveEdk2BootRepairedLiberNt8Entry4GiBOn8GiBSvhd() throws Exception {
+        Assume.assumeTrue("Native TCG-JIT library required", NativeLoader.isAvailable());
+        assertTrue("Bundled EDK II firmware assets must be present", Edk2FirmwareAssets.isAvailable());
+
+        OcRiscVConfig.uefiBootTimeoutSeconds = 0;
+        final long size4G = 4L * 1024L * 1024L * 1024L;
+        final long size8G = 8L * 1024L * 1024L * 1024L;
+        final long lastLba4G = size4G / 512L - 1L; // 8,388,607
+        final long lastLba8G = size8G / 512L - 1L; // 16,777,215
+
+        String hddAddr = "hdd-edk2-libernt-" + shortUuid();
+        String machineUuid = "vm-edk2-libernt-" + shortUuid();
+
+        File ocHddDir = new File(new File(tempDir, "opencomputers"), hddAddr);
+        assertTrue(ocHddDir.mkdirs());
+        File disksDir = new File(new File(tempDir, "ocriscv"), "disks");
+        assertTrue(disksDir.mkdirs());
+        File svhdFile = new File(disksDir, hddAddr + ".svhd");
+
+        byte[] efiApp = buildBannerShutdownAppPe("EDK2-GPT-REPAIR-8ENTRY-OK\r\n");
+
+        // Build exact info2.png / bug11.png worst-case 4 GiB 8-entry LiberNT GPT image inside an 8 GiB .svhd:
+        // - /dev/vda1 2048..4095, /dev/vda2 4096..12287, /dev/vda3 16384..147455 (FAT32 ESP), /dev/vda4 147456..8388607
+        // - Corrupted Primary GPT Header CRC at LBA 1 (TEST 1C / bug11.png!)
+        // - Valid Backup GPT at old 4 GiB EOF (8388607)
+        // - All-zero LBA 0 (missing 0xEE Protective MBR!)
+        try (SparseDiskBlockBackend disk = new SparseDiskBlockBackend(svhdFile, size8G, false, 16)) {
+            writeLiberNt8Entry4GiBImageWithFat32Esp(disk, size4G, efiApp);
+            // Corrupt Primary Header CRC at LBA 1 and wipe LBA 0 completely (no PMBR).
+            byte[] lba1 = new byte[512];
+            disk.read(512L, lba1, 0, 512);
+            lba1[16] ^= (byte) 0xFF;
+            disk.write(512L, lba1, 0, 512);
+            disk.write(0L, new byte[512], 0, 512);
+
+            // Mode A post-download repair must recover Primary from 4 GiB Backup, relocate Backup to 8 GiB EOF,
+            // set LastUsableLBA = 16,777,212, and synthesize a valid 0xEE Protective MBR!
+            GptImageRepair.RepairResult rep = GptImageRepair.repairAfterDownload(disk, size4G);
+            assertTrue("Expected Mode A GPT repair to succeed", rep.repaired);
+            assertTrue("Expected Backup-to-Primary recovery", rep.recoveredPrimaryFromBackup);
+            assertTrue("Expected Protective MBR synthesis", rep.synthesizedProtectiveMbr);
+            assertEquals(lastLba4G, rep.oldAlternateLba);
+            assertEquals(lastLba8G, rep.newAlternateLba);
+            assertEquals(16777212L, rep.newLastUsableLba);
+            assertEquals("Expected valid 4-partition GPT after repair", 4, ElToritoGptScanner.scan(disk).partitions.size());
+            assertNotNull("Expected FAT32 ESP at /dev/vda3", ElToritoGptScanner.scan(disk).preferredEsp);
+            disk.flushSync();
+        }
+
+        // Now boot real bundled TianoCore EDK II firmware against the repaired 8 GiB .svhd!
+        Edk2SimEnv env = new Edk2SimEnv(machineUuid, edk2Magic());
+        env.addHostFilesystem(hddAddr, ocHddDir, size8G, "libernt-8g");
+        RiscVArchitecture arch = env.createArch(RAM_64M);
+        assertTrue(arch.initialize());
+        try {
+            long t0 = System.nanoTime();
+            bootArch(arch);
+            assertTrue(arch.isEdk2Mode());
+            assertEquals(1, arch.getVirtioBlockCount());
+            assertEquals(size8G, arch.getVirtioBlock(0).getBackend().getSizeBytes());
+
+            StringBuilder log = new StringBuilder();
+            boolean sawBanner = false;
+            boolean cleanShutdown = false;
+            long deadline = System.nanoTime() + 45_000_000_000L;
+            while (System.nanoTime() < deadline) {
+                ExecutionResult res = stepOnce(arch);
+                if (res instanceof ExecutionResult.Error) {
+                    throw new AssertionError(
+                        "EDK II repaired GPT boot errored: " + ((ExecutionResult.Error) res).message
+                            + "\nLog:\n"
+                            + tail(log, 2000));
+                }
+                appendConsoleAndScreen(arch, log);
+                String combined = log.toString() + "\n" + arch.getConsoleBridge().getScreenText();
+                if (!sawBanner && combined.contains("EDK2-GPT-REPAIR-8ENTRY-OK")) {
+                    sawBanner = true;
+                }
+                if (res instanceof ExecutionResult.Shutdown) {
+                    assertFalse("Expected clean shutdown (reboot=false)", ((ExecutionResult.Shutdown) res).reboot);
+                    cleanShutdown = true;
+                    break;
+                }
+                if (res instanceof ExecutionResult.Sleep && ((ExecutionResult.Sleep) res).ticks > 0) {
+                    arch.getClint().tick(250_000L, arch.getCpu().getCsrs());
+                }
+            }
+
+            assertTrue("Expected EDK II to boot BOOTRISCV64.EFI from repaired 8-entry GPT FAT32 ESP!\nLog:\n"
+                + tail(log, 2000), sawBanner);
+            assertTrue("Expected clean EFI_RESET_SHUTDOWN from BOOTRISCV64.EFI", cleanShutdown);
+            assertFalse(
+                "Must NOT fail to load UEFI boot device:\n" + tail(log, 2000),
+                log.toString().contains("BdsDxe: failed to load"));
+            assertEquals(
+                "TCG-JIT fallback steps MUST be 0!",
+                0L,
+                arch.getNativeSession().getJitFallbackSteps());
+
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            System.out.printf(
+                Locale.ROOT,
+                "[EDK2-Test7-Bug1] Repaired 8-entry LiberNT 4G-in-8G GPT -> EDK II -> BOOTRISCV64.EFI in %d ms | jitFallbackSteps=0%n",
+                elapsedMs);
+        } finally {
+            arch.close();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Test 8 (Bug #2): Multi-HDD Deterministic Bay Ordering (Bay 0 Alpine + Bay 1 8 GiB HDD with
+    //                  Lower UUID in Unsorted HashMap) + Persisted NVRAM -> Zero BdsDxe Boot Errors!
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testLiveEdk2MultiHddBayOrderPreservesAlpineBootDiskAndPersistedNvram() throws Exception {
+        Assume.assumeTrue("Real Alpine .svhd required at " + REAL_ALPINE_SVHD, REAL_ALPINE_SVHD.isFile());
+        Assume.assumeTrue("Native TCG-JIT library required", NativeLoader.isAvailable());
+
+        OcRiscVConfig.uefiBootTimeoutSeconds = 0;
+        // Intentionally pick Bay 0 UUID ("ffff0000-...") that sorts AFTER Bay 1 UUID ("0000aaaa-...")!
+        final String bay0AlpineUuid = "ffff0000-0000-4000-8000-000000000001";
+        final String bay1DataUuid = "0000aaaa-0000-4000-8000-000000000002";
+        final String machineUuid = "vm-edk2-multihdd-" + shortUuid();
+        final long size8G = 8L * 1024L * 1024L * 1024L;
+
+        File ocBay0Dir = new File(new File(tempDir, "opencomputers"), bay0AlpineUuid);
+        File ocBay1Dir = new File(new File(tempDir, "opencomputers"), bay1DataUuid);
+        assertTrue(ocBay0Dir.mkdirs());
+        assertTrue(ocBay1Dir.mkdirs());
+        File disksDir = new File(new File(tempDir, "ocriscv"), "disks");
+        assertTrue(disksDir.mkdirs());
+
+        // Copy real Alpine .svhd into isolated /tmp/ directory (NEVER mutate original!).
+        File bay0Svhd = new File(disksDir, bay0AlpineUuid + ".svhd");
+        Files.copy(REAL_ALPINE_SVHD.toPath(), bay0Svhd.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        long alpineCapacity;
+        try (SparseDiskBlockBackend probe = new SparseDiskBlockBackend(bay0Svhd, 512L * 1024L * 1024L, true)) {
+            alpineCapacity = probe.getSizeBytes();
+        }
+
+        // Create a second 8 GiB HDD in Bay 1 (empty sparse disk).
+        File bay1Svhd = new File(disksDir, bay1DataUuid + ".svhd");
+        try (SparseDiskBlockBackend second = new SparseDiskBlockBackend(bay1Svhd, size8G, false, 8)) {
+            second.flushSync();
+        }
+
+        Item dummyItem = new Item();
+        ItemStack bay0Stack = createMockOcHddStack(dummyItem, bay0AlpineUuid);
+        ItemStack bay1Stack = createMockOcHddStack(dummyItem, bay1DataUuid);
+
+        // Phase 1: Single-HDD Alpine boot to populate persistent EDK II NVRAM (Boot0001 -> slot 0 / 0x10001000).
+        Edk2SimEnv env1 = new Edk2SimEnv(machineUuid, edk2Magic());
+        env1.useUnsortedHashMapForComponents();
+        env1.addInternalComponent(bay0Stack);
+        env1.addHostFilesystem(bay0AlpineUuid, ocBay0Dir, alpineCapacity, "alpine-bay0");
+        RiscVArchitecture arch1 = env1.createArch(RAM_256M);
+        assertTrue(arch1.initialize());
+        try {
+            bootArch(arch1);
+            assertEquals(1, arch1.getVirtioBlockCount());
+            StringBuilder log1 = new StringBuilder();
+            boolean sawGrub1 = false;
+            OcRiscVConfig.maxSliceMillis = 10;
+            long deadline1 = System.nanoTime() + 45_000_000_000L;
+            while (System.nanoTime() < deadline1) {
+                ExecutionResult res = stepOnce(arch1);
+                assertNoErrorOrShutdown("Multi-HDD Phase 1", res, log1, arch1);
+                appendConsoleAndScreen(arch1, log1);
+                String combined = log1.toString() + "\n" + arch1.getConsoleBridge().getScreenText();
+                if (combined.contains("GNU GRUB") || combined.contains("Loading Linux")) {
+                    sawGrub1 = true;
+                    break;
+                }
+                if (res instanceof ExecutionResult.Sleep && ((ExecutionResult.Sleep) res).ticks > 0) {
+                    arch1.getClint().tick(250_000L, arch1.getCpu().getCsrs());
+                }
+            }
+            assertTrue("Phase 1 must reach Alpine GRUB2 and persist NVRAM:\n" + tail(log1, 1500), sawGrub1);
+            assertTrue("Phase 1 must flush EDK II NVRAM", arch1.flushUefiNvram(true));
+        } finally {
+            OcRiscVConfig.maxSliceMillis = 50;
+            arch1.close();
+        }
+
+        // Phase 2: Insert 8 GiB Bay 1 HDD (with lexicographically smaller UUID "0000aaaa-...") into the same machine!
+        // Put Bay 1 into component map BEFORE Bay 0 AND use unsorted HashMap to stress ordering.
+        Edk2SimEnv env2 = new Edk2SimEnv(machineUuid, edk2Magic());
+        env2.useUnsortedHashMapForComponents();
+        env2.addInternalComponent(bay0Stack);
+        env2.addInternalComponent(bay1Stack);
+        env2.addHostFilesystem(bay1DataUuid, ocBay1Dir, size8G, "data-bay1");
+        env2.addHostFilesystem(bay0AlpineUuid, ocBay0Dir, alpineCapacity, "alpine-bay0");
+
+        RiscVArchitecture arch2 = env2.createArch(RAM_256M);
+        assertTrue(arch2.initialize());
+        try {
+            long t0 = System.nanoTime();
+            bootArch(arch2);
+            assertEquals("Expected 2 VirtIO-Blk HDDs attached", 2, arch2.getVirtioBlockCount());
+            assertEquals(
+                "Bay 0 Alpine HDD MUST stay at VirtIO-Blk slot 0 (0x10001000)!",
+                alpineCapacity,
+                arch2.getVirtioBlock(0).getBackend().getSizeBytes());
+            assertEquals(
+                "Bay 1 8 GiB HDD MUST stay at VirtIO-Blk slot 1 (0x10002000)!",
+                size8G,
+                arch2.getVirtioBlock(1).getBackend().getSizeBytes());
+
+            StringBuilder log2 = new StringBuilder();
+            boolean sawGrub2 = false;
+            boolean sentEnter = false;
+            boolean sawLinux = false;
+            OcRiscVConfig.maxSliceMillis = 10;
+            long deadline2 = System.nanoTime() + 60_000_000_000L;
+            while (System.nanoTime() < deadline2) {
+                if (arch2.isEdk2OsEntered()) {
+                    OcRiscVConfig.maxSliceMillis = 50;
+                }
+                ExecutionResult res = stepOnce(arch2);
+                assertNoErrorOrShutdown("Multi-HDD Phase 2", res, log2, arch2);
+                appendConsoleAndScreen(arch2, log2);
+                String combined = log2.toString() + "\n" + arch2.getConsoleBridge().getScreenText();
+                if (!sawGrub2 && (combined.contains("GNU GRUB") || combined.contains("Loading Linux"))) {
+                    sawGrub2 = true;
+                }
+                if (sawGrub2 && !sentEnter && arch2.isEdk2PreOsActive()) {
+                    pushUartBytes(arch2.getUart(), "\r".getBytes(StandardCharsets.US_ASCII));
+                    sentEnter = true;
+                }
+                if (combined.contains("Linux version") || arch2.isEdk2OsEntered()) {
+                    sawLinux = true;
+                    break;
+                }
+                if (res instanceof ExecutionResult.Sleep && ((ExecutionResult.Sleep) res).ticks > 0) {
+                    arch2.getClint().tick(250_000L, arch2.getCpu().getCsrs());
+                }
+            }
+            OcRiscVConfig.maxSliceMillis = 50;
+
+            String fullLog = log2.toString();
+            assertTrue("Phase 2 must boot Alpine GRUB2 cleanly from Bay 0:\n" + tail(log2, 2000), sawGrub2);
+            assertTrue("Phase 2 must launch Alpine Linux kernel cleanly:\n" + tail(log2, 2000), sawLinux);
+            assertFalse(
+                "Multi-HDD boot with Bay 0 Alpine MUST emit ZERO 'BdsDxe: failed to load' messages!\n" + tail(log2, 2000),
+                fullLog.contains("BdsDxe: failed to load"));
+            assertEquals(
+                "TCG-JIT fallback steps MUST be 0!",
+                0L,
+                arch2.getNativeSession().getJitFallbackSteps());
+
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            System.out.printf(
+                Locale.ROOT,
+                "[EDK2-Test8-Bug2] 2-HDD Bay0=Alpine + Bay1=8G (lower UUID) + persisted NVRAM -> Linux in %d ms | 0 BdsDxe errors | jitFallbackSteps=0%n",
+                elapsedMs);
+        } finally {
+            OcRiscVConfig.maxSliceMillis = 50;
+            arch2.close();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Real RV64 PE32+ EFI Applications & Spec-Compliant FAT12 / FAT32 / El Torito Builders
+    // -------------------------------------------------------------------------
+
     private static byte[] buildElToritoIsoTestAppPe() {
+        return buildBannerShutdownAppPe("EDK2-ELTORITO-ISO-OK\r\n");
+    }
+
+    /**
+     * Builds a real RV64 PE32+ UEFI application for TianoCore EDK II that prints {@code banner} via
+     * {@code ConOut->OutputString} and then calls {@code RuntimeServices->ResetSystem(EfiResetShutdown)}
+     * (triggering {@code ResetSystemRuntimeDxe} -&gt; {@code SBI SRST} shutdown).
+     */
+    private static byte[] buildBannerShutdownAppPe(String banner) {
         byte[] data = new byte[4096];
-        writeUtf16(data, 0x000, "EDK2-ELTORITO-ISO-OK\r\n");
+        writeUtf16(data, 0x000, banner);
 
         RvAsm a = new RvAsm();
         a.mv(8, 10); // s0 = ImageHandle
@@ -1322,7 +1598,7 @@ public class Edk2UefiBootTest {
 
         emitLoadDataBase(a, 21); // s5 = .data base (RVA 0x2000)
 
-        // ConOut->OutputString(ConOut, L"EDK2-ELTORITO-ISO-OK\r\n")
+        // ConOut->OutputString(ConOut, banner)
         a.mv(10, 20);
         a.addi(11, 21, 0x000);
         a.ld(5, 20, 0x08);
@@ -1752,6 +2028,172 @@ public class Edk2UefiBootTest {
         return iso;
     }
 
+    /**
+     * Writes a 4 GiB 8-entry LiberNT-style GPT image into {@code disk} with a real FAT32 EFI System
+     * Partition at {@code /dev/vda3} ({@code 16384..147455}, 64 MiB) containing
+     * {@code /EFI/BOOT/BOOTRISCV64.EFI}.
+     */
+    private static void writeLiberNt8Entry4GiBImageWithFat32Esp(SparseDiskBlockBackend disk, long imageSizeBytes,
+        byte[] efiData) throws IOException {
+        final int bps = 512;
+        final long imgLastLba = imageSizeBytes / bps - 1L; // 8,388,607
+        final int numEntries = 8;
+        final int entrySize = 128;
+        final long entrySectors = 2L;
+        final long backupTblLba = imgLastLba - entrySectors; // 8,388,605
+        final long lastUsableLba = backupTblLba - 1L; // 8,388,604
+
+        byte[] linuxType = new byte[] { (byte) 0xAF, 0x3D, (byte) 0xC6, 0x0F, (byte) 0x83, (byte) 0x84, 0x72, 0x47,
+            (byte) 0x8E, 0x79, 0x3D, 0x69, (byte) 0xD8, 0x47, 0x7D, (byte) 0xE4 };
+        long[][] ranges = new long[][] { { 2048L, 4095L }, { 4096L, 12287L }, { 16384L, 147455L },
+            { 147456L, 8388607L } };
+        byte[][] types = new byte[][] { linuxType, linuxType, ElToritoGptScanner.GPT_ESP_TYPE_GUID, linuxType };
+
+        byte[] entries = new byte[numEntries * entrySize];
+        for (int i = 0; i < ranges.length; i++) {
+            int off = i * entrySize;
+            System.arraycopy(types[i], 0, entries, off, 16);
+            entries[off + 16] = (byte) (0x30 + i);
+            entries[off + 31] = (byte) (0x90 + i);
+            putU64LE(entries, off + 32, ranges[i][0]);
+            putU64LE(entries, off + 40, ranges[i][1]);
+        }
+        CRC32 arrCrcObj = new CRC32();
+        arrCrcObj.update(entries);
+        int arrCrc = (int) arrCrcObj.getValue();
+
+        byte[] diskGuid = new byte[] { 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D,
+            0x5E, 0x5F, 0x60 };
+        byte[] primaryHdr = buildTestGptHeader(1L, imgLastLba, 34L, lastUsableLba, diskGuid, 2L, numEntries, entrySize,
+            arrCrc);
+        byte[] backupHdr = buildTestGptHeader(imgLastLba, 1L, 34L, lastUsableLba, diskGuid, backupTblLba, numEntries,
+            entrySize, arrCrc);
+
+        disk.write(bps, primaryHdr, 0, bps);
+        disk.write(2L * bps, entries, 0, entries.length);
+        disk.write(backupTblLba * bps, entries, 0, entries.length);
+        disk.write(imgLastLba * bps, backupHdr, 0, bps);
+
+        // Populate a spec-compliant 64 MiB FAT32 filesystem at /dev/vda3 (LBA 16384..147455).
+        long espBase = 16384L * bps;
+        int totalSectors = 131072; // 64 MiB
+        int reserved = 32;
+        int fatSz32 = 1024;
+        int dataStartSector = reserved + 2 * fatSz32; // 2080 -> 128,992 clusters (> 65,525 => FAT32!)
+
+        byte[] bpb = new byte[bps];
+        bpb[0] = (byte) 0xEB;
+        bpb[1] = 0x58;
+        bpb[2] = (byte) 0x90;
+        writeAscii(bpb, 3, "MSDOS5.0");
+        putU16LE(bpb, 11, bps);
+        bpb[13] = 1; // 1 sector/cluster
+        putU16LE(bpb, 14, reserved);
+        bpb[16] = 2; // 2 FATs
+        bpb[21] = (byte) 0xF8;
+        putU16LE(bpb, 24, 63);
+        putU16LE(bpb, 26, 255);
+        putU32LE(bpb, 28, 16384);
+        putU32LE(bpb, 32, totalSectors);
+        putU32LE(bpb, 36, fatSz32);
+        putU32LE(bpb, 44, 2); // RootCluster = 2
+        putU16LE(bpb, 48, 1); // FSInfo = sector 1
+        putU16LE(bpb, 50, 6); // BackupBootSector = sector 6
+        bpb[64] = (byte) 0x80;
+        bpb[66] = 0x29;
+        putU32LE(bpb, 67, 0x2026_1212);
+        writeAscii(bpb, 71, "LIBERNT_ESP");
+        writeAscii(bpb, 82, "FAT32   ");
+        bpb[510] = 0x55;
+        bpb[511] = (byte) 0xAA;
+        disk.write(espBase, bpb, 0, bps);
+        disk.write(espBase + 6L * bps, bpb, 0, bps);
+
+        byte[] fsInfo = new byte[bps];
+        putU32LE(fsInfo, 0, 0x4161_5252);
+        putU32LE(fsInfo, 484, 0x6141_7272);
+        putU32LE(fsInfo, 488, 0xFFFF_FFFF);
+        putU32LE(fsInfo, 492, 0xFFFF_FFFF);
+        fsInfo[510] = 0x55;
+        fsInfo[511] = (byte) 0xAA;
+        disk.write(espBase + bps, fsInfo, 0, bps);
+
+        int fileClusters = (efiData.length + bps - 1) / bps;
+        int fatBytes = alignUp((5 + fileClusters + 2) * 4, bps);
+        byte[] fatHead = new byte[fatBytes];
+        putU32LE(fatHead, 0, 0x0FFF_FFF8);
+        putU32LE(fatHead, 4, 0x0FFF_FFFF);
+        putU32LE(fatHead, 8, 0x0FFF_FFFF); // cluster 2: /
+        putU32LE(fatHead, 12, 0x0FFF_FFFF); // cluster 3: /EFI
+        putU32LE(fatHead, 16, 0x0FFF_FFFF); // cluster 4: /EFI/BOOT
+        for (int i = 0; i < fileClusters; i++) {
+            int cur = 5 + i;
+            int next = (i + 1 < fileClusters) ? (cur + 1) : 0x0FFF_FFFF;
+            putU32LE(fatHead, cur * 4, next);
+        }
+        disk.write(espBase + (long) reserved * bps, fatHead, 0, fatHead.length);
+        disk.write(espBase + (long) (reserved + fatSz32) * bps, fatHead, 0, fatHead.length);
+
+        // Cluster 2: Root dir -> EFI (cluster 3)
+        byte[] rootDir = new byte[bps];
+        writeShortDirEntry(rootDir, 0, "EFI        ", 0x10, 3, 0);
+        disk.write(espBase + (long) dataStartSector * bps, rootDir, 0, bps);
+
+        // Cluster 3: /EFI -> ., .., BOOT (cluster 4)
+        byte[] efiDir = new byte[bps];
+        writeShortDirEntry(efiDir, 0, ".          ", 0x10, 3, 0);
+        writeShortDirEntry(efiDir, 32, "..         ", 0x10, 0, 0);
+        writeShortDirEntry(efiDir, 64, "BOOT       ", 0x10, 4, 0);
+        disk.write(espBase + (long) (dataStartSector + 1) * bps, efiDir, 0, bps);
+
+        // Cluster 4: /EFI/BOOT -> ., .., BOOTRISCV64.EFI (cluster 5)
+        byte[] bootDir = new byte[bps];
+        writeShortDirEntry(bootDir, 0, ".          ", 0x10, 4, 0);
+        writeShortDirEntry(bootDir, 32, "..         ", 0x10, 3, 0);
+        String sfn = "BOOTRI~1EFI";
+        int sfnOff = writeLfnEntries(bootDir, 64, "BOOTRISCV64.EFI", fatLfnChecksum(sfn));
+        writeShortDirEntry(bootDir, sfnOff, sfn, 0x20, 5, efiData.length);
+        disk.write(espBase + (long) (dataStartSector + 2) * bps, bootDir, 0, bps);
+
+        // Cluster 5..: BOOTRISCV64.EFI payload
+        byte[] paddedEfi = new byte[fileClusters * bps];
+        System.arraycopy(efiData, 0, paddedEfi, 0, efiData.length);
+        disk.write(espBase + (long) (dataStartSector + 3) * bps, paddedEfi, 0, paddedEfi.length);
+    }
+
+    private static byte[] buildTestGptHeader(long myLba, long altLba, long firstUsable, long lastUsable,
+        byte[] diskGuid, long partEntryLba, int numEntries, int entrySize, int entryCrc) {
+        byte[] hdr = new byte[512];
+        writeAscii(hdr, 0, "EFI PART");
+        putU32LE(hdr, 8, 0x0001_0000);
+        putU32LE(hdr, 12, 92);
+        putU64LE(hdr, 24, myLba);
+        putU64LE(hdr, 32, altLba);
+        putU64LE(hdr, 40, firstUsable);
+        putU64LE(hdr, 48, lastUsable);
+        System.arraycopy(diskGuid, 0, hdr, 56, 16);
+        putU64LE(hdr, 72, partEntryLba);
+        putU32LE(hdr, 80, numEntries);
+        putU32LE(hdr, 84, entrySize);
+        putU32LE(hdr, 88, entryCrc);
+        CRC32 crc = new CRC32();
+        crc.update(hdr, 0, 92);
+        putU32LE(hdr, 16, (int) crc.getValue());
+        return hdr;
+    }
+
+    private static ItemStack createMockOcHddStack(Item item, String uuid) {
+        ItemStack stack = new ItemStack(item);
+        NBTTagCompound root = new NBTTagCompound();
+        NBTTagCompound data = new NBTTagCompound();
+        NBTTagCompound node = new NBTTagCompound();
+        node.setString("address", uuid);
+        data.setTag("node", node);
+        root.setTag("oc:data", data);
+        stack.setTagCompound(root);
+        return stack;
+    }
+
     // -------------------------------------------------------------------------
     // Helpers & Minimal OC Harness
     // -------------------------------------------------------------------------
@@ -2162,8 +2604,9 @@ public class Edk2UefiBootTest {
         private final String machineUuid;
         private final byte[] eepromBytes;
         private byte[] eepromData = new byte[0];
-        private final Map<String, String> componentTypes = new LinkedHashMap<String, String>();
+        private Map<String, String> componentTypes = new LinkedHashMap<String, String>();
         private final Map<String, Component> componentsByAddr = new LinkedHashMap<String, Component>();
+        private final List<ItemStack> internalStacks = new ArrayList<ItemStack>();
         private final Network network;
         private final Node machineNode;
         private final MachineHost host;
@@ -2218,7 +2661,7 @@ public class Edk2UefiBootTest {
                     @Override
                     public Object invoke(Object proxy, Method method, Object[] args) {
                         if ("internalComponents".equals(method.getName())) {
-                            return Collections.<ItemStack>emptyList();
+                            return internalStacks;
                         }
                         return defaultReturn(method.getReturnType());
                     }
@@ -2282,6 +2725,16 @@ public class Edk2UefiBootTest {
 
         void setEepromData(byte[] data) {
             this.eepromData = (data != null) ? data : new byte[0];
+        }
+
+        void useUnsortedHashMapForComponents() {
+            this.componentTypes = new HashMap<String, String>(this.componentTypes);
+        }
+
+        void addInternalComponent(ItemStack stack) {
+            if (stack != null) {
+                this.internalStacks.add(stack);
+            }
         }
 
         byte[] getEepromData() {

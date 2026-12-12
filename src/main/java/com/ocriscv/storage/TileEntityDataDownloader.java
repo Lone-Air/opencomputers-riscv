@@ -42,6 +42,7 @@ import com.ocriscv.OcRiscVMod;
 import com.ocriscv.oc.RiscVArchitecture;
 import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.storage.disk.DiskImageProbeResult;
+import com.ocriscv.storage.disk.GptImageRepair;
 import com.ocriscv.storage.disk.VirtualDiskImageFactory;
 import com.ocriscv.storage.disk.VirtualDiskImageReader;
 import com.ocriscv.storage.net.PacketDataDownloaderSync;
@@ -892,6 +893,18 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
             };
 
             reader.convertToSparseBackend(dst, job.targetCapacityBytes, cb, job.cancelFlag, pauseCheck);
+            if (!job.cancelFlag.get() && dst.getSizeBytes() >= GptImageRepair.MIN_GPT_BYTES && !dst.isReadOnly()) {
+                long sourceVirtualSizeBytes = reader.isExactSize() ? reader.getVirtualSizeBytes()
+                    : (job.processedVirtualBytes > 0L ? job.processedVirtualBytes : job.totalVirtualBytes);
+                GptImageRepair.RepairResult repair = GptImageRepair.repairAfterDownload(dst, sourceVirtualSizeBytes);
+                if (repair.repaired) {
+                    OcRiscVMod.LOG.info(
+                        "Data Downloader GPT repair on {} ({}): {}",
+                        job.imageName,
+                        job.targetUuid,
+                        repair.summary);
+                }
+            }
             // Flush & FD.sync() before signalling completion to server thread
             dst.close();
             dst = null;
