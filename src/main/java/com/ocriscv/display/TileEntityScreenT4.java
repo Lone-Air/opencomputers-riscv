@@ -162,8 +162,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private volatile int localX = 0;
     private volatile int localY = 0;
     private final Set<TileEntityScreenT4> screens = new HashSet<TileEntityScreenT4>();
-    private int orientationMeta = BlockScreenT4.DEFAULT_FACING;
-    private boolean orientationLoadedFromNbt;
+    private volatile int orientationMeta = BlockScreenT4.DEFAULT_FACING;
+    private volatile boolean orientationLoadedFromNbt;
     private volatile boolean shouldCheckMultiBlock = true;
     private boolean autoResolution = true;
     private transient boolean breaking;
@@ -229,6 +229,21 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     public void setOrientationMeta(int meta) {
         this.orientationMeta = BlockScreenT4.normalizeOrientationMeta(meta);
         this.orientationLoadedFromNbt = true;
+    }
+
+    /**
+     * Side-effect-free orientation lookup safe to invoke from multi-threaded chunk meshers
+     * (e.g., Angelica/Sodium worker threads) without mutating TileEntity state or touching
+     * {@link #worldObj}.
+     */
+    public int getOrientationMetaSafe(int fallbackWorldMeta) {
+        if (orientationLoadedFromNbt) {
+            return BlockScreenT4.normalizeOrientationMeta(orientationMeta);
+        }
+        if (BlockScreenT4.isValidOrientationMeta(fallbackWorldMeta)) {
+            return BlockScreenT4.normalizeOrientationMeta(fallbackWorldMeta);
+        }
+        return BlockScreenT4.normalizeOrientationMeta(orientationMeta);
     }
 
     public ForgeDirection getPitchDirection() {
@@ -311,6 +326,28 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
     public int getLocalY() {
         return localY;
+    }
+
+    /**
+     * Returns a zero-allocation, side-effect-free packed snapshot of
+     * {@code (mbWidth, mbHeight, localX, localY)} safe to invoke from multi-threaded chunk meshers
+     * (e.g., Angelica/Sodium worker threads): bits {@code [0..7]=mbWidth},
+     * {@code [8..15]=mbHeight}, {@code [16..23]=localX}, {@code [24..31]=localY}. Falls back to
+     * {@code (1, 1, 0, 0)} if unloading or mid-transition.
+     */
+    public int getPackedRenderLayout() {
+        TileEntityScreenT4 orig = this.origin;
+        if (orig == null || orig.isUnloadedOrInvalid()) {
+            return 1 | (1 << 8);
+        }
+        int w = orig.mbWidth;
+        int h = orig.mbHeight;
+        int lx = (orig == this) ? 0 : this.localX;
+        int ly = (orig == this) ? 0 : this.localY;
+        if (w < 1 || h < 1 || w > 255 || h > 255 || lx < 0 || lx >= w || ly < 0 || ly >= h) {
+            return 1 | (1 << 8);
+        }
+        return (w & 0xFF) | ((h & 0xFF) << 8) | ((lx & 0xFF) << 16) | ((ly & 0xFF) << 24);
     }
 
     public int getScreenCount() {
@@ -659,6 +696,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
      * listeners, and settings intact if {@code this} is not excluded.
      */
     private void detachRemainingMembersForRebuild(TileEntityScreenT4 excluded, boolean unloadingOrigin) {
+        AxisAlignedBB oldClientBounds = (worldObj != null && worldObj.isRemote) ? getMultiBlockBounds() : null;
         List<TileEntityScreenT4> oldMembers;
         synchronized (topologyLock) {
             oldMembers = new ArrayList<TileEntityScreenT4>(this.screens);
@@ -719,6 +757,9 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             m.clientHasReceivedTile = false;
             m.clientLastSyncRequestMs = 0L;
             m.clientLastSeq = 0;
+        }
+        if (oldClientBounds != null) {
+            markClientRenderBoundsDirty(oldClientBounds);
         }
     }
 
@@ -1013,6 +1054,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
     private void splitAndRebuildExcluding(TileEntityScreenT4 excluded, int rotatedNewMeta) {
         TileEntityScreenT4 oldOrig = getOrigin();
+        AxisAlignedBB oldClientBounds = (worldObj != null && worldObj.isRemote) ? oldOrig.getMultiBlockBounds() : null;
         final ForgeDirection oldRight = oldOrig.getRightDirection();
         final ForgeDirection oldUp = oldOrig.getUpDirection();
 
@@ -1195,6 +1237,9 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             newOrig.markDirty();
             newOrig.notifyMultiBlockUpdate();
         }
+        if (oldClientBounds != null) {
+            markClientRenderBoundsDirty(oldClientBounds);
+        }
     }
 
     private void applyAutoResolutionIfEnabled() {
@@ -1229,7 +1274,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     }
 
     private void notifyMultiBlockUpdate() {
-        if (worldObj == null || worldObj.isRemote) {
+        if (worldObj == null) {
+            return;
+        }
+        if (worldObj.isRemote) {
+            markClientRenderBoundsDirty(getMultiBlockBounds());
             return;
         }
         List<TileEntityScreenT4> members = snapshotScreens();
@@ -1239,6 +1288,19 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 worldObj.markBlockForUpdate(member.xCoord, member.yCoord, member.zCoord);
             }
         }
+    }
+
+    private void markClientRenderBoundsDirty(AxisAlignedBB bounds) {
+        if (worldObj == null || !worldObj.isRemote || bounds == null) {
+            return;
+        }
+        worldObj.markBlockRangeForRenderUpdate(
+            (int) Math.floor(bounds.minX),
+            (int) Math.floor(bounds.minY),
+            (int) Math.floor(bounds.minZ),
+            (int) Math.ceil(bounds.maxX) - 1,
+            (int) Math.ceil(bounds.maxY) - 1,
+            (int) Math.ceil(bounds.maxZ) - 1);
     }
 
     // -------------------------------------------------------------------------
@@ -2384,13 +2446,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         this.shouldCheckMultiBlock = true;
         if (worldObj != null && worldObj.isRemote) {
             if (staleRenderBounds != null) {
-                worldObj.markBlockRangeForRenderUpdate(
-                    (int) Math.floor(staleRenderBounds.minX),
-                    (int) Math.floor(staleRenderBounds.minY),
-                    (int) Math.floor(staleRenderBounds.minZ),
-                    (int) Math.ceil(staleRenderBounds.maxX) - 1,
-                    (int) Math.ceil(staleRenderBounds.maxY) - 1,
-                    (int) Math.ceil(staleRenderBounds.maxZ) - 1);
+                markClientRenderBoundsDirty(staleRenderBounds);
             } else {
                 worldObj.markBlockRangeForRenderUpdate(xCoord, yCoord, zCoord, xCoord, yCoord, zCoord);
             }

@@ -61,6 +61,31 @@ public class BlockScreenT4 extends BlockContainer {
     public static final int META_CEIL_WEST = 12;
     public static final int META_CEIL_EAST = 13;
 
+    /** Face-local texture edges matching MC 1.7.10 {@code RenderBlocks} UV orientation. */
+    public static final int EDGE_TOP = 0; // -V (PNG row y = 0)
+    public static final int EDGE_RIGHT = 1; // +U (PNG col x = 15)
+    public static final int EDGE_BOTTOM = 2; // +V (PNG row y = 15)
+    public static final int EDGE_LEFT = 3; // -U (PNG col x = 0)
+
+    /** 4-bit connection mask flags for the back face ({@code 0..15}). */
+    public static final int CTM_BIT_TOP = 1 << EDGE_TOP;
+    public static final int CTM_BIT_RIGHT = 1 << EDGE_RIGHT;
+    public static final int CTM_BIT_BOTTOM = 1 << EDGE_BOTTOM;
+    public static final int CTM_BIT_LEFT = 1 << EDGE_LEFT;
+    public static final int BACK_MASK_COUNT = 16;
+
+    /**
+     * 2-bit strip connection mask flags along the side axis perpendicular to {@code frontEdge}:
+     * {@code NEG} connects toward {@code EDGE_LEFT} (when {@code frontEdge} is {@code TOP/BOTTOM})
+     * or {@code EDGE_TOP} (when {@code frontEdge} is {@code LEFT/RIGHT}); {@code POS} connects
+     * toward the opposite edge.
+     */
+    public static final int SIDE_CONNECT_NEG = 1;
+    public static final int SIDE_CONNECT_POS = 2;
+    public static final int SIDE_KEY_COUNT = 16; // 4 frontEdge orientations x 4 strip masks
+
+    private static final String[] EDGE_NAMES = new String[] { "top", "right", "bottom", "left" };
+
     @SideOnly(Side.CLIENT)
     private IIcon iconFront;
 
@@ -72,6 +97,12 @@ public class BlockScreenT4 extends BlockContainer {
 
     @SideOnly(Side.CLIENT)
     private IIcon iconBack;
+
+    @SideOnly(Side.CLIENT)
+    private IIcon[] iconsBackCtm;
+
+    @SideOnly(Side.CLIENT)
+    private IIcon[] iconsSideCtm;
 
     public BlockScreenT4() {
         super(Material.iron);
@@ -255,6 +286,211 @@ public class BlockScreenT4 extends BlockContainer {
     }
 
     // -------------------------------------------------------------------------
+    // Pure Server-Safe Connected Texture (CTM) Geometry Helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Returns the world direction corresponding to a face-local texture edge ({@link #EDGE_TOP}
+     * {@code -V}, {@link #EDGE_RIGHT} {@code +U}, {@link #EDGE_BOTTOM} {@code +V},
+     * {@link #EDGE_LEFT} {@code -U}) under standard Minecraft 1.7.10 {@code RenderBlocks} cube UV
+     * mapping (verified against {@code RenderBlocks.renderFaceYNeg/YPos/ZNeg/ZPos/XNeg/XPos}).
+     */
+    public static ForgeDirection getFaceTextureEdgeDirection(int side, int edge) {
+        if (edge < EDGE_TOP || edge > EDGE_LEFT) {
+            return ForgeDirection.UNKNOWN;
+        }
+        switch (side) {
+            case 0: // DOWN (-Y): RenderBlocks.renderFaceYNeg maps U=X (+EAST), V=Z (+SOUTH)
+            case 1: // UP (+Y): RenderBlocks.renderFaceYPos maps U=X (+EAST), V=Z (+SOUTH)
+                if (edge == EDGE_TOP) {
+                    return ForgeDirection.NORTH;
+                }
+                if (edge == EDGE_RIGHT) {
+                    return ForgeDirection.EAST;
+                }
+                if (edge == EDGE_BOTTOM) {
+                    return ForgeDirection.SOUTH;
+                }
+                return ForgeDirection.WEST;
+            case 2: // NORTH (-Z): U=-X (+WEST), V=-Y (+DOWN)
+                if (edge == EDGE_TOP) {
+                    return ForgeDirection.UP;
+                }
+                if (edge == EDGE_RIGHT) {
+                    return ForgeDirection.WEST;
+                }
+                if (edge == EDGE_BOTTOM) {
+                    return ForgeDirection.DOWN;
+                }
+                return ForgeDirection.EAST;
+            case 3: // SOUTH (+Z): U=+X (+EAST), V=-Y (+DOWN)
+                if (edge == EDGE_TOP) {
+                    return ForgeDirection.UP;
+                }
+                if (edge == EDGE_RIGHT) {
+                    return ForgeDirection.EAST;
+                }
+                if (edge == EDGE_BOTTOM) {
+                    return ForgeDirection.DOWN;
+                }
+                return ForgeDirection.WEST;
+            case 4: // WEST (-X): U=+Z (+SOUTH), V=-Y (+DOWN)
+                if (edge == EDGE_TOP) {
+                    return ForgeDirection.UP;
+                }
+                if (edge == EDGE_RIGHT) {
+                    return ForgeDirection.SOUTH;
+                }
+                if (edge == EDGE_BOTTOM) {
+                    return ForgeDirection.DOWN;
+                }
+                return ForgeDirection.NORTH;
+            case 5: // EAST (+X): U=-Z (+NORTH), V=-Y (+DOWN)
+                if (edge == EDGE_TOP) {
+                    return ForgeDirection.UP;
+                }
+                if (edge == EDGE_RIGHT) {
+                    return ForgeDirection.NORTH;
+                }
+                if (edge == EDGE_BOTTOM) {
+                    return ForgeDirection.DOWN;
+                }
+                return ForgeDirection.SOUTH;
+            default:
+                return ForgeDirection.UNKNOWN;
+        }
+    }
+
+    private static boolean hasNeighborInMultiBlock(ForgeDirection dir, ForgeDirection right, ForgeDirection up,
+        ForgeDirection front, int lx, int ly, int mbW, int mbH) {
+        if (dir == null || dir == ForgeDirection.UNKNOWN) {
+            return false;
+        }
+        int df = dir.offsetX * front.offsetX + dir.offsetY * front.offsetY + dir.offsetZ * front.offsetZ;
+        if (df != 0) {
+            return false;
+        }
+        int dr = dir.offsetX * right.offsetX + dir.offsetY * right.offsetY + dir.offsetZ * right.offsetZ;
+        int du = dir.offsetX * up.offsetX + dir.offsetY * up.offsetY + dir.offsetZ * up.offsetZ;
+        int nx = lx + dr;
+        int ny = ly + du;
+        return nx >= 0 && nx < mbW && ny >= 0 && ny < mbH;
+    }
+
+    /**
+     * Computes the 4-bit connected-texture mask ({@link #CTM_BIT_TOP} | {@link #CTM_BIT_RIGHT} |
+     * {@link #CTM_BIT_BOTTOM} | {@link #CTM_BIT_LEFT}, range {@code 0..15}) for the back face of
+     * a Tier 4 screen block at local coordinates {@code (lx, ly)} within an {@code mbW x mbH}
+     * multiblock. Returns {@code 0} for standalone {@code 1x1} blocks or non-back faces.
+     */
+    public static int computeBackMask(int meta, int side, int lx, int ly, int mbW, int mbH) {
+        int m = normalizeOrientationMeta(meta);
+        ForgeDirection front = getFrontDirection(m);
+        ForgeDirection back = front.getOpposite();
+        if (side != back.ordinal()) {
+            return 0;
+        }
+        if (mbW < 1 || mbH < 1 || (mbW == 1 && mbH == 1) || lx < 0 || lx >= mbW || ly < 0 || ly >= mbH) {
+            return 0;
+        }
+        ForgeDirection right = getRightDirection(m);
+        ForgeDirection up = getUpDirection(m);
+        int mask = 0;
+        for (int edge = EDGE_TOP; edge <= EDGE_LEFT; edge++) {
+            ForgeDirection dir = getFaceTextureEdgeDirection(side, edge);
+            if (hasNeighborInMultiBlock(dir, right, up, front, lx, ly, mbW, mbH)) {
+                mask |= (1 << edge);
+            }
+        }
+        return mask;
+    }
+
+    /**
+     * Returns which texture edge ({@link #EDGE_TOP}, {@link #EDGE_RIGHT}, {@link #EDGE_BOTTOM}, or
+     * {@link #EDGE_LEFT}) on side face {@code side} touches the screen's front display face, or
+     * {@code -1} if {@code side} is the front face, back face, or an invalid side index.
+     */
+    public static int computeSideFrontEdge(int meta, int side) {
+        if (side < 0 || side > 5) {
+            return -1;
+        }
+        int m = normalizeOrientationMeta(meta);
+        ForgeDirection front = getFrontDirection(m);
+        ForgeDirection back = front.getOpposite();
+        if (side == front.ordinal() || side == back.ordinal()) {
+            return -1;
+        }
+        for (int edge = EDGE_TOP; edge <= EDGE_LEFT; edge++) {
+            if (getFaceTextureEdgeDirection(side, edge) == front) {
+                return edge;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Computes the 2-bit strip connection mask ({@link #SIDE_CONNECT_NEG} |
+     * {@link #SIDE_CONNECT_POS}, range {@code 0..3}) along the side rail axis perpendicular to
+     * {@link #computeSideFrontEdge(int, int)}.
+     */
+    public static int computeSideStripMask(int meta, int side, int lx, int ly, int mbW, int mbH) {
+        int frontEdge = computeSideFrontEdge(meta, side);
+        if (frontEdge < 0) {
+            return 0;
+        }
+        if (mbW < 1 || mbH < 1 || (mbW == 1 && mbH == 1) || lx < 0 || lx >= mbW || ly < 0 || ly >= mbH) {
+            return 0;
+        }
+        int m = normalizeOrientationMeta(meta);
+        ForgeDirection front = getFrontDirection(m);
+        ForgeDirection right = getRightDirection(m);
+        ForgeDirection up = getUpDirection(m);
+
+        int negEdge = (frontEdge == EDGE_TOP || frontEdge == EDGE_BOTTOM) ? EDGE_LEFT : EDGE_TOP;
+        int posEdge = (frontEdge == EDGE_TOP || frontEdge == EDGE_BOTTOM) ? EDGE_RIGHT : EDGE_BOTTOM;
+
+        int stripMask = 0;
+        if (hasNeighborInMultiBlock(getFaceTextureEdgeDirection(side, negEdge), right, up, front, lx, ly, mbW, mbH)) {
+            stripMask |= SIDE_CONNECT_NEG;
+        }
+        if (hasNeighborInMultiBlock(getFaceTextureEdgeDirection(side, posEdge), right, up, front, lx, ly, mbW, mbH)) {
+            stripMask |= SIDE_CONNECT_POS;
+        }
+        return stripMask;
+    }
+
+    /**
+     * Computes the packed side-face CTM texture index {@code (frontEdge << 2) | stripMask} in
+     * {@code [0..15]}, or {@code -1} if {@code side} is the front face, back face, or invalid.
+     */
+    public static int computeSideTextureKey(int meta, int side, int lx, int ly, int mbW, int mbH) {
+        int frontEdge = computeSideFrontEdge(meta, side);
+        if (frontEdge < 0) {
+            return -1;
+        }
+        int stripMask = computeSideStripMask(meta, side, lx, ly, mbW, mbH);
+        return (frontEdge << 2) | (stripMask & 3);
+    }
+
+    /**
+     * Returns the texture resource stem (without {@code "ocriscv:"} prefix or {@code ".png"}) for
+     * a back-face CTM bitmask ({@code 0..15}).
+     */
+    public static String getBackTextureName(int backMask) {
+        return "screen_t4_back_ctm_" + (backMask & 0xF);
+    }
+
+    /**
+     * Returns the texture resource stem (without {@code "ocriscv:"} prefix or {@code ".png"}) for
+     * a side-face CTM key ({@code 0..15}).
+     */
+    public static String getSideTextureName(int sideKey) {
+        int frontEdge = (sideKey >>> 2) & 3;
+        int stripMask = sideKey & 3;
+        return "screen_t4_side_" + EDGE_NAMES[frontEdge] + "_" + stripMask;
+    }
+
+    // -------------------------------------------------------------------------
     // Block lifecycle, icons & interactions
     // -------------------------------------------------------------------------
 
@@ -270,6 +506,15 @@ public class BlockScreenT4 extends BlockContainer {
         iconFrontGlass = reg.registerIcon("ocriscv:screen_t4_front_glass");
         iconSide = reg.registerIcon("ocriscv:screen_t4_side");
         iconBack = reg.registerIcon("ocriscv:screen_t4_back");
+
+        iconsBackCtm = new IIcon[BACK_MASK_COUNT];
+        for (int mask = 0; mask < BACK_MASK_COUNT; mask++) {
+            iconsBackCtm[mask] = reg.registerIcon("ocriscv:" + getBackTextureName(mask));
+        }
+        iconsSideCtm = new IIcon[SIDE_KEY_COUNT];
+        for (int key = 0; key < SIDE_KEY_COUNT; key++) {
+            iconsSideCtm[key] = reg.registerIcon("ocriscv:" + getSideTextureName(key));
+        }
     }
 
     @Override
@@ -289,26 +534,47 @@ public class BlockScreenT4 extends BlockContainer {
     @Override
     @SideOnly(Side.CLIENT)
     public IIcon getIcon(IBlockAccess world, int x, int y, int z, int side) {
-        int meta = world.getBlockMetadata(x, y, z);
+        int worldMeta = world.getBlockMetadata(x, y, z);
         TileEntity te = world.getTileEntity(x, y, z);
         if (te instanceof TileEntityScreenT4) {
             TileEntityScreenT4 screen = (TileEntityScreenT4) te;
-            meta = screen.getOrientationMeta();
+            int meta = screen.getOrientationMetaSafe(worldMeta);
+            int packed = screen.getPackedRenderLayout();
+            int mbW = packed & 0xFF;
+            int mbH = (packed >>> 8) & 0xFF;
+            int lx = (packed >>> 16) & 0xFF;
+            int ly = (packed >>> 24) & 0xFF;
+
             ForgeDirection front = getFrontDirection(meta);
             if (side == front.ordinal()) {
-                TileEntityScreenT4 origin = screen.getOrigin();
-                if (origin != null && (origin.getMbWidth() > 1 || origin.getMbHeight() > 1)) {
+                if (mbW > 1 || mbH > 1) {
                     return iconFrontGlass;
                 }
                 return iconFront;
             }
-            if (side == front.getOpposite()
-                .ordinal()) {
+            ForgeDirection back = front.getOpposite();
+            if (side == back.ordinal()) {
+                if (iconsBackCtm != null) {
+                    int backMask = computeBackMask(meta, side, lx, ly, mbW, mbH);
+                    IIcon icon = iconsBackCtm[backMask];
+                    if (icon != null) {
+                        return icon;
+                    }
+                }
                 return iconBack;
+            }
+            if (iconsSideCtm != null) {
+                int sideKey = computeSideTextureKey(meta, side, lx, ly, mbW, mbH);
+                if (sideKey >= 0 && sideKey < iconsSideCtm.length) {
+                    IIcon icon = iconsSideCtm[sideKey];
+                    if (icon != null) {
+                        return icon;
+                    }
+                }
             }
             return iconSide;
         }
-        return getIcon(side, meta);
+        return getIcon(side, worldMeta);
     }
 
     @Override

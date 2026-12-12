@@ -4,6 +4,14 @@
 
 ## 核心特性
 
+- **`v0.15.0` 真实 Linux SCSI MMC-3/5 光盘刻录机（`/dev/srX`）与 T4 多方块侧面/背面无缝拼接纹理（CTM）**：
+  - **真实 Linux SCSI MMC-3/5 光盘刻录（`/dev/srX`，`xorriso` / `growisofs` / `wodim` / `py_burn.py`）**：
+    - `光盘刻录机`（`ocriscv:optical_burner`）在 RISC-V Linux 中直接作为完整 **MMC-3/5 可写刻录设备**挂载（`/sys/block/sr0/ro == 0`，Mode Page `0x2A` 声明 `CD-R`/`CD-RW`/`DVD-R`/`Test Write`，`GET_CONFIGURATION` 完整支持 `CD-R/RW`、`DVD-R/RW` 与 `BD-R/BD-RE` [8.5 GB EVD-R/EVD-RW] 全 9 种介质 Profile，空白可写盘不再被视为空托盘），而普通`光驱`（`ocriscv:optical_drive`）继续严格锁定只读（`ro == 1`）。
+    - 完整实现 MMC-3/5 刻录与擦除命令集：`MODE_SELECT_6/10` + 52B Mode Page `0x05`（Packet/TAO/SAO + `Test Write` 模拟刻录）、`READ_DISC_INFORMATION (0x51)`、`READ_TRACK_INFORMATION (0x52)`、`READ_FORMAT_CAPACITIES (0x23)`、`RESERVE_TRACK (0x53)`、`SEND_OPC_INFORMATION (0x54)`、`READ_BUFFER_CAPACITY (0x5C)`、`GET_PERFORMANCE (0xAC)`、`SET_CD_SPEED (0xBB)`、`SET_STREAMING (0xB6)`、`READ_DISC_STRUCTURE (0xAD)`、`WRITE_10/12 (0x2A/0xAA)`、`SYNCHRONIZE_CACHE_10/16`、`CLOSE_TRACK_SESSION (0x5B)`、`BLANK (0xA1)` 与 `FORMAT_UNIT (0x04)`；刻录关闭或擦除后自动推送 `PARAM_CHANGE (0x2A/0x09)` 刷新内核容量与页缓存，刻录完毕立即可直接 `mount -t iso9660 /dev/sr0 /mnt`！
+    - **存档级 UUID 持久化、跨光驱互通与线程安全 OC 供电联动**：刻录镜像按需延迟写入 `<世界存档>/ocriscv/burned_isos/<uuid>.iso`（空白盘零磁盘占用），刻录完成自动解析 ISO 9660 PVD 卷标并无缝挂载为只读 `Iso9660FileSystem`；取出后放入任意只读**光驱**或其他 RISC-V 电脑均可跨存档重启持续读取、挂载或直接通过 `UefiFirmware` El Torito 启动；工作线程零 MC 主线程触碰，按原子电力账本扣电（写入 `0.02 OC/扇区`，擦除/格式化 `100 OC`，欠电返回 `0x02/0x04/0x00`、GUI 占线返回 `0x02/0x04/0x07`），刻录期间自动点亮红色激光面板并锁定 GUI/漏斗取出，且不会触发伪媒体变更事件。
+    - **OC 世界桥接卡兼容修复与离线零依赖 Python 刻录工具 `py_burn.py`**：修复 `TileEntityOpticalBurner.isRiscVCaller()` 识别 `VirtioOcBridgeDevice.BridgeContext`，使 Linux 下通过 `oc_bridge` 调用自定义刻录回调同样正常工作；`OC-RISC-V SDK` 软盘新增零依赖纯 Python 3 工具 `examples/python/py_burn.py`（直接通过 Linux `SG_IO` ioctl 查盘/刻录/模拟刻录/封盘/擦除，离线 Alpine 无需额外安装 `xorriso` 即可开箱刻录）。
+  - **T4 真彩色多方块屏幕侧面与背面无缝连接纹理（CTM）**：
+    - 新增 32 张 `16×16` 工业拉丝钢 + 金色边框衔接纹理（`screen_t4_back_ctm_0..15.png`、`screen_t4_side_<top|right|bottom|left>_0..3.png`），覆盖全部 12 态朝向（4 竖墙 / 4 地板 / 4 天花板）与任意多方块拼接尺寸，纯 `IIcon` 实现且 100% 兼容 Angelica OpenGL/Vulkan 与多线程区块网格构建。
 - **`v0.14.2` 稳定性与安全全面加固（43 项核心修复）**：
   - **Alpine Live ISO 引导修复**：修复 `v0.14.1` 仅注入 `console=hvc0` 导致内置驱动缺席、PID 1 `/init` 关闭 `fd 0/1/2` 进而令 `apk-tools` `busybox.post-install` 失败并触发 `switch_root: can't execute '/sbin/init'` 内核恐慌的问题；UEFI Live ISO、`ALPINE_DEFAULT_BOOTARGS` 与 `setup-console.sh` 统一保留 `console=ttyS0 console=hvc0` + `virtio_mmio,virtio_console,virtio_scsi,sr_mod,isofs`，确保早期 `/dev/console` 可用且主终端与 `TIOCGWINSZ`/`SIGWINCH` 仍绑定 `/dev/hvc0`。
   - **原生 JIT / CPU / SBI / 跨线程 DMA 安全**：修复 Sv39 TLB 命中陈旧零页、服务端线程并发 DMA 与 `RamMemory.nativeHandle` 生命周期竞争（`VirtioScsiDevice` / `VirtioOcBridgeDevice` 改为无 RAM 访问入队并在工作线程 `poll()` 刷盘）、SBI `REMOTE_FENCE_I`/`REMOTE_SFENCE_VMA*` 原生刷新、`SFENCE.VMA` 跨 `satp` 大页失效、`NativeLoader` 初始化竞态、同分辨率 `FramebufferDevice` 原生 VRAM 清零、预分配越界校验与 RV64A 异常优先级/保留位对齐。
@@ -56,6 +64,7 @@
       - **`ROM` 模式**：必须选择三款内置可启动 Live CD（`builtin:alpine_rv` / `builtin:tinycore_rv` / `builtin:debian_rv`，自动锁定 CD 规格）或服务端 `config/ocriscv/isos/` 中的 `.iso` 镜像（GUI 点击任意镜像自动切换至 `ROM` 并选定最小适配规格 `CD → DVD → EVD`，服务端严格校验路径穿越与容量上限），直接压制出永久只读的 `CD-ROM` / `DVD-ROM` / `EVD-ROM` 或 Live CD（刻录机严格拒绝二次刻录/擦除/封盘，放入光驱即可 O(1) 内存挂载 ISO 9660 文件系统并用于 UEFI/Linux 引导）。
       - **`-R` / `-RW` 模式**：服务端严格忽略任何镜像参数，仅制造空白可写光盘，供后续在光盘刻录机中刻录自定义数据或 ISO。
   - **`光盘刻录机`（`ocriscv:optical_burner` / `optical_burner` 组件，需接入 OC 电力）**：内置 `4000` OC 能量缓存（通过 OC 线缆 / 电源转换器 / 电容供电），拥有三种前面板状态灯（空置 / 已插盘 / 激光刻录中）与交互式 GUI：
+    - **真实 Linux SCSI `/dev/srX` (MMC-3/5) 刻录与擦除（`v0.15.0` 新增）**：将空白 `-R`/`-RW` 光盘直接暴露为可写 SCSI 光盘刻录机，支持在 RISC-V Linux 内直接使用 `xorriso`、`growisofs`、`wodim` 或 SDK 内置零依赖 `py_burn.py` 实时流式刻录 ISO 9660/UDF/可启动镜像、模拟刻录（`Test Write`）、封盘（`-R`）及擦除/格式化（`-RW`），数据持久化至 `<世界存档>/ocriscv/burned_isos/<uuid>.iso`，放入任意光驱即可跨机读取、挂载或 UEFI 引导。
     - **GUI 直接通电刻录服务端 `.iso` 镜像**：将任意标准 ISO 9660（支持 Joliet UTF-16BE / Rock Ridge 长文件名 / 多 Extent）镜像文件放入服务端 `config/ocriscv/isos/` 目录，右键打开刻录机 GUI 选择镜像并点击 `Burn ISO` 即可耗电刻录到已有可写 `-R`/`-RW` 光盘（自动校验容量，支持 `Erase RW` 擦除与 `Finalize` 封盘，严格拒绝修改 ROM 盘），也可通过任意 OC 电脑调用 `optical_burner.burnServerIso(name)` 触发。
     - **RISC-V 专属自定义内容刻录**：`burnFile`、`appendFile`、`deleteFile`、`mkdir`、`setLabel`、`erase`、`finalizeDisc` 等自定义刻录接口**仅允许运行 `RISC-V (RV64GC)` 架构的计算机调用**且消耗 OC 能量。
   - **9 种真实容量光盘介质、制造机配方与存档级 UUID 持久化**：

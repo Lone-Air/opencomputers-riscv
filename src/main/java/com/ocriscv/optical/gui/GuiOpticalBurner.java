@@ -175,7 +175,8 @@ public class GuiOpticalBurner extends GuiContainer {
             && !mediaType.isAlwaysReadOnly()
             && ItemOpticalDisc.getDistroId(disc) == null
             && !ItemOpticalDisc.isFinalized(disc)
-            && (erasable || (ItemOpticalDisc.getIsoName(disc) == null && ItemOpticalDisc.getUsedBytes(disc) == 0L));
+            && (erasable || (ItemOpticalDisc.getIsoName(disc) == null && !ItemOpticalDisc.hasBurnedIso(disc)
+                && ItemOpticalDisc.getUsedBytes(disc) == 0L));
         boolean finalizable = hasDisc && mediaType != null
             && mediaType.isFinalizable()
             && !ItemOpticalDisc.isFinalized(disc);
@@ -303,11 +304,12 @@ public class GuiOpticalBurner extends GuiContainer {
         int progress = burner.getBurnProgressPercent();
         int burnFill = (progress * (BAR_W - 2)) / 100;
         drawRecessedBox(left + BAR_X, top + BURN_BAR_Y, BAR_W, BAR_H);
-        if (burner.isBurning() && burnFill > 0) {
+        if (burner.isBurning()) {
+            int effectiveFill = burnFill > 0 ? burnFill : (BAR_W - 2);
             drawGradientRect(
                 left + BAR_X + 1,
                 top + BURN_BAR_Y + 1,
-                left + BAR_X + 1 + burnFill,
+                left + BAR_X + 1 + effectiveFill,
                 top + BURN_BAR_Y + BAR_H - 1,
                 0xFFE86A24,
                 0xFFB53214);
@@ -368,6 +370,15 @@ public class GuiOpticalBurner extends GuiContainer {
             String line2;
             if (isoName != null && !isoName.isEmpty()) {
                 line2 = "ISO: " + isoName;
+            } else if (ItemOpticalDisc.hasBurnedIso(disc)) {
+                line2 = "Burned ISO: " + ItemOpticalDisc.formatBytes(ItemOpticalDisc.getUsedBytes(disc));
+                if (ItemOpticalDisc.isFinalized(disc)) {
+                    line2 = line2 + " [Final]";
+                } else if (type != null && type.isErasable()) {
+                    line2 = line2 + " [RW]";
+                } else {
+                    line2 = line2 + " [RO]";
+                }
             } else {
                 line2 = ItemOpticalDisc.formatBytes(ItemOpticalDisc.getUsedBytes(disc)) + " / "
                     + ItemOpticalDisc.formatBytes(ItemOpticalDisc.getCapacity(disc));
@@ -390,7 +401,13 @@ public class GuiOpticalBurner extends GuiContainer {
         fontRendererObj.drawStringWithShadow(energyText, energyTextX, ENERGY_BAR_Y + 1, 0xFFFFFFFF);
 
         // Burn progress text
-        String burnText = burner.isBurning() ? ("Burning: " + burner.getBurnProgressPercent() + "%") : "Idle";
+        String burnText;
+        if (burner.isBurning()) {
+            int pct = burner.getBurnProgressPercent();
+            burnText = pct > 0 ? ("Burning: " + pct + "%") : "Burning (SCSI)...";
+        } else {
+            burnText = "Idle";
+        }
         int burnTextX = BAR_X + (BAR_W - fontRendererObj.getStringWidth(burnText)) / 2;
         fontRendererObj
             .drawStringWithShadow(burnText, burnTextX, BURN_BAR_Y + 1, burner.isBurning() ? 0xFFFFE6D0 : 0xFF9BA8B8);

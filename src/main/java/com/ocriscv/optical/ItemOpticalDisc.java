@@ -1,6 +1,9 @@
 package com.ocriscv.optical;
 
 import java.io.File;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -11,9 +14,11 @@ import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.IIcon;
 import net.minecraft.util.StatCollector;
+import net.minecraftforge.common.DimensionManager;
 
 import com.ocriscv.OcRiscVMod;
 
@@ -51,9 +56,17 @@ public class ItemOpticalDisc extends Item {
     public static final String TAG_USED = "ocDiscUsed";
     public static final String TAG_CAPACITY = "ocDiscCapacity";
     public static final String TAG_ISO = "ocDiscIso";
+    public static final String TAG_BURNED_ISO = "ocDiscBurnedIso";
     public static final String TAG_UUID = "ocDiscUuid";
 
     private static final int MAX_LABEL_LENGTH = 32;
+    private static final String BURNED_ISO_PARENT_DIR = "ocriscv";
+    private static final String BURNED_ISO_DIR_NAME = "burned_isos";
+    private static final long ISO9660_PVD_OFFSET = 16L * 2048L;
+    private static final int ISO9660_PVD_VOL_ID_OFF = 40;
+    private static final int ISO9660_PVD_VOL_ID_LEN = 32;
+
+    private static volatile File storageRootOverride;
 
     private static final String[] SUBTYPE_KEYS = new String[] { "cdrom", "cdr", "cdrw", DISTRO_ALPINE, DISTRO_TINYCORE,
         DISTRO_DEBIAN, "dvdrom", "dvdr", "dvdrw", "evdrom", "evdr", "evdrw" };
@@ -139,13 +152,27 @@ public class ItemOpticalDisc extends Item {
             tooltip.add(EnumChatFormatting.GOLD + "Read-Only" + EnumChatFormatting.GRAY + " (Live CD)");
             tooltip.add(EnumChatFormatting.GREEN + getDistroDescription(distroId));
         } else {
+            boolean burnedIso = hasBurnedIso(stack);
             if (isoName != null) {
                 tooltip.add(EnumChatFormatting.GRAY + "ISO: " + EnumChatFormatting.YELLOW + isoName);
+            } else if (burnedIso) {
+                String burnedTagKey = "tooltip.ocriscv.disc.burned_iso_badge";
+                String burnedBadge = StatCollector.canTranslate(burnedTagKey)
+                    ? StatCollector.translateToLocal(burnedTagKey)
+                    : "Linux SCSI Burned ISO";
+                tooltip.add(EnumChatFormatting.GRAY + "Image: " + EnumChatFormatting.YELLOW + burnedBadge);
             }
 
             String stateText;
             if (finalized) {
-                stateText = EnumChatFormatting.GOLD + "Finalized (Read-Only)";
+                if (burnedIso) {
+                    String finKey = "tooltip.ocriscv.disc.burned_iso_final";
+                    String finLabel = StatCollector.canTranslate(finKey) ? StatCollector.translateToLocal(finKey)
+                        : "Finalized Burned ISO (Read-Only)";
+                    stateText = EnumChatFormatting.GOLD + finLabel;
+                } else {
+                    stateText = EnumChatFormatting.GOLD + "Finalized (Read-Only)";
+                }
             } else if (isoName != null) {
                 if (mediaType.isAlwaysReadOnly()) {
                     String stampedKey = "tooltip.ocriscv.disc.stamped_rom";
@@ -156,6 +183,18 @@ public class ItemOpticalDisc extends Item {
                 } else {
                     stateText = mediaType.isErasable() ? EnumChatFormatting.GOLD + "ISO Image (Erasable RW)"
                         : EnumChatFormatting.GOLD + "Read-Only (ISO)";
+                }
+            } else if (burnedIso) {
+                if (mediaType.isErasable()) {
+                    String rwKey = "tooltip.ocriscv.disc.burned_iso_rw";
+                    String rwLabel = StatCollector.canTranslate(rwKey) ? StatCollector.translateToLocal(rwKey)
+                        : "Burned ISO (Erasable RW)";
+                    stateText = EnumChatFormatting.GOLD + rwLabel;
+                } else {
+                    String roKey = "tooltip.ocriscv.disc.burned_iso_ro";
+                    String roLabel = StatCollector.canTranslate(roKey) ? StatCollector.translateToLocal(roKey)
+                        : "Burned ISO (Read-Only)";
+                    stateText = EnumChatFormatting.GOLD + roLabel;
                 }
             } else if (readOnly) {
                 stateText = EnumChatFormatting.GOLD + "Read-Only";
@@ -263,6 +302,197 @@ public class ItemOpticalDisc extends Item {
             .removeTag(TAG_ISO);
     }
 
+    /** Overrides the world save root directory for world-persisted burned ISO storage (unit tests). */
+    public static void setStorageRootOverrideForTest(File dir) {
+        storageRootOverride = dir;
+    }
+
+    /** Returns the active unit-test burned ISO storage root override, or {@code null}. */
+    public static File getStorageRootOverrideForTest() {
+        return storageRootOverride;
+    }
+
+    public static boolean hasBurnedIso(ItemStack stack) {
+        if (!isDisc(stack) || !stack.hasTagCompound()) {
+            return false;
+        }
+        return stack.getTagCompound()
+            .getBoolean(TAG_BURNED_ISO);
+    }
+
+    public static void setBurnedIso(ItemStack stack, boolean burnedIso) {
+        if (!isDisc(stack)) {
+            return;
+        }
+        if (!burnedIso) {
+            clearBurnedIso(stack);
+            return;
+        }
+        getOrCreateUuid(stack);
+        getOrCreateTag(stack).setBoolean(TAG_BURNED_ISO, true);
+    }
+
+    public static void clearBurnedIso(ItemStack stack) {
+        if (!isDisc(stack) || !stack.hasTagCompound()) {
+            return;
+        }
+        stack.getTagCompound()
+            .removeTag(TAG_BURNED_ISO);
+    }
+
+    /**
+     * Resolves {@code <worldSave>/ocriscv/burned_isos} without creating any directories on disk.
+     */
+    public static File resolveBurnedIsoDirectory() {
+        File saveRoot = resolveBurnedIsoSaveRoot();
+        if (saveRoot == null) {
+            return null;
+        }
+        return new File(new File(saveRoot, BURNED_ISO_PARENT_DIR), BURNED_ISO_DIR_NAME);
+    }
+
+    /**
+     * Resolves {@code <worldSave>/ocriscv/burned_isos/<uuid>.iso} with strict UUID validation and
+     * without touching disk (lazy creation occurs only on first actual SCSI write).
+     */
+    public static File getBurnedIsoFileForUuid(String uuid) {
+        if (!isValidUuid(uuid)) {
+            return null;
+        }
+        File dir = resolveBurnedIsoDirectory();
+        if (dir == null) {
+            return null;
+        }
+        return new File(dir, uuid + ".iso");
+    }
+
+    /**
+     * Resolves the backing {@code burned_isos/<uuid>.iso} path for a disc {@link ItemStack} without
+     * creating the file on disk. When {@code allocateUuid} is {@code true}, ensures {@link #TAG_UUID}
+     * is assigned on the stack first.
+     */
+    public static File getBurnedIsoFileForStack(ItemStack stack, boolean allocateUuid) {
+        if (!isDisc(stack)) {
+            return null;
+        }
+        String uuid = allocateUuid ? getOrCreateUuid(stack) : getUuid(stack);
+        return getBurnedIsoFileForUuid(uuid);
+    }
+
+    /** Deletes {@code burned_isos/<uuid>.iso} for {@code stack} if present on disk. */
+    public static boolean deleteBurnedIsoFile(ItemStack stack) {
+        if (!isDisc(stack)) {
+            return false;
+        }
+        return deleteBurnedIsoFileByUuid(getUuid(stack));
+    }
+
+    /** Deletes {@code burned_isos/<uuid>.iso} for a validated UUID if present on disk. */
+    public static boolean deleteBurnedIsoFileByUuid(String uuid) {
+        File file = getBurnedIsoFileForUuid(uuid);
+        if (file == null || !file.isFile()) {
+            return false;
+        }
+        return file.delete();
+    }
+
+    /**
+     * Unified ISO file resolver checking {@link #TAG_ISO} ({@link ServerIsoRegistry}) first and
+     * {@link #TAG_BURNED_ISO} ({@code <worldSave>/ocriscv/burned_isos/<uuid>.iso}) second.
+     *
+     * <p>
+     * Returns an existing readable host {@code .iso} file, or {@code null} if blank / unavailable.
+     */
+    public static File resolveIsoFile(ItemStack stack) {
+        if (!isDisc(stack)) {
+            return null;
+        }
+        String isoName = getIsoName(stack);
+        if (isoName != null && !isoName.isEmpty()) {
+            File serverIso = ServerIsoRegistry.resolveIso(isoName);
+            return (serverIso != null && serverIso.isFile()) ? serverIso : null;
+        }
+        if (hasBurnedIso(stack)) {
+            File burnedIso = getBurnedIsoFileForUuid(getUuid(stack));
+            return (burnedIso != null && burnedIso.isFile()) ? burnedIso : null;
+        }
+        return null;
+    }
+
+    /**
+     * Extracts the ISO 9660 Primary Volume Descriptor Volume Identifier (sector 16, offset
+     * {@code 32768 + 40}, 32 bytes trimmed ASCII) when a valid {@code CD001} PVD is present.
+     */
+    public static String extractIso9660VolumeLabel(File isoFile) {
+        if (isoFile == null || !isoFile.isFile()) {
+            return null;
+        }
+        long len = isoFile.length();
+        if (len < ISO9660_PVD_OFFSET + ISO9660_PVD_VOL_ID_OFF + ISO9660_PVD_VOL_ID_LEN) {
+            return null;
+        }
+        byte[] header = new byte[ISO9660_PVD_VOL_ID_OFF + ISO9660_PVD_VOL_ID_LEN];
+        try {
+            RandomAccessFile raf = new RandomAccessFile(isoFile, "r");
+            try {
+                raf.seek(ISO9660_PVD_OFFSET);
+                raf.readFully(header);
+            } finally {
+                raf.close();
+            }
+        } catch (IOException ignored) {
+            return null;
+        }
+        if (header[0] != 0x01 || header[1] != 'C'
+            || header[2] != 'D'
+            || header[3] != '0'
+            || header[4] != '0'
+            || header[5] != '1') {
+            return null;
+        }
+        String raw = new String(header, ISO9660_PVD_VOL_ID_OFF, ISO9660_PVD_VOL_ID_LEN, StandardCharsets.US_ASCII);
+        StringBuilder cleaned = new StringBuilder(MAX_LABEL_LENGTH);
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c >= 0x20 && c < 0x7F) {
+                cleaned.append(c);
+            }
+        }
+        String trimmed = cleaned.toString()
+            .trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        if (trimmed.length() > MAX_LABEL_LENGTH) {
+            trimmed = trimmed.substring(0, MAX_LABEL_LENGTH);
+        }
+        return trimmed;
+    }
+
+    private static File resolveBurnedIsoSaveRoot() {
+        File override = storageRootOverride;
+        if (override != null) {
+            return override;
+        }
+        try {
+            File saveRoot = DimensionManager.getCurrentSaveRootDirectory();
+            if (saveRoot != null) {
+                return saveRoot;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            MinecraftServer server = MinecraftServer.getServer();
+            if (server != null && server.worldServers != null
+                && server.worldServers.length > 0
+                && server.worldServers[0] != null
+                && server.worldServers[0].getSaveHandler() != null) {
+                return server.worldServers[0].getSaveHandler()
+                    .getWorldDirectory();
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     public static String getUuid(ItemStack stack) {
         if (!isDisc(stack) || !stack.hasTagCompound()) {
             return null;
@@ -337,7 +567,10 @@ public class ItemOpticalDisc extends Item {
             return true;
         }
         DiscMediaType type = getMediaType(stack);
-        return type.isAlwaysReadOnly() || getDistroId(stack) != null || getIsoName(stack) != null || isFinalized(stack);
+        return type.isAlwaysReadOnly() || getDistroId(stack) != null
+            || getIsoName(stack) != null
+            || hasBurnedIso(stack)
+            || isFinalized(stack);
     }
 
     public static long getCapacity(ItemStack stack) {
@@ -409,8 +642,15 @@ public class ItemOpticalDisc extends Item {
         String isoName = getIsoName(stack);
         if (isoName != null) {
             File isoFile = ServerIsoRegistry.resolveIso(isoName);
-            if (isoFile != null) {
+            if (isoFile != null && isoFile.isFile()) {
                 return new Iso9660FileSystem(isoFile);
+            }
+            return null;
+        }
+        if (hasBurnedIso(stack)) {
+            File burnedIso = resolveIsoFile(stack);
+            if (burnedIso != null && burnedIso.isFile()) {
+                return new Iso9660FileSystem(burnedIso);
             }
             return null;
         }
@@ -445,11 +685,19 @@ public class ItemOpticalDisc extends Item {
     }
 
     private static boolean isValidUuid(String candidate) {
-        if (candidate == null || candidate.isEmpty()) {
+        if (candidate == null || candidate.length() != 36) {
             return false;
         }
-        if (candidate.indexOf('/') >= 0 || candidate.indexOf('\\') >= 0 || candidate.contains("..")) {
-            return false;
+        for (int i = 0; i < candidate.length(); i++) {
+            char c = candidate.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (c != '-') {
+                    return false;
+                }
+            } else if (!hex) {
+                return false;
+            }
         }
         try {
             UUID.fromString(candidate);

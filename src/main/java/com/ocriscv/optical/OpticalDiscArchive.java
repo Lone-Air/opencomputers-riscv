@@ -157,7 +157,7 @@ public class OpticalDiscArchive implements FileSystem {
         if (this.diskRoot.isDirectory()) {
             this.usedBytes = computeDirectoryUsedBytes(this.diskRoot);
             this.rootLastModified = this.diskRoot.lastModified();
-        } else if (ItemOpticalDisc.getIsoName(this.stack) != null) {
+        } else if (ItemOpticalDisc.getIsoName(this.stack) != null || ItemOpticalDisc.hasBurnedIso(this.stack)) {
             this.usedBytes = ItemOpticalDisc.getUsedBytes(this.stack);
         } else {
             this.usedBytes = 0L;
@@ -1194,7 +1194,7 @@ public class OpticalDiscArchive implements FileSystem {
         NBTTagCompound tag = this.stack.getTagCompound();
         if (tag.hasKey(ItemOpticalDisc.TAG_ARCHIVE)) {
             loadFromBytes(tag.getByteArray(ItemOpticalDisc.TAG_ARCHIVE));
-        } else if (ItemOpticalDisc.getIsoName(this.stack) != null) {
+        } else if (ItemOpticalDisc.getIsoName(this.stack) != null || ItemOpticalDisc.hasBurnedIso(this.stack)) {
             this.usedBytes = ItemOpticalDisc.getUsedBytes(this.stack);
         }
     }

@@ -46,8 +46,11 @@ import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.firmware.UefiFirmware;
 import com.ocriscv.net.OcInternetAccessPolicy;
 import com.ocriscv.net.UserModeNetStack;
+import com.ocriscv.optical.DiscMediaType;
 import com.ocriscv.optical.Iso9660FileSystem;
+import com.ocriscv.optical.ItemOpticalDisc;
 import com.ocriscv.optical.ReadOnlyFileSystem;
+import com.ocriscv.optical.ServerIsoRegistry;
 import com.ocriscv.optical.TileEntityOpticalBurner;
 import com.ocriscv.optical.TileEntityOpticalDrive;
 import com.ocriscv.platform.ClintDevice;
@@ -55,6 +58,7 @@ import com.ocriscv.platform.DeviceTreeBuilder;
 import com.ocriscv.platform.FramebufferDevice;
 import com.ocriscv.platform.GfxAccelDevice;
 import com.ocriscv.platform.OcFloppyBlockBackend;
+import com.ocriscv.platform.OpticalScsiMediaBackend;
 import com.ocriscv.platform.PhysicalBus;
 import com.ocriscv.platform.PlicDevice;
 import com.ocriscv.platform.SbiHandler;
@@ -2189,6 +2193,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private void closeVirtioScsi() {
         VirtioScsiDevice scsi = this.virtioScsi;
+        if (scsi != null) {
+            clearOpticalBurnerActiveFlagsOnClose(scsi);
+        }
         this.virtioScsi = null;
         if (scsi != null) {
             List<VirtioBlockDevice.BlockBackend> detached = scsi.detachAllBackends();
@@ -2202,6 +2209,34 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         scsiStorageSyncDirty = false;
         scsiPollTickCounter = 0;
         scsiFloppyFlushTickCounter = 0;
+    }
+
+    private void clearOpticalBurnerActiveFlagsOnClose(VirtioScsiDevice scsi) {
+        for (int t = VirtioScsiDevice.OPTICAL_TARGET_START; t <= VirtioScsiDevice.OPTICAL_TARGET_END; t++) {
+            ScsiTargetBinding b = scsiTargetBindings[t];
+            if (b == null || !b.isOpticalBurner || b.driveComponentAddr == null) {
+                continue;
+            }
+            try {
+                Component comp = findVisibleComponent(b.driveComponentAddr);
+                if (comp != null && comp.host() instanceof TileEntityOpticalBurner) {
+                    TileEntityOpticalBurner burner = (TileEntityOpticalBurner) comp.host();
+                    VirtioBlockDevice.BlockBackend raw = scsi.getBackend(t);
+                    if (raw instanceof OpticalScsiMediaBackend) {
+                        OpticalScsiMediaBackend opt = (OpticalScsiMediaBackend) raw;
+                        double drain = opt.claimPendingEnergyDrain();
+                        if (drain > 0.0D) {
+                            burner.consumePowerForScsi(drain);
+                        }
+                        List<OpticalScsiMediaBackend.PendingOpticalCommit> commits = opt.drainPendingCommits();
+                        for (int c = 0; c < commits.size(); c++) {
+                            burner.applyScsiCommitOnServerThread(commits.get(c));
+                        }
+                    }
+                    burner.setScsiBurnActive(false);
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     private void closeVirtioBlocks() {
@@ -4195,35 +4230,51 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 long isoLen = 0L;
                 long isoMtime = 0L;
                 String mediaLabel = null;
-                if (spec.isoFile != null && spec.isoFile.isFile()
-                    && spec.isoFile.length() >= VirtioBlockDevice.SECTOR_SIZE) {
+                VmSnapshotStore.BackingKind backingKind = VmSnapshotStore.BackingKind.EMPTY;
+                boolean readOnly = !spec.isBurner;
+                if (spec.hasDisc) {
                     try {
-                        backend = new VirtioBlockDevice.FileBlockBackend(spec.isoFile, true);
-                        isoPathKey = canonicalOrAbsPath(spec.isoFile);
-                        isoLen = spec.isoFile.length();
-                        isoMtime = spec.isoFile.lastModified();
-                        mediaLabel = spec.isoFile.getName();
-                        seenStandaloneIsoPaths.add(isoPathKey);
+                        backend = createOpticalBackendFromSpec(spec);
+                        if (backend != null) {
+                            File backingFile = (backend instanceof OpticalScsiMediaBackend)
+                                ? ((OpticalScsiMediaBackend) backend).getActiveBackingFile()
+                                : spec.isoFile;
+                            if (backingFile != null) {
+                                isoPathKey = canonicalOrAbsPath(backingFile);
+                                if (backingFile.isFile()) {
+                                    isoLen = backingFile.length();
+                                    isoMtime = backingFile.lastModified();
+                                    seenStandaloneIsoPaths.add(isoPathKey);
+                                }
+                            }
+                            mediaLabel = (spec.discLabel != null && !spec.discLabel.isEmpty()) ? spec.discLabel
+                                : (spec.isoFile != null ? spec.isoFile.getName() : null);
+                            backingKind = (spec.isBurner && backend instanceof OpticalScsiMediaBackend)
+                                ? VmSnapshotStore.BackingKind.OPTICAL_BURNER
+                                : VmSnapshotStore.BackingKind.CDROM_ISO;
+                            readOnly = backend.isReadOnly();
+                        }
                     } catch (IOException ignored) {
                         backend = null;
                     }
                 }
-                outScsiTargets.add(
-                    new InitialScsiTarget(
-                        target,
-                        VirtioScsiDevice.TargetKind.OPTICAL,
-                        backend,
-                        spec.driveAddr,
-                        spec.isBurner,
-                        spec.mountedFsAddr,
-                        isoPathKey,
-                        isoLen,
-                        isoMtime,
-                        mediaLabel,
-                        prodId,
-                        backend != null ? VmSnapshotStore.BackingKind.CDROM_ISO : VmSnapshotStore.BackingKind.EMPTY,
-                        true));
-                if (backend != null) {
+                InitialScsiTarget initTarget = new InitialScsiTarget(
+                    target,
+                    VirtioScsiDevice.TargetKind.OPTICAL,
+                    backend,
+                    spec.driveAddr,
+                    spec.isBurner,
+                    spec.mountedFsAddr,
+                    isoPathKey,
+                    isoLen,
+                    isoMtime,
+                    mediaLabel,
+                    prodId,
+                    backingKind,
+                    readOnly);
+                initTarget.opticalMediaIdentity = spec.mediaIdentity;
+                outScsiTargets.add(initTarget);
+                if (backend != null && backend.getSizeBytes() >= VirtioBlockDevice.SECTOR_SIZE) {
                     outDrives.add(UefiFirmware.DriveDescriptor.scsi(target, backend, true, false, mediaLabel));
                 }
             }
@@ -4815,21 +4866,279 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             if (comp == null || comp.host() == null) {
                 continue;
             }
-            File isoFile = resolveOpticalHostIsoFile(comp.host());
-            String mountedFsAddr = resolveOpticalHostFsAddr(comp.host());
-            out.add(new OpticalDriveSpec(addr, isBurner, isoFile, mountedFsAddr));
+            out.add(buildOpticalDriveSpecOnServerThread(addr, isBurner, comp.host()));
         }
     }
 
-    private static File resolveOpticalHostIsoFile(Object host) {
+    private OpticalDriveSpec buildOpticalDriveSpecOnServerThread(String addr, boolean isBurner, Object host) {
+        String mountedFsAddr = resolveOpticalHostFsAddr(host);
         if (host instanceof TileEntityOpticalDrive) {
-            return ((TileEntityOpticalDrive) host).getInsertedIsoFile();
+            TileEntityOpticalDrive drive = (TileEntityOpticalDrive) host;
+            ItemStack disc = drive.getStackInSlot(0);
+            File isoFile = drive.getInsertedIsoFile();
+            if (disc == null) {
+                // Stub/mock TileEntityOpticalDrive fallback (getStackInSlot(0)==null, getInsertedIsoFile() overridden).
+                if (isoFile != null && isoFile.isFile() && isoFile.length() >= VirtioBlockDevice.SECTOR_SIZE) {
+                    String pathKey = canonicalOrAbsPath(isoFile);
+                    String id = "stub:" + pathKey + ":" + isoFile.length() + ":" + isoFile.lastModified();
+                    return new OpticalDriveSpec(
+                        addr,
+                        false,
+                        false,
+                        true,
+                        true,
+                        DiscMediaType.CDROM,
+                        null,
+                        isoFile.length(),
+                        false,
+                        true,
+                        null,
+                        isoFile,
+                        null,
+                        isoFile.getName(),
+                        mountedFsAddr,
+                        0.0D,
+                        id);
+                }
+                return OpticalDriveSpec.empty(addr, false, false, mountedFsAddr, 0.0D);
+            }
+            if (!ItemOpticalDisc.isDisc(disc) || ItemOpticalDisc.getDistroId(disc) != null) {
+                return OpticalDriveSpec.empty(addr, false, false, mountedFsAddr, 0.0D);
+            }
+            if (isoFile != null && isoFile.isFile() && isoFile.length() >= VirtioBlockDevice.SECTOR_SIZE) {
+                DiscMediaType mt = ItemOpticalDisc.getMediaType(disc);
+                String uuid = ItemOpticalDisc.getUuid(disc);
+                String srvIso = ItemOpticalDisc.getIsoName(disc);
+                boolean burned = ItemOpticalDisc.hasBurnedIso(disc);
+                long extGen = drive.getExternalChangeGen();
+                String pathKey = canonicalOrAbsPath(isoFile);
+                String id = "drive:" + (uuid != null ? uuid : "")
+                    + ":"
+                    + mt.name()
+                    + ":"
+                    + (srvIso != null ? srvIso : "")
+                    + ":"
+                    + burned
+                    + ":"
+                    + pathKey
+                    + ":"
+                    + isoFile.length()
+                    + ":"
+                    + isoFile.lastModified()
+                    + ":"
+                    + extGen;
+                return new OpticalDriveSpec(
+                    addr,
+                    false,
+                    false,
+                    true,
+                    false,
+                    mt,
+                    uuid,
+                    ItemOpticalDisc.getCapacity(disc),
+                    burned,
+                    true,
+                    srvIso,
+                    isoFile,
+                    null,
+                    ItemOpticalDisc.getLabel(disc),
+                    mountedFsAddr,
+                    0.0D,
+                    id);
+            }
+            return OpticalDriveSpec.empty(addr, false, false, mountedFsAddr, 0.0D);
         }
+
         if (host instanceof TileEntityOpticalBurner) {
             TileEntityOpticalBurner burner = (TileEntityOpticalBurner) host;
-            return burner.isBurning() ? null : burner.getInsertedIsoFile();
+            boolean guiBusy = burner.isBurning() && !burner.isScsiBurnActive();
+            double availEnergy = burner.getAvailableEnergyForScsi();
+            long extGen = burner.getExternalChangeGen();
+            ItemStack disc = burner.getStackInSlot(0);
+            if (disc == null) {
+                // Stub/mock TileEntityOpticalBurner fallback (used by existing unit tests).
+                File isoFile = guiBusy ? null : burner.getInsertedIsoFile();
+                if (isoFile != null && isoFile.isFile() && isoFile.length() >= VirtioBlockDevice.SECTOR_SIZE) {
+                    String pathKey = canonicalOrAbsPath(isoFile);
+                    String id = "stub:" + pathKey + ":" + isoFile.length() + ":" + isoFile.lastModified();
+                    return new OpticalDriveSpec(
+                        addr,
+                        true,
+                        guiBusy,
+                        true,
+                        true,
+                        DiscMediaType.CDROM,
+                        null,
+                        isoFile.length(),
+                        false,
+                        true,
+                        null,
+                        isoFile,
+                        null,
+                        isoFile.getName(),
+                        mountedFsAddr,
+                        availEnergy,
+                        id);
+                }
+                return OpticalDriveSpec.empty(addr, true, guiBusy, mountedFsAddr, availEnergy);
+            }
+            if (!ItemOpticalDisc.isDisc(disc) || ItemOpticalDisc.getDistroId(disc) != null) {
+                return OpticalDriveSpec.empty(addr, true, guiBusy, mountedFsAddr, availEnergy);
+            }
+            DiscMediaType mt = ItemOpticalDisc.getMediaType(disc);
+            String srvIso = ItemOpticalDisc.getIsoName(disc);
+            boolean burned = ItemOpticalDisc.hasBurnedIso(disc);
+            boolean fin = ItemOpticalDisc.isFinalized(disc);
+            long used = ItemOpticalDisc.getUsedBytes(disc);
+            long cap = ItemOpticalDisc.getCapacity(disc);
+            String label = ItemOpticalDisc.getLabel(disc);
+
+            if (mt.isAlwaysReadOnly()) {
+                File romIso = ItemOpticalDisc.resolveIsoFile(disc);
+                if (romIso != null && romIso.isFile() && romIso.length() >= VirtioBlockDevice.SECTOR_SIZE) {
+                    String uuid = ItemOpticalDisc.getUuid(disc);
+                    String pathKey = canonicalOrAbsPath(romIso);
+                    String id = "burner-rom:" + (uuid != null ? uuid : "")
+                        + ":"
+                        + mt.name()
+                        + ":"
+                        + (srvIso != null ? srvIso : "")
+                        + ":"
+                        + pathKey
+                        + ":"
+                        + romIso.length()
+                        + ":"
+                        + romIso.lastModified()
+                        + ":"
+                        + extGen;
+                    return new OpticalDriveSpec(
+                        addr,
+                        true,
+                        guiBusy,
+                        true,
+                        false,
+                        mt,
+                        uuid,
+                        cap,
+                        false,
+                        true,
+                        srvIso,
+                        romIso,
+                        null,
+                        label,
+                        mountedFsAddr,
+                        availEnergy,
+                        id);
+                }
+                return OpticalDriveSpec.empty(addr, true, guiBusy, mountedFsAddr, availEnergy);
+            }
+
+            // Recordable (-R) / Rewritable (-RW) disc in Optical Burner: ALWAYS expose as live SCSI media
+            // (including blank discs!), with lazy burned_isos/<uuid>.iso allocation!
+            if (!mt.isErasable() && !burned && (srvIso == null || srvIso.isEmpty()) && used > 0L) {
+                // Non-erasable -R already contains OC archive files (not a raw ISO): do not expose as blank ISO.
+                return OpticalDriveSpec.empty(addr, true, guiBusy, mountedFsAddr, availEnergy);
+            }
+            String uuid = ItemOpticalDisc.getOrCreateUuid(disc);
+            File burnedTarget = ItemOpticalDisc.getBurnedIsoFileForUuid(uuid);
+            File serverIsoFile = (srvIso != null && !srvIso.isEmpty()) ? ServerIsoRegistry.resolveIso(srvIso) : null;
+            if (serverIsoFile != null && !serverIsoFile.isFile()) {
+                serverIsoFile = null;
+            }
+            File resolvedIso = (serverIsoFile != null) ? serverIsoFile
+                : ((burned && burnedTarget != null && burnedTarget.isFile()) ? burnedTarget : null);
+
+            String id;
+            if (serverIsoFile != null) {
+                id = "burner-srviso:" + uuid
+                    + ":"
+                    + mt.name()
+                    + ":"
+                    + srvIso
+                    + ":"
+                    + serverIsoFile.length()
+                    + ":"
+                    + serverIsoFile.lastModified()
+                    + ":"
+                    + extGen;
+            } else {
+                id = "burner:" + uuid + ":" + mt.name() + ":" + extGen;
+            }
+            return new OpticalDriveSpec(
+                addr,
+                true,
+                guiBusy,
+                true,
+                false,
+                mt,
+                uuid,
+                cap,
+                burned,
+                fin,
+                srvIso,
+                resolvedIso,
+                burnedTarget,
+                label,
+                mountedFsAddr,
+                availEnergy,
+                id);
         }
-        return null;
+
+        return OpticalDriveSpec.empty(addr, isBurner, false, mountedFsAddr, 0.0D);
+    }
+
+    private VirtioBlockDevice.BlockBackend createOpticalBackendFromSpec(OpticalDriveSpec spec) throws IOException {
+        if (spec == null || !spec.hasDisc) {
+            return null;
+        }
+        if (spec.stubHost) {
+            if (spec.isoFile == null || !spec.isoFile.isFile() || spec.isoFile.length() < VirtioBlockDevice.SECTOR_SIZE) {
+                return null;
+            }
+            return new VirtioBlockDevice.FileBlockBackend(spec.isoFile, true);
+        }
+        if (!spec.isBurner) {
+            if (spec.isoFile == null || !spec.isoFile.isFile() || spec.isoFile.length() < VirtioBlockDevice.SECTOR_SIZE) {
+                return null;
+            }
+            return OpticalScsiMediaBackend
+                .forReadOnlyDrive(spec.mediaType, spec.discUuid, spec.isoFile, spec.capacityBytes, true);
+        }
+        File serverIsoFile = (spec.serverIsoName != null && !spec.serverIsoName.isEmpty()) ? spec.isoFile : null;
+        OpticalScsiMediaBackend opt = OpticalScsiMediaBackend.forBurnerDisc(
+            spec.mediaType,
+            spec.discUuid,
+            spec.capacityBytes,
+            serverIsoFile,
+            spec.burnedIsoTargetFile,
+            spec.hasBurnedIso,
+            spec.finalized,
+            true,
+            spec.availableEnergy,
+            spec.guiBusy);
+        opt.setOnServerSyncNeeded(new Runnable() {
+
+            @Override
+            public void run() {
+                scsiStorageSyncDirty = true;
+            }
+        });
+        return opt;
+    }
+
+    private static String computeBurnerIdentityAfterCommit(TileEntityOpticalBurner burner,
+        OpticalScsiMediaBackend opt) {
+        if (burner == null || opt == null) {
+            return null;
+        }
+        ItemStack disc = burner.getStackInSlot(0);
+        if (disc == null || !ItemOpticalDisc.isDisc(disc)) {
+            return null;
+        }
+        String uuid = ItemOpticalDisc.getUuid(disc);
+        DiscMediaType mt = ItemOpticalDisc.getMediaType(disc);
+        long extGen = burner.getExternalChangeGen();
+        return "burner:" + (uuid != null ? uuid : "") + ":" + mt.name() + ":" + extGen;
     }
 
     private static String resolveOpticalHostFsAddr(Object host) {
@@ -5594,8 +5903,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 if (init == null || init.target < 0 || init.target >= VirtioScsiDevice.MAX_TARGETS) {
                     continue;
                 }
-                scsi.attachTarget(init.target, init.kind, init.backend, init.productId, init.label, false);
-                scsiTargetBindings[init.target] = new ScsiTargetBinding(
+                scsi.attachTarget(
+                    init.target,
+                    init.kind,
+                    init.backend,
+                    init.productId,
+                    init.label,
+                    false,
+                    true,
+                    init.isOpticalBurner);
+                ScsiTargetBinding binding = new ScsiTargetBinding(
                     init.target,
                     init.kind,
                     init.driveComponentAddr,
@@ -5608,6 +5925,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     init.productId,
                     init.backingKind,
                     init.readOnly);
+                binding.opticalMediaIdentity = init.opticalMediaIdentity;
+                scsiTargetBindings[init.target] = binding;
             }
         }
         this.virtioScsi = scsi;
@@ -5787,6 +6106,78 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.initialized = true;
     }
 
+    private boolean hasPendingOpticalBurnerWork(VirtioScsiDevice scsi) {
+        for (int t = VirtioScsiDevice.OPTICAL_TARGET_START; t <= VirtioScsiDevice.OPTICAL_TARGET_END; t++) {
+            VirtioBlockDevice.BlockBackend raw = scsi.getBackend(t);
+            if (raw instanceof OpticalScsiMediaBackend && ((OpticalScsiMediaBackend) raw).hasPendingServerWork()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void syncOpticalBurnerBackendsOnServerThread(VirtioScsiDevice scsi) {
+        for (int t = VirtioScsiDevice.OPTICAL_TARGET_START; t <= VirtioScsiDevice.OPTICAL_TARGET_END; t++) {
+            ScsiTargetBinding b = scsiTargetBindings[t];
+            if (b == null || !b.isOpticalBurner || b.driveComponentAddr == null) {
+                continue;
+            }
+            Component comp = findVisibleComponent(b.driveComponentAddr);
+            if (comp == null || !(comp.host() instanceof TileEntityOpticalBurner)) {
+                continue;
+            }
+            TileEntityOpticalBurner burner = (TileEntityOpticalBurner) comp.host();
+            VirtioBlockDevice.BlockBackend raw = scsi.getBackend(t);
+            if (!(raw instanceof OpticalScsiMediaBackend)) {
+                burner.setScsiBurnActive(false);
+                continue;
+            }
+            OpticalScsiMediaBackend opt = (OpticalScsiMediaBackend) raw;
+            double drain = opt.claimPendingEnergyDrain();
+            if (drain > 0.0D) {
+                burner.consumePowerForScsi(drain);
+            }
+            boolean guiBusy = burner.isBurning() && !burner.isScsiBurnActive();
+            opt.updateHostPowerAndBusyState(burner.getAvailableEnergyForScsi(), guiBusy);
+
+            ItemStack liveDisc = burner.getStackInSlot(0);
+            String liveUuid = (liveDisc != null && ItemOpticalDisc.isDisc(liveDisc)) ? ItemOpticalDisc.getUuid(liveDisc)
+                : null;
+            String optUuid = opt.getDiscUuid();
+            boolean discMatches = liveDisc != null && ItemOpticalDisc.isDisc(liveDisc)
+                && ItemOpticalDisc.getDistroId(liveDisc) == null
+                && !ItemOpticalDisc.getMediaType(liveDisc)
+                    .isAlwaysReadOnly()
+                && ((optUuid != null && optUuid.equals(liveUuid)) || (optUuid == null && liveUuid == null));
+            if (!discMatches) {
+                burner.setScsiBurnActive(false);
+                // Discard commits belonging to a previously ejected/swapped disc so they cannot apply later.
+                opt.drainPendingCommits();
+                continue;
+            }
+
+            burner.setScsiBurnActive(opt.isScsiBurnActiveNow());
+
+            List<OpticalScsiMediaBackend.PendingOpticalCommit> commits = opt.drainPendingCommits();
+            for (int c = 0; c < commits.size(); c++) {
+                OpticalScsiMediaBackend.PendingOpticalCommit commit = commits.get(c);
+                if (burner.applyScsiCommitOnServerThread(commit)) {
+                    b.fsComponentAddr = resolveOpticalHostFsAddr(burner);
+                    File activeFile = opt.getActiveBackingFile();
+                    b.hostPath = (activeFile != null) ? canonicalOrAbsPath(activeFile) : null;
+                    b.hostFileLen = (activeFile != null && activeFile.isFile()) ? activeFile.length() : 0L;
+                    b.hostFileMtime = (activeFile != null && activeFile.isFile()) ? activeFile.lastModified() : 0L;
+                    b.readOnly = opt.isReadOnly();
+                    ItemStack disc = burner.getStackInSlot(0);
+                    if (disc != null && ItemOpticalDisc.isDisc(disc)) {
+                        b.label = ItemOpticalDisc.getLabel(disc);
+                    }
+                    b.opticalMediaIdentity = computeBurnerIdentityAfterCommit(burner, opt);
+                }
+            }
+        }
+    }
+
     /**
      * Synchronizes live optical drive/burner media, OC floppy drives, guest {@code eject} requests,
      * and dynamic external HDD hot-add/hot-remove on the Minecraft server thread.
@@ -5796,7 +6187,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (!linuxMode || scsi == null || machine == null || cpu == null) {
             return;
         }
-        boolean dirty = this.scsiStorageSyncDirty || scsi.hasPendingGuestEjects();
+        boolean dirty = this.scsiStorageSyncDirty || scsi.hasPendingGuestEjects() || hasPendingOpticalBurnerWork(scsi);
         if (!forceNow && !dirty) {
             if (++scsiPollTickCounter < 5) {
                 return;
@@ -5809,6 +6200,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         // Always defer eventq guest-RAM DMA during the server-thread world/disk scan so we never
         // hold javaSliceExecLock across filesystem I/O or race RamMemory during a Java worker slice.
         boolean flushEventNow = false;
+
+        // 0a. Drain optical burner power ledger, LED activity, and deferred NBT/ISO commits on server thread.
+        syncOpticalBurnerBackendsOnServerThread(scsi);
 
         // 0. Periodically flush dirty writable OC floppies (~1s cadence) so guest writes stay durable.
         if (++scsiFloppyFlushTickCounter >= 4) {
@@ -5861,6 +6255,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             binding.failedHostFileLen = 0L;
             binding.failedHostFileMtime = 0L;
             binding.failedFsComponentAddr = null;
+            binding.opticalMediaIdentity = null;
+            binding.failedOpticalMediaIdentity = null;
             binding.label = null;
             binding.backingKind = VmSnapshotStore.BackingKind.EMPTY;
             changedAny = true;
@@ -5960,33 +6356,63 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     continue;
                 }
                 boundDriveAddrs.add(b.driveComponentAddr);
-                File iso = live.isoFile;
-                String newPath = (iso != null && iso.isFile() && iso.length() >= VirtioBlockDevice.SECTOR_SIZE)
-                    ? canonicalOrAbsPath(iso)
-                    : null;
-                long newLen = (newPath != null) ? iso.length() : 0L;
-                long newMtime = (newPath != null) ? iso.lastModified() : 0L;
-                if (!equalsNullableStr(newPath, b.hostPath) || newLen != b.hostFileLen || newMtime != b.hostFileMtime) {
-                    if (newPath != null) {
-                        if (equalsNullableStr(newPath, b.failedHostPath) && newLen == b.failedHostFileLen
-                            && newMtime == b.failedHostFileMtime) {
+                String newIdentity = live.mediaIdentity;
+                if (!equalsNullableStr(newIdentity, b.opticalMediaIdentity)) {
+                    if (newIdentity != null && live.hasDisc) {
+                        if (equalsNullableStr(newIdentity, b.failedOpticalMediaIdentity)) {
                             b.fsComponentAddr = live.mountedFsAddr;
                         } else {
                             try {
-                                VirtioBlockDevice.FileBlockBackend nb = new VirtioBlockDevice.FileBlockBackend(
-                                    iso,
-                                    true);
-                                closeBackendQuietly(scsi.replaceMedia(t, nb, iso.getName(), flushEventNow));
-                                b.fsComponentAddr = live.mountedFsAddr;
-                                b.hostPath = newPath;
-                                b.hostFileLen = newLen;
-                                b.hostFileMtime = newMtime;
-                                b.failedHostPath = null;
-                                b.failedHostFileLen = 0L;
-                                b.failedHostFileMtime = 0L;
-                                b.label = iso.getName();
-                                b.backingKind = VmSnapshotStore.BackingKind.CDROM_ISO;
-                                changed = true;
+                                VirtioBlockDevice.BlockBackend nb = createOpticalBackendFromSpec(live);
+                                if (nb != null) {
+                                    String newLabel = (live.discLabel != null && !live.discLabel.isEmpty())
+                                        ? live.discLabel
+                                        : (live.isoFile != null ? live.isoFile.getName() : null);
+                                    VirtioBlockDevice.BlockBackend prev = scsi
+                                        .replaceMedia(t, nb, newLabel, flushEventNow);
+                                    closeBackendQuietly(prev);
+                                    if (live.isBurner && !live.hasBurnedIso && live.burnedIsoTargetFile != null
+                                        && live.burnedIsoTargetFile.isFile()) {
+                                        // Clean up any stale/abandoned or Windows-locked erased .iso after closing prev!
+                                        live.burnedIsoTargetFile.delete();
+                                    }
+                                    File activeFile = (nb instanceof OpticalScsiMediaBackend)
+                                        ? ((OpticalScsiMediaBackend) nb).getActiveBackingFile()
+                                        : live.isoFile;
+                                    b.fsComponentAddr = live.mountedFsAddr;
+                                    b.hostPath = (activeFile != null) ? canonicalOrAbsPath(activeFile) : null;
+                                    b.hostFileLen = (activeFile != null && activeFile.isFile()) ? activeFile.length()
+                                        : 0L;
+                                    b.hostFileMtime = (activeFile != null && activeFile.isFile())
+                                        ? activeFile.lastModified()
+                                        : 0L;
+                                    b.opticalMediaIdentity = newIdentity;
+                                    b.failedOpticalMediaIdentity = null;
+                                    b.failedHostPath = null;
+                                    b.failedHostFileLen = 0L;
+                                    b.failedHostFileMtime = 0L;
+                                    b.label = newLabel;
+                                    b.backingKind = (live.isBurner && nb instanceof OpticalScsiMediaBackend)
+                                        ? VmSnapshotStore.BackingKind.OPTICAL_BURNER
+                                        : VmSnapshotStore.BackingKind.CDROM_ISO;
+                                    b.readOnly = nb.isReadOnly();
+                                    changed = true;
+                                } else {
+                                    VirtioBlockDevice.BlockBackend old = scsi.ejectMedia(t, flushEventNow);
+                                    closeBackendQuietly(old);
+                                    b.fsComponentAddr = live.mountedFsAddr;
+                                    b.hostPath = null;
+                                    b.hostFileLen = 0L;
+                                    b.hostFileMtime = 0L;
+                                    b.opticalMediaIdentity = null;
+                                    b.failedOpticalMediaIdentity = newIdentity;
+                                    b.label = null;
+                                    b.backingKind = VmSnapshotStore.BackingKind.EMPTY;
+                                    b.readOnly = !live.isBurner;
+                                    if (old != null) {
+                                        changed = true;
+                                    }
+                                }
                             } catch (IOException ignored) {
                                 VirtioBlockDevice.BlockBackend old = scsi.ejectMedia(t, flushEventNow);
                                 closeBackendQuietly(old);
@@ -5994,11 +6420,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                                 b.hostPath = null;
                                 b.hostFileLen = 0L;
                                 b.hostFileMtime = 0L;
-                                b.failedHostPath = newPath;
-                                b.failedHostFileLen = newLen;
-                                b.failedHostFileMtime = newMtime;
+                                b.opticalMediaIdentity = null;
+                                b.failedOpticalMediaIdentity = newIdentity;
                                 b.label = null;
                                 b.backingKind = VmSnapshotStore.BackingKind.EMPTY;
+                                b.readOnly = !live.isBurner;
                                 if (old != null) {
                                     changed = true;
                                 }
@@ -6011,11 +6437,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         b.hostPath = null;
                         b.hostFileLen = 0L;
                         b.hostFileMtime = 0L;
+                        b.opticalMediaIdentity = null;
+                        b.failedOpticalMediaIdentity = null;
                         b.failedHostPath = null;
                         b.failedHostFileLen = 0L;
                         b.failedHostFileMtime = 0L;
                         b.label = null;
                         b.backingKind = VmSnapshotStore.BackingKind.EMPTY;
+                        b.readOnly = !live.isBurner;
                         if (old != null) {
                             changed = true;
                         }
@@ -6051,30 +6480,46 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             String isoPath = null;
             long isoLen = 0L;
             long isoMtime = 0L;
-            String failedPath = null;
-            long failedLen = 0L;
-            long failedMtime = 0L;
+            String failedIdentity = null;
             String label = null;
-            if (spec.isoFile != null && spec.isoFile.isFile()
-                && spec.isoFile.length() >= VirtioBlockDevice.SECTOR_SIZE) {
-                String candidatePath = canonicalOrAbsPath(spec.isoFile);
-                long candidateLen = spec.isoFile.length();
-                long candidateMtime = spec.isoFile.lastModified();
+            VmSnapshotStore.BackingKind bk = VmSnapshotStore.BackingKind.EMPTY;
+            boolean readOnly = !spec.isBurner;
+            if (spec.hasDisc) {
                 try {
-                    nb = new VirtioBlockDevice.FileBlockBackend(spec.isoFile, true);
-                    isoPath = candidatePath;
-                    isoLen = candidateLen;
-                    isoMtime = candidateMtime;
-                    label = spec.isoFile.getName();
+                    nb = createOpticalBackendFromSpec(spec);
+                    if (nb != null) {
+                        File activeFile = (nb instanceof OpticalScsiMediaBackend)
+                            ? ((OpticalScsiMediaBackend) nb).getActiveBackingFile()
+                            : spec.isoFile;
+                        if (activeFile != null) {
+                            isoPath = canonicalOrAbsPath(activeFile);
+                            if (activeFile.isFile()) {
+                                isoLen = activeFile.length();
+                                isoMtime = activeFile.lastModified();
+                            }
+                        }
+                        label = (spec.discLabel != null && !spec.discLabel.isEmpty()) ? spec.discLabel
+                            : (spec.isoFile != null ? spec.isoFile.getName() : null);
+                        bk = (spec.isBurner && nb instanceof OpticalScsiMediaBackend)
+                            ? VmSnapshotStore.BackingKind.OPTICAL_BURNER
+                            : VmSnapshotStore.BackingKind.CDROM_ISO;
+                        readOnly = nb.isReadOnly();
+                    }
                 } catch (IOException ignored) {
                     nb = null;
-                    failedPath = candidatePath;
-                    failedLen = candidateLen;
-                    failedMtime = candidateMtime;
+                    failedIdentity = spec.mediaIdentity;
                 }
             }
             String prodId = spec.isBurner ? "Optical Burner  " : "Optical CD-ROM  ";
-            scsi.attachTarget(freeTarget, VirtioScsiDevice.TargetKind.OPTICAL, nb, prodId, label, true, flushEventNow);
+            scsi.attachTarget(
+                freeTarget,
+                VirtioScsiDevice.TargetKind.OPTICAL,
+                nb,
+                prodId,
+                label,
+                true,
+                flushEventNow,
+                spec.isBurner);
             ScsiTargetBinding newBinding = new ScsiTargetBinding(
                 freeTarget,
                 VirtioScsiDevice.TargetKind.OPTICAL,
@@ -6086,11 +6531,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 isoMtime,
                 label,
                 prodId,
-                nb != null ? VmSnapshotStore.BackingKind.CDROM_ISO : VmSnapshotStore.BackingKind.EMPTY,
-                true);
-            newBinding.failedHostPath = failedPath;
-            newBinding.failedHostFileLen = failedLen;
-            newBinding.failedHostFileMtime = failedMtime;
+                bk,
+                readOnly);
+            newBinding.opticalMediaIdentity = (nb != null) ? spec.mediaIdentity : null;
+            newBinding.failedOpticalMediaIdentity = failedIdentity;
             scsiTargetBindings[freeTarget] = newBinding;
             changed = true;
         }
@@ -7674,8 +8118,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         meta.setTag("virtioBlocks", blockList);
 
-        // Capture optional VirtIO-SCSI controller state & targets (backward-compatible with v0.13 snapshots).
+        // Capture optional VirtIO-SCSI controller state & targets (backward-compatible with v0.13/v0.14 snapshots).
         if (virtioScsi != null) {
+            syncOpticalBurnerBackendsOnServerThread(virtioScsi);
             NBTTagCompound scsiTag = new NBTTagCompound();
             NBTTagCompound scsiDevState = new NBTTagCompound();
             virtioScsi.save(scsiDevState);
@@ -7699,9 +8144,18 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     hostPath = canonicalOrAbsPath(((SparseDiskBlockBackend) backend).getFile());
                 } else if (hostPath == null && backend instanceof VirtioBlockDevice.FileBlockBackend) {
                     hostPath = canonicalOrAbsPath(((VirtioBlockDevice.FileBlockBackend) backend).getFile());
+                } else if (hostPath == null && backend instanceof OpticalScsiMediaBackend) {
+                    File af = ((OpticalScsiMediaBackend) backend).getActiveBackingFile();
+                    hostPath = (af != null) ? canonicalOrAbsPath(af) : null;
                 } else if (hostPath == null && backend instanceof UnmanagedOcDriveBackend) {
                     File sp = ((UnmanagedOcDriveBackend) backend).getSavePath();
                     hostPath = (sp != null) ? canonicalOrAbsPath(sp) : null;
+                }
+                long metaCapBytes;
+                if (bk == VmSnapshotStore.BackingKind.OPTICAL_BURNER && backend instanceof OpticalScsiMediaBackend) {
+                    metaCapBytes = ((OpticalScsiMediaBackend) backend).getCapacityBytes();
+                } else {
+                    metaCapBytes = backend != null ? backend.getSizeBytes() : 0L;
                 }
                 VmSnapshotStore.ScsiTargetMeta tm = new VmSnapshotStore.ScsiTargetMeta(
                     t,
@@ -7712,10 +8166,31 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     hostPath,
                     b != null ? b.label : ts.getLabel(),
                     ts.getProductId(),
-                    backend != null ? backend.getSizeBytes() : 0L,
+                    metaCapBytes,
                     backend != null && backend.isReadOnly());
+                tm.opticalBurner = ts.isOpticalBurner();
+                if (backend instanceof OpticalScsiMediaBackend) {
+                    OpticalScsiMediaBackend opt = (OpticalScsiMediaBackend) backend;
+                    tm.discMediaType = opt.getMediaType()
+                        .name();
+                    tm.discUuid = opt.getDiscUuid();
+                    tm.writtenBytes = opt.getWrittenBytes();
+                    tm.finalized = opt.isFinalized();
+                }
 
-                if (bk == VmSnapshotStore.BackingKind.CDROM_ISO || bk == VmSnapshotStore.BackingKind.HDD_SVHD
+                if (bk == VmSnapshotStore.BackingKind.OPTICAL_BURNER) {
+                    if (tm.hostPath != null && !tm.hostPath.isEmpty()) {
+                        File f = new File(tm.hostPath);
+                        if (f.isFile()) {
+                            tm.fileLength = f.length();
+                            tm.lastModified = f.lastModified();
+                        } else {
+                            tm.fileLength = 0L;
+                            tm.lastModified = 0L;
+                        }
+                    }
+                    tm.hasInlineImage = false;
+                } else if (bk == VmSnapshotStore.BackingKind.CDROM_ISO || bk == VmSnapshotStore.BackingKind.HDD_SVHD
                     || bk == VmSnapshotStore.BackingKind.HDD_RAW) {
                     if (tm.hostPath == null || tm.hostPath.isEmpty()) {
                         return null;
@@ -8076,6 +8551,81 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                                     try {
                                         if (tm.backingKind == VmSnapshotStore.BackingKind.EMPTY) {
                                             restoredScsiBackends[tm.target] = null;
+                                        } else if (tm.backingKind == VmSnapshotStore.BackingKind.OPTICAL_BURNER) {
+                                            DiscMediaType mt = DiscMediaType.CDR;
+                                            if (tm.discMediaType != null) {
+                                                try {
+                                                    mt = DiscMediaType.valueOf(tm.discMediaType);
+                                                } catch (IllegalArgumentException ignored) {}
+                                            }
+                                            File hostFile = (tm.hostPath != null && !tm.hostPath.isEmpty())
+                                                ? new File(tm.hostPath)
+                                                : null;
+                                            if (tm.writtenBytes > 0L) {
+                                                if (hostFile == null || !hostFile.isFile()) {
+                                                    rejectReasonOut.append("optical burner backing missing for target ")
+                                                        .append(tm.target);
+                                                    return VmSnapshotStore.PrepareStatus.REJECT;
+                                                }
+                                                if (hostFile.length() != tm.fileLength
+                                                    || hostFile.lastModified() != tm.lastModified) {
+                                                    rejectReasonOut
+                                                        .append("optical burner backing modified since snapshot: ")
+                                                        .append(tm.target);
+                                                    return VmSnapshotStore.PrepareStatus.REJECT;
+                                                }
+                                            } else if (hostFile != null && hostFile.isFile() && hostFile.length() > 0L) {
+                                                rejectReasonOut
+                                                    .append("blank optical burner disc modified since snapshot: ")
+                                                    .append(tm.target);
+                                                return VmSnapshotStore.PrepareStatus.REJECT;
+                                            }
+                                            double availEnergy = 0.0D;
+                                            boolean guiBusy = false;
+                                            Component bComp = (tm.driveComponentAddr != null)
+                                                ? findVisibleComponent(tm.driveComponentAddr)
+                                                : null;
+                                            if (bComp != null && bComp.host() instanceof TileEntityOpticalBurner) {
+                                                TileEntityOpticalBurner burner = (TileEntityOpticalBurner) bComp.host();
+                                                availEnergy = burner.getAvailableEnergyForScsi();
+                                                guiBusy = burner.isBurning() && !burner.isScsiBurnActive();
+                                            }
+                                            File burnedFile = (tm.discUuid != null && !tm.discUuid.isEmpty())
+                                                ? ItemOpticalDisc.getBurnedIsoFileForUuid(tm.discUuid)
+                                                : null;
+                                            boolean isServerIso = false;
+                                            if (hostFile != null) {
+                                                if (burnedFile == null) {
+                                                    isServerIso = tm.readOnly || mt.isAlwaysReadOnly();
+                                                } else if (!canonicalOrAbsPath(hostFile)
+                                                    .equals(canonicalOrAbsPath(burnedFile))) {
+                                                        isServerIso = true;
+                                                    }
+                                            }
+                                            if (burnedFile == null && !isServerIso) {
+                                                burnedFile = hostFile;
+                                            }
+                                            File serverIsoFile = isServerIso ? hostFile : null;
+                                            boolean snapHasBurnedIso = (!isServerIso && tm.writtenBytes > 0L);
+                                            OpticalScsiMediaBackend opt = OpticalScsiMediaBackend.forBurnerDisc(
+                                                mt,
+                                                tm.discUuid,
+                                                tm.capacityBytes,
+                                                serverIsoFile,
+                                                burnedFile,
+                                                snapHasBurnedIso,
+                                                tm.finalized,
+                                                true,
+                                                availEnergy,
+                                                guiBusy);
+                                            opt.setOnServerSyncNeeded(new Runnable() {
+
+                                                @Override
+                                                public void run() {
+                                                    scsiStorageSyncDirty = true;
+                                                }
+                                            });
+                                            restoredScsiBackends[tm.target] = opt;
                                         } else if (tm.backingKind == VmSnapshotStore.BackingKind.HDD_SVHD
                                             || tm.backingKind == VmSnapshotStore.BackingKind.CDROM_ISO
                                             || tm.backingKind == VmSnapshotStore.BackingKind.HDD_RAW) {
@@ -8103,7 +8653,22 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                                                         tm.capacityBytes,
                                                         tm.readOnly);
                                                 } else if (tm.backingKind == VmSnapshotStore.BackingKind.CDROM_ISO) {
-                                                    backend = new VirtioBlockDevice.FileBlockBackend(backingFile, true);
+                                                    if (tm.discMediaType != null) {
+                                                        DiscMediaType mt = DiscMediaType.CDROM;
+                                                        try {
+                                                            mt = DiscMediaType.valueOf(tm.discMediaType);
+                                                        } catch (IllegalArgumentException ignored) {}
+                                                        backend = OpticalScsiMediaBackend.forReadOnlyDrive(
+                                                            mt,
+                                                            tm.discUuid,
+                                                            backingFile,
+                                                            mt.getDefaultCapacity(),
+                                                            true);
+                                                    } else {
+                                                        backend = new VirtioBlockDevice.FileBlockBackend(
+                                                            backingFile,
+                                                            true);
+                                                    }
                                                 } else {
                                                     backend = new VirtioBlockDevice.FileBlockBackend(
                                                         backingFile,
@@ -8313,13 +8878,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     VmSnapshotStore.ScsiTargetMeta tm = restoredScsiMetas.get(i);
                     VirtioScsiDevice.TargetKind tk = VirtioScsiDevice.TargetKind.valueOf(tm.targetKind);
                     VirtioBlockDevice.BlockBackend backend = restoredScsiBackends[tm.target];
-                    scsi.attachTarget(tm.target, tk, backend, tm.productId, tm.volumeLabel, false);
+                    boolean isBurner = tm.opticalBurner
+                        || (tm.productId != null && tm.productId.contains("Burner"));
+                    scsi.attachTarget(tm.target, tk, backend, tm.productId, tm.volumeLabel, false, true, isBurner);
                     VirtioScsiDevice.TargetState ts = scsi.getTarget(tm.target);
                     if (ts != null && i < restoredScsiSenseStates.size()) {
                         ts.loadSenseState(restoredScsiSenseStates.get(i));
                     }
-                    boolean isBurner = tm.productId != null && tm.productId.contains("Burner");
-                    scsiTargetBindings[tm.target] = new ScsiTargetBinding(
+                    ScsiTargetBinding restoredBinding = new ScsiTargetBinding(
                         tm.target,
                         tk,
                         tm.driveComponentAddr,
@@ -8332,6 +8898,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         tm.productId,
                         tm.backingKind,
                         tm.readOnly);
+                    if (tk == VirtioScsiDevice.TargetKind.OPTICAL && tm.driveComponentAddr != null) {
+                        Component c = findVisibleComponent(tm.driveComponentAddr);
+                        if (c != null && c.host() != null) {
+                            OpticalDriveSpec curSpec = buildOpticalDriveSpecOnServerThread(
+                                tm.driveComponentAddr,
+                                isBurner,
+                                c.host());
+                            if (doesLiveOpticalSpecMatchRestoredTarget(curSpec, tm, backend)) {
+                                restoredBinding.opticalMediaIdentity = curSpec.mediaIdentity;
+                            } else {
+                                restoredBinding.opticalMediaIdentity = (backend != null) ? "__snapshot_mismatch__"
+                                    : null;
+                                this.scsiStorageSyncDirty = true;
+                            }
+                        } else {
+                            restoredBinding.opticalMediaIdentity = (backend != null) ? "__snapshot_mismatch__" : null;
+                            this.scsiStorageSyncDirty = true;
+                        }
+                    }
+                    scsiTargetBindings[tm.target] = restoredBinding;
                 }
                 scsi.load(savedScsiDevState[0]);
                 this.virtioScsi = scsi;
@@ -8545,6 +9131,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         if (b instanceof SparseDiskBlockBackend) {
             return VmSnapshotStore.BackingKind.HDD_SVHD;
+        }
+        if (b instanceof OpticalScsiMediaBackend) {
+            return ((OpticalScsiMediaBackend) b).isBurnerCapable() ? VmSnapshotStore.BackingKind.OPTICAL_BURNER
+                : VmSnapshotStore.BackingKind.CDROM_ISO;
         }
         if (b instanceof VirtioBlockDevice.FileBlockBackend) {
             return b.isReadOnly() ? VmSnapshotStore.BackingKind.CDROM_ISO : VmSnapshotStore.BackingKind.HDD_RAW;
@@ -8989,18 +9579,117 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
+    private static boolean doesLiveOpticalSpecMatchRestoredTarget(OpticalDriveSpec curSpec,
+        VmSnapshotStore.ScsiTargetMeta tm, VirtioBlockDevice.BlockBackend backend) {
+        if (curSpec == null || tm == null) {
+            return false;
+        }
+        if (backend == null) {
+            return !curSpec.hasDisc;
+        }
+        if (!curSpec.hasDisc) {
+            return false;
+        }
+        if (tm.discMediaType != null && !tm.discMediaType.isEmpty()) {
+            if (curSpec.mediaType == null || !tm.discMediaType.equals(curSpec.mediaType.name())) {
+                return false;
+            }
+        }
+        if (tm.discUuid != null && !tm.discUuid.isEmpty()) {
+            if (!tm.discUuid.equals(curSpec.discUuid)) {
+                return false;
+            }
+        } else if (curSpec.discUuid != null && !curSpec.discUuid.isEmpty()
+            && tm.backingKind != VmSnapshotStore.BackingKind.CDROM_ISO) {
+                return false;
+            }
+
+        if (tm.backingKind == VmSnapshotStore.BackingKind.OPTICAL_BURNER) {
+            if (tm.writtenBytes <= 0L) {
+                return !curSpec.hasBurnedIso && (curSpec.serverIsoName == null || curSpec.serverIsoName.isEmpty())
+                    && !curSpec.finalized;
+            }
+            if (curSpec.finalized != tm.finalized) {
+                return false;
+            }
+            if (curSpec.isoFile == null || tm.hostPath == null || tm.hostPath.isEmpty()) {
+                return false;
+            }
+            return canonicalOrAbsPath(curSpec.isoFile).equals(canonicalOrAbsPath(new File(tm.hostPath)));
+        }
+
+        if (tm.backingKind == VmSnapshotStore.BackingKind.CDROM_ISO) {
+            if (curSpec.isoFile == null || tm.hostPath == null || tm.hostPath.isEmpty()) {
+                return false;
+            }
+            return canonicalOrAbsPath(curSpec.isoFile).equals(canonicalOrAbsPath(new File(tm.hostPath)));
+        }
+        return false;
+    }
+
     private static final class OpticalDriveSpec {
 
         final String driveAddr;
         final boolean isBurner;
+        final boolean guiBusy;
+        final boolean hasDisc;
+        final boolean stubHost;
+        final DiscMediaType mediaType;
+        final String discUuid;
+        final long capacityBytes;
+        final boolean hasBurnedIso;
+        final boolean finalized;
+        final String serverIsoName;
         final File isoFile;
+        final File burnedIsoTargetFile;
+        final String discLabel;
         final String mountedFsAddr;
+        final double availableEnergy;
+        final String mediaIdentity;
 
-        OpticalDriveSpec(String driveAddr, boolean isBurner, File isoFile, String mountedFsAddr) {
+        OpticalDriveSpec(String driveAddr, boolean isBurner, boolean guiBusy, boolean hasDisc, boolean stubHost,
+            DiscMediaType mediaType, String discUuid, long capacityBytes, boolean hasBurnedIso, boolean finalized,
+            String serverIsoName, File isoFile, File burnedIsoTargetFile, String discLabel, String mountedFsAddr,
+            double availableEnergy, String mediaIdentity) {
             this.driveAddr = driveAddr;
             this.isBurner = isBurner;
+            this.guiBusy = guiBusy;
+            this.hasDisc = hasDisc;
+            this.stubHost = stubHost;
+            this.mediaType = mediaType;
+            this.discUuid = discUuid;
+            this.capacityBytes = capacityBytes;
+            this.hasBurnedIso = hasBurnedIso;
+            this.finalized = finalized;
+            this.serverIsoName = serverIsoName;
             this.isoFile = isoFile;
+            this.burnedIsoTargetFile = burnedIsoTargetFile;
+            this.discLabel = discLabel;
             this.mountedFsAddr = mountedFsAddr;
+            this.availableEnergy = availableEnergy;
+            this.mediaIdentity = mediaIdentity;
+        }
+
+        static OpticalDriveSpec empty(String driveAddr, boolean isBurner, boolean guiBusy, String mountedFsAddr,
+            double availableEnergy) {
+            return new OpticalDriveSpec(
+                driveAddr,
+                isBurner,
+                guiBusy,
+                false,
+                false,
+                null,
+                null,
+                0L,
+                false,
+                false,
+                null,
+                null,
+                null,
+                null,
+                mountedFsAddr,
+                availableEnergy,
+                null);
         }
     }
 
@@ -9030,6 +9719,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         final String productId;
         final VmSnapshotStore.BackingKind backingKind;
         final boolean readOnly;
+        String opticalMediaIdentity;
 
         InitialScsiTarget(int target, VirtioScsiDevice.TargetKind kind, VirtioBlockDevice.BlockBackend backend,
             String driveComponentAddr, boolean isOpticalBurner, String fsComponentAddr, String hostPath,
@@ -9061,6 +9751,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         String hostPath;
         long hostFileLen;
         long hostFileMtime;
+        String opticalMediaIdentity;
+        String failedOpticalMediaIdentity;
         String failedHostPath;
         long failedHostFileLen;
         long failedHostFileMtime;

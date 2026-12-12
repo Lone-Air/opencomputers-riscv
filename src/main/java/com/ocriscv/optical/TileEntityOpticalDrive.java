@@ -51,6 +51,7 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
     private boolean addedToNetwork;
     private ItemStack discStack;
     private boolean clientLoaded;
+    private long externalChangeGen;
     private li.cil.oc.api.fs.FileSystem discFs;
     private ManagedEnvironment discEnv;
     private NBTTagCompound pendingDiscNodeNbt;
@@ -78,20 +79,19 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
         return discStack != null;
     }
 
+    public long getExternalChangeGen() {
+        return externalChangeGen;
+    }
+
     /**
-     * Returns the resolved server {@code .iso} {@link File} for the currently inserted disc, or {@code null}
-     * if empty or not backed by a server ISO image.
+     * Returns the resolved server or Linux-burned {@code .iso} {@link File} for the currently inserted disc,
+     * or {@code null} if empty or not backed by an ISO image.
      */
     public File getInsertedIsoFile() {
         if (discStack == null) {
             return null;
         }
-        String isoName = ItemOpticalDisc.getIsoName(discStack);
-        if (isoName == null || isoName.isEmpty()) {
-            return null;
-        }
-        File isoFile = ServerIsoRegistry.resolveIso(isoName);
-        return (isoFile != null && isoFile.isFile()) ? isoFile : null;
+        return ItemOpticalDisc.resolveIsoFile(discStack);
     }
 
     /**
@@ -106,6 +106,7 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
         discStack = null;
         clientLoaded = false;
         pendingDiscNodeNbt = null;
+        externalChangeGen++;
         onDiscStateChanged();
         return removed;
     }
@@ -553,6 +554,7 @@ public class TileEntityOpticalDrive extends TileEntity implements Environment, I
             discStack = null;
         }
         clientLoaded = discStack != null;
+        externalChangeGen++;
         if (worldObj != null && !worldObj.isRemote
             && discStack != null
             && driveNode != null

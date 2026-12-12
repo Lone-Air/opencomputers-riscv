@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -26,14 +27,18 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+
+import javax.imageio.ImageIO;
 
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.player.EntityPlayerMP;
@@ -5926,5 +5931,538 @@ public class ScreenT4Test {
             VirtioInputDevice.VIRTIO_CONFIG_S_ACKNOWLEDGE | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER
                 | VirtioInputDevice.VIRTIO_CONFIG_S_FEATURES_OK
                 | VirtioInputDevice.VIRTIO_CONFIG_S_DRIVER_OK);
+    }
+
+    // -------------------------------------------------------------------------
+    // Tier 4 Connected Textures (CTM) Geometry, Assets & Client Render Sync Tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testConnectedTexturesBackFaceAll12OrientationsAndShapes() {
+        // Verify exact MC 1.7.10 RenderBlocks face UV axes (including DOWN == UP: +U=EAST, +V=SOUTH!)
+        assertEquals(ForgeDirection.NORTH, BlockScreenT4.getFaceTextureEdgeDirection(0, BlockScreenT4.EDGE_TOP));
+        assertEquals(ForgeDirection.EAST, BlockScreenT4.getFaceTextureEdgeDirection(0, BlockScreenT4.EDGE_RIGHT));
+        assertEquals(ForgeDirection.SOUTH, BlockScreenT4.getFaceTextureEdgeDirection(0, BlockScreenT4.EDGE_BOTTOM));
+        assertEquals(ForgeDirection.WEST, BlockScreenT4.getFaceTextureEdgeDirection(0, BlockScreenT4.EDGE_LEFT));
+
+        assertEquals(ForgeDirection.NORTH, BlockScreenT4.getFaceTextureEdgeDirection(1, BlockScreenT4.EDGE_TOP));
+        assertEquals(ForgeDirection.EAST, BlockScreenT4.getFaceTextureEdgeDirection(1, BlockScreenT4.EDGE_RIGHT));
+        assertEquals(ForgeDirection.SOUTH, BlockScreenT4.getFaceTextureEdgeDirection(1, BlockScreenT4.EDGE_BOTTOM));
+        assertEquals(ForgeDirection.WEST, BlockScreenT4.getFaceTextureEdgeDirection(1, BlockScreenT4.EDGE_LEFT));
+
+        assertEquals(ForgeDirection.UP, BlockScreenT4.getFaceTextureEdgeDirection(2, BlockScreenT4.EDGE_TOP));
+        assertEquals(ForgeDirection.WEST, BlockScreenT4.getFaceTextureEdgeDirection(2, BlockScreenT4.EDGE_RIGHT));
+        assertEquals(ForgeDirection.DOWN, BlockScreenT4.getFaceTextureEdgeDirection(2, BlockScreenT4.EDGE_BOTTOM));
+        assertEquals(ForgeDirection.EAST, BlockScreenT4.getFaceTextureEdgeDirection(2, BlockScreenT4.EDGE_LEFT));
+
+        assertEquals(ForgeDirection.UP, BlockScreenT4.getFaceTextureEdgeDirection(3, BlockScreenT4.EDGE_TOP));
+        assertEquals(ForgeDirection.EAST, BlockScreenT4.getFaceTextureEdgeDirection(3, BlockScreenT4.EDGE_RIGHT));
+        assertEquals(ForgeDirection.DOWN, BlockScreenT4.getFaceTextureEdgeDirection(3, BlockScreenT4.EDGE_BOTTOM));
+        assertEquals(ForgeDirection.WEST, BlockScreenT4.getFaceTextureEdgeDirection(3, BlockScreenT4.EDGE_LEFT));
+
+        assertEquals(ForgeDirection.UP, BlockScreenT4.getFaceTextureEdgeDirection(4, BlockScreenT4.EDGE_TOP));
+        assertEquals(ForgeDirection.SOUTH, BlockScreenT4.getFaceTextureEdgeDirection(4, BlockScreenT4.EDGE_RIGHT));
+        assertEquals(ForgeDirection.DOWN, BlockScreenT4.getFaceTextureEdgeDirection(4, BlockScreenT4.EDGE_BOTTOM));
+        assertEquals(ForgeDirection.NORTH, BlockScreenT4.getFaceTextureEdgeDirection(4, BlockScreenT4.EDGE_LEFT));
+
+        assertEquals(ForgeDirection.UP, BlockScreenT4.getFaceTextureEdgeDirection(5, BlockScreenT4.EDGE_TOP));
+        assertEquals(ForgeDirection.NORTH, BlockScreenT4.getFaceTextureEdgeDirection(5, BlockScreenT4.EDGE_RIGHT));
+        assertEquals(ForgeDirection.DOWN, BlockScreenT4.getFaceTextureEdgeDirection(5, BlockScreenT4.EDGE_BOTTOM));
+        assertEquals(ForgeDirection.SOUTH, BlockScreenT4.getFaceTextureEdgeDirection(5, BlockScreenT4.EDGE_LEFT));
+
+        int[][] shapes = new int[][] { { 1, 1 }, { 3, 1 }, { 1, 3 }, { 3, 3 } };
+        Set<Integer> seenMasks = new HashSet<Integer>();
+
+        for (int meta = BlockScreenT4.META_WALL_NORTH; meta <= BlockScreenT4.META_CEIL_EAST; meta++) {
+            ForgeDirection front = BlockScreenT4.getFrontDirection(meta);
+            ForgeDirection right = BlockScreenT4.getRightDirection(meta);
+            ForgeDirection up = BlockScreenT4.getUpDirection(meta);
+            int backSide = front.getOpposite()
+                .ordinal();
+
+            for (int sIdx = 0; sIdx < shapes.length; sIdx++) {
+                int mbW = shapes[sIdx][0];
+                int mbH = shapes[sIdx][1];
+
+                // Build exact 3D world occupancy map for the multiblock
+                Map<String, int[]> worldToLocal = new HashMap<String, int[]>();
+                for (int ly = 0; ly < mbH; ly++) {
+                    for (int lx = 0; lx < mbW; lx++) {
+                        int wx = lx * right.offsetX + ly * up.offsetX;
+                        int wy = lx * right.offsetY + ly * up.offsetY;
+                        int wz = lx * right.offsetZ + ly * up.offsetZ;
+                        worldToLocal.put(wx + "," + wy + "," + wz, new int[] { lx, ly });
+                    }
+                }
+
+                for (int ly = 0; ly < mbH; ly++) {
+                    for (int lx = 0; lx < mbW; lx++) {
+                        int wx = lx * right.offsetX + ly * up.offsetX;
+                        int wy = lx * right.offsetY + ly * up.offsetY;
+                        int wz = lx * right.offsetZ + ly * up.offsetZ;
+
+                        // Non-back faces MUST return 0
+                        for (int side = 0; side < 6; side++) {
+                            if (side != backSide) {
+                                assertEquals(
+                                    "computeBackMask must be 0 on non-back face",
+                                    0,
+                                    BlockScreenT4.computeBackMask(meta, side, lx, ly, mbW, mbH));
+                            }
+                        }
+
+                        int mask = BlockScreenT4.computeBackMask(meta, backSide, lx, ly, mbW, mbH);
+                        assertTrue("Back mask must be in [0..15], got " + mask, mask >= 0 && mask <= 15);
+                        seenMasks.add(Integer.valueOf(mask));
+
+                        // Independently verify every edge bit against actual 3D multiblock neighbor occupancy
+                        for (int edge = BlockScreenT4.EDGE_TOP; edge <= BlockScreenT4.EDGE_LEFT; edge++) {
+                            ForgeDirection edgeDir = BlockScreenT4.getFaceTextureEdgeDirection(backSide, edge);
+                            int nx = wx + edgeDir.offsetX;
+                            int ny = wy + edgeDir.offsetY;
+                            int nz = wz + edgeDir.offsetZ;
+                            int[] neighborLocal = worldToLocal.get(nx + "," + ny + "," + nz);
+                            boolean hasNeighbor = (neighborLocal != null);
+                            boolean bitSet = (mask & (1 << edge)) != 0;
+                            assertEquals(
+                                "Back CTM mismatch meta=" + meta
+                                    + " side="
+                                    + backSide
+                                    + " shape="
+                                    + mbW
+                                    + "x"
+                                    + mbH
+                                    + " local=("
+                                    + lx
+                                    + ","
+                                    + ly
+                                    + ") edge="
+                                    + edge,
+                                hasNeighbor,
+                                bitSet);
+
+                            // Reciprocal seam check: if connected on edge, neighbor MUST connect on opposite edge!
+                            if (hasNeighbor) {
+                                int oppEdge = (edge + 2) & 3;
+                                int neighborMask = BlockScreenT4
+                                    .computeBackMask(meta, backSide, neighborLocal[0], neighborLocal[1], mbW, mbH);
+                                assertTrue(
+                                    "Reciprocal back seam bit must match on neighbor",
+                                    (neighborMask & (1 << oppEdge)) != 0);
+                            }
+                        }
+                    }
+                }
+            }
+            // Out-of-bounds guard
+            assertEquals(0, BlockScreenT4.computeBackMask(meta, backSide, -1, 0, 3, 3));
+            assertEquals(0, BlockScreenT4.computeBackMask(meta, backSide, 3, 0, 3, 3));
+        }
+
+        // All 16 possible 4-bit masks (0..15) must be exercised across 1x1, 3x1, 1x3, 3x3
+        assertEquals("All 16 back CTM bitmasks must be exercised", 16, seenMasks.size());
+    }
+
+    @Test
+    public void testConnectedTexturesSideFacesAll12OrientationsAndShapes() {
+        int[][] shapes = new int[][] { { 1, 1 }, { 3, 1 }, { 1, 3 }, { 3, 3 } };
+        Set<Integer> seenSideKeys = new HashSet<Integer>();
+
+        for (int meta = BlockScreenT4.META_WALL_NORTH; meta <= BlockScreenT4.META_CEIL_EAST; meta++) {
+            ForgeDirection front = BlockScreenT4.getFrontDirection(meta);
+            ForgeDirection back = front.getOpposite();
+            ForgeDirection right = BlockScreenT4.getRightDirection(meta);
+            ForgeDirection up = BlockScreenT4.getUpDirection(meta);
+
+            // Front and back faces MUST return -1
+            assertEquals(-1, BlockScreenT4.computeSideFrontEdge(meta, front.ordinal()));
+            assertEquals(-1, BlockScreenT4.computeSideFrontEdge(meta, back.ordinal()));
+            assertEquals(-1, BlockScreenT4.computeSideTextureKey(meta, front.ordinal(), 0, 0, 3, 3));
+            assertEquals(-1, BlockScreenT4.computeSideTextureKey(meta, back.ordinal(), 0, 0, 3, 3));
+
+            for (int sIdx = 0; sIdx < shapes.length; sIdx++) {
+                int mbW = shapes[sIdx][0];
+                int mbH = shapes[sIdx][1];
+
+                Map<String, int[]> worldToLocal = new HashMap<String, int[]>();
+                for (int ly = 0; ly < mbH; ly++) {
+                    for (int lx = 0; lx < mbW; lx++) {
+                        int wx = lx * right.offsetX + ly * up.offsetX;
+                        int wy = lx * right.offsetY + ly * up.offsetY;
+                        int wz = lx * right.offsetZ + ly * up.offsetZ;
+                        worldToLocal.put(wx + "," + wy + "," + wz, new int[] { lx, ly });
+                    }
+                }
+
+                for (int side = 0; side < 6; side++) {
+                    if (side == front.ordinal() || side == back.ordinal()) {
+                        continue;
+                    }
+                    int frontEdge = BlockScreenT4.computeSideFrontEdge(meta, side);
+                    assertTrue(
+                        "Side frontEdge must be in [0..3] for meta=" + meta + " side=" + side,
+                        frontEdge >= BlockScreenT4.EDGE_TOP && frontEdge <= BlockScreenT4.EDGE_LEFT);
+                    assertEquals(
+                        "Side frontEdge texture direction MUST point strictly toward getFrontDirection(meta)",
+                        front,
+                        BlockScreenT4.getFaceTextureEdgeDirection(side, frontEdge));
+
+                    int negEdge = (frontEdge == BlockScreenT4.EDGE_TOP || frontEdge == BlockScreenT4.EDGE_BOTTOM)
+                        ? BlockScreenT4.EDGE_LEFT
+                        : BlockScreenT4.EDGE_TOP;
+                    int posEdge = (frontEdge == BlockScreenT4.EDGE_TOP || frontEdge == BlockScreenT4.EDGE_BOTTOM)
+                        ? BlockScreenT4.EDGE_RIGHT
+                        : BlockScreenT4.EDGE_BOTTOM;
+                    ForgeDirection negDir = BlockScreenT4.getFaceTextureEdgeDirection(side, negEdge);
+                    ForgeDirection posDir = BlockScreenT4.getFaceTextureEdgeDirection(side, posEdge);
+                    assertEquals("posDir must be exact opposite of negDir", negDir.getOpposite(), posDir);
+                    assertEquals(
+                        "Strip axis must be perpendicular to front",
+                        0,
+                        negDir.offsetX * front.offsetX + negDir.offsetY * front.offsetY
+                            + negDir.offsetZ * front.offsetZ);
+
+                    for (int ly = 0; ly < mbH; ly++) {
+                        for (int lx = 0; lx < mbW; lx++) {
+                            int wx = lx * right.offsetX + ly * up.offsetX;
+                            int wy = lx * right.offsetY + ly * up.offsetY;
+                            int wz = lx * right.offsetZ + ly * up.offsetZ;
+
+                            int key = BlockScreenT4.computeSideTextureKey(meta, side, lx, ly, mbW, mbH);
+                            assertTrue("Side texture key must be in [0..15], got " + key, key >= 0 && key < 16);
+                            assertEquals(frontEdge, key >>> 2);
+                            seenSideKeys.add(Integer.valueOf(key));
+
+                            int stripMask = key & 3;
+                            int[] negNeighbor = worldToLocal
+                                .get((wx + negDir.offsetX) + "," + (wy + negDir.offsetY) + "," + (wz + negDir.offsetZ));
+                            int[] posNeighbor = worldToLocal
+                                .get((wx + posDir.offsetX) + "," + (wy + posDir.offsetY) + "," + (wz + posDir.offsetZ));
+
+                            assertEquals(
+                                "SIDE_CONNECT_NEG mismatch meta=" + meta
+                                    + " side="
+                                    + side
+                                    + " shape="
+                                    + mbW
+                                    + "x"
+                                    + mbH
+                                    + " local=("
+                                    + lx
+                                    + ","
+                                    + ly
+                                    + ")",
+                                negNeighbor != null,
+                                (stripMask & BlockScreenT4.SIDE_CONNECT_NEG) != 0);
+                            assertEquals(
+                                "SIDE_CONNECT_POS mismatch meta=" + meta
+                                    + " side="
+                                    + side
+                                    + " shape="
+                                    + mbW
+                                    + "x"
+                                    + mbH
+                                    + " local=("
+                                    + lx
+                                    + ","
+                                    + ly
+                                    + ")",
+                                posNeighbor != null,
+                                (stripMask & BlockScreenT4.SIDE_CONNECT_POS) != 0);
+
+                            // Reciprocal seam check along the side rail
+                            if (posNeighbor != null) {
+                                int neighborKey = BlockScreenT4
+                                    .computeSideTextureKey(meta, side, posNeighbor[0], posNeighbor[1], mbW, mbH);
+                                assertEquals(
+                                    "Adjacent side block must share identical frontEdge",
+                                    frontEdge,
+                                    neighborKey >>> 2);
+                                assertTrue(
+                                    "Adjacent side block in +strip direction MUST connect on NEG edge",
+                                    (neighborKey & BlockScreenT4.SIDE_CONNECT_NEG) != 0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // All 16 side keys (4 frontEdge orientations x 4 strip masks) must be exercised!
+        assertEquals("All 16 side CTM keys must be exercised across 12 orientations", 16, seenSideKeys.size());
+    }
+
+    @Test
+    public void testConnectedTexturePngAssetsExistValid16x16RgbaAndSeamContinuity() throws Exception {
+        File texDir = new File("src/main/resources/assets/ocriscv/textures/blocks");
+        assertTrue("Block textures directory must exist: " + texDir.getAbsolutePath(), texDir.isDirectory());
+
+        // 1. Existing item/front textures preserved
+        String[] baseNames = new String[] { "screen_t4_front", "screen_t4_front_glass", "screen_t4_side",
+            "screen_t4_back" };
+        for (int i = 0; i < baseNames.length; i++) {
+            File png = new File(texDir, baseNames[i] + ".png");
+            assertTrue("Base texture must exist: " + png.getName(), png.isFile());
+            BufferedImage img = ImageIO.read(png);
+            assertNotNull("Base PNG must decode cleanly: " + png.getName(), img);
+            assertEquals(16, img.getWidth());
+            assertEquals(16, img.getHeight());
+        }
+
+        final int rgbOuter = 0x1C2028;
+        final int rgbGold = 0xE0B648;
+
+        // 2. All 16 back-face CTM textures: 16x16 RGBA PNG (color type 6), accurate outer/connected rims & gold corners
+        for (int mask = 0; mask < BlockScreenT4.BACK_MASK_COUNT; mask++) {
+            File png = new File(texDir, BlockScreenT4.getBackTextureName(mask) + ".png");
+            assertTrue("Back CTM PNG must exist: " + png.getName(), png.isFile());
+            byte[] raw = Files.readAllBytes(png.toPath());
+            assertTrue("Valid PNG header & IHDR length", raw.length > 33);
+            assertEquals("PNG must be RGBA (color type 6): " + png.getName(), 6, raw[25] & 0xFF);
+            BufferedImage img = ImageIO.read(png);
+            assertNotNull("Back CTM PNG must decode cleanly: " + png.getName(), img);
+            assertEquals(16, img.getWidth());
+            assertEquals(16, img.getHeight());
+
+            boolean topC = (mask & BlockScreenT4.CTM_BIT_TOP) != 0;
+            boolean rightC = (mask & BlockScreenT4.CTM_BIT_RIGHT) != 0;
+            boolean botC = (mask & BlockScreenT4.CTM_BIT_BOTTOM) != 0;
+            boolean leftC = (mask & BlockScreenT4.CTM_BIT_LEFT) != 0;
+
+            assertEquals(
+                "Top edge mid-pixel outer rim state for back mask " + mask,
+                !topC,
+                (img.getRGB(8, 0) & 0xFFFFFF) == rgbOuter);
+            assertEquals(
+                "Right edge mid-pixel outer rim state for back mask " + mask,
+                !rightC,
+                (img.getRGB(15, 8) & 0xFFFFFF) == rgbOuter);
+            assertEquals(
+                "Bottom edge mid-pixel outer rim state for back mask " + mask,
+                !botC,
+                (img.getRGB(8, 15) & 0xFFFFFF) == rgbOuter);
+            assertEquals(
+                "Left edge mid-pixel outer rim state for back mask " + mask,
+                !leftC,
+                (img.getRGB(0, 8) & 0xFFFFFF) == rgbOuter);
+
+            // Outer 90-degree corners MUST have Tier 4 gold corner fasteners; connected corners MUST NOT!
+            assertEquals(
+                "Top-left gold corner state for back mask " + mask,
+                !topC && !leftC,
+                (img.getRGB(1, 1) & 0xFFFFFF) == rgbGold);
+            assertEquals(
+                "Top-right gold corner state for back mask " + mask,
+                !topC && !rightC,
+                (img.getRGB(14, 1) & 0xFFFFFF) == rgbGold);
+            assertEquals(
+                "Bottom-left gold corner state for back mask " + mask,
+                !botC && !leftC,
+                (img.getRGB(1, 14) & 0xFFFFFF) == rgbGold);
+            assertEquals(
+                "Bottom-right gold corner state for back mask " + mask,
+                !botC && !rightC,
+                (img.getRGB(14, 14) & 0xFFFFFF) == rgbGold);
+        }
+
+        // 3. All 16 side-face CTM textures: 16x16 RGBA PNG, gold trim aligned with frontEdge & seamless strip ends
+        for (int key = 0; key < BlockScreenT4.SIDE_KEY_COUNT; key++) {
+            File png = new File(texDir, BlockScreenT4.getSideTextureName(key) + ".png");
+            assertTrue("Side CTM PNG must exist: " + png.getName(), png.isFile());
+            byte[] raw = Files.readAllBytes(png.toPath());
+            assertTrue("Valid PNG header & IHDR length", raw.length > 33);
+            assertEquals("PNG must be RGBA (color type 6): " + png.getName(), 6, raw[25] & 0xFF);
+            BufferedImage img = ImageIO.read(png);
+            assertNotNull("Side CTM PNG must decode cleanly: " + png.getName(), img);
+            assertEquals(16, img.getWidth());
+            assertEquals(16, img.getHeight());
+
+            int frontEdge = key >>> 2;
+            int stripMask = key & 3;
+            boolean negC = (stripMask & BlockScreenT4.SIDE_CONNECT_NEG) != 0;
+            boolean posC = (stripMask & BlockScreenT4.SIDE_CONNECT_POS) != 0;
+
+            int goldX;
+            int goldY;
+            int backX;
+            int backY;
+            int negTrimX;
+            int negTrimY;
+            int posTrimX;
+            int posTrimY;
+            if (frontEdge == BlockScreenT4.EDGE_TOP) {
+                goldX = 8;
+                goldY = 1;
+                backX = 8;
+                backY = 15;
+                negTrimX = 0;
+                negTrimY = 1;
+                posTrimX = 15;
+                posTrimY = 1;
+            } else if (frontEdge == BlockScreenT4.EDGE_BOTTOM) {
+                goldX = 8;
+                goldY = 14;
+                backX = 8;
+                backY = 0;
+                negTrimX = 0;
+                negTrimY = 14;
+                posTrimX = 15;
+                posTrimY = 14;
+            } else if (frontEdge == BlockScreenT4.EDGE_LEFT) {
+                goldX = 1;
+                goldY = 8;
+                backX = 15;
+                backY = 8;
+                negTrimX = 1;
+                negTrimY = 0;
+                posTrimX = 1;
+                posTrimY = 15;
+            } else {
+                goldX = 14;
+                goldY = 8;
+                backX = 0;
+                backY = 8;
+                negTrimX = 14;
+                negTrimY = 0;
+                posTrimX = 14;
+                posTrimY = 15;
+            }
+
+            assertEquals(
+                "Gold trim stripe must sit at depth=1 from frontEdge for " + png.getName(),
+                rgbGold,
+                img.getRGB(goldX, goldY) & 0xFFFFFF);
+            assertEquals(
+                "Back outer dark rim must sit at opposite edge from frontEdge for " + png.getName(),
+                rgbOuter,
+                img.getRGB(backX, backY) & 0xFFFFFF);
+            assertEquals(
+                "Connected NEG end must carry continuous gold trim without outer cap for " + png.getName(),
+                negC ? rgbGold : rgbOuter,
+                img.getRGB(negTrimX, negTrimY) & 0xFFFFFF);
+            assertEquals(
+                "Connected POS end must carry continuous gold trim without outer cap for " + png.getName(),
+                posC ? rgbGold : rgbOuter,
+                img.getRGB(posTrimX, posTrimY) & 0xFFFFFF);
+        }
+    }
+
+    @Test
+    public void testClientMultiBlockMergeSplitRotateMarksRenderBoundsDirtyAndRenderLayoutSnapshot() throws Exception {
+        final List<int[]> renderUpdates = new ArrayList<int[]>();
+        DummyClientRenderWorld clientWorld = allocateUninitializedForTest(DummyClientRenderWorld.class);
+        clientWorld.isRemote = true;
+        clientWorld.recordedRanges = renderUpdates;
+
+        Map<String, GridScreenT4> clientGrid = new HashMap<String, GridScreenT4>();
+        GridScreenT4 s00 = new GridScreenT4(clientGrid, 10, 64, 20, BlockScreenT4.META_WALL_SOUTH);
+        GridScreenT4 s10 = new GridScreenT4(clientGrid, 11, 64, 20, BlockScreenT4.META_WALL_SOUTH);
+        GridScreenT4 s20 = new GridScreenT4(clientGrid, 12, 64, 20, BlockScreenT4.META_WALL_SOUTH);
+        s00.setWorldObj(clientWorld);
+        s10.setWorldObj(clientWorld);
+        s20.setWorldObj(clientWorld);
+
+        // Merging on client MUST invoke markBlockRangeForRenderUpdate over the merged multiblock!
+        renderUpdates.clear();
+        s00.checkMultiBlock();
+        assertEquals(3, s00.getMbWidth());
+        assertEquals(1, s00.getMbHeight());
+        assertFalse("Client merge MUST mark chunk range dirty for CTM refresh", renderUpdates.isEmpty());
+        int[] lastMergeRange = renderUpdates.get(renderUpdates.size() - 1);
+        assertEquals(10, lastMergeRange[0]);
+        assertEquals(64, lastMergeRange[1]);
+        assertEquals(20, lastMergeRange[2]);
+        assertEquals(12, lastMergeRange[3]);
+        assertEquals(64, lastMergeRange[4]);
+        assertEquals(20, lastMergeRange[5]);
+
+        // Verify side-effect-free packed render layout snapshot for every block
+        int p0 = s00.getPackedRenderLayout();
+        assertEquals(3, p0 & 0xFF);
+        assertEquals(1, (p0 >>> 8) & 0xFF);
+        assertEquals(0, (p0 >>> 16) & 0xFF);
+        assertEquals(0, (p0 >>> 24) & 0xFF);
+
+        int p2 = s20.getPackedRenderLayout();
+        assertEquals(3, p2 & 0xFF);
+        assertEquals(1, (p2 >>> 8) & 0xFF);
+        assertEquals(2, (p2 >>> 16) & 0xFF);
+        assertEquals(0, (p2 >>> 24) & 0xFF);
+
+        // Verify side-effect-free orientation lookup honors loaded orientation vs world metadata fallback
+        assertEquals(BlockScreenT4.META_WALL_SOUTH, s00.getOrientationMetaSafe(BlockScreenT4.META_WALL_NORTH));
+        TileEntityScreenT4 freshTe = new TileEntityScreenT4();
+        assertEquals(BlockScreenT4.META_FLOOR_EAST, freshTe.getOrientationMetaSafe(BlockScreenT4.META_FLOOR_EAST));
+
+        // Simulate server wrench-rotation packet on s20 -> refreshes stale 3x1 bounds, then re-merge refreshes 2x1!
+        GridScreenT4 serverRot = new GridScreenT4(
+            new HashMap<String, GridScreenT4>(),
+            12,
+            64,
+            20,
+            BlockScreenT4.META_WALL_EAST);
+        renderUpdates.clear();
+        s20.onDataPacket(null, (S35PacketUpdateTileEntity) serverRot.getDescriptionPacket());
+        assertEquals("onDataPacket must mark stale 3x1 render bounds dirty", 1, renderUpdates.size());
+        assertEquals(10, renderUpdates.get(0)[0]);
+        assertEquals(12, renderUpdates.get(0)[3]);
+
+        renderUpdates.clear();
+        s00.checkMultiBlock();
+        s10.checkMultiBlock();
+        s20.checkMultiBlock();
+        assertEquals(2, s00.getMbWidth());
+        assertEquals(1, s20.getMbWidth());
+        assertFalse("Post-split client re-merge MUST mark rebuilt 2x1 bounds dirty", renderUpdates.isEmpty());
+        int[] rebuiltRange = renderUpdates.get(renderUpdates.size() - 1);
+        assertEquals(10, rebuiltRange[0]);
+        assertEquals(11, rebuiltRange[3]);
+    }
+
+    private static final class DummyClientRenderWorld extends World {
+
+        List<int[]> recordedRanges;
+
+        private DummyClientRenderWorld() {
+            super(null, null, (net.minecraft.world.WorldProvider) null, null, null);
+        }
+
+        @Override
+        protected net.minecraft.world.chunk.IChunkProvider createChunkProvider() {
+            return null;
+        }
+
+        @Override
+        protected int func_152379_p() {
+            return 0;
+        }
+
+        @Override
+        public net.minecraft.entity.Entity getEntityByID(int id) {
+            return null;
+        }
+
+        @Override
+        public int getBlockMetadata(int x, int y, int z) {
+            return BlockScreenT4.META_WALL_SOUTH;
+        }
+
+        @Override
+        public net.minecraft.block.Block getBlock(int x, int y, int z) {
+            return net.minecraft.init.Blocks.air;
+        }
+
+        @Override
+        public void func_147453_f(int x, int y, int z, net.minecraft.block.Block block) {}
+
+        @Override
+        public void markBlockRangeForRenderUpdate(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+            if (recordedRanges != null) {
+                recordedRanges.add(new int[] { minX, minY, minZ, maxX, maxY, maxZ });
+            }
+        }
+
+        @Override
+        public void markTileEntityChunkModified(int x, int y, int z, TileEntity te) {}
     }
 }

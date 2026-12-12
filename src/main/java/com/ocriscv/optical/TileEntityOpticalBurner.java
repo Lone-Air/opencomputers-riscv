@@ -19,6 +19,8 @@ import net.minecraft.tileentity.TileEntity;
 import net.minecraft.world.World;
 
 import com.ocriscv.oc.RiscVArchitecture;
+import com.ocriscv.platform.OpticalScsiMediaBackend;
+import com.ocriscv.platform.VirtioOcBridgeDevice;
 
 import li.cil.oc.api.FileSystem;
 import li.cil.oc.api.Network;
@@ -89,11 +91,17 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
     private ManagedEnvironment discEnv;
     private NBTTagCompound pendingDiscNodeNbt;
 
+    /** Server-tick watchdog lease for {@link #scsiBurnActive} so disconnects/crashes cannot leak locks. */
+    public static final int SCSI_BURN_LEASE_TICKS = 40;
+
     private int burnTicksRemaining;
     private int burnTotalTicks;
     private String pendingIsoName;
     private long pendingIsoSize;
     private String lastStatus = "Ready";
+    private volatile boolean scsiBurnActive;
+    private int scsiBurnLeaseTicks;
+    private long externalChangeGen;
 
     // Client-side synchronized state (description packet + container progress bars).
     private boolean clientLoaded;
@@ -127,26 +135,140 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
     }
 
     /**
-     * Returns the resolved server {@code .iso} {@link File} for the currently inserted disc, or {@code null}
-     * if empty or not backed by a server ISO image.
+     * Returns the resolved server or Linux-burned {@code .iso} {@link File} for the currently inserted disc,
+     * or {@code null} if empty or not backed by an ISO image.
      */
     public File getInsertedIsoFile() {
         if (discStack == null) {
             return null;
         }
-        String isoName = ItemOpticalDisc.getIsoName(discStack);
-        if (isoName == null || isoName.isEmpty()) {
-            return null;
+        return ItemOpticalDisc.resolveIsoFile(discStack);
+    }
+
+    /** Monotonic counter incremented strictly on host-side disc/GUI/OC changes (never on SCSI commits). */
+    public long getExternalChangeGen() {
+        return externalChangeGen;
+    }
+
+    /** Returns {@code true} only while a 40-tick GUI/OC server ISO burn is in progress. */
+    public boolean isGuiBurning() {
+        return burnTicksRemaining > 0;
+    }
+
+    /** Returns {@code true} while a RISC-V Linux VM is actively burning via VirtIO-SCSI. */
+    public boolean isScsiBurnActive() {
+        return scsiBurnActive;
+    }
+
+    /** Returns available OC energy for the VirtIO-SCSI burner ledger (server thread only). */
+    public double getAvailableEnergyForScsi() {
+        if (burnerNode == null) {
+            return 0.0D;
         }
-        File isoFile = ServerIsoRegistry.resolveIso(isoName);
-        return (isoFile != null && isoFile.isFile()) ? isoFile : null;
+        double avail = burnerNode.network() != null ? burnerNode.globalBuffer() : burnerNode.localBuffer();
+        return avail > 0.0D ? avail : 0.0D;
+    }
+
+    /** Drains OC power accumulated by the VirtIO-SCSI burner ledger (server thread only). */
+    public void consumePowerForScsi(double amount) {
+        if (burnerNode == null || amount <= 0.0D) {
+            return;
+        }
+        if (!burnerNode.tryChangeBuffer(-amount)) {
+            burnerNode.changeBuffer(-amount);
+        }
+    }
+
+    /** Updates the active SCSI burning visual/lock state on the server thread and refreshes its watchdog lease. */
+    public void setScsiBurnActive(boolean active) {
+        if (active) {
+            this.scsiBurnLeaseTicks = SCSI_BURN_LEASE_TICKS;
+            if (!this.scsiBurnActive) {
+                this.scsiBurnActive = true;
+                this.lastStatus = "Burning (SCSI)...";
+                syncBlockUpdate();
+            }
+        } else {
+            this.scsiBurnLeaseTicks = 0;
+            if (this.scsiBurnActive) {
+                this.scsiBurnActive = false;
+                if ("Burning (SCSI)...".equals(this.lastStatus)) {
+                    this.lastStatus = "Ready";
+                }
+                syncBlockUpdate();
+            }
+        }
+    }
+
+    /**
+     * Applies a deferred {@link OpticalScsiMediaBackend.PendingOpticalCommit} on the Minecraft server
+     * thread: updates disc NBT, cleans up erased {@code .iso} files, remounts {@code discEnv}, and
+     * syncs block state without bumping {@link #externalChangeGen}.
+     */
+    public boolean applyScsiCommitOnServerThread(OpticalScsiMediaBackend.PendingOpticalCommit commit) {
+        if (commit == null || discStack == null || !ItemOpticalDisc.isDisc(discStack)) {
+            return false;
+        }
+        if (ItemOpticalDisc.getDistroId(discStack) != null) {
+            return false;
+        }
+        DiscMediaType mediaType = ItemOpticalDisc.getMediaType(discStack);
+        if (mediaType == null || mediaType.isAlwaysReadOnly()) {
+            return false;
+        }
+        if (commit.erased && !mediaType.isErasable()) {
+            return false;
+        }
+        String currentUuid = ItemOpticalDisc.getUuid(discStack);
+        if (commit.discUuid != null) {
+            if (!commit.discUuid.equals(currentUuid)) {
+                return false;
+            }
+        } else if (currentUuid != null) {
+            return false;
+        }
+        unmountDisc(true);
+        if (commit.erased) {
+            ItemOpticalDisc.clearIsoName(discStack);
+            ItemOpticalDisc.clearBurnedIso(discStack);
+            ItemOpticalDisc.setFinalized(discStack, false);
+            ItemOpticalDisc.setUsedBytes(discStack, 0L);
+            ItemOpticalDisc.setLabel(discStack, null);
+            if (commit.discUuid != null) {
+                ItemOpticalDisc.deleteBurnedIsoFileByUuid(commit.discUuid);
+            } else {
+                ItemOpticalDisc.deleteBurnedIsoFile(discStack);
+            }
+            OpticalDiscArchive archive = ItemOpticalDisc.openArchive(discStack, createDirtyCallback());
+            if (archive != null) {
+                archive.erase();
+                archive.flushToStack();
+                archive.close();
+            }
+            lastStatus = "Disc erased (SCSI)";
+        } else {
+            ItemOpticalDisc.clearIsoName(discStack);
+            ItemOpticalDisc.setBurnedIso(discStack, true);
+            ItemOpticalDisc.setUsedBytes(discStack, commit.writtenBytes);
+            if (commit.finalized) {
+                ItemOpticalDisc.setFinalized(discStack, true);
+            }
+            if (commit.extractedLabel != null && !commit.extractedLabel.isEmpty()) {
+                ItemOpticalDisc.setLabel(discStack, commit.extractedLabel);
+            }
+            lastStatus = commit.finalized ? "Burn complete (Finalized)" : "Burn complete (SCSI)";
+        }
+        mountDisc();
+        markDirty();
+        syncBlockUpdate();
+        return true;
     }
 
     public boolean isBurning() {
         if (worldObj != null && worldObj.isRemote) {
             return clientBurning;
         }
-        return burnTicksRemaining > 0;
+        return burnTicksRemaining > 0 || scsiBurnActive;
     }
 
     public double getEnergyStored() {
@@ -231,11 +353,14 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
             clearBurnState();
             lastStatus = "Burn cancelled";
         }
+        scsiBurnActive = false;
+        scsiBurnLeaseTicks = 0;
         unmountDisc(false);
         ItemStack removed = discStack;
         discStack = null;
         clientLoaded = false;
         pendingDiscNodeNbt = null;
+        externalChangeGen++;
         onDiscStateChanged();
         return removed;
     }
@@ -292,7 +417,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
     }
 
     private String startServerIsoBurnInternal(String isoName) {
-        if (burnTicksRemaining > 0) {
+        if (isBurning()) {
             return "Burner is busy";
         }
         if (discStack == null) {
@@ -311,7 +436,8 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
         }
         if (!type.isErasable()) {
             String existingIso = ItemOpticalDisc.getIsoName(discStack);
-            if ((existingIso != null && !existingIso.isEmpty()) || ItemOpticalDisc.getUsedBytes(discStack) > 0L) {
+            if ((existingIso != null && !existingIso.isEmpty()) || ItemOpticalDisc.hasBurnedIso(discStack)
+                || ItemOpticalDisc.getUsedBytes(discStack) > 0L) {
                 return "Write-once disc already has data";
             }
         }
@@ -362,7 +488,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
     }
 
     private String eraseInternal() {
-        if (burnTicksRemaining > 0) {
+        if (isBurning()) {
             return "Burner is busy";
         }
         if (discStack == null) {
@@ -378,14 +504,20 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
 
         unmountDisc(true);
         ItemOpticalDisc.clearIsoName(discStack);
+        ItemOpticalDisc.deleteBurnedIsoFile(discStack);
+        ItemOpticalDisc.clearBurnedIso(discStack);
+        ItemOpticalDisc.setFinalized(discStack, false);
         OpticalDiscArchive archive = ItemOpticalDisc.openArchive(discStack, createDirtyCallback());
         if (archive != null) {
             archive.erase();
             archive.flushToStack();
             archive.close();
+        } else {
+            ItemOpticalDisc.setUsedBytes(discStack, 0L);
         }
         mountDisc();
 
+        externalChangeGen++;
         lastStatus = "Disc erased";
         markDirty();
         syncBlockUpdate();
@@ -408,7 +540,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
     }
 
     private String finalizeInternal() {
-        if (burnTicksRemaining > 0) {
+        if (isBurning()) {
             return "Burner is busy";
         }
         if (discStack == null) {
@@ -426,19 +558,25 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
         }
 
         unmountDisc(true);
-        OpticalDiscArchive archive = ItemOpticalDisc.openArchive(discStack, createDirtyCallback());
-        if (archive == null) {
-            mountDisc();
-            return "Disc archive unavailable";
+        if (ItemOpticalDisc.hasBurnedIso(discStack) || ItemOpticalDisc.getIsoName(discStack) != null) {
+            ItemOpticalDisc.setFinalized(discStack, true);
+        } else {
+            OpticalDiscArchive archive = ItemOpticalDisc.openArchive(discStack, createDirtyCallback());
+            if (archive == null) {
+                mountDisc();
+                return "Disc archive unavailable";
+            }
+            boolean ok = archive.finalizeDisc();
+            archive.flushToStack();
+            archive.close();
+            if (!ok) {
+                mountDisc();
+                return "Finalize failed";
+            }
         }
-        boolean ok = archive.finalizeDisc();
-        archive.flushToStack();
-        archive.close();
         mountDisc();
 
-        if (!ok) {
-            return "Finalize failed";
-        }
+        externalChangeGen++;
         lastStatus = "Disc finalized";
         markDirty();
         syncBlockUpdate();
@@ -451,7 +589,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
      * @return human-readable status message
      */
     public String ejectFromGui() {
-        if (burnTicksRemaining > 0) {
+        if (isBurning()) {
             lastStatus = "Cannot eject while burning";
             syncBlockUpdate();
             return lastStatus;
@@ -505,6 +643,8 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
         if (type != null && type.isErasable()) {
             ItemOpticalDisc.clearIsoName(discStack);
         }
+        ItemOpticalDisc.deleteBurnedIsoFile(discStack);
+        ItemOpticalDisc.clearBurnedIso(discStack);
         OpticalDiscArchive archive = ItemOpticalDisc.openArchive(discStack, createDirtyCallback());
         if (archive != null) {
             if (type != null && type.isErasable()) {
@@ -519,6 +659,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
         ItemOpticalDisc.setLabel(discStack, stripIsoExt(finishedName));
         mountDisc();
 
+        externalChangeGen++;
         lastStatus = "Burn complete!";
         if (worldObj != null && !worldObj.isRemote) {
             worldObj.playSoundEffect(xCoord + 0.5D, yCoord + 0.5D, zCoord + 0.5D, "random.orb", 0.5F, 1.3F);
@@ -574,9 +715,24 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
         return burnerNode.tryChangeBuffer(-amount);
     }
 
-    private static boolean isRiscVCaller(Context context) {
+    static boolean isRiscVCaller(Context context) {
+        if (context == null) {
+            return false;
+        }
+        Machine machine = null;
         if (context instanceof Machine) {
-            Architecture arch = ((Machine) context).architecture();
+            machine = (Machine) context;
+        } else {
+            machine = VirtioOcBridgeDevice.unwrapMachine(context);
+            if (machine == null) {
+                Node node = context.node();
+                if (node != null && node.host() instanceof Machine) {
+                    machine = (Machine) node.host();
+                }
+            }
+        }
+        if (machine != null) {
+            Architecture arch = machine.architecture();
             return arch instanceof RiscVArchitecture;
         }
         return false;
@@ -615,6 +771,27 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
         if (burnTicksRemaining > 0) {
             tickBurnStep();
         }
+        if (scsiBurnActive) {
+            tickScsiBurnLease();
+        }
+    }
+
+    /** Advances the SCSI burning watchdog lease by one server tick, releasing stale locks automatically. */
+    void tickScsiBurnLease() {
+        if (!scsiBurnActive) {
+            scsiBurnLeaseTicks = 0;
+            return;
+        }
+        if (scsiBurnLeaseTicks > 0) {
+            scsiBurnLeaseTicks--;
+        }
+        if (scsiBurnLeaseTicks <= 0) {
+            scsiBurnActive = false;
+            if ("Burning (SCSI)...".equals(lastStatus)) {
+                lastStatus = "Ready";
+            }
+            syncBlockUpdate();
+        }
     }
 
     /**
@@ -651,6 +828,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
     }
 
     private void teardownNetwork() {
+        setScsiBurnActive(false);
         unmountDisc(false);
         if (burnerNode != null) {
             burnerNode.remove();
@@ -673,6 +851,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
     @Override
     public void onDisconnect(Node node) {
         if (node == burnerNode) {
+            setScsiBurnActive(false);
             unmountDisc(false);
         }
     }
@@ -859,7 +1038,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
     public Packet getDescriptionPacket() {
         NBTTagCompound tag = new NBTTagCompound();
         tag.setBoolean(NBT_LOADED, discStack != null);
-        tag.setBoolean(NBT_BURNING, burnTicksRemaining > 0);
+        tag.setBoolean(NBT_BURNING, isBurning());
         tag.setString(NBT_STATUS, lastStatus != null ? lastStatus : "Ready");
         return new S35PacketUpdateTileEntity(xCoord, yCoord, zCoord, 1, tag);
     }
@@ -970,9 +1149,9 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
             Double.valueOf(burnerNode.globalBuffer()) };
     }
 
-    @Callback(direct = true, doc = "function():boolean -- Returns whether an ISO burn is currently in progress.")
+    @Callback(direct = true, doc = "function():boolean -- Returns whether an ISO or SCSI burn is currently in progress.")
     public Object[] isBurning(Context context, Arguments args) {
-        return new Object[] { Boolean.valueOf(burnTicksRemaining > 0) };
+        return new Object[] { Boolean.valueOf(isBurning()) };
     }
 
     @Callback(direct = true, doc = "function():number -- Returns current burn progress percentage (0..100).")
@@ -1014,7 +1193,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
         if (!isRiscVCaller(context)) {
             return new Object[] { Boolean.FALSE, RISCV_ONLY_ERROR };
         }
-        if (burnTicksRemaining > 0) {
+        if (isBurning()) {
             return new Object[] { Boolean.FALSE, "burner is busy" };
         }
         if (discStack == null) {
@@ -1022,7 +1201,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
         }
         if (requireArchiveWritable) {
             String isoName = ItemOpticalDisc.getIsoName(discStack);
-            if (isoName != null && !isoName.isEmpty()) {
+            if ((isoName != null && !isoName.isEmpty()) || ItemOpticalDisc.hasBurnedIso(discStack)) {
                 return new Object[] { Boolean.FALSE, "disc contains a burned ISO; erase RW disc first" };
             }
         }
@@ -1062,6 +1241,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
             return new Object[] { Boolean.FALSE, "burn failed (invalid path, read-only, or insufficient space)" };
         }
         consumePower(cost);
+        externalChangeGen++;
         lastStatus = "Burned " + path;
         markDirty();
         syncBlockUpdate();
@@ -1098,6 +1278,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
             return new Object[] { Boolean.FALSE, "append failed (invalid path, read-only, or insufficient space)" };
         }
         consumePower(cost);
+        externalChangeGen++;
         lastStatus = "Appended " + path;
         markDirty();
         syncBlockUpdate();
@@ -1132,6 +1313,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
             return new Object[] { Boolean.FALSE, "delete failed (invalid path or read-only)" };
         }
         consumePower(COST_DELETE_FILE);
+        externalChangeGen++;
         lastStatus = "Deleted " + path;
         markDirty();
         syncBlockUpdate();
@@ -1166,6 +1348,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
             return new Object[] { Boolean.FALSE, "mkdir failed (invalid path or read-only)" };
         }
         consumePower(COST_MKDIR);
+        externalChangeGen++;
         lastStatus = "Created dir " + path;
         markDirty();
         syncBlockUpdate();
@@ -1223,7 +1406,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
         direct = false,
         doc = "function():boolean[, string] -- Ejects the inserted disc into the world in front of the burner.")
     public Object[] eject(Context context, Arguments args) {
-        if (burnTicksRemaining > 0) {
+        if (isBurning()) {
             return new Object[] { Boolean.FALSE, "burner is busy" };
         }
         if (discStack == null) {
@@ -1256,7 +1439,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
 
     @Override
     public ItemStack decrStackSize(int slot, int count) {
-        if (slot != 0 || discStack == null || count <= 0 || burnTicksRemaining > 0) {
+        if (slot != 0 || discStack == null || count <= 0 || isBurning()) {
             return null;
         }
         return removeDisc();
@@ -1282,6 +1465,8 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
             clearBurnState();
             lastStatus = "Burn cancelled";
         }
+        scsiBurnActive = false;
+        scsiBurnLeaseTicks = 0;
         unmountDisc(false);
         pendingDiscNodeNbt = null;
         if (stack != null) {
@@ -1291,6 +1476,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
             discStack = null;
         }
         clientLoaded = discStack != null;
+        externalChangeGen++;
         if (worldObj != null && !worldObj.isRemote
             && discStack != null
             && burnerNode != null
@@ -1335,7 +1521,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
 
     @Override
     public boolean isItemValidForSlot(int slot, ItemStack stack) {
-        return slot == 0 && burnTicksRemaining <= 0 && stack != null && ItemOpticalDisc.isDisc(stack);
+        return slot == 0 && !isBurning() && stack != null && ItemOpticalDisc.isDisc(stack);
     }
 
     @Override
@@ -1345,14 +1531,11 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
 
     @Override
     public boolean canInsertItem(int slot, ItemStack stack, int side) {
-        return slot == 0 && burnTicksRemaining <= 0
-            && discStack == null
-            && stack != null
-            && ItemOpticalDisc.isDisc(stack);
+        return slot == 0 && !isBurning() && discStack == null && stack != null && ItemOpticalDisc.isDisc(stack);
     }
 
     @Override
     public boolean canExtractItem(int slot, ItemStack stack, int side) {
-        return slot == 0 && burnTicksRemaining <= 0 && discStack != null;
+        return slot == 0 && !isBurning() && discStack != null;
     }
 }

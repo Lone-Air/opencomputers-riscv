@@ -2700,6 +2700,17 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
      * {@code hologram.setRaw}, {@code transposer.transferFluid}, etc.) from blocking the
      * Minecraft server thread on {@code synchronized(machine)} or freezing the Linux VM.
      */
+    /**
+     * Unwraps the underlying OpenComputers {@link Machine} when {@code context} is a non-locking
+     * {@link BridgeContext} created by {@link VirtioOcBridgeDevice}, or returns {@code null}.
+     */
+    public static Machine unwrapMachine(Context context) {
+        if (context instanceof BridgeContext) {
+            return ((BridgeContext) context).machine;
+        }
+        return null;
+    }
+
     private static final class BridgeContext implements Context {
 
         private final Machine machine;

@@ -1,4 +1,4 @@
-# liboc — OpenComputers RISC-V C11 & Python 3 SDK (v0.14.1)
+# liboc — OpenComputers RISC-V C11 & Python 3 SDK (v0.15.0)
 
 Zero-dependency **pure C11** (`liboc.so.1` / `liboc.a`) and **pure Python 3 stdlib** (`oc` / `oc_gfx`) SDK for unprivileged RISC-V Linux programs running on **OpenComputers RISC-V**:
 
@@ -89,3 +89,34 @@ It updates `/etc/inittab` (`hvc0` getty with `xterm-256color`), adds `hvc0` to `
 - `py_transposer.py [side]` — Stream inventories with `ValueProxy` (`with` auto-dispose, iteration & indexing).
 - `py_geolyzer.py [x z y w d]` — Scan nearby blocks and draw an ASCII hardness slice.
 - `py_gfx_demo.py [--frames N]` — Pure-Python TrueColor 2D animated demo via `oc_gfx.Gfx`.
+- `py_burn.py info|burn|blank|close ...` — Zero-dependency pure-Python 3 Linux `SG_IO` optical disc burner directly on `/dev/sr0` (inspect drive/disc, burn `.iso`, Test Write `--test`, finalize, and erase `-RW` without installing `xorriso`).
+
+## Burning Real Optical Discs from Linux (`/dev/sr0`, MMC-3/5)
+
+Connect an **Optical Disc Burner** (`ocriscv:optical_burner`, supplied with OC power) with a blank `CD-R`/`CD-RW`/`DVD-R`/`DVD-RW`/`EVD-R`/`EVD-RW` disc. Linux exposes it as a writable MMC-3/5 optical burner (`/dev/sr0`, `/sys/block/sr0/ro == 0`), while standard **Optical Drives** (`ocriscv:optical_drive`) remain strictly read-only (`ro == 1`).
+
+### Option 1 — Zero-Dependency Built-In `py_burn.py` (Works Offline!)
+
+```sh
+python3 /mnt/sdk/examples/python/py_burn.py info /dev/sr0
+python3 /mnt/sdk/examples/python/py_burn.py burn my_backup.iso /dev/sr0
+mount -t iso9660 /dev/sr0 /mnt && ls /mnt
+# Rewritable (-RW) discs can be erased and reused:
+umount /mnt && python3 /mnt/sdk/examples/python/py_burn.py blank /dev/sr0
+```
+
+### Option 2 — Standard Linux Tools (`xorriso`, `growisofs`, `wodim`)
+
+```sh
+apk add xorriso
+# Build & burn an ISO 9660 directory directly onto CD/DVD/EVD:
+xorriso -as cdrecord -v dev=/dev/sr0 -eject my_image.iso
+# Or author + burn on the fly:
+xorriso -dev /dev/sr0 -blank as_needed -volid MY_DISC -map /path/to/files / -commit
+mount -t iso9660 /dev/sr0 /mnt
+# DVD/EVD burning with growisofs or CD burning with wodim also work natively:
+growisofs -dvd-compat -Z /dev/sr0=my_image.iso
+wodim dev=/dev/sr0 -v -dao my_image.iso
+```
+
+Burned discs persist across world saves in `<worldSave>/ocriscv/burned_isos/<uuid>.iso` and can be moved into any read-only **Optical Drive** or another computer for Linux `/dev/srX`, OpenComputers Lua/BIOS `Iso9660FileSystem`, or UEFI El Torito booting.

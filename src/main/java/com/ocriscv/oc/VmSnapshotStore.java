@@ -111,7 +111,8 @@ public final class VmSnapshotStore {
         HDD_RAW,
         UNMANAGED_DRIVE,
         FLOPPY,
-        MEMORY_IMG
+        MEMORY_IMG,
+        OPTICAL_BURNER
     }
 
     /**
@@ -134,6 +135,12 @@ public final class VmSnapshotStore {
         public long lastModified;
         public long dataCrc32;
         public boolean hasInlineImage;
+        // Optional v0.15+ optical burner target metadata (omitted in v0.14 snapshots for full backward compatibility).
+        public boolean opticalBurner;
+        public String discMediaType;
+        public String discUuid;
+        public long writtenBytes;
+        public boolean finalized;
 
         public ScsiTargetMeta(int target, String targetKind, BackingKind backingKind, String driveComponentAddr,
             String fsComponentAddr, String hostPath, String volumeLabel, String productId, long capacityBytes,
@@ -178,6 +185,21 @@ public final class VmSnapshotStore {
             tag.setLong("lastModified", lastModified);
             tag.setLong("dataCrc32", dataCrc32);
             tag.setBoolean("hasInlineImage", hasInlineImage);
+            if (opticalBurner) {
+                tag.setBoolean("opticalBurner", true);
+            }
+            if (discMediaType != null) {
+                tag.setString("discMediaType", discMediaType);
+            }
+            if (discUuid != null) {
+                tag.setString("discUuid", discUuid);
+            }
+            if (writtenBytes > 0L) {
+                tag.setLong("writtenBytes", writtenBytes);
+            }
+            if (finalized) {
+                tag.setBoolean("finalized", true);
+            }
             if (senseState != null) {
                 tag.setTag("senseState", senseState);
             }
@@ -209,6 +231,11 @@ public final class VmSnapshotStore {
             meta.lastModified = tag.getLong("lastModified");
             meta.dataCrc32 = tag.getLong("dataCrc32");
             meta.hasInlineImage = tag.getBoolean("hasInlineImage");
+            meta.opticalBurner = tag.hasKey("opticalBurner") && tag.getBoolean("opticalBurner");
+            meta.discMediaType = tag.hasKey("discMediaType") ? tag.getString("discMediaType") : null;
+            meta.discUuid = tag.hasKey("discUuid") ? tag.getString("discUuid") : null;
+            meta.writtenBytes = tag.hasKey("writtenBytes") ? tag.getLong("writtenBytes") : 0L;
+            meta.finalized = tag.hasKey("finalized") && tag.getBoolean("finalized");
             return meta;
         }
     }
