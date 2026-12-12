@@ -14,6 +14,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
@@ -22,16 +23,32 @@ import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.CompressedStreamTools;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.network.NetworkSystem;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.util.IProgressUpdate;
+import net.minecraft.world.World;
+import net.minecraft.world.WorldServer;
+import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.gen.ChunkProviderServer;
+import net.minecraftforge.event.world.WorldEvent;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
 import org.junit.After;
 import org.junit.Assume;
 import org.junit.Before;
@@ -49,6 +66,7 @@ import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioScsiDevice;
 
+import cpw.mods.fml.common.gameevent.TickEvent;
 import li.cil.oc.api.fs.FileSystem;
 import li.cil.oc.api.fs.Handle;
 import li.cil.oc.api.fs.Mode;
@@ -103,6 +121,7 @@ public class VmSnapshotTest {
         snapshotDir = new File(new File(tempDir, "ocriscv"), "snapshots");
         VmSnapshotStore.setSnapshotDirOverrideForTest(snapshotDir);
         OcRiscVMod.setServerStoppingForTest(false);
+        OcRiscVMod.setMinecraftServerTerminatingOverrideForTest(null);
         RiscVArchitecture.endAutosaveCooperativeYield();
 
         savedNativeAccel = OcRiscVConfig.enableNativeAccelerator;
@@ -117,6 +136,7 @@ public class VmSnapshotTest {
     @After
     public void tearDown() {
         OcRiscVMod.setServerStoppingForTest(false);
+        OcRiscVMod.setMinecraftServerTerminatingOverrideForTest(null);
         VmSnapshotStore.setSnapshotDirOverrideForTest(null);
         RiscVArchitecture.endAutosaveCooperativeYield();
         RiscVArchitecture.setServerTickConsoleFlushActive(savedServerTickFlush);
@@ -1343,6 +1363,893 @@ public class VmSnapshotTest {
     }
 
     // -------------------------------------------------------------------------
+    // 8. Bug #5 Shutdown / Unload / Quiesce / Thread-Safety / Diagnostics Tests (RC#1..RC#6)
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testPauseOrAutosaveThenServerStopMarksCleanVmChunkAndRestoresLiveState() throws Exception {
+        OcRiscVConfig.enableNativeAccelerator = false;
+
+        final String machineUuid = "vm-rc1-pause-stop";
+        final String hddAddr = "hdd-rc1-pause";
+        final int ramSize = 16 * 1024 * 1024;
+        final long markerAddr = RamMemory.RAM_BASE + (5L * 1024L * 1024L);
+        final long markerVal = 0xCAFE_1001_BEEF_2002L;
+        final File snapFile = new File(snapshotDir, machineUuid + ".ocsnap");
+
+        File ocHddDir = new File(new File(tempDir, "opencomputers"), hddAddr);
+        assertTrue(ocHddDir.mkdirs());
+
+        FakeWorldServer world = createFakeWorldServer(1000L);
+        Chunk vmChunk = world.addChunk(2, 3, true); // hasEntities=true, like a chunk with player/items
+        Chunk unrelatedChunk = world.addChunk(10, 10, false);
+
+        SnapSimEnv env1 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env1.setHostLocation(world, 36.5D, 64.0D, 52.5D); // chunk (2, 3)
+        env1.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+        env1.addHostFilesystem(hddAddr, ocHddDir, 4L * 1024L * 1024L, "rc1-hdd");
+
+        RiscVArchitecture arch1 = env1.createArch(ramSize);
+        assertTrue(arch1.initialize());
+        world.bindChunkVm(2, 3, arch1);
+        long savedPc;
+        try {
+            bootArchIntoLinux(arch1, 20);
+            assertTrue(arch1.isLinuxMode());
+            assertEquals(1, arch1.getVirtioBlockCount());
+            arch1.getCpu()
+                .getRam()
+                .write64(markerAddr, markerVal);
+            savedPc = arch1.getCpu()
+                .getPc();
+
+            // Step A: Simulate SP ESC pause-save or DedicatedServer /save-all while serverStopping == false.
+            vmChunk.isModified = true;
+            unrelatedChunk.isModified = false;
+            OcRiscVMod.setServerStoppingForTest(false);
+            world.theChunkProviderServer.saveChunks(true, null);
+
+            NBTTagCompound pauseSavedNbt = world.getSavedChunkNbt(2, 3);
+            assertNotNull("Pause/autosave must serialize dirty VM chunk", pauseSavedNbt);
+            assertTrue(
+                "Routine pause/autosave must write coldBootOnReload=true",
+                pauseSavedNbt.getCompoundTag("ocRiscV")
+                    .getBoolean("coldBootOnReload"));
+            assertFalse("Routine pause/autosave must NOT write .ocsnap", snapFile.exists());
+            assertFalse("Chunk isModified must be cleared after pause/autosave", vmChunk.isModified);
+            assertFalse(
+                "Chunk.needsSaving(true) must now be false (exact RC#1 bug precondition!)",
+                vmChunk.needsSaving(true));
+
+            // Step B: Simulate ESC -> "Save and Quit" or /stop with ZERO ticks in between!
+            OcRiscVMod mod = new OcRiscVMod();
+            mod.onServerStopping(null);
+            assertTrue("onServerStopping must mark serverStopping=true", OcRiscVMod.isServerStopping());
+            assertTrue("onServerStopping must re-dirty active VM chunk (isModified=true)", vmChunk.isModified);
+            assertTrue("Re-dirtied VM chunk must now satisfy Chunk.needsSaving(true)", vmChunk.needsSaving(true));
+            assertFalse("Unrelated clean non-VM chunk must stay clean", unrelatedChunk.isModified);
+
+            int savesBeforeStop = world.getSaveCount(2, 3);
+            world.theChunkProviderServer.saveChunks(true, null);
+            assertEquals("stopServer saveChunks MUST re-save the VM chunk", savesBeforeStop + 1, world.getSaveCount(2, 3));
+            assertEquals("Unrelated clean chunk must not be saved", 0, world.getSaveCount(10, 10));
+
+            NBTTagCompound stopSavedNbt = world.getSavedChunkNbt(2, 3);
+            NBTTagCompound root = stopSavedNbt.getCompoundTag("ocRiscV");
+            assertFalse("Shutdown save must write coldBootOnReload=false", root.getBoolean("coldBootOnReload"));
+            assertTrue("Shutdown save must write extSnapId", root.hasKey("extSnapId"));
+            assertTrue("Shutdown save must write extSnapFile", root.hasKey("extSnapFile"));
+            assertTrue("Shutdown save must write .ocsnap on disk", snapFile.isFile());
+            assertTrue("Shutdown chunk NBT must stay < 20 KiB", serializedNbtSize(stopSavedNbt) < MAX_CHUNK_NBT_BYTES);
+            mod.onServerStopped(null);
+            assertFalse("onServerStopped must clear serverStopping", OcRiscVMod.isServerStopping());
+        } finally {
+            OcRiscVMod.setServerStoppingForTest(false);
+            arch1.close();
+        }
+
+        // Step C: Reload into a fresh VM -> live PC, RAM marker, and .svhd disk restore with zero cold-boot!
+        SnapSimEnv env2 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env2.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+        env2.addHostFilesystem(hddAddr, ocHddDir, 4L * 1024L * 1024L, "rc1-hdd");
+        RiscVArchitecture arch2 = env2.createArch(ramSize);
+        assertTrue(arch2.initialize());
+        try {
+            arch2.load(world.getSavedChunkNbt(2, 3));
+            assertTrue("Reloaded VM must resume initialized without cold boot", arch2.isInitialized());
+            assertTrue("Reloaded VM must resume in linuxMode", arch2.isLinuxMode());
+            assertEquals(1, arch2.getVirtioBlockCount());
+            assertEquals(
+                savedPc,
+                arch2.getCpu()
+                    .getPc());
+            assertEquals(
+                markerVal,
+                arch2.getCpu()
+                    .getRam()
+                    .read64(markerAddr));
+            assertFalse(".ocsnap must be consumed upon live restore", snapFile.exists());
+        } finally {
+            arch2.close();
+        }
+    }
+
+    @Test
+    public void testDirectStopServerWithoutFmlEventSavesSnapshotsAndWorldUnloadSafetyNet() throws Exception {
+        OcRiscVConfig.enableNativeAccelerator = false;
+
+        // Part A: Verify OcRiscVMod.isMinecraftServerTerminating(MinecraftServer) against MC 1.7.10 lifecycle states.
+        assertFalse("null server (unit tests) must NEVER report terminating", OcRiscVMod.isMinecraftServerTerminating(null));
+        FakeMinecraftServer liveSrv = createFakeMinecraftServer(true, false, true);
+        assertFalse(
+            "Startup / running server (serverRunning=true, serverStopped=false, net.isAlive=true) must NOT report terminating",
+            OcRiscVMod.isMinecraftServerTerminating(liveSrv));
+        FakeMinecraftServer initShutdownSrv = createFakeMinecraftServer(false, false, true);
+        assertTrue(
+            "Server after initiateShutdown() (!serverRunning) MUST report terminating",
+            OcRiscVMod.isMinecraftServerTerminating(initShutdownSrv));
+        FakeMinecraftServer sigtermSrv = createFakeMinecraftServer(true, false, false);
+        assertTrue(
+            "Direct stopServer() (SIGTERM: serverRunning=true, net.isAlive=false) MUST report terminating",
+            OcRiscVMod.isMinecraftServerTerminating(sigtermSrv));
+        FakeMinecraftServer stoppedSrv = createFakeMinecraftServer(true, true, true);
+        assertTrue("Stopped server (serverStopped=true) MUST report terminating", OcRiscVMod.isMinecraftServerTerminating(stoppedSrv));
+
+        // Verify ConsoleTickHandler.onServerTick(END) NEVER clears cooperative yield while terminating,
+        // and onServerAboutToStart/onServerStarting cleanly reset serverStopping=false.
+        OcRiscVMod mod = new OcRiscVMod();
+        OcRiscVMod.setServerStoppingForTest(true);
+        mod.onServerAboutToStart(null);
+        assertFalse("onServerAboutToStart must reset serverStopping=false", OcRiscVMod.isServerStopping());
+        OcRiscVMod.setServerStoppingForTest(true);
+        mod.onServerStarting(null);
+        assertFalse("onServerStarting must reset serverStopping=false", OcRiscVMod.isServerStopping());
+
+        OcRiscVMod.setServerStoppingForTest(false);
+        RiscVArchitecture.beginAutosaveCooperativeYield(5_000_000_000L);
+        OcRiscVMod.setMinecraftServerTerminatingOverrideForTest(Boolean.TRUE);
+        new OcRiscVMod.ConsoleTickHandler().onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.END));
+        assertTrue(
+            "ConsoleTickHandler END must NEVER clear yield while server is terminating",
+            RiscVArchitecture.isAutosaveYieldActive());
+        OcRiscVMod.setMinecraftServerTerminatingOverrideForTest(null);
+        new OcRiscVMod.ConsoleTickHandler().onServerTick(new TickEvent.ServerTickEvent(TickEvent.Phase.END));
+        assertFalse(
+            "ConsoleTickHandler END must clear autosave yield once server is running normally",
+            RiscVArchitecture.isAutosaveYieldActive());
+
+        // Part B: End-to-end SIGTERM direct stopServer() bypassing FMLServerStoppingEvent with a CLEAN VM chunk!
+        final String machineUuid = "vm-rc2-sigterm";
+        final int ramSize = 16 * 1024 * 1024;
+        final long markerAddr = RamMemory.RAM_BASE + (5L * 1024L * 1024L);
+        final long markerVal = 0x5167_E400_DEAD_C0DEL;
+        final File snapFile = new File(snapshotDir, machineUuid + ".ocsnap");
+
+        FakeWorldServer world = createFakeWorldServer(2000L);
+        Chunk vmChunk = world.addChunk(0, 0, false);
+        Chunk cleanOtherChunk = world.addChunk(4, 4, false);
+
+        SnapSimEnv env1 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env1.setHostLocation(world, 8.5D, 64.0D, 8.5D);
+        env1.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+
+        RiscVArchitecture arch1 = env1.createArch(ramSize);
+        assertTrue(arch1.initialize());
+        world.bindChunkVm(0, 0, arch1);
+        try {
+            bootArchIntoLinux(arch1, 20);
+            dirtyPages(
+                arch1.getCpu()
+                    .getRam(),
+                48,
+                0x5167_0001L);
+            arch1.getCpu()
+                .getRam()
+                .write64(markerAddr, markerVal);
+
+            // Prior routine autosave left coldBootOnReload=true and chunk clean (needsSaving(true)==false).
+            vmChunk.isModified = true;
+            world.theChunkProviderServer.saveChunks(true, null);
+            assertTrue(
+                world.getSavedChunkNbt(0, 0)
+                    .getCompoundTag("ocRiscV")
+                    .getBoolean("coldBootOnReload"));
+            assertFalse(vmChunk.needsSaving(true));
+            assertFalse(snapFile.exists());
+
+            // Now SIGTERM hits: FMLServerStoppingEvent is NEVER fired (serverStopping stays false!),
+            // only NetworkSystem.isAlive becomes false inside stopServer()!
+            OcRiscVMod.setServerStoppingForTest(false);
+            OcRiscVMod.setMinecraftServerTerminatingOverrideForTest(Boolean.TRUE);
+            assertTrue("isServerStopping() must detect direct stopServer() termination", OcRiscVMod.isServerStopping());
+
+            // stopServer() calls saveAllWorlds(false) -> skips clean vmChunk!
+            int savesBeforeStop = world.getSaveCount(0, 0);
+            world.theChunkProviderServer.saveChunks(true, null);
+            assertEquals("Clean chunk was skipped by saveAllWorlds", savesBeforeStop, world.getSaveCount(0, 0));
+            assertFalse("Snapshot not yet written before WorldEvent.Unload safety net", snapFile.exists());
+
+            // stopServer() then posts WorldEvent.Unload (BEFORE OC dispose() & worldserver.flush())!
+            new OcRiscVMod.VmLifecycleHandler().onWorldUnload(new WorldEvent.Unload(world));
+
+            assertEquals("WorldEvent.Unload safety net MUST force-save unsaved VM chunk", savesBeforeStop + 1, world.getSaveCount(0, 0));
+            assertEquals("Unrelated clean non-VM chunk must NOT be re-saved", 0, world.getSaveCount(4, 4));
+            assertFalse(cleanOtherChunk.isModified);
+            assertTrue("WorldEvent.Unload safety net must write .ocsnap before close()", snapFile.isFile());
+            assertTrue(arch1.isSnapshotWrittenThisLifecycle());
+        } finally {
+            OcRiscVMod.setMinecraftServerTerminatingOverrideForTest(null);
+            arch1.close();
+        }
+
+        // Reload from the chunk NBT updated by WorldEvent.Unload -> live restore succeeds!
+        SnapSimEnv env2 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env2.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+        RiscVArchitecture arch2 = env2.createArch(ramSize);
+        assertTrue(arch2.initialize());
+        try {
+            arch2.load(world.getSavedChunkNbt(0, 0));
+            assertTrue("SIGTERM safety-net snapshot must restore live state", arch2.isInitialized());
+            assertTrue(arch2.isLinuxMode());
+            assertEquals(
+                markerVal,
+                arch2.getCpu()
+                    .getRam()
+                    .read64(markerAddr));
+            assertFalse(".ocsnap must be consumed upon live restore", snapFile.exists());
+        } finally {
+            arch2.close();
+        }
+    }
+
+    @Test
+    public void testDimensionUnloadWithoutServerStopWritesSnapshotBeforeDispose() throws Exception {
+        OcRiscVConfig.enableNativeAccelerator = false;
+
+        final String machineUuid = "vm-rc3-dim-unload";
+        final int ramSize = 16 * 1024 * 1024;
+        final long markerAddr = RamMemory.RAM_BASE + (5L * 1024L * 1024L);
+        final long markerVal = 0xD111_0007_AABB_CCDDL;
+        final File snapFile = new File(snapshotDir, machineUuid + ".ocsnap");
+
+        // Server stays running throughout (serverStopping=false, terminating=false, pendingUnloadSnapshot=false)!
+        OcRiscVMod.setServerStoppingForTest(false);
+        OcRiscVMod.setMinecraftServerTerminatingOverrideForTest(null);
+
+        FakeWorldServer dimWorld = createFakeWorldServer(3500L);
+        Chunk vmChunk = dimWorld.addChunk(-3, 5, true);
+        dimWorld.addChunk(1, 1, false);
+
+        SnapSimEnv env1 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env1.setHostLocation(dimWorld, -40.25D, 72.0D, 88.75D); // chunk (-3, 5)
+        env1.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+
+        RiscVArchitecture arch1 = env1.createArch(ramSize);
+        assertTrue(arch1.initialize());
+        dimWorld.bindChunkVm(-3, 5, arch1);
+        try {
+            bootArchIntoLinux(arch1, 20);
+            dirtyPages(
+                arch1.getCpu()
+                    .getRam(),
+                48,
+                0xD111_0007L);
+            arch1.getCpu()
+                .getRam()
+                .write64(markerAddr, markerVal);
+            assertFalse(OcRiscVMod.isServerStopping());
+            assertFalse(arch1.isPendingUnloadSnapshot());
+
+            // Simulate DimensionManager.unloadWorlds():
+            // 1. w.saveAllChunks(true, null) writes coldBootOnReload=true (server is NOT stopping).
+            vmChunk.isModified = true;
+            dimWorld.theChunkProviderServer.saveChunks(true, null);
+            assertTrue(
+                dimWorld.getSavedChunkNbt(-3, 5)
+                    .getCompoundTag("ocRiscV")
+                    .getBoolean("coldBootOnReload"));
+            assertFalse(snapFile.exists());
+            assertFalse(vmChunk.needsSaving(true));
+
+            // 2. MinecraftForge.EVENT_BUS.post(new WorldEvent.Unload(w)) — HIGH priority safety net runs BEFORE OC dispose()!
+            new OcRiscVMod.VmLifecycleHandler().onWorldUnload(new WorldEvent.Unload(dimWorld));
+
+            assertTrue("Dimension unload safety net must create .ocsnap", snapFile.isFile());
+            NBTTagCompound updatedNbt = dimWorld.getSavedChunkNbt(-3, 5);
+            NBTTagCompound root = updatedNbt.getCompoundTag("ocRiscV");
+            assertFalse("Updated dimension chunk NBT must clear coldBootOnReload", root.getBoolean("coldBootOnReload"));
+            assertTrue("Updated dimension chunk NBT must carry extSnapId", root.hasKey("extSnapId"));
+            assertEquals("Non-VM clean chunk in unloading dimension must stay untouched", 0, dimWorld.getSaveCount(1, 1));
+
+            // Re-running safety net after snapshot already written must be a fast 0-chunk no-op.
+            assertEquals(0, RiscVArchitecture.ensureExternalSnapshotsSavedForUnloadingWorld(dimWorld));
+        } finally {
+            // 3. OC EventHandler$.onWorldUnload -> TileEntity.dispose() -> arch1.close()
+            arch1.close();
+        }
+
+        // Reload dimension later -> live VM state resumes cleanly without reboot!
+        SnapSimEnv env2 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env2.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+        RiscVArchitecture arch2 = env2.createArch(ramSize);
+        assertTrue(arch2.initialize());
+        try {
+            arch2.load(dimWorld.getSavedChunkNbt(-3, 5));
+            assertTrue("Dimension-reloaded VM must resume initialized", arch2.isInitialized());
+            assertTrue(arch2.isLinuxMode());
+            assertEquals(
+                markerVal,
+                arch2.getCpu()
+                    .getRam()
+                    .read64(markerAddr));
+            assertFalse(".ocsnap must be consumed upon dimension reload", snapFile.exists());
+        } finally {
+            arch2.close();
+        }
+    }
+
+    @Test
+    public void testShutdownQuiescesRunThreadedBeyondTenSecondYieldWithoutDiskMutation() throws Exception {
+        OcRiscVConfig.enableNativeAccelerator = false;
+
+        final String machineUuid = "vm-rc4-quiesce";
+        final String hddAddr = "hdd-rc4-quiesce";
+        final int ramSize = 16 * 1024 * 1024;
+        File ocHddDir = new File(new File(tempDir, "opencomputers"), hddAddr);
+        assertTrue(ocHddDir.mkdirs());
+        File disksDir = new File(new File(tempDir, "ocriscv"), "disks");
+        assertTrue(disksDir.mkdirs());
+        File svhdFile = new File(disksDir, hddAddr + ".svhd");
+        try (SparseDiskBlockBackend initDisk = new SparseDiskBlockBackend(svhdFile, 4L * 1024L * 1024L, false)) {
+            byte[] sec = new byte[512];
+            sec[0] = 0x33;
+            initDisk.write(0L, sec, 0, sec.length);
+            initDisk.flushSync();
+        }
+
+        SnapSimEnv env = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env.addHostFilesystem(hddAddr, ocHddDir, 4L * 1024L * 1024L, "rc4-hdd");
+        env.addMemoryKernelFs("fs-k", buildBusyCounterLinuxImage());
+
+        RiscVArchitecture arch = env.createArch(ramSize);
+        assertTrue(arch.initialize());
+        try {
+            bootArchIntoLinux(arch, 20);
+            assertTrue(arch.isLinuxMode());
+            assertEquals(1, arch.getVirtioBlockCount());
+
+            // Let a timed cooperative yield expire completely (simulating >10s multi-VM shutdown!).
+            RiscVArchitecture.beginAutosaveCooperativeYield(1_000_000L); // 1ms
+            Thread.sleep(15L);
+            assertFalse("Timed yield must expire when server is NOT stopping", RiscVArchitecture.isAutosaveYieldActive());
+
+            // Now enter server shutdown: isAutosaveYieldActive() must stay true indefinitely even with expired deadline!
+            OcRiscVMod.setServerStoppingForTest(true);
+            assertTrue(
+                "isAutosaveYieldActive() must return true while isServerStopping() even after yield deadline expires",
+                RiscVArchitecture.isAutosaveYieldActive());
+
+            long pcBefore = arch.getCpu()
+                .getPc();
+            long regBefore = arch.getCpu()
+                .getReg(6); // t1 loop counter
+            long svhdLenBefore = svhdFile.length();
+            long svhdMtimeBefore = svhdFile.lastModified();
+
+            for (int i = 0; i < 5; i++) {
+                ExecutionResult r1 = arch.runThreaded(false);
+                assertTrue("runThreaded(false) during shutdown must return Sleep", r1 instanceof ExecutionResult.Sleep);
+                assertEquals(
+                    "runThreaded(false) during shutdown must return Sleep(1), never Sleep(0) busy-spin",
+                    1,
+                    ((ExecutionResult.Sleep) r1).ticks);
+
+                ExecutionResult r2 = arch.runThreaded(true);
+                assertTrue("runThreaded(true) during shutdown must return Sleep", r2 instanceof ExecutionResult.Sleep);
+                assertEquals(1, ((ExecutionResult.Sleep) r2).ticks);
+            }
+
+            assertEquals(
+                "CPU PC must NOT advance during shutdown quiesce",
+                pcBefore,
+                arch.getCpu()
+                    .getPc());
+            assertEquals(
+                "Guest counter register must NOT mutate during shutdown quiesce",
+                regBefore,
+                arch.getCpu()
+                    .getReg(6));
+            assertEquals(".svhd length must NOT change during shutdown quiesce", svhdLenBefore, svhdFile.length());
+            assertEquals(".svhd mtime must NOT change during shutdown quiesce", svhdMtimeBefore, svhdFile.lastModified());
+
+            // Also verify SIGTERM path (serverStopping=false, minecraftServerTerminating=true) quiesces identically!
+            OcRiscVMod.setServerStoppingForTest(false);
+            OcRiscVMod.setMinecraftServerTerminatingOverrideForTest(Boolean.TRUE);
+            assertTrue(RiscVArchitecture.isAutosaveYieldActive());
+            ExecutionResult rSigterm = arch.runThreaded(false);
+            assertTrue(rSigterm instanceof ExecutionResult.Sleep);
+            assertEquals(1, ((ExecutionResult.Sleep) rSigterm).ticks);
+            assertEquals(
+                pcBefore,
+                arch.getCpu()
+                    .getPc());
+        } finally {
+            OcRiscVMod.setServerStoppingForTest(false);
+            OcRiscVMod.setMinecraftServerTerminatingOverrideForTest(null);
+            arch.close();
+        }
+    }
+
+    @Test
+    public void testDeferredRestoreRunsStrictlyOnServerThreadWithMultiTickCrossChunkGraceWindow() throws Exception {
+        OcRiscVConfig.enableNativeAccelerator = false;
+
+        final String machineUuid = "vm-rc5-deferred-thread";
+        final int ramSize = 16 * 1024 * 1024;
+        final long markerAddr = RamMemory.RAM_BASE + (5L * 1024L * 1024L);
+        final long markerVal = 0x5555_AAAA_1234_9876L;
+        final File snapFile = new File(snapshotDir, machineUuid + ".ocsnap");
+        final File isoFile = new File(tempDir, "rc5_cross_chunk.iso");
+        try (FileOutputStream fos = new FileOutputStream(isoFile)) {
+            fos.write(new byte[8192]);
+        }
+        final byte[] unmanagedData = new byte[64 * 1024];
+        unmanagedData[0] = 0x42;
+        unmanagedData[511] = (byte) 0x99;
+
+        NBTTagCompound savedNbt = new NBTTagCompound();
+
+        // Phase 1: Boot VM with Optical Drive (ISO) + OC Floppy + Unmanaged OC Drive, then write shutdown snapshot!
+        SnapSimEnv env1 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env1.addMemoryKernelFs("fs-kernel", buildUartSpinLinuxImage());
+        env1.addOpticalDrive("opt-rc5", new SnapOpticalDrive(isoFile, "fs-iso-rc5"));
+        env1.addHostFilesystem("fs-iso-rc5", new File(tempDir, "rc5_iso_fs"), 0L, "iso-rc5");
+        env1.addHostFilesystem("fs-floppy-rc5", new File(tempDir, "rc5_floppy"), 512L * 1024L, "floppy-rc5");
+        env1.addUnmanagedDrive("drv-unmanaged-rc5", unmanagedData, false);
+
+        RiscVArchitecture arch1 = env1.createArch(ramSize);
+        assertTrue(arch1.initialize());
+        try {
+            bootArchIntoLinux(arch1, 20);
+            assertTrue(arch1.isLinuxMode());
+            assertEquals("Unmanaged drive must attach on VirtIO-Blk", 1, arch1.getVirtioBlockCount());
+            assertNotNull("VirtIO-SCSI must attach for optical + floppy", arch1.getVirtioScsi());
+            assertNotNull(
+                arch1.getVirtioScsi()
+                    .getTarget(0));
+            assertNotNull(
+                arch1.getVirtioScsi()
+                    .getTarget(VirtioScsiDevice.FLOPPY_TARGET_START));
+
+            arch1.getCpu()
+                .getRam()
+                .write64(markerAddr, markerVal);
+            OcRiscVMod.setServerStoppingForTest(true);
+            arch1.save(savedNbt);
+            OcRiscVMod.setServerStoppingForTest(false);
+            assertTrue("Shutdown .ocsnap must exist", snapFile.isFile());
+        } finally {
+            OcRiscVMod.setServerStoppingForTest(false);
+            arch1.close();
+        }
+
+        // Phase 2: Load with network==null (simulating Case.readFromNBTForServer before OC network connect)
+        // AND test snapDir==null deferral on non-final load()!
+        final List<Thread> restoreThreads = new CopyOnWriteArrayList<Thread>();
+        SnapSimEnv env2 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env2.setNetworkConnected(false);
+        env2.addMemoryKernelFs("fs-kernel", buildUartSpinLinuxImage());
+
+        final RiscVArchitecture arch2 = env2.createArchWithRestoreSpy(ramSize, restoreThreads);
+        assertTrue(arch2.initialize());
+        try {
+            // 2a. Verify snapDir==null on !finalAttempt defers cleanly instead of cold-booting!
+            VmSnapshotStore.setSnapshotDirOverrideForTest(null);
+            arch2.load(savedNbt);
+            assertTrue("Missing snapDir on non-final load() must defer", arch2.hasPendingExternalSnapshot());
+            assertFalse(arch2.isInitialized());
+            assertTrue(".ocsnap must remain untouched on disk", snapFile.isFile());
+
+            // Restore snapshot dir, keep network==null -> onConnect() still defers for missing peripherals.
+            VmSnapshotStore.setSnapshotDirOverrideForTest(snapshotDir);
+            arch2.onConnect();
+            assertTrue("load/onConnect without external peripherals must stay deferred", arch2.hasPendingExternalSnapshot());
+            assertFalse(arch2.isInitialized());
+            assertTrue(snapFile.isFile());
+
+            // 2b. Simulate 3 ticks where OC worker thread runs runThreaded() while adjacent-chunk peripherals
+            // are STILL not connected! Verify runThreaded() NEVER invokes tryRestorePendingExternalSnapshot!
+            final Thread serverThread = Thread.currentThread();
+            for (int tick = 0; tick < 3; tick++) {
+                int callsBeforeWorker = restoreThreads.size();
+                ExecutionResult res = runOnNamedWorkerThread("OC-Worker-RC5-" + tick, new WorkerCallable() {
+
+                    @Override
+                    public ExecutionResult call() {
+                        return arch2.runThreaded(false);
+                    }
+                });
+                assertTrue(
+                    "runThreaded() with pending snapshot MUST return SynchronizedCall, got " + res,
+                    res instanceof ExecutionResult.SynchronizedCall);
+                assertEquals(
+                    "runThreaded() on OC worker thread MUST NEVER invoke tryRestorePendingExternalSnapshot()",
+                    callsBeforeWorker,
+                    restoreThreads.size());
+
+                // MC server thread executes runSynchronized() -> defers cleanly!
+                arch2.runSynchronized();
+                assertEquals("runSynchronized() must invoke restore on server thread", callsBeforeWorker + 1, restoreThreads.size());
+                assertEquals(serverThread, restoreThreads.get(restoreThreads.size() - 1));
+                assertTrue("Snapshot must stay pending during grace window tick " + tick, arch2.hasPendingExternalSnapshot());
+                assertTrue(".ocsnap must NOT be deleted during grace window", snapFile.isFile());
+
+                // Worker return must sleep 1 tick between retries (zero off-thread restore calls!).
+                int callsBeforeReturn = restoreThreads.size();
+                ExecutionResult afterSync = runOnNamedWorkerThread("OC-Worker-RC5-Ret-" + tick, new WorkerCallable() {
+
+                    @Override
+                    public ExecutionResult call() {
+                        return arch2.runThreaded(true);
+                    }
+                });
+                assertTrue(afterSync instanceof ExecutionResult.Sleep);
+                assertEquals(1, ((ExecutionResult.Sleep) afterSync).ticks);
+                assertEquals(callsBeforeReturn, restoreThreads.size());
+            }
+
+            // 2c. After 3 ticks, adjacent-chunk peripherals join the OC network!
+            env2.setNetworkConnected(true);
+            env2.addOpticalDrive("opt-rc5", new SnapOpticalDrive(isoFile, "fs-iso-rc5"));
+            env2.addHostFilesystem("fs-iso-rc5", new File(tempDir, "rc5_iso_fs"), 0L, "iso-rc5");
+            env2.addHostFilesystem("fs-floppy-rc5", new File(tempDir, "rc5_floppy"), 512L * 1024L, "floppy-rc5");
+            env2.addUnmanagedDrive("drv-unmanaged-rc5", unmanagedData, false);
+
+            int callsBeforeFinalWorker = restoreThreads.size();
+            ExecutionResult reqSync = runOnNamedWorkerThread("OC-Worker-RC5-Connect", new WorkerCallable() {
+
+                @Override
+                public ExecutionResult call() {
+                    return arch2.runThreaded(false);
+                }
+            });
+            assertTrue(reqSync instanceof ExecutionResult.SynchronizedCall);
+            assertEquals(callsBeforeFinalWorker, restoreThreads.size());
+
+            // Server thread completes live restore cleanly!
+            arch2.runSynchronized();
+            assertFalse("Deferred snapshot must be cleared upon live restore", arch2.hasPendingExternalSnapshot());
+            assertTrue("VM must resume live with ZERO cold-boot", arch2.isInitialized());
+            assertTrue(arch2.isLinuxMode());
+            assertEquals(
+                markerVal,
+                arch2.getCpu()
+                    .getRam()
+                    .read64(markerAddr));
+            assertFalse(".ocsnap must be consumed upon live restore", snapFile.exists());
+
+            // Every single tryRestorePendingExternalSnapshot invocation must have run on the server thread!
+            for (int i = 0; i < restoreThreads.size(); i++) {
+                assertEquals(
+                    "tryRestorePendingExternalSnapshot MUST run strictly on MC server thread",
+                    serverThread,
+                    restoreThreads.get(i));
+            }
+
+            // Zero __snapshot_mismatch__: live SCSI sync must keep optical drive & ISO media intact!
+            arch2.syncScsiStorageOnServerThread(true);
+            assertNotNull(arch2.getVirtioScsi());
+            assertNotNull(
+                arch2.getVirtioScsi()
+                    .getTarget(0));
+            assertTrue(
+                "Optical ISO media must remain mounted with zero __snapshot_mismatch__",
+                arch2.getVirtioScsi()
+                    .getTarget(0)
+                    .hasMedia());
+            assertNotNull(
+                arch2.getVirtioScsi()
+                    .getTarget(VirtioScsiDevice.FLOPPY_TARGET_START));
+            assertEquals(1, arch2.getVirtioBlockCount());
+
+            // Re-save snapshot from arch2 so Phase 3 can verify genuine missing peripheral expiry!
+            savedNbt = new NBTTagCompound();
+            OcRiscVMod.setServerStoppingForTest(true);
+            arch2.save(savedNbt);
+            OcRiscVMod.setServerStoppingForTest(false);
+            assertTrue(snapFile.isFile());
+        } finally {
+            OcRiscVMod.setServerStoppingForTest(false);
+            arch2.close();
+        }
+
+        // Phase 3: Genuine permanently missing peripheral after grace window -> clean cold-boot & stale .ocsnap deleted!
+        SnapSimEnv env3 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env3.addMemoryKernelFs("fs-kernel", buildUartSpinLinuxImage());
+        // Intentionally NEVER attach drv-unmanaged-rc5 or fs-floppy-rc5!
+        RiscVArchitecture arch3 = env3.createArch(ramSize);
+        assertTrue(arch3.initialize());
+        try {
+            arch3.load(savedNbt);
+            assertTrue(arch3.hasPendingExternalSnapshot());
+            assertTrue(snapFile.isFile());
+
+            for (int tick = 0; tick < RiscVArchitecture.MAX_DEFERRED_SNAPSHOT_RESTORE_TICKS; tick++) {
+                ExecutionResult r = arch3.runThreaded(false);
+                assertTrue(r instanceof ExecutionResult.SynchronizedCall);
+                arch3.runSynchronized();
+                assertTrue("Must remain pending during grace tick " + tick, arch3.hasPendingExternalSnapshot());
+                ExecutionResult sleep = arch3.runThreaded(true);
+                assertTrue(sleep instanceof ExecutionResult.Sleep);
+                assertEquals(1, ((ExecutionResult.Sleep) sleep).ticks);
+            }
+
+            // Final attempt (tick == MAX_DEFERRED_SNAPSHOT_RESTORE_TICKS): must reject & delete stale .ocsnap!
+            ExecutionResult finalCall = arch3.runThreaded(false);
+            assertTrue(finalCall instanceof ExecutionResult.SynchronizedCall);
+            arch3.runSynchronized();
+            assertFalse("Pending snapshot must clear after grace window expiry", arch3.hasPendingExternalSnapshot());
+            assertFalse("VM must reset to initialized=false for clean cold-boot", arch3.isInitialized());
+            assertFalse("Stale .ocsnap must be deleted after grace window expiry", snapFile.exists());
+
+            // Very next worker step cleanly cold-boots into Linux!
+            bootArchIntoLinux(arch3, 20);
+            assertTrue("VM must cleanly cold-boot after permanent peripheral loss", arch3.isLinuxMode());
+        } finally {
+            arch3.close();
+        }
+    }
+
+    @Test
+    public void testRackServerHostDiagnosticWarningsAndWorldRelocationFallback() throws Exception {
+        OcRiscVConfig.enableNativeAccelerator = false;
+
+        final int ramSize = 16 * 1024 * 1024;
+        final long markerAddr = RamMemory.RAM_BASE + (5L * 1024L * 1024L);
+
+        // Part A: Verify BOTH Case-like and non-TileEntity Rack/Server-like MachineHosts work in
+        // markAllActiveVmChunksModifiedForShutdown() AND ensureExternalSnapshotsSavedForUnloadingWorld()!
+        FakeWorldServer world = createFakeWorldServer(5000L);
+        Chunk caseChunk = world.addChunk(2, -2, false); // x=35.5 -> 2, z=-18.2 -> floor=-19 -> >>4 = -2
+        Chunk rackChunk = world.addChunk(-1, 3, false); // x=-5.0 -> -1, z=48.0 -> 3
+
+        SnapSimEnv caseEnv = new SnapSimEnv(
+            "vm-rc6-case",
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        caseEnv.setHostLocation(world, 35.5D, 64.0D, -18.2D);
+        caseEnv.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+
+        SnapSimEnv rackEnv = new SnapSimEnv(
+            "vm-rc6-rack-server",
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        rackEnv.setHostLocation(world, -5.0D, 70.0D, 48.0D);
+        rackEnv.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+
+        RiscVArchitecture caseArch = caseEnv.createArch(ramSize);
+        RiscVArchitecture rackArch = rackEnv.createArch(ramSize);
+        assertTrue(caseArch.initialize());
+        assertTrue(rackArch.initialize());
+        world.bindChunkVm(2, -2, caseArch);
+        world.bindChunkVm(-1, 3, rackArch);
+        try {
+            bootArchIntoLinux(caseArch, 20);
+            bootArchIntoLinux(rackArch, 20);
+
+            // 1. markAllActiveVmChunksModifiedForShutdown() must dirty BOTH Case and Rack/Server chunks.
+            caseChunk.isModified = false;
+            rackChunk.isModified = false;
+            int marked = RiscVArchitecture.markAllActiveVmChunksModifiedForShutdown();
+            assertTrue("Expected at least 2 marked chunks (Case + Rack/Server), got " + marked, marked >= 2);
+            assertTrue("Case chunk must be marked modified", caseChunk.isModified);
+            assertTrue("Rack/Server chunk must be marked modified", rackChunk.isModified);
+
+            // 2. Reset chunks clean and verify WorldEvent.Unload safety net writes .ocsnap for BOTH hosts!
+            caseChunk.isModified = false;
+            rackChunk.isModified = false;
+            OcRiscVMod.setServerStoppingForTest(false);
+            new OcRiscVMod.VmLifecycleHandler().onWorldUnload(new WorldEvent.Unload(world));
+
+            assertTrue("Case .ocsnap must exist", new File(snapshotDir, "vm-rc6-case.ocsnap").isFile());
+            assertTrue("Rack/Server .ocsnap must exist", new File(snapshotDir, "vm-rc6-rack-server.ocsnap").isFile());
+            assertTrue(
+                world.getSavedChunkNbt(-1, 3)
+                    .getCompoundTag("ocRiscV")
+                    .hasKey("extSnapId"));
+        } finally {
+            caseArch.close();
+            rackArch.close();
+        }
+
+        // Part B: Verify missing backing file logs a clear WARN diagnostic (no silent failure!).
+        final String warnUuid = "vm-rc6-warn-missing";
+        final String warnHddAddr = "hdd-rc6-missing";
+        File warnOcDir = new File(new File(tempDir, "opencomputers"), warnHddAddr);
+        assertTrue(warnOcDir.mkdirs());
+        File warnSvhd = new File(new File(new File(tempDir, "ocriscv"), "disks"), warnHddAddr + ".svhd");
+
+        SnapSimEnv warnEnv = new SnapSimEnv(
+            warnUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        warnEnv.addHostFilesystem(warnHddAddr, warnOcDir, 4L * 1024L * 1024L, "warn-hdd");
+        warnEnv.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+
+        final List<String> capturedWarnings = new CopyOnWriteArrayList<String>();
+        org.apache.logging.log4j.core.Logger coreLogger = (org.apache.logging.log4j.core.Logger) OcRiscVMod.LOG;
+        AbstractAppender warnCapture = new AbstractAppender("VmSnapshotTestWarnCapture", null, null) {
+
+            @Override
+            public void append(LogEvent event) {
+                if (event != null && event.getLevel() != null && event.getLevel().isAtLeastAsSpecificAs(Level.WARN)) {
+                    capturedWarnings.add(event.getMessage().getFormattedMessage());
+                }
+            }
+        };
+        warnCapture.start();
+        coreLogger.addAppender(warnCapture);
+        RiscVArchitecture warnArch = warnEnv.createArch(ramSize);
+        assertTrue(warnArch.initialize());
+        try {
+            bootArchIntoLinux(warnArch, 20);
+            assertEquals(1, warnArch.getVirtioBlockCount());
+            assertTrue("Expected .svhd to exist before deletion", warnSvhd.isFile());
+
+            // Delete the .svhd file out from under the VM right before shutdown save!
+            assertTrue(warnSvhd.delete());
+            NBTTagCompound failedNbt = new NBTTagCompound();
+            OcRiscVMod.setServerStoppingForTest(true);
+            warnArch.save(failedNbt);
+            OcRiscVMod.setServerStoppingForTest(false);
+
+            assertTrue(
+                "Missing backing file must cleanly fall back to coldBootOnReload=true",
+                failedNbt.getCompoundTag("ocRiscV")
+                    .getBoolean("coldBootOnReload"));
+            boolean sawMissingBackingWarn = false;
+            for (int i = 0; i < capturedWarnings.size(); i++) {
+                String msg = capturedWarnings.get(i);
+                if (msg.contains("backing file missing") && msg.contains(warnHddAddr + ".svhd")) {
+                    sawMissingBackingWarn = true;
+                    break;
+                }
+            }
+            assertTrue(
+                "Expected clear WARN log describing missing backing file, got: " + capturedWarnings,
+                sawMissingBackingWarn);
+        } finally {
+            OcRiscVMod.setServerStoppingForTest(false);
+            coreLogger.removeAppender(warnCapture);
+            warnCapture.stop();
+            warnArch.close();
+        }
+
+        // Part C: World-folder relocation fallback (world_A -> world_B) + legacy path fallback + traversal guard!
+        File worldA = new File(tempDir, "world_A");
+        File worldB = new File(tempDir, "world_B");
+        File snapDirA = new File(new File(worldA, "ocriscv"), "snapshots");
+        File snapDirB = new File(new File(worldB, "ocriscv"), "snapshots");
+        File ocDirA = new File(new File(worldA, "opencomputers"), "hdd-reloc");
+        assertTrue(ocDirA.mkdirs());
+        File burnedIsoDirA = new File(new File(worldA, "ocriscv"), "burned_isos");
+        assertTrue(burnedIsoDirA.mkdirs());
+        File isoA = new File(burnedIsoDirA, "reloc_disc.iso");
+        try (FileOutputStream fos = new FileOutputStream(isoA)) {
+            fos.write(new byte[8192]);
+        }
+
+        final String relocUuid = "vm-rc6-reloc";
+        final long relocMarker = 0x7E10_CA7E_55AA_9911L;
+        NBTTagCompound relocNbt = new NBTTagCompound();
+        VmSnapshotStore.setSnapshotDirOverrideForTest(snapDirA);
+
+        SnapSimEnv envA = new SnapSimEnv(
+            relocUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        envA.addHostFilesystem("hdd-reloc", ocDirA, 4L * 1024L * 1024L, "reloc-hdd");
+        envA.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+        envA.addOpticalDrive("opt-reloc", new SnapOpticalDrive(isoA, "fs-iso-reloc"));
+        envA.addHostFilesystem("fs-iso-reloc", new File(worldA, "opencomputers/fs-iso-reloc"), 0L, "iso-reloc");
+
+        RiscVArchitecture archA = envA.createArch(ramSize);
+        assertTrue(archA.initialize());
+        try {
+            bootArchIntoLinux(archA, 20);
+            assertEquals(1, archA.getVirtioBlockCount());
+            archA.getCpu()
+                .getRam()
+                .write64(markerAddr, relocMarker);
+            OcRiscVMod.setServerStoppingForTest(true);
+            archA.save(relocNbt);
+            OcRiscVMod.setServerStoppingForTest(false);
+            assertTrue(new File(snapDirA, relocUuid + ".ocsnap").isFile());
+        } finally {
+            OcRiscVMod.setServerStoppingForTest(false);
+            archA.close();
+        }
+
+        // Move the ENTIRE world save folder from world_A -> world_B (all old absolute paths now gone!).
+        Files.move(worldA.toPath(), worldB.toPath());
+        assertFalse("Original world_A folder must no longer exist", worldA.exists());
+        assertTrue("Relocated snapshot must exist in world_B", new File(snapDirB, relocUuid + ".ocsnap").isFile());
+
+        File svhdB = new File(new File(new File(worldB, "ocriscv"), "disks"), "hdd-reloc.svhd");
+        File isoB = new File(new File(new File(worldB, "ocriscv"), "burned_isos"), "reloc_disc.iso");
+        assertTrue(svhdB.isFile());
+        assertTrue(isoB.isFile());
+
+        // Verify legacy .ocsnap fallback (worldRelPath==null) AND path-traversal rejection!
+        String oldAbsSvhd = new File(new File(new File(worldA, "ocriscv"), "disks"), "hdd-reloc.svhd")
+            .getAbsolutePath();
+        File legacyResolved = VmSnapshotStore.resolveHostBackingFile(oldAbsSvhd, null, snapDirB);
+        assertNotNull(legacyResolved);
+        assertEquals(svhdB.getCanonicalPath(), legacyResolved.getCanonicalPath());
+        File outsideFile = new File(tempDir, "outside_secret.txt");
+        try (FileOutputStream fos = new FileOutputStream(outsideFile)) {
+            fos.write("secret".getBytes(StandardCharsets.US_ASCII));
+        }
+        File traversalAttempt = VmSnapshotStore
+            .resolveHostBackingFile("/nonexistent/path.svhd", "../outside_secret.txt", snapDirB);
+        assertFalse(
+            "Relative traversal outside worldSaveDir MUST be rejected",
+            traversalAttempt != null && traversalAttempt.isFile());
+
+        // Restore VM from relocated world_B -> live RAM, .svhd, and optical ISO all resume seamlessly!
+        VmSnapshotStore.setSnapshotDirOverrideForTest(snapDirB);
+        SnapSimEnv envB = new SnapSimEnv(
+            relocUuid,
+            RiscVArchitecture.LINUX_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        envB.addHostFilesystem("hdd-reloc", new File(worldB, "opencomputers/hdd-reloc"), 4L * 1024L * 1024L, "reloc-hdd");
+        envB.addMemoryKernelFs("fs-k", buildUartSpinLinuxImage());
+        envB.addOpticalDrive("opt-reloc", new SnapOpticalDrive(isoB, "fs-iso-reloc"));
+        envB.addHostFilesystem("fs-iso-reloc", new File(worldB, "opencomputers/fs-iso-reloc"), 0L, "iso-reloc");
+
+        RiscVArchitecture archB = envB.createArch(ramSize);
+        assertTrue(archB.initialize());
+        try {
+            archB.load(relocNbt);
+            assertTrue("Relocated world_B snapshot MUST restore cleanly without cold-boot", archB.isInitialized());
+            assertTrue(archB.isLinuxMode());
+            assertEquals(1, archB.getVirtioBlockCount());
+            assertEquals(
+                relocMarker,
+                archB.getCpu()
+                    .getRam()
+                    .read64(markerAddr));
+            assertFalse(new File(snapDirB, relocUuid + ".ocsnap").exists());
+
+            // Live optical sync on relocated world_B must match cleanly with zero __snapshot_mismatch__!
+            archB.syncScsiStorageOnServerThread(true);
+            assertNotNull(archB.getVirtioScsi());
+            assertTrue(
+                "Relocated optical ISO must remain mounted cleanly",
+                archB.getVirtioScsi()
+                    .getTarget(0)
+                    .hasMedia());
+        } finally {
+            archB.close();
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
@@ -1451,6 +2358,296 @@ public class VmSnapshotTest {
         return buf.array();
     }
 
+    /** Minimal valid RISC-V Linux Image that increments register t1 (x6) continuously without WFI. */
+    private static byte[] buildBusyCounterLinuxImage() {
+        ByteBuffer buf = ByteBuffer.allocate(256)
+            .order(ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(0x00, 0x0400_006F); // jal x0, +64
+        buf.putLong(0x08, 0x0020_0000L);
+        buf.putLong(0x10, 0x0001_0000L);
+        buf.putLong(0x18, 0L);
+        buf.putInt(0x20, 0x0000_0002);
+        buf.putInt(0x30, 0x5643_5352);
+        buf.putInt(0x38, 0x0543_5352);
+
+        int pc = 0x40;
+        buf.putInt(pc, 0x0013_0313); // addi t1, t1, 1
+        pc += 4;
+        buf.putInt(pc, 0xFFDFF06F); // jal x0, -4 (tight busy counter)
+        return buf.array();
+    }
+
+    private interface WorkerCallable {
+
+        ExecutionResult call();
+    }
+
+    private static ExecutionResult runOnNamedWorkerThread(String threadName, final WorkerCallable action)
+        throws Exception {
+        final AtomicReference<ExecutionResult> out = new AtomicReference<ExecutionResult>();
+        final AtomicReference<Throwable> err = new AtomicReference<Throwable>();
+        Thread worker = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                try {
+                    out.set(action.call());
+                } catch (Throwable t) {
+                    err.set(t);
+                }
+            }
+        }, threadName);
+        worker.start();
+        worker.join(10_000L);
+        assertFalse("Worker thread timed out: " + threadName, worker.isAlive());
+        if (err.get() != null) {
+            if (err.get() instanceof Exception) {
+                throw (Exception) err.get();
+            }
+            if (err.get() instanceof Error) {
+                throw (Error) err.get();
+            }
+            throw new RuntimeException(err.get());
+        }
+        return out.get();
+    }
+
+    private static sun.misc.Unsafe getUnsafe() throws Exception {
+        Field f = sun.misc.Unsafe.class.getDeclaredField("theUnsafe");
+        f.setAccessible(true);
+        return (sun.misc.Unsafe) f.get(null);
+    }
+
+    private static FakeWorldServer createFakeWorldServer(long totalWorldTime) throws Exception {
+        sun.misc.Unsafe unsafe = getUnsafe();
+        FakeWorldServer world = (FakeWorldServer) unsafe.allocateInstance(FakeWorldServer.class);
+        world.isRemote = false;
+        world.totalWorldTime = totalWorldTime;
+        world.chunksByKey = new HashMap<Long, Chunk>();
+        world.vmsByChunkKey = new HashMap<Long, List<RiscVArchitecture>>();
+        world.savedNbtByChunkKey = new HashMap<Long, NBTTagCompound>();
+        world.saveCountByChunkKey = new HashMap<Long, Integer>();
+
+        FakeChunkProviderServer cps = (FakeChunkProviderServer) unsafe.allocateInstance(FakeChunkProviderServer.class);
+        cps.owner = world;
+        world.theChunkProviderServer = cps;
+        world.setChunkProviderField(cps);
+        return world;
+    }
+
+    private static FakeMinecraftServer createFakeMinecraftServer(boolean running, boolean stopped, boolean netAlive)
+        throws Exception {
+        sun.misc.Unsafe unsafe = getUnsafe();
+        FakeMinecraftServer srv = (FakeMinecraftServer) unsafe.allocateInstance(FakeMinecraftServer.class);
+        srv.running = running;
+        srv.stopped = stopped;
+        NetworkSystem net = (NetworkSystem) unsafe.allocateInstance(NetworkSystem.class);
+        net.isAlive = netAlive;
+        srv.netSystem = net;
+        return srv;
+    }
+
+    private static final class FakeMinecraftServer extends MinecraftServer {
+
+        boolean running;
+        boolean stopped;
+        NetworkSystem netSystem;
+
+        private FakeMinecraftServer() {
+            super(null, null);
+        }
+
+        @Override
+        public boolean isServerRunning() {
+            return running;
+        }
+
+        @Override
+        public boolean isServerStopped() {
+            return stopped;
+        }
+
+        @Override
+        public NetworkSystem func_147137_ag() {
+            return netSystem;
+        }
+
+        @Override
+        protected boolean startServer() {
+            return false;
+        }
+
+        @Override
+        public boolean canStructuresSpawn() {
+            return false;
+        }
+
+        @Override
+        public net.minecraft.world.WorldSettings.GameType getGameType() {
+            return null;
+        }
+
+        @Override
+        public net.minecraft.world.EnumDifficulty func_147135_j() {
+            return null;
+        }
+
+        @Override
+        public boolean isHardcore() {
+            return false;
+        }
+
+        @Override
+        public int getOpPermissionLevel() {
+            return 0;
+        }
+
+        @Override
+        public boolean func_152363_m() {
+            return false;
+        }
+
+        @Override
+        public boolean isDedicatedServer() {
+            return true;
+        }
+
+        @Override
+        public boolean isCommandBlockEnabled() {
+            return false;
+        }
+
+        @Override
+        public String shareToLAN(net.minecraft.world.WorldSettings.GameType type, boolean allowCheats) {
+            return null;
+        }
+    }
+
+    private static final class FakeWorldServer extends WorldServer {
+
+        long totalWorldTime;
+        Map<Long, Chunk> chunksByKey;
+        Map<Long, List<RiscVArchitecture>> vmsByChunkKey;
+        Map<Long, NBTTagCompound> savedNbtByChunkKey;
+        Map<Long, Integer> saveCountByChunkKey;
+
+        private FakeWorldServer() {
+            super(null, null, null, 0, null, null);
+        }
+
+        void setChunkProviderField(net.minecraft.world.chunk.IChunkProvider provider) throws Exception {
+            Field f = World.class.getDeclaredField("chunkProvider");
+            f.setAccessible(true);
+            f.set(this, provider);
+        }
+
+        private static long chunkKey(int cx, int cz) {
+            return (((long) cx) << 32) | (cz & 0xFFFF_FFFFL);
+        }
+
+        Chunk addChunk(int cx, int cz, boolean hasEntities) throws Exception {
+            sun.misc.Unsafe unsafe = getUnsafe();
+            Chunk chunk = (Chunk) unsafe.allocateInstance(Chunk.class);
+            Field worldField = Chunk.class.getDeclaredField("worldObj");
+            worldField.setAccessible(true);
+            worldField.set(chunk, this);
+            Field xField = Chunk.class.getDeclaredField("xPosition");
+            xField.setAccessible(true);
+            xField.setInt(chunk, cx);
+            Field zField = Chunk.class.getDeclaredField("zPosition");
+            zField.setAccessible(true);
+            zField.setInt(chunk, cz);
+            chunk.hasEntities = hasEntities;
+            chunk.isModified = false;
+            chunk.lastSaveTime = 0L;
+            chunksByKey.put(Long.valueOf(chunkKey(cx, cz)), chunk);
+            return chunk;
+        }
+
+        void bindChunkVm(int cx, int cz, RiscVArchitecture arch) {
+            long key = chunkKey(cx, cz);
+            List<RiscVArchitecture> list = vmsByChunkKey.get(Long.valueOf(key));
+            if (list == null) {
+                list = new ArrayList<RiscVArchitecture>();
+                vmsByChunkKey.put(Long.valueOf(key), list);
+            }
+            list.add(arch);
+        }
+
+        NBTTagCompound getSavedChunkNbt(int cx, int cz) {
+            return savedNbtByChunkKey.get(Long.valueOf(chunkKey(cx, cz)));
+        }
+
+        int getSaveCount(int cx, int cz) {
+            Integer c = saveCountByChunkKey.get(Long.valueOf(chunkKey(cx, cz)));
+            return (c != null) ? c.intValue() : 0;
+        }
+
+        @Override
+        public long getTotalWorldTime() {
+            return totalWorldTime;
+        }
+
+        @Override
+        public Chunk getChunkFromChunkCoords(int cx, int cz) {
+            return chunksByKey.get(Long.valueOf(chunkKey(cx, cz)));
+        }
+
+        @Override
+        public net.minecraft.world.chunk.IChunkProvider getChunkProvider() {
+            return this.theChunkProviderServer;
+        }
+    }
+
+    private static final class FakeChunkProviderServer extends ChunkProviderServer {
+
+        FakeWorldServer owner;
+
+        private FakeChunkProviderServer() {
+            super(null, null, null);
+        }
+
+        @Override
+        public boolean chunkExists(int cx, int cz) {
+            return owner.chunksByKey.containsKey(Long.valueOf(FakeWorldServer.chunkKey(cx, cz)));
+        }
+
+        @Override
+        public Chunk provideChunk(int cx, int cz) {
+            return owner.chunksByKey.get(Long.valueOf(FakeWorldServer.chunkKey(cx, cz)));
+        }
+
+        @Override
+        public boolean canSave() {
+            return true;
+        }
+
+        @Override
+        public boolean saveChunks(boolean saveAll, IProgressUpdate progress) {
+            List<Chunk> chunks = new ArrayList<Chunk>(owner.chunksByKey.values());
+            for (int i = 0; i < chunks.size(); i++) {
+                Chunk chunk = chunks.get(i);
+                if (chunk.needsSaving(saveAll)) {
+                    chunk.lastSaveTime = owner.getTotalWorldTime();
+                    long key = FakeWorldServer.chunkKey(chunk.xPosition, chunk.zPosition);
+                    List<RiscVArchitecture> vms = owner.vmsByChunkKey.get(Long.valueOf(key));
+                    if (vms != null) {
+                        for (int j = 0; j < vms.size(); j++) {
+                            NBTTagCompound nbt = new NBTTagCompound();
+                            vms.get(j)
+                                .save(nbt);
+                            owner.savedNbtByChunkKey.put(Long.valueOf(key), nbt);
+                        }
+                    }
+                    Integer prev = owner.saveCountByChunkKey.get(Long.valueOf(key));
+                    owner.saveCountByChunkKey.put(Long.valueOf(key), Integer.valueOf((prev != null ? prev.intValue() : 0) + 1));
+                    chunk.isModified = false;
+                }
+            }
+            return true;
+        }
+    }
+
     private static void deleteDir(File f) {
         if (f == null || !f.exists()) {
             return;
@@ -1478,6 +2675,11 @@ public class VmSnapshotTest {
         private final Node machineNode;
         private final MachineHost host;
         private final Machine machine;
+        private volatile boolean networkConnected = true;
+        private World hostWorld;
+        private double hostX;
+        private double hostY;
+        private double hostZ;
 
         SnapSimEnv(String machineUuid, byte[] eepromBytes) {
             this.machineUuid = machineUuid;
@@ -1512,7 +2714,7 @@ public class VmSnapshotTest {
                             return SnapSimEnv.this.machineUuid;
                         }
                         if ("network".equals(name)) {
-                            return network;
+                            return networkConnected ? network : null;
                         }
                         return defaultReturn(method.getReturnType());
                     }
@@ -1525,8 +2727,21 @@ public class VmSnapshotTest {
 
                     @Override
                     public Object invoke(Object proxy, Method method, Object[] args) {
-                        if ("internalComponents".equals(method.getName())) {
+                        String name = method.getName();
+                        if ("internalComponents".equals(name)) {
                             return Collections.<ItemStack>emptyList();
+                        }
+                        if ("world".equals(name)) {
+                            return hostWorld;
+                        }
+                        if ("xPosition".equals(name)) {
+                            return Double.valueOf(hostX);
+                        }
+                        if ("yPosition".equals(name)) {
+                            return Double.valueOf(hostY);
+                        }
+                        if ("zPosition".equals(name)) {
+                            return Double.valueOf(hostZ);
                         }
                         return defaultReturn(method.getReturnType());
                     }
@@ -1571,6 +2786,17 @@ public class VmSnapshotTest {
                 });
         }
 
+        void setNetworkConnected(boolean connected) {
+            this.networkConnected = connected;
+        }
+
+        void setHostLocation(World world, double x, double y, double z) {
+            this.hostWorld = world;
+            this.hostX = x;
+            this.hostY = y;
+            this.hostZ = z;
+        }
+
         void addHostFilesystem(final String addr, final File hostRootDir, final long capacityBytes,
             final String label) {
             HostDirOcFs fs = new HostDirOcFs(hostRootDir, capacityBytes, false);
@@ -1584,6 +2810,10 @@ public class VmSnapshotTest {
 
         void addOpticalDrive(final String addr, final TileEntityOpticalDrive drive) {
             addGenericComponent(addr, "optical_drive", drive);
+        }
+
+        void addUnmanagedDrive(final String addr, final byte[] data, final boolean locked) {
+            addGenericComponent(addr, "drive", new SnapUnmanagedDriveHost(data, locked));
         }
 
         void addGenericComponent(final String addr, final String typeName, final Object hostObj) {
@@ -1659,6 +2889,22 @@ public class VmSnapshotTest {
             };
         }
 
+        RiscVArchitecture createArchWithRestoreSpy(final int ramBytes, final List<Thread> restoreThreadsOut) {
+            return new RiscVArchitecture(machine) {
+
+                @Override
+                protected long computeInstalledMemoryBytes(Iterable<ItemStack> components) {
+                    return ramBytes;
+                }
+
+                @Override
+                boolean tryRestorePendingExternalSnapshot(boolean finalAttempt) {
+                    restoreThreadsOut.add(Thread.currentThread());
+                    return super.tryRestorePendingExternalSnapshot(finalAttempt);
+                }
+            };
+        }
+
         private static Object defaultReturn(Class<?> type) {
             if (type == boolean.class) return Boolean.FALSE;
             if (type == int.class) return Integer.valueOf(0);
@@ -1667,6 +2913,44 @@ public class VmSnapshotTest {
             if (type == float.class) return Float.valueOf(0.0f);
             return null;
         }
+    }
+
+    /** Minimal OC unmanaged drive host exposing {@code data()}/{@code capacity()}/{@code isLocked()}. */
+    public static final class SnapUnmanagedDriveHost implements Environment {
+
+        private final byte[] data;
+        private final boolean locked;
+
+        SnapUnmanagedDriveHost(byte[] data, boolean locked) {
+            this.data = data;
+            this.locked = locked;
+        }
+
+        public byte[] data() {
+            return data;
+        }
+
+        public int capacity() {
+            return data.length;
+        }
+
+        public boolean isLocked() {
+            return locked;
+        }
+
+        @Override
+        public Node node() {
+            return null;
+        }
+
+        @Override
+        public void onConnect(Node node) {}
+
+        @Override
+        public void onDisconnect(Node node) {}
+
+        @Override
+        public void onMessage(Message message) {}
     }
 
     /** Minimal OC Environment host exposing {@code fileSystem()} (matching OC FileSystem component). */

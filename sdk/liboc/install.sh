@@ -1,5 +1,5 @@
 #!/bin/sh
-# POSIX /bin/sh installer for OC-RISC-V SDK (liboc.so + Pure-Python oc/oc_gfx).
+# POSIX /bin/sh installer for OC-RISC-V SDK (liboc.so + Pure-Python oc/oc_gfx + oc-burn).
 # FAT16-friendly: run directly from a read-only mounted floppy via:
 #   sh /mnt/sdk/install.sh
 #
@@ -12,7 +12,7 @@ set -eu
 PREFIX="${PREFIX:-/usr/local}"
 DESTDIR="${DESTDIR:-}"
 PYTHON="${PYTHON:-python3}"
-VERSION="0.15.0"
+VERSION="0.15.1"
 
 for arg in "$@"; do
     case "$arg" in
@@ -33,11 +33,31 @@ for arg in "$@"; do
     esac
 done
 
+BINDIR="${BINDIR:-$PREFIX/bin}"
 LIBDIR="${LIBDIR:-$PREFIX/lib}"
 INCLUDEDIR="${INCLUDEDIR:-$PREFIX/include}"
 PKGCONFIGDIR="${PKGCONFIGDIR:-$LIBDIR/pkgconfig}"
 
 SDK_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+
+install_burn_cli() {
+    burn_src=""
+    if [ -f "$SDK_DIR/python/py_burn.py" ]; then
+        burn_src="$SDK_DIR/python/py_burn.py"
+    elif [ -f "$SDK_DIR/examples/python/py_burn.py" ]; then
+        burn_src="$SDK_DIR/examples/python/py_burn.py"
+    fi
+    if [ -z "$burn_src" ]; then
+        return 1
+    fi
+    mkdir -p "${DESTDIR}${BINDIR}"
+    cp -f "$burn_src" "${DESTDIR}${BINDIR}/oc-burn"
+    chmod 755 "${DESTDIR}${BINDIR}/oc-burn"
+    cp -f "$burn_src" "${DESTDIR}${BINDIR}/py_burn.py"
+    chmod 755 "${DESTDIR}${BINDIR}/py_burn.py"
+    echo "[liboc] Installed oc-burn & py_burn.py -> ${DESTDIR}${BINDIR}"
+    return 0
+}
 
 install_python() {
     if ! command -v "$PYTHON" >/dev/null 2>&1; then
@@ -59,6 +79,7 @@ install_python() {
     cp -f "$SDK_DIR/python/oc_gfx.py" "${DESTDIR}${SITE_DIR}/oc_gfx.py"
     chmod 644 "${DESTDIR}${SITE_DIR}/oc_gfx.py"
     echo "[liboc] Installed pure-Python modules (oc, oc_gfx) -> ${DESTDIR}${SITE_DIR}"
+    install_burn_cli || true
     return 0
 }
 
@@ -121,6 +142,7 @@ if elf_matches_host_arch "$SDK_DIR/lib/liboc.so.1"; then
     chmod 755 "${DESTDIR}${LIBDIR}/liboc.so.1"
     ln -sf liboc.so.1 "${DESTDIR}${LIBDIR}/liboc.so"
     install_headers_and_pc
+    install_burn_cli || true
     refresh_linker_cache
     echo "[liboc] Installed prebuilt liboc.so.1 + headers -> ${DESTDIR}${PREFIX}"
     C_INSTALLED=1
@@ -139,8 +161,11 @@ elif command -v gcc >/dev/null 2>&1 && command -v make >/dev/null 2>&1; then
         mkdir -p "$BUILD_DIR/python/oc"
         cp -f "$SDK_DIR/python/oc"/*.py "$BUILD_DIR/python/oc/"
         cp -f "$SDK_DIR/python/oc_gfx.py" "$BUILD_DIR/python/oc_gfx.py"
+        if [ -f "$SDK_DIR/python/py_burn.py" ]; then
+            cp -f "$SDK_DIR/python/py_burn.py" "$BUILD_DIR/python/py_burn.py"
+        fi
     fi
-    make -C "$BUILD_DIR" PREFIX="$PREFIX" LIBDIR="$LIBDIR" INCLUDEDIR="$INCLUDEDIR" \
+    make -C "$BUILD_DIR" PREFIX="$PREFIX" BINDIR="$BINDIR" LIBDIR="$LIBDIR" INCLUDEDIR="$INCLUDEDIR" \
         PKGCONFIGDIR="$PKGCONFIGDIR" DESTDIR="$DESTDIR" PYTHON="$PYTHON" shared static install
     echo "[liboc] Built & installed liboc.so.1 + liboc.a + headers -> ${DESTDIR}${PREFIX}"
     C_INSTALLED=1

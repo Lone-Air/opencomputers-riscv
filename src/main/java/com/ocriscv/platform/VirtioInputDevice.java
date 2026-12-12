@@ -114,6 +114,12 @@ public final class VirtioInputDevice implements MmioDevice {
     public static final int BTN_RIGHT = 0x111;
     public static final int BTN_MIDDLE = 0x112;
 
+    public static final int KEY_TAB = 15;
+    public static final int KEY_ENTER = 28;
+    public static final int KEY_LEFTSHIFT = 42;
+
+    private static final int ASCII_SHIFT_BIT = 1 << 8;
+
     public static final int INPUT_PROP_DIRECT = 0x01;
 
     public static final int ABS_MIN = 0;
@@ -146,6 +152,110 @@ public final class VirtioInputDevice implements MmioDevice {
      * table (0 = unmapped). Kept free of LWJGL class imports for dedicated-server safety.
      */
     private static final int[] LWJGL_TO_LINUX_KEY = buildLwjglToLinuxKeyTable();
+
+    /**
+     * US-QWERTY ASCII table for all 95 printable characters ({@code 0x20..0x7E}) plus
+     * {@code '\t'}, {@code '\n'}, and {@code '\r'} packed as
+     * {@code linuxKeyCode | (needShift ? ASCII_SHIFT_BIT : 0)}. Zero LWJGL imports.
+     */
+    private static final int[] ASCII_TO_LINUX_KEY = buildAsciiToLinuxKeyTable();
+
+    private static int[] buildAsciiToLinuxKeyTable() {
+        int[] map = new int[128];
+        map['\t'] = KEY_TAB;
+        map['\n'] = KEY_ENTER;
+        map['\r'] = KEY_ENTER;
+        map[' '] = 57; // KEY_SPACE
+
+        // Number row: 1..0 and shifted !@#$%^&*()
+        map['1'] = 2;
+        map['!'] = 2 | ASCII_SHIFT_BIT;
+        map['2'] = 3;
+        map['@'] = 3 | ASCII_SHIFT_BIT;
+        map['3'] = 4;
+        map['#'] = 4 | ASCII_SHIFT_BIT;
+        map['4'] = 5;
+        map['$'] = 5 | ASCII_SHIFT_BIT;
+        map['5'] = 6;
+        map['%'] = 6 | ASCII_SHIFT_BIT;
+        map['6'] = 7;
+        map['^'] = 7 | ASCII_SHIFT_BIT;
+        map['7'] = 8;
+        map['&'] = 8 | ASCII_SHIFT_BIT;
+        map['8'] = 9;
+        map['*'] = 9 | ASCII_SHIFT_BIT;
+        map['9'] = 10;
+        map['('] = 10 | ASCII_SHIFT_BIT;
+        map['0'] = 11;
+        map[')'] = 11 | ASCII_SHIFT_BIT;
+
+        // Punctuation pairs
+        map['-'] = 12; // KEY_MINUS
+        map['_'] = 12 | ASCII_SHIFT_BIT;
+        map['='] = 13; // KEY_EQUAL
+        map['+'] = 13 | ASCII_SHIFT_BIT;
+        map['['] = 26; // KEY_LEFTBRACE
+        map['{'] = 26 | ASCII_SHIFT_BIT;
+        map[']'] = 27; // KEY_RIGHTBRACE
+        map['}'] = 27 | ASCII_SHIFT_BIT;
+        map[';'] = 39; // KEY_SEMICOLON
+        map[':'] = 39 | ASCII_SHIFT_BIT;
+        map['\''] = 40; // KEY_APOSTROPHE
+        map['"'] = 40 | ASCII_SHIFT_BIT;
+        map['`'] = 41; // KEY_GRAVE
+        map['~'] = 41 | ASCII_SHIFT_BIT;
+        map['\\'] = 43; // KEY_BACKSLASH
+        map['|'] = 43 | ASCII_SHIFT_BIT;
+        map[','] = 51; // KEY_COMMA
+        map['<'] = 51 | ASCII_SHIFT_BIT;
+        map['.'] = 52; // KEY_DOT
+        map['>'] = 52 | ASCII_SHIFT_BIT;
+        map['/'] = 53; // KEY_SLASH
+        map['?'] = 53 | ASCII_SHIFT_BIT;
+
+        // QWERTY letter rows
+        String row1 = "qwertyuiop";
+        for (int i = 0; i < row1.length(); i++) {
+            char lc = row1.charAt(i);
+            int code = 16 + i;
+            map[lc] = code;
+            map[lc - ('a' - 'A')] = code | ASCII_SHIFT_BIT;
+        }
+        String row2 = "asdfghjkl";
+        for (int i = 0; i < row2.length(); i++) {
+            char lc = row2.charAt(i);
+            int code = 30 + i;
+            map[lc] = code;
+            map[lc - ('a' - 'A')] = code | ASCII_SHIFT_BIT;
+        }
+        String row3 = "zxcvbnm";
+        for (int i = 0; i < row3.length(); i++) {
+            char lc = row3.charAt(i);
+            int code = 44 + i;
+            map[lc] = code;
+            map[lc - ('a' - 'A')] = code | ASCII_SHIFT_BIT;
+        }
+        return map;
+    }
+
+    /**
+     * Returns the Linux {@code KEY_*} scan code for a US-QWERTY ASCII character ({@code 0x20..0x7E},
+     * {@code '\t'}, {@code '\n'}, {@code '\r'}), or {@code 0} if unmapped.
+     */
+    public static int asciiToLinuxKeyCode(char ch) {
+        if (ch >= ASCII_TO_LINUX_KEY.length) {
+            return 0;
+        }
+        return ASCII_TO_LINUX_KEY[ch] & 0xFF;
+    }
+
+    /**
+     * Returns {@code true} iff synthesizing {@code ch} on US-QWERTY requires holding
+     * {@link #KEY_LEFTSHIFT}.
+     */
+    public static boolean asciiRequiresShift(char ch) {
+        return ch < ASCII_TO_LINUX_KEY.length && (ASCII_TO_LINUX_KEY[ch] & ASCII_SHIFT_BIT) != 0;
+    }
 
     private static int[] buildLwjglToLinuxKeyTable() {
         int[] map = new int[256];
@@ -531,6 +641,61 @@ public final class VirtioInputDevice implements MmioDevice {
             }
         }
         pushSynFrame2Locked(EV_KEY, linuxKeyCode, pressed ? 1 : 0);
+    }
+
+    private void clearPressedKeyTrackingLocked(int linuxKeyCode) {
+        if (linuxKeyCode > 0 && linuxKeyCode < pressedKeys.length && pressedKeys[linuxKeyCode]) {
+            pressedKeys[linuxKeyCode] = false;
+            if (pressedKeyCount > 0) {
+                pressedKeyCount--;
+            }
+        }
+    }
+
+    /**
+     * Synthesizes a US-QWERTY ASCII character ({@code 0x20..0x7E}, {@code '\t'}, {@code '\n'}, or
+     * {@code '\r'}) as atomic {@code EV_SYN}-delimited frames
+     * ({@code shiftDown -> keyDown -> keyUp -> shiftUp} when shifted, or {@code keyDown -> keyUp}
+     * when unshifted), reserving all frame slots up front so {@link #KEY_LEFTSHIFT} is never left
+     * stuck.
+     *
+     * @return {@code true} if the character was mapped and enqueued; {@code false} if unmapped
+     */
+    public synchronized boolean pushAsciiChar(char ch) {
+        if (ch >= ASCII_TO_LINUX_KEY.length) {
+            return false;
+        }
+        int entry = ASCII_TO_LINUX_KEY[ch];
+        if (entry == 0) {
+            return false;
+        }
+        int linuxKey = entry & 0xFF;
+        boolean needShift = (entry & ASCII_SHIFT_BIT) != 0;
+        if (needShift) {
+            if (!ensureCapacityForFrameLocked(8)) {
+                return false;
+            }
+            pendingEvents.addLast(new InputEvent(EV_KEY, KEY_LEFTSHIFT, 1));
+            pendingEvents.addLast(new InputEvent(EV_SYN, SYN_REPORT, 0));
+            pendingEvents.addLast(new InputEvent(EV_KEY, linuxKey, 1));
+            pendingEvents.addLast(new InputEvent(EV_SYN, SYN_REPORT, 0));
+            pendingEvents.addLast(new InputEvent(EV_KEY, linuxKey, 0));
+            pendingEvents.addLast(new InputEvent(EV_SYN, SYN_REPORT, 0));
+            pendingEvents.addLast(new InputEvent(EV_KEY, KEY_LEFTSHIFT, 0));
+            pendingEvents.addLast(new InputEvent(EV_SYN, SYN_REPORT, 0));
+            clearPressedKeyTrackingLocked(linuxKey);
+            clearPressedKeyTrackingLocked(KEY_LEFTSHIFT);
+            return true;
+        }
+        if (!ensureCapacityForFrameLocked(4)) {
+            return false;
+        }
+        pendingEvents.addLast(new InputEvent(EV_KEY, linuxKey, 1));
+        pendingEvents.addLast(new InputEvent(EV_SYN, SYN_REPORT, 0));
+        pendingEvents.addLast(new InputEvent(EV_KEY, linuxKey, 0));
+        pendingEvents.addLast(new InputEvent(EV_SYN, SYN_REPORT, 0));
+        clearPressedKeyTrackingLocked(linuxKey);
+        return true;
     }
 
     /**

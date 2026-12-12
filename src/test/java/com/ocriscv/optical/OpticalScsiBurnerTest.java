@@ -1596,6 +1596,700 @@ public class OpticalScsiBurnerTest {
     }
 
     // -------------------------------------------------------------------------
+    // 8. xorriso 1.5.8 / libburn MMC-3/5 Compatibility, Burner-First Target 0,
+    //    Read-Only Blank Disc Visibility & Finalized -RW WP/Format Tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testXorrisoMmc35SendCueSheetSaoPregapAutoCloseAtipModePage01AndBdreFormat() throws Exception {
+        RamMemory ram = new RamMemory(RAM_BASE, 4 * 1024 * 1024);
+        PlicDevice plic = new PlicDevice();
+        VirtioScsiDevice scsi = new VirtioScsiDevice(ram, plic);
+        initAllQueues(ram, scsi);
+        postEventBuffers(ram, scsi, 16);
+
+        // Attach burner on target 0 and read-only drive on target 1
+        scsi.attachTarget(0, VirtioScsiDevice.TargetKind.OPTICAL, null, "Optical Burner  ", null, false, true, true);
+        scsi.attachTarget(1, VirtioScsiDevice.TargetKind.OPTICAL, null, "Optical CD-ROM  ", null, false, true, false);
+
+        // 1. Mode Page 0x01 (Read/Write Error Recovery) readable via MODE_SENSE_6/10 & accepted by MODE_SELECT_10
+        for (int pc = 0; pc <= 2; pc++) {
+            byte pByte = (byte) ((pc << 6) | 0x01);
+            ScsiReply ms10p1 = execScsi(ram, scsi, 0, 0, new byte[] { 0x5A, 0x08, pByte, 0, 0, 0, 0, 0, 24, 0 }, null,
+                24);
+            assertEquals("Mode Page 0x01 PC=" + pc + " must succeed", VirtioScsiDevice.SCSI_STATUS_GOOD,
+                ms10p1.scsiStatus);
+            assertEquals(0x01, ms10p1.dataIn[8] & 0x3F);
+            assertEquals(10, ms10p1.dataIn[9] & 0xFF);
+        }
+        byte[] mselP1 = new byte[8 + 12];
+        mselP1[8] = 0x01;
+        mselP1[9] = 10;
+        mselP1[11] = 5;
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { 0x55, 0x10, 0, 0, 0, 0, 0, 0, (byte) mselP1.length, 0 }, mselP1,
+                0).scsiStatus);
+
+        // 2. SEND_CUE_SHEET (0x5D) gating: empty burner -> 02/3A/00; read-only drive -> 07/27/00
+        byte[] cue32 = new byte[32];
+        assertSense(execScsi(ram, scsi, 0, 0, new byte[] { 0x5D, 0, 0, 0, 0, 0, 0, 0, 32, 0 }, cue32, 0), 0x02, 0x3A,
+            0x00);
+        assertSense(execScsi(ram, scsi, 1, 0, new byte[] { 0x5D, 0, 0, 0, 0, 0, 0, 0, 32, 0 }, cue32, 0), 0x07, 0x27,
+            0x00);
+
+        // Insert blank CD-R: test unpowered, GUI-busy, invalid cueLen, ATIP Format 0x04, SAO negative pregap & auto-close
+        ItemStack cdr = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_CDR);
+        String cdrUuid = ItemOpticalDisc.getOrCreateUuid(cdr);
+        File cdrFile = ItemOpticalDisc.getBurnedIsoFileForUuid(cdrUuid);
+        OpticalScsiMediaBackend cdrOpt = OpticalScsiMediaBackend.forBurnerDisc(
+            DiscMediaType.CDR,
+            cdrUuid,
+            DiscMediaType.CDR.getDefaultCapacity(),
+            null,
+            cdrFile,
+            false,
+            false,
+            true,
+            0.0D,
+            false);
+        scsi.replaceMedia(0, cdrOpt, "CD-R");
+        clearUnitAttention(ram, scsi, 0);
+
+        // Unpowered SEND_CUE_SHEET -> 02/04/00; GUI-busy -> 02/04/07
+        assertSense(execScsi(ram, scsi, 0, 0, new byte[] { 0x5D, 0, 0, 0, 0, 0, 0, 0, 32, 0 }, cue32, 0), 0x02, 0x04,
+            0x00);
+        cdrOpt.updateHostPowerAndBusyState(4000.0D, true);
+        assertSense(execScsi(ram, scsi, 0, 0, new byte[] { 0x5D, 0, 0, 0, 0, 0, 0, 0, 32, 0 }, cue32, 0), 0x02, 0x04,
+            0x07);
+        cdrOpt.updateHostPowerAndBusyState(4000.0D, false);
+
+        // Invalid cueLen (0, 7, 4104, > dataOutLen) -> 05/24/00
+        assertSense(execScsi(ram, scsi, 0, 0, new byte[] { 0x5D, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, cue32, 0), 0x05, 0x24,
+            0x00);
+        assertSense(execScsi(ram, scsi, 0, 0, new byte[] { 0x5D, 0, 0, 0, 0, 0, 0, 0, 7, 0 }, cue32, 0), 0x05, 0x24,
+            0x00);
+        assertSense(execScsi(ram, scsi, 0, 0, new byte[] { 0x5D, 0, 0, 0, 0, 0, 0, 0x10, 0x08, 0 }, cue32, 0), 0x05,
+            0x24, 0x00);
+        assertSense(execScsi(ram, scsi, 0, 0, new byte[] { 0x5D, 0, 0, 0, 0, 0, 0, 0, 64, 0 }, cue32, 0), 0x05, 0x24,
+            0x00);
+
+        // READ_TOC Format 0x04 (ATIP) succeeds on BLANK CD-R before blank rejection!
+        ScsiReply atipCdr = execScsi(ram, scsi, 0, 0, new byte[] { 0x43, 0x02, 0x04, 0, 0, 0, 0, 0, 28, 0 }, null, 28);
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD, atipCdr.scsiStatus);
+        assertEquals(26, readU16BE(atipCdr.dataIn, 0));
+        assertEquals(0x00, atipCdr.dataIn[6] & 0x40); // CD-R is NOT erasable
+        assertEquals(97, atipCdr.dataIn[8] & 0xFF);
+        assertEquals(26, atipCdr.dataIn[9] & 0xFF);
+        assertTrue((atipCdr.dataIn[12] & 0xFF) >= 70);
+
+        // Without active cue sheet, LBA -150 (0xFFFFFF6A) MUST still be rejected as LBA_OUT_OF_RANGE!
+        assertSense(execScsi(ram, scsi, 0, 0,
+            new byte[] { 0x2A, 0, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x6A, 0, 0, 16, 0 }, new byte[16 * 2048], 0),
+            0x05, 0x21, 0x00);
+
+        // Valid SEND_CUE_SHEET activates SAO cue sheet
+        ScsiReply cueOk = execScsi(ram, scsi, 0, 0, new byte[] { 0x5D, 0, 0, 0, 0, 0, 0, 0, 32, 0 }, cue32, 0);
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD, cueOk.scsiStatus);
+        assertEquals(0, ram.read32(RESP_BUF + 4L)); // resid == 0
+        assertTrue(cdrOpt.isCueSheetActive());
+
+        // Write 150-sector SAO pregap (-150..-1) + 24-sector ISO (0..23) in 16-sector chunks (10th write straddles 0!)
+        byte[] iso24 = buildMinimalIso9660("SAO_CDR_VOL", "SAO.TXT", "SAO_PREGAP_STRADDLE_OK\n");
+        assertEquals(24 * 2048, iso24.length);
+        int curSignedLba = -150;
+        for (int i = 0; i < 9; i++) {
+            byte[] pregapChunk = new byte[16 * 2048];
+            Arrays.fill(pregapChunk, (byte) 0xEE);
+            byte[] w10 = new byte[] { 0x2A, 0, (byte) (curSignedLba >>> 24), (byte) (curSignedLba >>> 16),
+                (byte) (curSignedLba >>> 8), (byte) curSignedLba, 0, 0, 16, 0 };
+            ScsiReply wr = execScsi(ram, scsi, 0, 0, w10, pregapChunk, 0);
+            assertEquals("Pregap write #" + i + " at LBA " + curSignedLba, VirtioScsiDevice.SCSI_STATUS_GOOD,
+                wr.scsiStatus);
+            curSignedLba += 16;
+        }
+        assertEquals(-6, curSignedLba);
+        assertFalse("Pure pregap writes must NOT create burned.iso!", cdrFile.exists());
+        assertEquals(0L, cdrOpt.getWrittenBytes());
+
+        // 10th write: LBA -6..+9 (6 pregap sectors discarded + first 10 ISO sectors written at LBA 0..9!)
+        byte[] straddleBuf = new byte[16 * 2048];
+        Arrays.fill(straddleBuf, 0, 6 * 2048, (byte) 0xDD);
+        System.arraycopy(iso24, 0, straddleBuf, 6 * 2048, 10 * 2048);
+        byte[] wStraddle = new byte[] { 0x2A, 0, (byte) (curSignedLba >>> 24), (byte) (curSignedLba >>> 16),
+            (byte) (curSignedLba >>> 8), (byte) curSignedLba, 0, 0, 16, 0 };
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD, execScsi(ram, scsi, 0, 0, wStraddle, straddleBuf, 0).scsiStatus);
+        assertEquals(10 * 2048L, cdrOpt.getWrittenBytes());
+
+        // Remaining 14 ISO sectors at LBA 10..23 via WRITE_12
+        byte[] wRest = new byte[] { (byte) 0xAA, 0, 0, 0, 0, 10, 0, 0, 0, 14, 0, 0 };
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, wRest, Arrays.copyOfRange(iso24, 10 * 2048, 24 * 2048), 0).scsiStatus);
+
+        // SYNCHRONIZE_CACHE_10 (0x35) auto-closes SAO session & finalizes CD-R without CLOSE_TRACK_SESSION!
+        int evBeforeSaoSync = ram.read16(Q1_USED + 2L) & 0xFFFF;
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, null, 0).scsiStatus);
+        assertFalse("SYNCHRONIZE_CACHE auto-close must clear cueSheetActive", cdrOpt.isCueSheetActive());
+        assertFalse("SYNCHRONIZE_CACHE auto-close must close session", cdrOpt.isSessionOpen());
+        assertTrue("SAO auto-close must finalize CD-R", cdrOpt.isFinalized());
+        assertFalse("Expected PARAM_CHANGE event from SAO auto-close", readUsedEvents(ram, evBeforeSaoSync).isEmpty());
+        assertTrue(Arrays.equals(iso24, Files.readAllBytes(cdrFile.toPath())));
+
+        // Finalized CD-R rejects SEND_CUE_SHEET with WRITE_PROTECTED (07/27/00)
+        assertSense(execScsi(ram, scsi, 0, 0, new byte[] { 0x5D, 0, 0, 0, 0, 0, 0, 0, 32, 0 }, cue32, 0), 0x07, 0x27,
+            0x00);
+        cdrOpt.close();
+
+        // 3. DVD-R DAO auto-close on SYNCHRONIZE_CACHE_16 (writeType=2 + RESERVE_TRACK) & DVD-RW GET_CONFIGURATION
+        ItemStack dvdr = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_DVDR);
+        String dvdrUuid = ItemOpticalDisc.getOrCreateUuid(dvdr);
+        File dvdrFile = ItemOpticalDisc.getBurnedIsoFileForUuid(dvdrUuid);
+        OpticalScsiMediaBackend dvdrOpt = OpticalScsiMediaBackend.forBurnerDisc(
+            DiscMediaType.DVDR,
+            dvdrUuid,
+            DiscMediaType.DVDR.getDefaultCapacity(),
+            null,
+            dvdrFile,
+            false,
+            false,
+            true,
+            4000.0D,
+            false);
+        scsi.replaceMedia(0, dvdrOpt, "DVD-R");
+        clearUnitAttention(ram, scsi, 0);
+
+        byte[] daoMsel = new byte[8 + 52];
+        byte[] daoPage = OpticalScsiMediaBackend.createDefaultWriteParametersPage();
+        daoPage[2] = 0x02; // Write Type = 2 (DAO)
+        System.arraycopy(daoPage, 0, daoMsel, 8, 52);
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { 0x55, 0x10, 0, 0, 0, 0, 0, 0, (byte) daoMsel.length, 0 }, daoMsel,
+                0).scsiStatus);
+        assertTrue(dvdrOpt.isDaoWriteMode());
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { 0x53, 0, 0, 0, 0, 0, 0, 0, 24, 0 }, null, 0).scsiStatus);
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { 0x2A, 0, 0, 0, 0, 0, 0, 0, 24, 0 }, iso24, 0).scsiStatus);
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { (byte) 0x91, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, null,
+                0).scsiStatus);
+        assertFalse(dvdrOpt.isSessionOpen());
+        assertTrue("DVD-R DAO SYNCHRONIZE_CACHE_16 must finalize DVD-R", dvdrOpt.isFinalized());
+        dvdrOpt.close();
+
+        // 4. CD-RW: ATIP erasable bit, closed disc NWA_V=0, serverIsoBacked CD MSF, finalized -RW WP=0 & FORMAT_UNIT
+        File srvCdIso = new File(tempDir, "srv_cdrw.iso");
+        Files.write(srvCdIso.toPath(), iso24);
+        OpticalScsiMediaBackend cdrwSrvOpt = OpticalScsiMediaBackend.forBurnerDisc(
+            DiscMediaType.CDRW,
+            "33333333-4444-5555-6666-777777777777",
+            DiscMediaType.CDRW.getDefaultCapacity(),
+            srvCdIso,
+            new File(tempDir, "cdrw_srv_burned.iso"),
+            false,
+            true, // finalized=true on CD-RW (e.g. via OC Lua)
+            true,
+            4000.0D,
+            false);
+        scsi.replaceMedia(0, cdrwSrvOpt, "CD-RW");
+        clearUnitAttention(ram, scsi, 0);
+
+        // ATIP Format 0x04 on CD-RW sets bit 6 (0x40) erasable
+        ScsiReply atipCdrw = execScsi(ram, scsi, 0, 0, new byte[] { 0x43, 0x02, 0x04, 0, 0, 0, 0, 0, 28, 0 }, null, 28);
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD, atipCdrw.scsiStatus);
+        assertEquals(0x40, atipCdrw.dataIn[6] & 0x40);
+
+        // READ_DISC_INFORMATION on serverIsoBacked CD-RW still populates CD Lead-In/Lead-Out MSF (not 0xFF)
+        ScsiReply rdiSrv = execScsi(ram, scsi, 0, 0, new byte[] { 0x51, 0, 0, 0, 0, 0, 0, 0, 34, 0 }, null, 34);
+        assertEquals(97, rdiSrv.dataIn[17] & 0xFF);
+        assertTrue((rdiSrv.dataIn[21] & 0xFF) >= 70);
+
+        // Finalized CD-RW in Optical Burner MUST report Mode Sense 6/10 header WP=0x00 (so Linux sr_mod keeps ro=0!)
+        ScsiReply ms6FinRw = execScsi(ram, scsi, 0, 0, new byte[] { 0x1A, 0x08, 0x00, 0, 16, 0 }, null, 16);
+        assertEquals(0x00, ms6FinRw.dataIn[2] & 0x80);
+        ScsiReply ms10FinRw = execScsi(ram, scsi, 0, 0, new byte[] { 0x5A, 0x08, 0x2A, 0, 0, 0, 0, 0, 64, 0 }, null, 64);
+        assertEquals(0x00, ms10FinRw.dataIn[3] & 0x80);
+
+        // FORMAT_UNIT succeeds even on finalized -RW!
+        byte[] fmtList = new byte[] { 0, 0x02, 0, 8, 0, 0, 0, 0, 0, 0, 0x08, 0 };
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { 0x04, 0x11, 0, 0, 0, 0 }, fmtList, 0).scsiStatus);
+        assertTrue(cdrwSrvOpt.isBlank());
+        assertFalse(cdrwSrvOpt.isFinalized());
+        assertTrue(cdrwSrvOpt.isFormatted());
+
+        // Burn & close CD-RW -> closed CD-RW MUST report READ_TRACK_INFORMATION NWA_V=0!
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { 0x2A, 0, 0, 0, 0, 0, 0, 0, 24, 0 }, iso24, 0).scsiStatus);
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { 0x5B, 0, 0x02, 0, 0, 1, 0, 0, 0, 0 }, null, 0).scsiStatus);
+        ScsiReply rtiClosedRw = execScsi(ram, scsi, 0, 0, new byte[] { 0x52, 0x01, 0, 0, 0, 1, 0, 0, 36, 0 }, null, 36);
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD, rtiClosedRw.scsiStatus);
+        assertEquals("Closed CD-RW must NOT advertise NWA_V=1", 0x00, rtiClosedRw.dataIn[7] & 0x01);
+        cdrwSrvOpt.close();
+
+        // 5. DVD-RW (0x0014) GET_CONFIGURATION Feature 0x0026 (Restricted Overwrite) Current=0
+        OpticalScsiMediaBackend dvdrwOpt = OpticalScsiMediaBackend.forBurnerDisc(
+            DiscMediaType.DVDRW,
+            "44444444-5555-6666-7777-888888888888",
+            DiscMediaType.DVDRW.getDefaultCapacity(),
+            null,
+            new File(tempDir, "dvdrw_cfg.iso"),
+            false,
+            false,
+            true,
+            4000.0D,
+            false);
+        scsi.replaceMedia(0, dvdrwOpt, "DVD-RW");
+        clearUnitAttention(ram, scsi, 0);
+        ScsiReply gcfg26 = execScsi(ram, scsi, 0, 0, new byte[] { 0x46, 0x02, 0x00, 0x26, 0, 0, 0, 0, 16, 0 }, null,
+            16);
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD, gcfg26.scsiStatus);
+        assertEquals(0x0026, readU16BE(gcfg26.dataIn, 8));
+        assertEquals("Feature 0x0026 must NOT be Current on DVD-RW Sequential 0x0014", 0x00, gcfg26.dataIn[10] & 0x01);
+        dvdrwOpt.close();
+
+        // 6. BD-RE (EVD-RW, Profile 0x0043): GET_CONFIGURATION 0x0021 Current=0, FORMAT_UNIT -> formatted 0x02,
+        //    READ_DISC_INFORMATION BG format complete (0x03), curBlocks == capBlocks even after write!
+        File bdreFile = new File(tempDir, "bdre_fmt.iso");
+        OpticalScsiMediaBackend bdreOpt = OpticalScsiMediaBackend.forBurnerDisc(
+            DiscMediaType.EVDRW,
+            "55555555-6666-7777-8888-999999999999",
+            DiscMediaType.EVDRW.getDefaultCapacity(),
+            null,
+            bdreFile,
+            false,
+            false,
+            true,
+            4000.0D,
+            false);
+        scsi.replaceMedia(0, bdreOpt, "EVD-RW");
+        clearUnitAttention(ram, scsi, 0);
+
+        ScsiReply gcfg21 = execScsi(ram, scsi, 0, 0, new byte[] { 0x46, 0x02, 0x00, 0x21, 0, 0, 0, 0, 24, 0 }, null,
+            24);
+        assertEquals(0x0021, readU16BE(gcfg21.dataIn, 8));
+        assertEquals("Feature 0x0021 must NOT be Current on BD-RE 0x0043", 0x00, gcfg21.dataIn[10] & 0x01);
+
+        ScsiReply rfcBefore = execScsi(ram, scsi, 0, 0, new byte[] { 0x23, 0, 0, 0, 0, 0, 0, 0, 32, 0 }, null, 32);
+        assertEquals(0x01, rfcBefore.dataIn[8] & 0x03); // Unformatted initially
+
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { 0x04, 0x11, 0, 0, 0, 0 }, fmtList, 0).scsiStatus);
+        assertTrue(bdreOpt.isFormatted());
+        assertTrue(bdreOpt.isBlank());
+
+        ScsiReply rfcAfterFmt = execScsi(ram, scsi, 0, 0, new byte[] { 0x23, 0, 0, 0, 0, 0, 0, 0, 32, 0 }, null, 32);
+        assertEquals(0x02, rfcAfterFmt.dataIn[8] & 0x03); // Formatted!
+        assertEquals(bdreOpt.getCapacityBlocks(), readU32BE(rfcAfterFmt.dataIn, 4) & 0xFFFF_FFFFL);
+
+        ScsiReply rdiAfterFmt = execScsi(ram, scsi, 0, 0, new byte[] { 0x51, 0, 0, 0, 0, 0, 0, 0, 34, 0 }, null, 34);
+        assertEquals("BD-RE BG format status bits must be 0x03 after FORMAT_UNIT", 0x03, rdiAfterFmt.dataIn[7] & 0x03);
+
+        // Write 24 sectors to BD-RE: curBlocks MUST remain full capBlocks (not 24) and NWA_V=1
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { 0x2A, 0, 0, 0, 0, 0, 0, 0, 24, 0 }, iso24, 0).scsiStatus);
+        assertEquals(VirtioScsiDevice.SCSI_STATUS_GOOD,
+            execScsi(ram, scsi, 0, 0, new byte[] { 0x5B, 0, 0x02, 0, 0, 1, 0, 0, 0, 0 }, null, 0).scsiStatus);
+        ScsiReply rfcAfterWrite = execScsi(ram, scsi, 0, 0, new byte[] { 0x23, 0, 0, 0, 0, 0, 0, 0, 32, 0 }, null, 32);
+        assertEquals(0x02, rfcAfterWrite.dataIn[8] & 0x03);
+        assertEquals(bdreOpt.getCapacityBlocks(), readU32BE(rfcAfterWrite.dataIn, 4) & 0xFFFF_FFFFL);
+        ScsiReply rtiBdre = execScsi(ram, scsi, 0, 0, new byte[] { 0x52, 0x01, 0, 0, 0, 1, 0, 0, 36, 0 }, null, 36);
+        assertEquals(0x01, rtiBdre.dataIn[7] & 0x01); // BD-RE remains random-writable
+        bdreOpt.close();
+    }
+
+    @Test
+    public void testOpticalBurnerEnumeratedBeforeOpticalDriveAndReadOnlyBlankDiscVisibility() throws Exception {
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            // Register optical_drive FIRST in the OC component map, optical_burner SECOND!
+            TileEntityOpticalDrive roDrive = new TileEntityOpticalDrive();
+            ItemStack blankCdrwInDrive = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_CDRW);
+            roDrive.setInventorySlotContents(0, blankCdrwInDrive);
+
+            TileEntityOpticalBurner burner = new TileEntityOpticalBurner();
+            injectConnector(burner, new double[] { 4000.0D });
+            ItemStack blankCdrInBurner = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_CDR);
+            burner.setInventorySlotContents(0, blankCdrInBurner);
+
+            LiveArchEnv env = new LiveArchEnv();
+            env.addHostFs("fs-kernel", buildUartSpinKernelFs(), "kernel");
+            env.addOpticalDrive("drive-first-in-map", roDrive);
+            env.addOpticalBurner("burner-second-in-map", burner);
+
+            RiscVArchitecture arch = env.createArch(16L * 1024L * 1024L);
+            assertTrue(arch.initialize());
+            try {
+                bootArchIntoLinux(arch, 25);
+                VirtioScsiDevice scsi = arch.getVirtioScsi();
+                assertNotNull(scsi);
+
+                // Target 0 (/dev/sr0) MUST be the Optical Disc Burner!
+                VirtioScsiDevice.TargetState t0 = scsi.getTarget(0);
+                assertNotNull(t0);
+                assertTrue("Optical Burner MUST get SCSI Target 0 (/dev/sr0) ahead of Optical Drive!",
+                    t0.isOpticalBurner());
+                assertTrue(t0.hasMedia());
+                assertFalse(t0.isReadOnlyEffective());
+
+                // Target 1 (/dev/sr1) MUST be the read-only Optical Drive with the blank disc exposed as read-only!
+                VirtioScsiDevice.TargetState t1 = scsi.getTarget(1);
+                assertNotNull(t1);
+                assertFalse("Optical Drive MUST follow on SCSI Target 1 (/dev/sr1)", t1.isOpticalBurner());
+                assertTrue("Blank optical disc in TileEntityOpticalDrive must be visible as media (not empty tray)",
+                    t1.hasMedia());
+                assertTrue(t1.isBlankOpticalMedia());
+                assertTrue("TileEntityOpticalDrive MUST remain 100% read-only", t1.isReadOnlyEffective());
+
+                RamMemory ram = arch.getCpu()
+                    .getRam();
+                initAllQueues(ram, scsi);
+                // Verify read-only Optical Drive with blank disc reports WP=0x80 and rejects WRITE/BLANK/FORMAT/CUE!
+                ScsiReply ms6Drive = execScsi(ram, scsi, 1, 0, new byte[] { 0x1A, 0x08, 0x00, 0, 16, 0 }, null, 16);
+                assertEquals(0x80, ms6Drive.dataIn[2] & 0x80);
+                assertSense(execScsi(ram, scsi, 1, 0, new byte[] { 0x2A, 0, 0, 0, 0, 0, 0, 0, 1, 0 }, new byte[2048], 0),
+                    0x07, 0x27, 0x00);
+                assertSense(
+                    execScsi(ram, scsi, 1, 0, new byte[] { (byte) 0xA1, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, null, 0),
+                    0x07, 0x27, 0x00);
+                assertSense(execScsi(ram, scsi, 1, 0, new byte[] { 0x5D, 0, 0, 0, 0, 0, 0, 0, 32, 0 }, new byte[32], 0),
+                    0x07, 0x27, 0x00);
+
+                // Verify VM snapshot save + restore succeeds cleanly with a blank disc in TileEntityOpticalDrive!
+                NBTTagCompound snapNbt = new NBTTagCompound();
+                OcRiscVMod.setServerStoppingForTest(true);
+                arch.save(snapNbt);
+                OcRiscVMod.setServerStoppingForTest(false);
+
+                RiscVArchitecture arch2 = env.createArch(16L * 1024L * 1024L);
+                assertTrue(arch2.initialize());
+                try {
+                    arch2.load(snapNbt);
+                    arch2.onConnect();
+                    assertTrue("Snapshot restore with blank disc in read-only Optical Drive must succeed",
+                        arch2.isLinuxMode());
+                    VirtioScsiDevice.TargetState rt1 = arch2.getVirtioScsi()
+                        .getTarget(1);
+                    assertNotNull(rt1);
+                    assertTrue(rt1.hasMedia());
+                    assertTrue(rt1.isBlankOpticalMedia());
+                    assertTrue(rt1.isReadOnlyEffective());
+                } finally {
+                    arch2.close();
+                }
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    @Test
+    public void testLiveAlpine738EmptyBurnerHotInsertFinalizedRwAndDualDriveZeroFallback() throws Exception {
+        Assume.assumeTrue("Native TCG-JIT library not available", NativeLoader.isAvailable());
+        Assume.assumeTrue("Real Alpine .svhd image not present", REAL_ALPINE_SVHD.isFile());
+
+        File tmpSvhd = File.createTempFile("ocriscv_alpine_hotrw_", ".svhd");
+        File roIsoFile = File.createTempFile("ocriscv_alpine_dual_ro_", ".iso");
+        File finRwIsoFile = File.createTempFile("ocriscv_alpine_fin_rw_", ".iso");
+
+        SparseDiskBlockBackend hddBackend = null;
+        OpticalScsiMediaBackend hotBlankBackend = null;
+        OpticalScsiMediaBackend finRwBackend = null;
+        OpticalScsiMediaBackend roDriveBackend = null;
+        OcFloppyBlockBackend helperFloppy = null;
+        NativeExecutionSession nativeSession = null;
+
+        try {
+            Files.copy(REAL_ALPINE_SVHD.toPath(), tmpSvhd.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            hddBackend = new SparseDiskBlockBackend(tmpSvhd, 4L * 1024L * 1024L * 1024L, false);
+
+            // Target 0: EMPTY Optical Burner at boot -> will hot-insert a blank CD-RW after sr_mod probes!
+            ItemStack hotCdrw = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_CDRW);
+            String hotUuid = ItemOpticalDisc.getOrCreateUuid(hotCdrw);
+            File hotBurnedPath = ItemOpticalDisc.getBurnedIsoFileForUuid(hotUuid);
+            hotBlankBackend = OpticalScsiMediaBackend.forBurnerDisc(
+                DiscMediaType.CDRW,
+                hotUuid,
+                DiscMediaType.CDRW.getDefaultCapacity(),
+                null,
+                hotBurnedPath,
+                false,
+                false,
+                true,
+                4000.0D,
+                false);
+
+            // Target 1: Optical Burner starting with a FINALIZED, WRITTEN CD-RW at boot!
+            byte[] oldFinIso = buildMinimalIso9660("OLD_FIN_RW", "OLD.TXT", "OLD_FINALIZED_CONTENT\n");
+            Files.write(finRwIsoFile.toPath(), oldFinIso);
+            ItemStack finCdrw = ItemOpticalDisc.createDisc(discItem, ItemOpticalDisc.META_CDRW);
+            String finUuid = ItemOpticalDisc.getOrCreateUuid(finCdrw);
+            File finBurnedPath = ItemOpticalDisc.getBurnedIsoFileForUuid(finUuid);
+            finBurnedPath.getParentFile()
+                .mkdirs();
+            Files.copy(finRwIsoFile.toPath(), finBurnedPath.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            finRwBackend = OpticalScsiMediaBackend.forBurnerDisc(
+                DiscMediaType.CDRW,
+                finUuid,
+                DiscMediaType.CDRW.getDefaultCapacity(),
+                null,
+                finBurnedPath,
+                true,
+                true, // finalized == true at boot!
+                true,
+                4000.0D,
+                false);
+
+            // Target 2: Read-only Optical Drive with CD-ROM ISO!
+            byte[] roIsoBytes = buildMinimalIso9660("RO_DUAL_CD", "RO.TXT", "RO_DUAL_OK\n");
+            Files.write(roIsoFile.toPath(), roIsoBytes);
+            roDriveBackend = OpticalScsiMediaBackend.forReadOnlyDrive(
+                DiscMediaType.CDROM,
+                "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+                roIsoFile,
+                DiscMediaType.CDROM.getDefaultCapacity(),
+                true);
+
+            // Helper VFAT floppy carrying burn.iso, py_burn.py, and static SG_IO helpers for both sr0 & sr1!
+            byte[] burnIsoBytes = buildMinimalIso9660("HOT_BURN_OK", "BURNED.TXT", "HOT_INSERT_AND_FIN_RW_OK\n");
+            SimpleMemOcFs floppyFs = new SimpleMemOcFs(512L * 1024L, true);
+            floppyFs.putFile("burn.iso", burnIsoBytes);
+            floppyFs.putFile("sgburn0", buildRv64SgBurnElf(burnIsoBytes.length, "/dev/sr0"));
+            floppyFs.putFile("sgburn1", buildRv64SgBurnElf(burnIsoBytes.length, "/dev/sr1"));
+            floppyFs.putFile("sgblank1", buildRv64SgBlankElf("/dev/sr1"));
+            byte[] pyBurnBytes = Files.readAllBytes(new File("sdk/liboc/python/py_burn.py").toPath());
+            floppyFs.putFile("py_burn.py", pyBurnBytes);
+            helperFloppy = new OcFloppyBlockBackend(floppyFs, "HOTHELP", true);
+
+            long ramBytes = 256L * 1024L * 1024L;
+            RamMemory ram = new RamMemory(RamMemory.RAM_BASE, ramBytes);
+            nativeSession = new NativeExecutionSession(ram.getBaseAddress(), ram.getSizeBytes());
+            nativeSession.setJitEnabled(true);
+            ram.attachNativeHandle(nativeSession.getHandle());
+
+            PhysicalBus bus = new PhysicalBus(ram);
+            SysconDevice syscon = new SysconDevice();
+            ClintDevice clint = new ClintDevice();
+            PlicDevice plic = new PlicDevice();
+            Uart16550Device uart = new Uart16550Device(plic);
+            VirtioBlockDevice vblk0 = new VirtioBlockDevice(0, ram, plic, hddBackend);
+            VirtioScsiDevice vscsi = new VirtioScsiDevice(ram, plic);
+
+            // Target 0: EMPTY burner at boot! Target 1: Finalized written CD-RW burner! Target 2: RO Optical Drive!
+            vscsi.attachTarget(0, VirtioScsiDevice.TargetKind.OPTICAL, null, "Optical Burner  ", null, false, true,
+                true);
+            vscsi.attachTarget(1, VirtioScsiDevice.TargetKind.OPTICAL, finRwBackend, "Optical Burner  ", "CD-RW", false,
+                true, true);
+            vscsi.attachTarget(2, VirtioScsiDevice.TargetKind.OPTICAL, roDriveBackend, "Optical CD-ROM  ", "ro.iso",
+                false, true, false);
+            vscsi.attachTarget(8, VirtioScsiDevice.TargetKind.FLOPPY, helperFloppy, "OC Floppy Drive ", "HOTHELP",
+                false, true, false);
+
+            bus.registerDevice(syscon);
+            bus.registerDevice(clint);
+            bus.registerDevice(plic);
+            bus.registerDevice(uart);
+            bus.registerDevice(vblk0);
+            bus.registerDevice(vscsi);
+
+            RiscVCpu cpu = new RiscVCpu(bus);
+            clint.attachCsrs(cpu.getCsrs());
+            SbiHandler sbi = new SbiHandler(clint, uart);
+
+            List<UefiFirmware.DriveDescriptor> drives = Arrays.asList(
+                new UefiFirmware.DriveDescriptor(0, hddBackend, false, false, "Alpine-HDD"),
+                UefiFirmware.DriveDescriptor.scsi(2, roDriveBackend, true, false, "ro.iso"));
+            UefiFirmware.BootCandidate candidate = UefiFirmware.findBootableEfi(drives);
+            assertNotNull(candidate);
+
+            UefiFirmware fw;
+            DeviceTreeBuilder.setThreadDefaultVirtioScsi(true);
+            try {
+                fw = UefiFirmware.boot(candidate, drives, cpu, clint, uart, ramBytes);
+            } finally {
+                DeviceTreeBuilder.setThreadDefaultVirtioScsi(false);
+            }
+            nativeSession.pushCpuStateToNative(cpu);
+
+            StringBuilder serialLog = new StringBuilder();
+            long deadline = System.nanoTime() + 90_000_000_000L;
+            boolean sentGrubConsole = false;
+            boolean sentGrubBoot = false;
+            boolean sentProbePhase = false;
+            boolean hotInserted = false;
+            boolean sentPostInsertPhase = false;
+            boolean allDone = false;
+
+            while (System.nanoTime() < deadline) {
+                NativeExecutionSession.SliceResult sr = nativeSession
+                    .runBatch(cpu, bus, clint, plic, syscon, 5_000_000, 16L);
+                vscsi.pollEvents();
+
+                byte[] tx = uart.drainTxBytes();
+                if (tx.length > 0) {
+                    serialLog.append(new String(tx, StandardCharsets.ISO_8859_1));
+                }
+
+                if (!sentGrubConsole && !fw.isBootServicesExited() && serialLog.indexOf("GNU GRUB") >= 0) {
+                    uart.pushRxByte('c');
+                    sentGrubConsole = true;
+                }
+                if (sentGrubConsole && !sentGrubBoot && !fw.isBootServicesExited() && serialLog.indexOf("grub>") >= 0) {
+                    pushString(
+                        uart,
+                        "search --no-floppy --fs-uuid --set=root ed24ff46-f545-4663-91f4-476ab59ca905\r"
+                            + "linux /boot/vmlinuz-lts root=UUID=ed24ff46-f545-4663-91f4-476ab59ca905 rw "
+                            + "modules=sd-mod,usb-storage,ext4,virtio_scsi,sr_mod rootfstype=ext4 console=ttyS0,9600 init=/bin/sh\r"
+                            + "initrd /boot/initramfs-lts\r"
+                            + "boot\r");
+                    sentGrubBoot = true;
+                }
+
+                if (fw.isBootServicesExited() && !sentProbePhase
+                    && (serialLog.indexOf("/ #") >= 0 || serialLog.indexOf("can't access tty") >= 0)) {
+                    pushString(
+                        uart,
+                        "mount -t proc proc /proc 2>/dev/null; mount -t sysfs sys /sys 2>/dev/null; "
+                            + "mount -t devtmpfs dev /dev 2>/dev/null; mount -t tmpfs tmpfs /tmp 2>/dev/null; "
+                            + "modprobe virtio_scsi; modprobe sr_mod; modprobe isofs; modprobe vfat; "
+                            + "modprobe nls_cp437; modprobe nls_utf8; "
+                            + "i=0; while [ ! -b /dev/sr2 ] && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done; "
+                            + "echo BOOT_SR0_RO=$(cat /sys/block/sr0/ro); "
+                            + "echo BOOT_SR1_RO=$(cat /sys/block/sr1/ro); "
+                            + "echo BOOT_SR2_RO=$(cat /sys/block/sr2/ro); "
+                            + "mkdir -p /tmp/fp /tmp/cd0 /tmp/cd1 && mount -t vfat -o ro /dev/sda /tmp/fp && "
+                            + "cp /tmp/fp/sgburn0 /tmp/sgburn0 && cp /tmp/fp/sgburn1 /tmp/sgburn1 && "
+                            + "cp /tmp/fp/sgblank1 /tmp/sgblank1 && cp /tmp/fp/py_burn.py /tmp/py_burn.py && "
+                            + "chmod +x /tmp/sgburn0 /tmp/sgburn1 /tmp/sgblank1 /tmp/py_burn.py && "
+                            + "echo READY_FOR_HOT_\"\"INSERT\n");
+                    sentProbePhase = true;
+                }
+
+                if (sentProbePhase && !hotInserted && serialLog.indexOf("READY_FOR_HOT_INSERT") >= 0) {
+                    // Hot-insert blank CD-RW into Target 0 (empty at boot!)
+                    vscsi.replaceMedia(0, hotBlankBackend, "CD-RW", false);
+                    hotInserted = true;
+                }
+
+                if (hotInserted && !sentPostInsertPhase) {
+                    // Test BOTH:
+                    // (A) sr0 (empty at boot -> hot-inserted blank CD-RW): verify ro==0, burn, mount!
+                    // (B) sr1 (finalized/written CD-RW at boot): verify ro==0, blank + burn, mount!
+                    pushString(
+                        uart,
+                        "sleep 0.2; echo HOT_SR0_RO=$(cat /sys/block/sr0/ro); "
+                            + "if command -v python3 >/dev/null 2>&1; then "
+                            + "echo HAS_PYTHON3=1; "
+                            + "python3 /tmp/py_burn.py list && "
+                            + "python3 /tmp/py_burn.py burn /dev/sr0 /tmp/fp/burn.iso && "
+                            + "echo PYBURN_SR0_\"\"OK && "
+                            + "python3 /tmp/py_burn.py blank /dev/sr1 && "
+                            + "python3 /tmp/py_burn.py burn /tmp/fp/burn.iso /dev/sr1 && "
+                            + "echo PYBURN_SR1_\"\"OK; "
+                            + "else echo HAS_PYTHON3=0; /tmp/sgburn0 && echo PYBURN_SR0_\"\"OK && "
+                            + "/tmp/sgblank1 && /tmp/sgburn1 && echo PYBURN_SR1_\"\"OK; fi && "
+                            + "sleep 0.2 && mount -t iso9660 -o ro /dev/sr0 /tmp/cd0 && "
+                            + "echo SR0_CAT=$(cat /tmp/cd0/burned.txt) && umount /tmp/cd0 && "
+                            + "mount -t iso9660 -o ro /dev/sr1 /tmp/cd1 && "
+                            + "echo SR1_CAT=$(cat /tmp/cd1/burned.txt) && umount /tmp/cd1 && "
+                            + "echo HOTRW_ALL_\"\"DONE\n");
+                    sentPostInsertPhase = true;
+                }
+
+                if (sentPostInsertPhase && serialLog.indexOf("HOTRW_ALL_DONE") >= 0) {
+                    allDone = true;
+                    break;
+                }
+
+                if (sr.exitCode == NativeCpuBridge.EXIT_BUDGET) {
+                    clint.tick(5_000L, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    nativeSession.pushCpuRegsToNative(cpu);
+                } else if (sr.exitCode == NativeCpuBridge.EXIT_SBI_ECALL || sr.exitCode == NativeCpuBridge.EXIT_ECALL) {
+                    if (fw.isStubPc(cpu.getPc())) {
+                        UefiFirmware.Action act = fw.handleEcall(cpu);
+                        if (act == UefiFirmware.Action.YIELD_WFI) {
+                            clint.tick(500_000L, cpu.getCsrs());
+                            plic.updateCsrs(cpu.getCsrs());
+                        }
+                        nativeSession.pushCpuStateToNative(cpu);
+                    } else {
+                        sbi.handle(cpu);
+                        nativeSession.pushCpuRegsToNative(cpu);
+                    }
+                } else if (sr.exitCode == NativeCpuBridge.EXIT_UNHANDLED_TRAP) {
+                    throw new AssertionError("Unhandled CPU trap:\n" + tail(serialLog, 2500));
+                } else if (sr.exitCode == NativeCpuBridge.EXIT_WFI) {
+                    clint.tick(500_000L, cpu.getCsrs());
+                    plic.updateCsrs(cpu.getCsrs());
+                    nativeSession.pushCpuRegsToNative(cpu);
+                }
+            }
+
+            String log = serialLog.toString();
+            assertTrue("Expected live Alpine empty-burner/finalized-RW test to complete:\n" + tail(serialLog, 2500),
+                allDone);
+            assertTrue("Empty burner at boot MUST have /sys/block/sr0/ro == 0:\n" + tail(serialLog, 2500),
+                log.contains("BOOT_SR0_RO=0"));
+            assertTrue("Finalized CD-RW burner at boot MUST have /sys/block/sr1/ro == 0:\n" + tail(serialLog, 2500),
+                log.contains("BOOT_SR1_RO=0"));
+            assertTrue("Read-only Optical Drive MUST have /sys/block/sr2/ro == 1:\n" + tail(serialLog, 2500),
+                log.contains("BOOT_SR2_RO=1"));
+            assertTrue("Hot-inserted CD-RW on /dev/sr0 MUST keep ro == 0:\n" + tail(serialLog, 2500),
+                log.contains("HOT_SR0_RO=0"));
+            assertTrue("Burn on hot-inserted /dev/sr0 must succeed:\n" + tail(serialLog, 2500),
+                log.contains("PYBURN_SR0_OK"));
+            assertTrue("Blank+burn on finalized /dev/sr1 must succeed:\n" + tail(serialLog, 2500),
+                log.contains("PYBURN_SR1_OK"));
+            assertTrue("Mounted burned ISO on sr0 must match:\n" + tail(serialLog, 2500),
+                log.contains("SR0_CAT=HOT_INSERT_AND_FIN_RW_OK"));
+            assertTrue("Mounted re-burned ISO on sr1 must match:\n" + tail(serialLog, 2500),
+                log.contains("SR1_CAT=HOT_INSERT_AND_FIN_RW_OK"));
+            assertTrue("Burned ISO file must exist on host for hot-inserted sr0", hotBurnedPath.isFile());
+            assertEquals(burnIsoBytes.length, hotBurnedPath.length());
+            assertTrue("Re-burned ISO file must exist on host for finalized sr1", finBurnedPath.isFile());
+            assertEquals(burnIsoBytes.length, finBurnedPath.length());
+            assertEquals("Expected jitFallbackSteps == 0!", 0L, nativeSession.getJitFallbackSteps());
+        } finally {
+            if (hotBlankBackend != null) {
+                try {
+                    hotBlankBackend.close();
+                } catch (IOException ignored) {}
+            }
+            if (finRwBackend != null) {
+                try {
+                    finRwBackend.close();
+                } catch (IOException ignored) {}
+            }
+            if (roDriveBackend != null) {
+                try {
+                    roDriveBackend.close();
+                } catch (IOException ignored) {}
+            }
+            if (helperFloppy != null) {
+                try {
+                    helperFloppy.close();
+                } catch (IOException ignored) {}
+            }
+            if (hddBackend != null) {
+                try {
+                    hddBackend.close();
+                } catch (IOException ignored) {}
+            }
+            if (nativeSession != null) {
+                nativeSession.close();
+            }
+            tmpSvhd.delete();
+            roIsoFile.delete();
+            finRwIsoFile.delete();
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Minimal Static RV64I Linux ELF64 SG_IO Helpers (zero libc dependencies!)
     // -------------------------------------------------------------------------
 
@@ -1607,6 +2301,10 @@ public class OpticalScsiBurnerTest {
      * {@code SGBURN_OK\n}.
      */
     private static byte[] buildRv64SgBurnElf(int isoLen) {
+        return buildRv64SgBurnElf(isoLen, "/dev/sr0");
+    }
+
+    private static byte[] buildRv64SgBurnElf(int isoLen, String devPath) {
         final long BASE = 0x0001_0000L;
         final int CODE_OFF = 0x100;
         final int DATA_OFF = 0x800;
@@ -1616,7 +2314,7 @@ public class OpticalScsiBurnerTest {
 
         // Data block layout at BASE + DATA_OFF (0x10800):
         // +0x00: "/tmp/fp/burn.iso\0"
-        // +0x20: "/dev/sr0\0"
+        // +0x20: devPath (e.g. "/dev/sr0\0")
         // +0x30: "SGBURN_OK\n"
         // +0x40: CDB TUR (6B)
         // +0x50: CDB MODE_SELECT_10 (10B, paramLen=60)
@@ -1627,7 +2325,7 @@ public class OpticalScsiBurnerTest {
         // +0xE0: CDB CLOSE_SESSION (10B, func=2)
         byte[] data = new byte[0x100];
         putZStr(data, 0x00, "/tmp/fp/burn.iso");
-        putZStr(data, 0x20, "/dev/sr0");
+        putZStr(data, 0x20, devPath);
         byte[] okMsg = "SGBURN_OK\n".getBytes(StandardCharsets.US_ASCII);
         System.arraycopy(okMsg, 0, data, 0x30, okMsg.length);
         // CDB TUR
@@ -1740,6 +2438,10 @@ public class OpticalScsiBurnerTest {
      * prints {@code SGBLANK_OK\n}.
      */
     private static byte[] buildRv64SgBlankElf() {
+        return buildRv64SgBlankElf("/dev/sr0");
+    }
+
+    private static byte[] buildRv64SgBlankElf(String devPath) {
         final long BASE = 0x0001_0000L;
         final int CODE_OFF = 0x100;
         final int DATA_OFF = 0x800;
@@ -1747,7 +2449,7 @@ public class OpticalScsiBurnerTest {
         final long SENSE_BUF = BASE + 0x1100L;
 
         byte[] data = new byte[0x80];
-        putZStr(data, 0x00, "/dev/sr0");
+        putZStr(data, 0x00, devPath);
         byte[] okMsg = "SGBLANK_OK\n".getBytes(StandardCharsets.US_ASCII);
         System.arraycopy(okMsg, 0, data, 0x20, okMsg.length);
         // CDB TUR (6B) at +0x40
@@ -2894,6 +3596,11 @@ public class OpticalScsiBurnerTest {
         void addOpticalBurner(String addr, TileEntityOpticalBurner burner) {
             components.put(addr, "optical_burner");
             hosts.put(addr, burner);
+        }
+
+        void addOpticalDrive(String addr, TileEntityOpticalDrive drive) {
+            components.put(addr, "optical_drive");
+            hosts.put(addr, drive);
         }
 
         RiscVArchitecture createArch(final long ramBytes) {

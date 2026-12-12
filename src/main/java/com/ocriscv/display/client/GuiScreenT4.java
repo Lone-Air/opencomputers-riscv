@@ -1,15 +1,23 @@
 package com.ocriscv.display.client;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.List;
+
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiButton;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.renderer.Tessellator;
 import net.minecraft.client.resources.I18n;
+import net.minecraft.client.settings.KeyBinding;
 
 import org.lwjgl.input.Keyboard;
 import org.lwjgl.input.Mouse;
 import org.lwjgl.opengl.GL11;
 
+import com.ocriscv.display.PacketScreenT4Clipboard;
 import com.ocriscv.display.PacketScreenT4Control;
 import com.ocriscv.display.PacketScreenT4Input;
 import com.ocriscv.display.PacketScreenT4SyncRequest;
@@ -39,9 +47,16 @@ public class GuiScreenT4 extends GuiScreen {
     private static final int BTN_CLOSE = 3;
     private static final int BTN_DISPLAY_MODE = 4;
     private static final int BTN_RESOLUTION = 5;
+    private static final int BTN_PASTE = 6;
 
     private static final int TOP_BAR_H = 18;
     private static final int MARGIN = 8;
+    private static final long PASTE_COOLDOWN_MS = 150L;
+    private static final int MAX_CLIPBOARD_UTF8_BYTES = PacketScreenT4Clipboard.MAX_CLIPBOARD_UTF8_BYTES;
+    private static final int MAX_CLIPBOARD_CHUNK_BYTES = PacketScreenT4Clipboard.MAX_CHUNK_UTF8_BYTES;
+
+    private static boolean ocClipboardKeyResolved;
+    private static KeyBinding ocClipboardKeyBinding;
 
     private TileEntityScreenT4 screen;
     private final AngelicaRenderCompat.SavedRenderState savedState = new AngelicaRenderCompat.SavedRenderState();
@@ -56,9 +71,13 @@ public class GuiScreenT4 extends GuiScreen {
     private int lastSentPy = -1;
     private int heldButtonsMask;
     private final boolean[] heldKeys = new boolean[256];
+    private final boolean[] suppressedPasteKeyUps = new boolean[256];
     private boolean captureEscape;
     private long showKeyboardMissingUntilMs;
+    private long showClipboardTooLargeUntilMs;
+    private long lastPasteMs;
 
+    private GuiButton btnPaste;
     private GuiButton btnDisplayMode;
     private GuiButton btnResolution;
     private GuiButton btnEscMode;
@@ -98,12 +117,14 @@ public class GuiScreenT4 extends GuiScreen {
         recomputeViewport();
 
         this.buttonList.clear();
-        int closeW = 38;
-        int filterW = 64;
-        int escW = 74;
-        int resW = 78;
-        int modeW = 64;
-        int gap = 3;
+        Arrays.fill(suppressedPasteKeyUps, false);
+        int closeW = 34;
+        int filterW = 62;
+        int escW = 68;
+        int resW = 66;
+        int modeW = 60;
+        int pasteW = 36;
+        int gap = 2;
         int x = this.width - 4;
 
         x -= closeW;
@@ -116,7 +137,10 @@ public class GuiScreenT4 extends GuiScreen {
         btnResolution = new CompactButton(BTN_RESOLUTION, x, 2, resW, 14, resolutionLabel());
         x -= (gap + modeW);
         btnDisplayMode = new CompactButton(BTN_DISPLAY_MODE, x, 2, modeW, 14, displayModeLabel());
+        x -= (gap + pasteW);
+        btnPaste = new CompactButton(BTN_PASTE, x, 2, pasteW, 14, tr("gui.ocriscv.screen_t4.paste", "Paste"));
 
+        this.buttonList.add(btnPaste);
         this.buttonList.add(btnDisplayMode);
         this.buttonList.add(btnResolution);
         this.buttonList.add(btnEscMode);
@@ -145,6 +169,7 @@ public class GuiScreenT4 extends GuiScreen {
     @Override
     public void onGuiClosed() {
         Keyboard.enableRepeatEvents(false);
+        Arrays.fill(suppressedPasteKeyUps, false);
         TileEntityScreenT4 orig = resolveOrigin();
         releaseAllHeldKeys(orig);
         if (orig != null) {
@@ -292,6 +317,8 @@ public class GuiScreenT4 extends GuiScreen {
                 .sendToServer(PacketScreenT4Control.setMode(orig.xCoord, orig.yCoord, orig.zCoord, nextMode));
         } else if (button.id == BTN_RESOLUTION && orig != null) {
             cycleResolution(orig);
+        } else if (button.id == BTN_PASTE && orig != null) {
+            triggerHostClipboardPaste(orig);
         }
     }
 
@@ -326,6 +353,90 @@ public class GuiScreenT4 extends GuiScreen {
     }
 
     // -------------------------------------------------------------------------
+    // Host-to-VM Clipboard Paste (zero-conflict triggers + OC key.clipboardPaste)
+    // -------------------------------------------------------------------------
+
+    private static int getOcClipboardPasteKeyCode() {
+        if (!ocClipboardKeyResolved) {
+            ocClipboardKeyResolved = true;
+            try {
+                Class<?> cls = Class.forName("li.cil.oc.client.KeyBindings$");
+                Field moduleField = cls.getField("MODULE$");
+                Object module = moduleField.get(null);
+                Method method = cls.getMethod("clipboardPaste");
+                Object result = method.invoke(module);
+                if (result instanceof KeyBinding) {
+                    ocClipboardKeyBinding = (KeyBinding) result;
+                }
+            } catch (Throwable ignored) {
+                ocClipboardKeyBinding = null;
+            }
+        }
+        KeyBinding kb = ocClipboardKeyBinding;
+        return (kb != null) ? kb.getKeyCode() : 0;
+    }
+
+    private static boolean isKeyboardPasteShortcut(int key, boolean ctrl, boolean shift, boolean alt, boolean meta) {
+        if (ctrl && shift && !alt && key == Keyboard.KEY_V) {
+            return true;
+        }
+        if (shift && !ctrl && !alt && key == Keyboard.KEY_INSERT) {
+            return true;
+        }
+        if (Minecraft.isRunningOnMac && meta && !ctrl && !alt && key == Keyboard.KEY_V) {
+            return true;
+        }
+        int ocKey = getOcClipboardPasteKeyCode();
+        return ocKey > 0 && key == ocKey;
+    }
+
+    private void triggerHostClipboardPaste(TileEntityScreenT4 orig) {
+        if (orig == null) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (!orig.hasKeyboard()) {
+            showKeyboardMissingUntilMs = now + 1500L;
+            return;
+        }
+        long elapsed = now - lastPasteMs;
+        if (elapsed >= 0L && elapsed < PASTE_COOLDOWN_MS) {
+            return;
+        }
+        String raw;
+        try {
+            raw = GuiScreen.getClipboardString();
+        } catch (Throwable t) {
+            return;
+        }
+        if (raw == null || raw.isEmpty()) {
+            return;
+        }
+        String normalized = PacketScreenT4Clipboard.normalizeLf(raw);
+        if (normalized.isEmpty()) {
+            return;
+        }
+        byte[] utf8 = normalized.getBytes(StandardCharsets.UTF_8);
+        if (utf8.length > MAX_CLIPBOARD_UTF8_BYTES) {
+            showClipboardTooLargeUntilMs = now + 2500L;
+            return;
+        }
+        List<String> chunks = PacketScreenT4Clipboard.splitUtf8Chunks(normalized, MAX_CLIPBOARD_CHUNK_BYTES);
+        if (chunks.isEmpty()) {
+            return;
+        }
+        lastPasteMs = now;
+        int total = chunks.size();
+        for (int i = 0; i < total; i++) {
+            boolean start = (i == 0);
+            boolean end = (i == total - 1);
+            ScreenT4Packets.getChannel()
+                .sendToServer(
+                    new PacketScreenT4Clipboard(orig.xCoord, orig.yCoord, orig.zCoord, chunks.get(i), start, end));
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Full Keyboard Input (press + release + modifiers + optional ESC capture)
     // -------------------------------------------------------------------------
 
@@ -334,9 +445,14 @@ public class GuiScreenT4 extends GuiScreen {
         int key = Keyboard.getEventKey();
         boolean pressed = Keyboard.getEventKeyState();
         char typed = Keyboard.getEventCharacter();
+        boolean repeat = Keyboard.isRepeatEvent();
 
         int mods = computeModifiers();
-        boolean ctrlShift = (mods & PacketScreenT4Input.MOD_CTRL) != 0 && (mods & PacketScreenT4Input.MOD_SHIFT) != 0;
+        boolean ctrl = (mods & PacketScreenT4Input.MOD_CTRL) != 0;
+        boolean shift = (mods & PacketScreenT4Input.MOD_SHIFT) != 0;
+        boolean alt = (mods & PacketScreenT4Input.MOD_ALT) != 0;
+        boolean meta = Keyboard.isKeyDown(Keyboard.KEY_LMETA) || Keyboard.isKeyDown(Keyboard.KEY_RMETA);
+        boolean ctrlShift = ctrl && shift;
         TileEntityScreenT4 orig = resolveOrigin();
         boolean hasKb = (orig != null && orig.hasKeyboard());
 
@@ -345,6 +461,27 @@ public class GuiScreenT4 extends GuiScreen {
                 this.mc.displayGuiScreen(null);
                 return;
             }
+        }
+
+        if (!pressed && key > 0 && key < suppressedPasteKeyUps.length && suppressedPasteKeyUps[key]) {
+            suppressedPasteKeyUps[key] = false;
+            if (this.mc != null) {
+                this.mc.func_152348_aa();
+            }
+            return;
+        }
+
+        if (pressed && key > 0 && isKeyboardPasteShortcut(key, ctrl, shift, alt, meta)) {
+            if (key < suppressedPasteKeyUps.length) {
+                suppressedPasteKeyUps[key] = true;
+            }
+            if (!repeat && orig != null) {
+                triggerHostClipboardPaste(orig);
+            }
+            if (this.mc != null) {
+                this.mc.func_152348_aa();
+            }
+            return;
         }
 
         if (orig != null && (key > 0 || (pressed && typed != '\0'))) {
@@ -465,7 +602,21 @@ public class GuiScreenT4 extends GuiScreen {
             return;
         }
         TileEntityScreenT4 orig = resolveOrigin();
-        if (orig != null && isInsideViewport(mouseX, mouseY) && mouseButton >= 0 && mouseButton <= 2) {
+        if (orig == null || !isInsideViewport(mouseX, mouseY)) {
+            return;
+        }
+        int mods = computeModifiers();
+        boolean alt = (mods & PacketScreenT4Input.MOD_ALT) != 0;
+        int ocKey = getOcClipboardPasteKeyCode();
+        if (ocKey < 0 && mouseButton == ocKey + 100) {
+            triggerHostClipboardPaste(orig);
+            return;
+        }
+        if (mouseButton == 2 && !alt) {
+            triggerHostClipboardPaste(orig);
+            return;
+        }
+        if (mouseButton >= 0 && mouseButton <= 2) {
             heldButtonsMask |= (1 << mouseButton);
             int px = mapMouseXToPixel(mouseX);
             int py = mapMouseYToPixel(mouseY);
@@ -481,7 +632,7 @@ public class GuiScreenT4 extends GuiScreen {
                         px,
                         py,
                         mouseButton,
-                        computeModifiers()));
+                        mods));
         }
     }
 
@@ -554,6 +705,18 @@ public class GuiScreenT4 extends GuiScreen {
         drawRect(0, 0, this.width, TOP_BAR_H, 0xFF151922);
         drawHorizontalLine(0, this.width - 1, TOP_BAR_H - 1, 0xFF333D4F);
 
+        int leftmostBtnX = this.width;
+        if (btnPaste != null && btnPaste.xPosition < leftmostBtnX) {
+            leftmostBtnX = btnPaste.xPosition;
+        }
+        if (btnDisplayMode != null && btnDisplayMode.xPosition < leftmostBtnX) {
+            leftmostBtnX = btnDisplayMode.xPosition;
+        }
+        int rightLimit = leftmostBtnX - 4;
+        long now = System.currentTimeMillis();
+        boolean clipboardTooLarge = now < showClipboardTooLargeUntilMs;
+        boolean noKeyboard = !orig.hasKeyboard();
+
         int fbW = buf != null ? buf.getWidth() : 0;
         int fbH = buf != null ? buf.getHeight() : 0;
         StringBuilder header = new StringBuilder();
@@ -568,25 +731,39 @@ public class GuiScreenT4 extends GuiScreen {
                 .append(orig.getMbHeight())
                 .append(')');
         }
-        if (isInsideViewport(mouseX, mouseY)) {
-            header.append(" [")
-                .append(mapMouseXToPixel(mouseX))
-                .append(',')
-                .append(mapMouseYToPixel(mouseY))
-                .append(']');
+        if (isInsideViewport(mouseX, mouseY) && !clipboardTooLarge && !noKeyboard) {
+            String coords = " [" + mapMouseXToPixel(mouseX) + ',' + mapMouseYToPixel(mouseY) + ']';
+            if (6 + fontRendererObj.getStringWidth(header.toString() + coords) <= rightLimit) {
+                header.append(coords);
+            }
         }
         String headerText = header.toString();
-        fontRendererObj.drawStringWithShadow(headerText, 6, 5, 0xFFDCE6F4);
+        if (6 + fontRendererObj.getStringWidth(headerText) <= rightLimit) {
+            fontRendererObj.drawStringWithShadow(headerText, 6, 5, 0xFFDCE6F4);
+        }
 
-        if (!orig.hasKeyboard()) {
-            long now = System.currentTimeMillis();
+        int badgeX = 6 + fontRendererObj.getStringWidth(headerText) + 6;
+        int availW = rightLimit - badgeX;
+        String floatingWarning = null;
+        if (clipboardTooLarge) {
+            String label = tr("gui.ocriscv.screen_t4.clipboard_too_large", "[Clipboard > 64 KB]");
+            int labelW = fontRendererObj.getStringWidth(label);
+            int badgeW = labelW + 8;
+            boolean pulseBright = ((now / 150L) & 1L) == 0L;
+            int borderCol = pulseBright ? 0xFFFF6666 : 0xFFCC3333;
+            int bgCol = pulseBright ? 0xFF8C1D1D : 0xFF661414;
+            if (badgeW <= availW) {
+                drawRect(badgeX, 2, badgeX + badgeW, 16, borderCol);
+                drawRect(badgeX + 1, 3, badgeX + badgeW - 1, 15, bgCol);
+                fontRendererObj.drawStringWithShadow(label, badgeX + 4, 5, 0xFFFFFFFF);
+            } else {
+                floatingWarning = label;
+            }
+        } else if (noKeyboard) {
             boolean flashing = now < showKeyboardMissingUntilMs;
             String shortLabel = tr("gui.ocriscv.screen_t4.no_keyboard", "[No Keyboard]");
             String warnLabel = flashing ? tr("gui.ocriscv.screen_t4.keyboard_required", "Attach OC Keyboard to type!")
                 : shortLabel;
-            int badgeX = 6 + fontRendererObj.getStringWidth(headerText) + 6;
-            int rightLimit = (btnDisplayMode != null ? btnDisplayMode.xPosition : this.width) - 4;
-            int availW = rightLimit - badgeX;
             String label = warnLabel;
             int labelW = fontRendererObj.getStringWidth(label);
             if (labelW + 8 > availW && !label.equals(shortLabel)) {
@@ -602,6 +779,8 @@ public class GuiScreenT4 extends GuiScreen {
                 drawRect(badgeX, 2, badgeX + badgeW, 16, borderCol);
                 drawRect(badgeX + 1, 3, badgeX + badgeW - 1, 15, bgCol);
                 fontRendererObj.drawStringWithShadow(label, badgeX + 4, 5, textCol);
+            } else if (flashing) {
+                floatingWarning = shortLabel;
             }
         }
 
@@ -638,6 +817,17 @@ public class GuiScreenT4 extends GuiScreen {
         }
 
         super.drawScreen(mouseX, mouseY, partialTicks);
+        if (floatingWarning != null) {
+            int warnW = fontRendererObj.getStringWidth(floatingWarning) + 10;
+            int warnX = Math.max(4, (this.width - warnW) / 2);
+            int warnY = TOP_BAR_H + 3;
+            boolean pulseBright = ((now / 150L) & 1L) == 0L;
+            int borderCol = pulseBright ? 0xFFFF6666 : 0xFFCC3333;
+            int bgCol = pulseBright ? 0xE08C1D1D : 0xE0661414;
+            drawRect(warnX, warnY, warnX + warnW, warnY + 14, borderCol);
+            drawRect(warnX + 1, warnY + 1, warnX + warnW - 1, warnY + 13, bgCol);
+            fontRendererObj.drawStringWithShadow(floatingWarning, warnX + 5, warnY + 3, 0xFFFFFFFF);
+        }
     }
 
     @SideOnly(Side.CLIENT)

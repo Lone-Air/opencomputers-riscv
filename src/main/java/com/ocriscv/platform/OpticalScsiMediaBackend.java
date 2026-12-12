@@ -73,6 +73,8 @@ public final class OpticalScsiMediaBackend implements VirtioBlockDevice.BlockBac
     private boolean blank;
     private boolean finalized;
     private boolean sessionOpen;
+    private boolean cueSheetActive;
+    private boolean formatted;
     private long nextWritableLba;
     private long reservedBlocks;
     private final byte[] writeParamsPage = createDefaultWriteParametersPage();
@@ -113,6 +115,8 @@ public final class OpticalScsiMediaBackend implements VirtioBlockDevice.BlockBac
         this.blank = blank || this.writtenBytes == 0L;
         this.finalized = finalized || this.mediaType.isAlwaysReadOnly();
         this.sessionOpen = false;
+        this.cueSheetActive = false;
+        this.formatted = false;
         this.nextWritableLba = this.blank ? 0L : ((this.writtenBytes + (SECTOR_SIZE - 1L)) / (long) SECTOR_SIZE);
         this.reservedBlocks = 0L;
         this.powerGatingEnabled = powerGatingEnabled;
@@ -305,6 +309,26 @@ public final class OpticalScsiMediaBackend implements VirtioBlockDevice.BlockBac
         return sessionOpen;
     }
 
+    public synchronized boolean isCueSheetActive() {
+        return cueSheetActive;
+    }
+
+    public synchronized void setCueSheetActive(boolean active) {
+        this.cueSheetActive = active;
+    }
+
+    public synchronized boolean isFormatted() {
+        return formatted;
+    }
+
+    public synchronized void setFormatted(boolean formatted) {
+        this.formatted = formatted;
+    }
+
+    public synchronized boolean isDaoWriteMode() {
+        return (writeParamsPage[2] & 0x0F) == 2;
+    }
+
     public boolean isErasable() {
         return burnerCapable && mediaType.isErasable() && !mediaType.isAlwaysReadOnly();
     }
@@ -408,6 +432,26 @@ public final class OpticalScsiMediaBackend implements VirtioBlockDevice.BlockBac
         synchronized (powerLock) {
             return powerGatingEnabled;
         }
+    }
+
+    /**
+     * Checks GUI-busy and cached OC energy availability without debiting energy.
+     * Used by preparation commands (such as {@code SEND CUE SHEET}) that require a ready, powered burner.
+     */
+    public PowerCheckResult checkPowerAndBusyState() {
+        if (guiBurnBusy) {
+            return PowerCheckResult.GUI_BUSY;
+        }
+        synchronized (powerLock) {
+            if (!powerGatingEnabled) {
+                return PowerCheckResult.OK;
+            }
+            double remaining = cachedEnergyAvailable - pendingEnergyDrain;
+            if (remaining <= 1e-9D) {
+                return PowerCheckResult.NO_POWER;
+            }
+        }
+        return PowerCheckResult.OK;
     }
 
     /**
@@ -599,6 +643,8 @@ public final class OpticalScsiMediaBackend implements VirtioBlockDevice.BlockBac
                 readOnlyIsoFile = null;
                 writtenBytes = 0L;
                 blank = true;
+                formatted = true;
+                cueSheetActive = false;
                 nextWritableLba = 0L;
                 reservedBlocks = 0L;
             } else {
@@ -645,6 +691,7 @@ public final class OpticalScsiMediaBackend implements VirtioBlockDevice.BlockBac
         }
         if (closeSession) {
             clearScsiBurnActivity();
+            cueSheetActive = false;
         }
         if (testWrite || blank || serverIsoBacked) {
             if (closeSession) {
@@ -674,7 +721,8 @@ public final class OpticalScsiMediaBackend implements VirtioBlockDevice.BlockBac
 
     /**
      * Erases an inserted {@code -RW} disc, deleting/truncating its world-persisted {@code .iso} file,
-     * resetting optical media state to blank, and queuing a deferred server-thread NBT commit.
+     * resetting optical media state to blank, clearing any active SAO cue sheet, and queuing a deferred
+     * server-thread NBT commit. Preserves {@code formatted} state on BD-RE ({@code EVD-RW}).
      */
     public synchronized void blankMedia() throws IOException {
         if (closed) {
@@ -683,6 +731,28 @@ public final class OpticalScsiMediaBackend implements VirtioBlockDevice.BlockBac
         if (!isErasable()) {
             throw new IOException("Optical media is not erasable");
         }
+        eraseMediaLocked(false);
+    }
+
+    /**
+     * Formats and erases an inserted {@code -RW} disc (required for MMC-5 BD-RE / {@code EVD-RW}),
+     * deleting/truncating its world-persisted {@code .iso} file, marking the disc formatted,
+     * clearing any active SAO cue sheet, and queuing a deferred server-thread NBT commit.
+     */
+    public synchronized void formatMedia() throws IOException {
+        if (closed) {
+            throw new IOException("Optical media backend is closed");
+        }
+        if (!isErasable()) {
+            throw new IOException("Optical media is not formattable");
+        }
+        if (guiBurnBusy) {
+            throw new IOException("Optical burner is busy with a GUI burn");
+        }
+        eraseMediaLocked(true);
+    }
+
+    private void eraseMediaLocked(boolean markFormatted) throws IOException {
         closeHandleQuietly();
         if (burnedIsoFile != null && burnedIsoFile.isFile()) {
             if (!burnedIsoFile.delete()) {
@@ -703,6 +773,12 @@ public final class OpticalScsiMediaBackend implements VirtioBlockDevice.BlockBac
         blank = true;
         finalized = false;
         sessionOpen = false;
+        cueSheetActive = false;
+        if (markFormatted) {
+            formatted = true;
+        } else if (mediaType != DiscMediaType.EVDRW) {
+            formatted = false;
+        }
         nextWritableLba = 0L;
         reservedBlocks = 0L;
         dirtySinceLastParamChange = false;

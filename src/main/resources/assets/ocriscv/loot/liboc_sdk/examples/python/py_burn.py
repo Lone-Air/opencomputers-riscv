@@ -1,19 +1,26 @@
 #!/usr/bin/env python3
-"""py_burn.py - Zero-dependency pure-Python 3 Linux SCSI MMC-3/5 optical disc burner (/dev/srX).
+"""oc-burn / py_burn.py - Zero-dependency pure-Python 3 Linux SCSI MMC-3/5 optical disc burner.
 
 Uses Linux SG_IO ioctl directly on /dev/srX (no xorriso, growisofs, wodim, or sg.ko required).
 Works out-of-the-box on Alpine Linux riscv64 with OpenComputers RISC-V Optical Disc Burner.
 
+When no device path is given, automatically selects the first writable Optical Disc Burner
+in /dev/sr0..sr7.
+
 Usage:
-  python3 py_burn.py info  [/dev/sr0]
-  python3 py_burn.py burn  <image.iso> [/dev/sr0] [--test] [--no-finalize]
-  python3 py_burn.py blank [/dev/sr0] [--format]
-  python3 py_burn.py close [/dev/sr0] [--track-only]
+  oc-burn list
+  oc-burn info  [/dev/srX]
+  oc-burn burn  <image.iso> [/dev/srX] [--blank] [--test] [--no-finalize]
+  oc-burn burn  [/dev/srX] <image.iso> [--blank] [--test] [--no-finalize]
+  oc-burn blank [/dev/srX] [--format]
+  oc-burn close [/dev/srX] [--track-only]
 """
 
 import array
+import errno
 import fcntl
 import os
+import stat
 import struct
 import sys
 
@@ -24,6 +31,7 @@ SG_DXFER_FROM_DEV = -3
 
 SECTOR_SIZE = 2048
 CHUNK_SECTORS = 32  # 64 KiB per WRITE_10 transfer
+MAX_SR_DEVICES = 8
 
 PROFILE_NAMES = {
     0x0000: "No Media",
@@ -324,8 +332,139 @@ def scsi_format_unit(fd):
     sg_io_retry_ua(fd, cdb, SG_DXFER_TO_DEV, data=fmt_list, timeout_ms=60000, op_name="FORMAT_UNIT")
 
 
+def read_sysfs_ro(device):
+    base = os.path.basename(device)
+    ro_path = "/sys/block/%s/ro" % base
+    if not os.path.isfile(ro_path):
+        return None
+    try:
+        with open(ro_path, "r") as fp:
+            val = fp.read().strip()
+            if val in ("0", "1"):
+                return val == "1"
+    except OSError:
+        pass
+    return None
+
+
+def probe_optical_device(device):
+    """Probe a /dev/sr* optical device via read-only SG_IO and sysfs. Returns dict or None."""
+    try:
+        fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        vendor, product, rev = scsi_inquiry(fd)
+        profile = scsi_get_profile(fd)
+        wp, caps_r, caps_w = scsi_mode_sense_2a(fd)
+        sys_ro = read_sysfs_ro(device)
+        return {
+            "device": device,
+            "vendor": vendor,
+            "product": product,
+            "rev": rev,
+            "profile": profile,
+            "wp": wp,
+            "caps_r": caps_r,
+            "caps_w": caps_w,
+            "is_burner": caps_w != 0,
+            "sys_ro": sys_ro,
+        }
+    except (ScsiError, OSError, RuntimeError):
+        return None
+    finally:
+        os.close(fd)
+
+
+def scan_optical_devices():
+    """Scan /dev/sr0..sr7 and return probed metadata for every accessible optical device."""
+    found = []
+    for idx in range(MAX_SR_DEVICES):
+        dev = "/dev/sr%d" % idx
+        if not os.path.exists(dev):
+            continue
+        info = probe_optical_device(dev)
+        if info is not None:
+            found.append(info)
+    return found
+
+
+def detect_default_device(require_burner=True):
+    """Auto-detect the best default optical device in /dev/sr0..sr7."""
+    devs = scan_optical_devices()
+    # 1. Prefer a writable Optical Burner that currently has media inserted.
+    for d in devs:
+        if d["is_burner"] and d["profile"] != 0x0000:
+            return d["device"]
+    # 2. Next, prefer any writable Optical Burner (even with an empty tray).
+    for d in devs:
+        if d["is_burner"]:
+            return d["device"]
+    # 3. For read-only inspection, fall back to the first present optical drive.
+    if not require_burner and devs:
+        return devs[0]["device"]
+    return "/dev/sr0"
+
+
+def print_optical_devices_diagnostic(stream=sys.stderr, devs=None):
+    """Print all detected /dev/sr* devices (Vendor/Product/RO/Media) for quick troubleshooting."""
+    if devs is None:
+        devs = scan_optical_devices()
+    if not devs:
+        print("Detected /dev/sr* devices: none (ensure virtio_scsi and sr_mod are loaded).", file=stream)
+        return
+    print("Detected optical devices (/dev/sr*):", file=stream)
+    for d in devs:
+        role = "BURNER (writable)" if d["is_burner"] else "READ-ONLY drive"
+        if d["sys_ro"] is not None:
+            ro_str = "ro=%d" % (1 if d["sys_ro"] else 0)
+        else:
+            ro_str = "wp=%d" % (1 if d["wp"] else 0)
+        prof_name = PROFILE_NAMES.get(d["profile"], "0x%04x" % d["profile"])
+        print(
+            "  %s : %s %s [%s, %s, media=%s]"
+            % (d["device"], d["vendor"], d["product"], role, ro_str, prof_name),
+            file=stream,
+        )
+
+
+def is_device_path_arg(arg):
+    """Return True if arg appears to be a device node path (e.g. /dev/sr0) rather than an ISO file."""
+    if arg.startswith("/dev/"):
+        return True
+    try:
+        st = os.stat(arg)
+        return stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode)
+    except OSError:
+        return False
+
+
+def open_rw_or_diagnose(device):
+    """Open optical device read-write, printing all /dev/sr* diagnostics on EROFS/ENOENT/EACCES."""
+    try:
+        return os.open(device, os.O_RDWR | os.O_NONBLOCK)
+    except OSError as err:
+        if err.errno == errno.EROFS:
+            print("Error: %s is read-only (cannot open read-write)." % device, file=sys.stderr)
+        else:
+            print("Error: cannot open %s read-write: %s" % (device, err), file=sys.stderr)
+        print_optical_devices_diagnostic(sys.stderr)
+        return None
+
+
+def cmd_list():
+    devs = scan_optical_devices()
+    print_optical_devices_diagnostic(sys.stdout, devs=devs)
+    return 0
+
+
 def cmd_info(device):
-    fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as err:
+        print("Error: cannot open %s: %s" % (device, err), file=sys.stderr)
+        print_optical_devices_diagnostic(sys.stderr)
+        return 1
     try:
         vendor, product, rev = scsi_inquiry(fd)
         profile = scsi_get_profile(fd)
@@ -340,6 +479,9 @@ def cmd_info(device):
 
         if profile == 0x0000:
             print("Disc Status  : Empty tray (no disc inserted)")
+            devs = scan_optical_devices()
+            if len(devs) > 1:
+                print_optical_devices_diagnostic(sys.stdout, devs=devs)
             return 0
 
         di = scsi_read_disc_info(fd)
@@ -362,12 +504,17 @@ def cmd_info(device):
             ))
         except ScsiError as err:
             print("Track 1      : unavailable (%s)" % err)
+
+        if caps_w == 0:
+            devs = scan_optical_devices()
+            if len(devs) > 1:
+                print_optical_devices_diagnostic(sys.stdout, devs=devs)
     finally:
         os.close(fd)
     return 0
 
 
-def cmd_burn(iso_path, device, test_write=False, finalize=True):
+def cmd_burn(iso_path, device, test_write=False, finalize=True, auto_blank=False):
     if not os.path.isfile(iso_path):
         print("Error: ISO file not found: %s" % iso_path, file=sys.stderr)
         return 1
@@ -377,22 +524,64 @@ def cmd_burn(iso_path, device, test_write=False, finalize=True):
         return 1
     total_sectors = (iso_size + SECTOR_SIZE - 1) // SECTOR_SIZE
 
-    fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
+    fd = open_rw_or_diagnose(device)
+    if fd is None:
+        return 1
     try:
         vendor, product, _ = scsi_inquiry(fd)
         profile = scsi_get_profile(fd)
         _, _, caps_w = scsi_mode_sense_2a(fd)
         if caps_w == 0:
             print("Error: %s (%s %s) is a read-only optical drive." % (device, vendor, product), file=sys.stderr)
+            print_optical_devices_diagnostic(sys.stderr)
             return 1
         if profile == 0x0000:
             print("Error: no disc inserted in %s." % device, file=sys.stderr)
+            print_optical_devices_diagnostic(sys.stderr)
             return 1
 
+        di = scsi_read_disc_info(fd)
         ti = scsi_read_track_info(fd, 1)
+        if auto_blank and (not ti["blank"] or not ti["nwa_v"]):
+            if not di["erasable"]:
+                print(
+                    "Error: --blank cannot erase %s in %s (only -RW media is erasable)."
+                    % (PROFILE_NAMES.get(profile, "0x%04x" % profile), device),
+                    file=sys.stderr,
+                )
+                return 1
+            if profile == 0x0043:
+                print("[FORMAT_UNIT] Auto-formatting RW disc in %s..." % device)
+                scsi_format_unit(fd)
+            else:
+                print("[BLANK] Auto-erasing RW disc in %s..." % device)
+                scsi_blank(fd, blank_type=1)
+            di = scsi_read_disc_info(fd)
+            ti = scsi_read_track_info(fd, 1)
+
         if not ti["nwa_v"]:
-            print("Error: disc is not writable (ROM or finalized).", file=sys.stderr)
+            if di["erasable"]:
+                print(
+                    "Error: disc in %s (%s) is not blank; run 'oc-burn blank %s' first or pass --blank."
+                    % (device, PROFILE_NAMES.get(profile, "0x%04x" % profile), device),
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    "Error: disc in %s (%s) is not writable (ROM or finalized -R)."
+                    % (device, PROFILE_NAMES.get(profile, "0x%04x" % profile)),
+                    file=sys.stderr,
+                )
+            print_optical_devices_diagnostic(sys.stderr)
             return 1
+        if not ti["blank"] and profile != 0x0043:
+            if di["erasable"]:
+                print(
+                    "Error: disc in %s (%s) is not blank; run 'oc-burn blank %s' first or pass --blank."
+                    % (device, PROFILE_NAMES.get(profile, "0x%04x" % profile), device),
+                    file=sys.stderr,
+                )
+                return 1
         if total_sectors > ti["free_blocks"]:
             print(
                 "Error: image (%s, %d sectors) exceeds free disc space (%s, %d sectors)."
@@ -439,13 +628,31 @@ def cmd_burn(iso_path, device, test_write=False, finalize=True):
 
 
 def cmd_blank(device, use_format=False):
-    fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
+    fd = open_rw_or_diagnose(device)
+    if fd is None:
+        return 1
     try:
-        if use_format:
-            print("[FORMAT_UNIT] Formatting RW disc in %s..." % device)
+        vendor, product, _ = scsi_inquiry(fd)
+        profile = scsi_get_profile(fd)
+        _, _, caps_w = scsi_mode_sense_2a(fd)
+        if caps_w == 0:
+            print("Error: %s (%s %s) is a read-only optical drive." % (device, vendor, product), file=sys.stderr)
+            print_optical_devices_diagnostic(sys.stderr)
+            return 1
+        if profile == 0x0000:
+            print("Error: no disc inserted in %s." % device, file=sys.stderr)
+            print_optical_devices_diagnostic(sys.stderr)
+            return 1
+
+        if use_format or profile == 0x0043:
+            print("[FORMAT_UNIT] Formatting RW disc in %s (%s)..." % (
+                device, PROFILE_NAMES.get(profile, "0x%04x" % profile)
+            ))
             scsi_format_unit(fd)
         else:
-            print("[BLANK] Erasing RW disc in %s..." % device)
+            print("[BLANK] Erasing RW disc in %s (%s)..." % (
+                device, PROFILE_NAMES.get(profile, "0x%04x" % profile)
+            ))
             scsi_blank(fd, blank_type=1)
         print("Erase complete: disc is now blank.")
     finally:
@@ -454,8 +661,22 @@ def cmd_blank(device, use_format=False):
 
 
 def cmd_close(device, track_only=False):
-    fd = os.open(device, os.O_RDWR | os.O_NONBLOCK)
+    fd = open_rw_or_diagnose(device)
+    if fd is None:
+        return 1
     try:
+        vendor, product, _ = scsi_inquiry(fd)
+        profile = scsi_get_profile(fd)
+        _, _, caps_w = scsi_mode_sense_2a(fd)
+        if caps_w == 0:
+            print("Error: %s (%s %s) is a read-only optical drive." % (device, vendor, product), file=sys.stderr)
+            print_optical_devices_diagnostic(sys.stderr)
+            return 1
+        if profile == 0x0000:
+            print("Error: no disc inserted in %s." % device, file=sys.stderr)
+            print_optical_devices_diagnostic(sys.stderr)
+            return 1
+
         scsi_sync_cache(fd)
         scsi_close_track_session(fd, 0x01, 1)
         if not track_only:
@@ -477,32 +698,46 @@ def main(argv):
     cmd = argv[1]
     args = argv[2:]
     try:
+        if cmd in ("list", "scan"):
+            return cmd_list()
         if cmd == "info":
-            dev = args[0] if args else "/dev/sr0"
+            dev = args[0] if args else detect_default_device(require_burner=False)
             return cmd_info(dev)
         if cmd == "burn":
             test_write = "--test" in args
             finalize = "--no-finalize" not in args
+            auto_blank = "--blank" in args
             pos = [a for a in args if not a.startswith("--")]
-            if not pos:
+            if not pos or len(pos) > 2:
                 usage()
                 return 2
-            iso_path = pos[0]
-            dev = pos[1] if len(pos) > 1 else "/dev/sr0"
-            return cmd_burn(iso_path, dev, test_write=test_write, finalize=finalize)
+            if len(pos) == 1:
+                iso_path = pos[0]
+                dev = detect_default_device(require_burner=True)
+            else:
+                if is_device_path_arg(pos[0]) and not is_device_path_arg(pos[1]):
+                    dev, iso_path = pos[0], pos[1]
+                else:
+                    iso_path, dev = pos[0], pos[1]
+            return cmd_burn(iso_path, dev, test_write=test_write, finalize=finalize, auto_blank=auto_blank)
         if cmd == "blank":
             use_format = "--format" in args
             pos = [a for a in args if not a.startswith("--")]
-            dev = pos[0] if pos else "/dev/sr0"
+            dev = pos[0] if pos else detect_default_device(require_burner=True)
             return cmd_blank(dev, use_format=use_format)
         if cmd == "close":
             track_only = "--track-only" in args
             pos = [a for a in args if not a.startswith("--")]
-            dev = pos[0] if pos else "/dev/sr0"
+            dev = pos[0] if pos else detect_default_device(require_burner=True)
             return cmd_close(dev, track_only=track_only)
         usage()
         return 2
-    except (ScsiError, OSError, RuntimeError) as err:
+    except ScsiError as err:
+        print("Error: %s" % err, file=sys.stderr)
+        if (err.sk == 0x02 and err.asc == 0x3A) or (err.sk == 0x07 and err.asc == 0x27) or (err.sk == 0x05 and err.asc == 0x20):
+            print_optical_devices_diagnostic(sys.stderr)
+        return 1
+    except (OSError, RuntimeError) as err:
         print("Error: %s" % err, file=sys.stderr)
         return 1
 

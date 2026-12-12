@@ -193,6 +193,7 @@ public final class VirtioScsiDevice implements MmioDevice {
     public static final int CDB_MODE_SENSE_10 = 0x5A;
     public static final int CDB_CLOSE_TRACK_SESSION = 0x5B;
     public static final int CDB_READ_BUFFER_CAPACITY = 0x5C;
+    public static final int CDB_SEND_CUE_SHEET = 0x5D;
     public static final int CDB_READ_16 = 0x88;
     public static final int CDB_WRITE_16 = 0x8A;
     public static final int CDB_SYNCHRONIZE_CACHE_16 = 0x91;
@@ -359,6 +360,22 @@ public final class VirtioScsiDevice implements MmioDevice {
             return backend != null && backend.isReadOnly();
         }
 
+        /**
+         * Returns the SCSI Mode Parameter Header WP (Write Protect) bit state.
+         * Rewritable ({@code -RW}) media inside an Optical Burner is never hardware write-protected
+         * even if finalized/closed, so Linux {@code sr_mod} keeps {@code /sys/block/srX/ro == 0}
+         * and permits {@code O_RDWR} for blanking/formatting.
+         */
+        public boolean isModeHeaderWriteProtected() {
+            if (kind == TargetKind.OPTICAL && opticalBurner) {
+                OpticalScsiMediaBackend opt = getOpticalBackend();
+                if (opt != null && opt.isErasable()) {
+                    return false;
+                }
+            }
+            return isReadOnlyEffective();
+        }
+
         public long getTotalBlocks() {
             if (backend == null) {
                 return 0L;
@@ -439,6 +456,8 @@ public final class VirtioScsiDevice implements MmioDevice {
                 OpticalScsiMediaBackend opt = getOpticalBackend();
                 if (opt != null) {
                     tag.setLong("reservedBlocks", opt.getReservedBlocks());
+                    tag.setBoolean("cueSheetActive", opt.isCueSheetActive());
+                    tag.setBoolean("formatted", opt.isFormatted());
                 }
             }
         }
@@ -465,6 +484,17 @@ public final class VirtioScsiDevice implements MmioDevice {
                 OpticalScsiMediaBackend opt = getOpticalBackend();
                 if (opt != null) {
                     opt.setReservedBlocks(tag.getLong("reservedBlocks"));
+                }
+            }
+            if (opticalBurner && (tag.hasKey("cueSheetActive") || tag.hasKey("formatted"))) {
+                OpticalScsiMediaBackend opt = getOpticalBackend();
+                if (opt != null) {
+                    if (tag.hasKey("cueSheetActive")) {
+                        opt.setCueSheetActive(tag.getBoolean("cueSheetActive"));
+                    }
+                    if (tag.hasKey("formatted")) {
+                        opt.setFormatted(tag.getBoolean("formatted"));
+                    }
                 }
             }
         }
@@ -1784,23 +1814,25 @@ public final class VirtioScsiDevice implements MmioDevice {
             }
 
             case CDB_WRITE_10: {
-                long lba = readU32BE(cdb, 2) & 0xFFFF_FFFFL;
+                int rawLba = readU32BE(cdb, 2);
+                long lba = rawLba & 0xFFFF_FFFFL;
                 long blocks = readU16BE(cdb, 7) & 0xFFFFL;
-                executeWriteBlocks(slot, lba, blocks, outStream, reqHdrLen, dataOutLen, res);
+                executeWriteBlocks(slot, lba, rawLba, true, blocks, outStream, reqHdrLen, dataOutLen, res);
                 return;
             }
 
             case CDB_WRITE_12: {
-                long lba = readU32BE(cdb, 2) & 0xFFFF_FFFFL;
+                int rawLba = readU32BE(cdb, 2);
+                long lba = rawLba & 0xFFFF_FFFFL;
                 long blocks = readU32BE(cdb, 6) & 0xFFFF_FFFFL;
-                executeWriteBlocks(slot, lba, blocks, outStream, reqHdrLen, dataOutLen, res);
+                executeWriteBlocks(slot, lba, rawLba, true, blocks, outStream, reqHdrLen, dataOutLen, res);
                 return;
             }
 
             case CDB_WRITE_16: {
                 long lba = readU64BE(cdb, 2);
                 long blocks = readU32BE(cdb, 10) & 0xFFFF_FFFFL;
-                executeWriteBlocks(slot, lba, blocks, outStream, reqHdrLen, dataOutLen, res);
+                executeWriteBlocks(slot, lba, 0, false, blocks, outStream, reqHdrLen, dataOutLen, res);
                 return;
             }
 
@@ -1888,6 +1920,14 @@ public final class VirtioScsiDevice implements MmioDevice {
                     failCheckCondition(slot, SENSE_ILLEGAL_REQUEST, ASC_INVALID_COMMAND_OPCODE, 0x00, dataInCap, res);
                 } else {
                     executeReadBufferCapacity(slot, cdb, inStream, respHdrLen, dataInCap, res);
+                }
+                return;
+
+            case CDB_SEND_CUE_SHEET:
+                if (slot.kind != TargetKind.OPTICAL) {
+                    failCheckCondition(slot, SENSE_ILLEGAL_REQUEST, ASC_INVALID_COMMAND_OPCODE, 0x00, dataOutLen, res);
+                } else {
+                    executeSendCueSheet(slot, cdb, outStream, reqHdrLen, dataOutLen, res);
                 }
                 return;
 
@@ -2163,8 +2203,8 @@ public final class VirtioScsiDevice implements MmioDevice {
                 byte[] updated = slot.getWriteParamsPageCopy();
                 System.arraycopy(buf, off, updated, 0, Math.min(2 + pageLen, updated.length));
                 slot.setWriteParamsPage(updated);
-            } else if (pageCode == 0x08 || pageCode == 0x1C || pageCode == 0x2A) {
-                // Accept benign caching / informational / capabilities mode select pages cleanly.
+            } else if (pageCode == 0x01 || pageCode == 0x08 || pageCode == 0x1C || pageCode == 0x2A) {
+                // Accept benign error-recovery / caching / informational / capabilities mode select pages cleanly.
             } else {
                 failCheckCondition(slot, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_PARAM_LIST, 0x00, dataOutLen, res);
                 return;
@@ -2188,7 +2228,7 @@ public final class VirtioScsiDevice implements MmioDevice {
         byte[] data = new byte[4 + pages.length];
         data[0] = (byte) Math.min(255, data.length - 1);
         data[1] = 0x00; // Medium type
-        data[2] = (byte) (slot.isReadOnlyEffective() ? 0x80 : 0x00); // WP bit 7
+        data[2] = (byte) (slot.isModeHeaderWriteProtected() ? 0x80 : 0x00); // WP bit 7
         data[3] = 0x00; // Block descriptor length = 0
         System.arraycopy(pages, 0, data, 4, pages.length);
         writeDataInPayload(data, allocLen, inStream, respHdrLen, dataInCap, res);
@@ -2207,7 +2247,7 @@ public final class VirtioScsiDevice implements MmioDevice {
         byte[] data = new byte[8 + pages.length];
         putU16BE(data, 0, data.length - 2);
         data[2] = 0x00;
-        data[3] = (byte) (slot.isReadOnlyEffective() ? 0x80 : 0x00); // WP bit 7
+        data[3] = (byte) (slot.isModeHeaderWriteProtected() ? 0x80 : 0x00); // WP bit 7
         putU16BE(data, 6, 0); // Block descriptor length = 0
         System.arraycopy(pages, 0, data, 8, pages.length);
         writeDataInPayload(data, allocLen, inStream, respHdrLen, dataInCap, res);
@@ -2216,6 +2256,9 @@ public final class VirtioScsiDevice implements MmioDevice {
     private static byte[] buildModePages(TargetState slot, int pageCode, int pc) {
         if (pageCode == 0x00) {
             return new byte[0];
+        }
+        if (pageCode == 0x01) {
+            return buildErrorRecoveryModePage(pc);
         }
         if (pageCode == 0x05 && slot.isOpticalBurner()) {
             return buildWriteParametersModePage(slot, pc);
@@ -2234,25 +2277,55 @@ public final class VirtioScsiDevice implements MmioDevice {
             return buildCdCapabilitiesModePage(slot, pc);
         }
         if (pageCode == 0x3F) {
+            byte[] errRec = buildErrorRecoveryModePage(pc);
             byte[] cache = buildCachingModePage(slot, pc);
             if (slot.kind == TargetKind.OPTICAL) {
                 byte[] caps = buildCdCapabilitiesModePage(slot, pc);
                 if (slot.isOpticalBurner()) {
                     byte[] wp = buildWriteParametersModePage(slot, pc);
-                    byte[] combined = new byte[wp.length + cache.length + caps.length];
-                    System.arraycopy(wp, 0, combined, 0, wp.length);
-                    System.arraycopy(cache, 0, combined, wp.length, cache.length);
-                    System.arraycopy(caps, 0, combined, wp.length + cache.length, caps.length);
+                    byte[] combined = new byte[errRec.length + wp.length + cache.length + caps.length];
+                    int off = 0;
+                    System.arraycopy(errRec, 0, combined, off, errRec.length);
+                    off += errRec.length;
+                    System.arraycopy(wp, 0, combined, off, wp.length);
+                    off += wp.length;
+                    System.arraycopy(cache, 0, combined, off, cache.length);
+                    off += cache.length;
+                    System.arraycopy(caps, 0, combined, off, caps.length);
                     return combined;
                 }
-                byte[] combined = new byte[cache.length + caps.length];
-                System.arraycopy(cache, 0, combined, 0, cache.length);
-                System.arraycopy(caps, 0, combined, cache.length, caps.length);
+                byte[] combined = new byte[errRec.length + cache.length + caps.length];
+                int off = 0;
+                System.arraycopy(errRec, 0, combined, off, errRec.length);
+                off += errRec.length;
+                System.arraycopy(cache, 0, combined, off, cache.length);
+                off += cache.length;
+                System.arraycopy(caps, 0, combined, off, caps.length);
                 return combined;
             }
-            return cache;
+            byte[] combined = new byte[errRec.length + cache.length];
+            System.arraycopy(errRec, 0, combined, 0, errRec.length);
+            System.arraycopy(cache, 0, combined, errRec.length, cache.length);
+            return combined;
         }
         return null;
+    }
+
+    private static byte[] buildErrorRecoveryModePage(int pc) {
+        // Read/Write Error Recovery Mode Page (MMC-3/5 Section 7.2, 12 bytes)
+        byte[] p = new byte[12];
+        p[0] = 0x01; // Page Code = 0x01, PS=0
+        p[1] = 10; // Page Length = 10 (total 12 bytes)
+        if (pc == 1) {
+            p[2] = 0x37; // Changeable Error Recovery Parameter bits
+            p[3] = (byte) 0xFF; // Read Retry Count
+            p[8] = (byte) 0xFF; // Write Retry Count
+        } else {
+            p[2] = 0x00;
+            p[3] = 0x05; // Read Retry Count = 5
+            p[8] = 0x05; // Write Retry Count = 5
+        }
+        return p;
     }
 
     private static byte[] buildWriteParametersModePage(TargetState slot, int pc) {
@@ -2270,7 +2343,7 @@ public final class VirtioScsiDevice implements MmioDevice {
         p[0] = 0x08;
         p[1] = 18;
         if (pc != 1) {
-            p[2] = (byte) (slot.isReadOnlyEffective() ? 0x00 : 0x04); // WCE=1 for writable targets
+            p[2] = (byte) (slot.isModeHeaderWriteProtected() ? 0x00 : 0x04); // WCE=1 for writable targets
         }
         return p;
     }
@@ -2442,8 +2515,8 @@ public final class VirtioScsiDevice implements MmioDevice {
         res.resid = (int) Math.min(Math.max(0L, residLong), (long) Integer.MAX_VALUE);
     }
 
-    private void executeWriteBlocks(TargetState slot, long lba, long blocks, DescStream outStream, int reqHdrLen,
-        long dataOutLen, CmdResult res) throws TrapException {
+    private void executeWriteBlocks(TargetState slot, long lba, int rawSignedLba, boolean is32BitLba, long blocks,
+        DescStream outStream, int reqHdrLen, long dataOutLen, CmdResult res) throws TrapException {
         if (!slot.hasMedia()) {
             failCheckCondition(slot, SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT, 0x00, dataOutLen, res);
             return;
@@ -2454,7 +2527,8 @@ public final class VirtioScsiDevice implements MmioDevice {
         }
 
         if (slot.kind == TargetKind.OPTICAL) {
-            executeOpticalWriteBlocks(slot, lba, blocks, outStream, reqHdrLen, dataOutLen, res);
+            executeOpticalWriteBlocks(slot, lba, rawSignedLba, is32BitLba, blocks, outStream, reqHdrLen, dataOutLen,
+                res);
             return;
         }
 
@@ -2510,8 +2584,8 @@ public final class VirtioScsiDevice implements MmioDevice {
         res.resid = (int) Math.min(Math.max(0L, residLong), (long) Integer.MAX_VALUE);
     }
 
-    private void executeOpticalWriteBlocks(TargetState slot, long lba, long blocks, DescStream outStream, int reqHdrLen,
-        long dataOutLen, CmdResult res) throws TrapException {
+    private void executeOpticalWriteBlocks(TargetState slot, long lba, int rawSignedLba, boolean is32BitLba,
+        long blocks, DescStream outStream, int reqHdrLen, long dataOutLen, CmdResult res) throws TrapException {
         OpticalScsiMediaBackend opt = slot.getOpticalBackend();
         if (!slot.isOpticalBurner() || opt == null || opt.isReadOnly()) {
             failCheckCondition(slot, SENSE_DATA_PROTECT, ASC_WRITE_PROTECTED, 0x00, dataOutLen, res);
@@ -2524,21 +2598,19 @@ public final class VirtioScsiDevice implements MmioDevice {
 
         long capBlocks = opt.getCapacityBlocks();
         long blockSize = SECTOR_SIZE_OPTICAL;
-        if (lba < 0L || blocks < 0L) {
+        boolean isSaoPregap = is32BitLba && opt.isCueSheetActive() && rawSignedLba < 0 && rawSignedLba >= -450;
+
+        if (blocks < 0L || (!isSaoPregap && lba < 0L)) {
             failCheckCondition(slot, SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0x00, dataOutLen, res);
             return;
         }
         if (blocks == 0L) {
-            if (lba > capBlocks) {
+            if (!isSaoPregap && lba > capBlocks) {
                 failCheckCondition(slot, SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0x00, dataOutLen, res);
                 return;
             }
             res.resid = (int) Math.min(dataOutLen, (long) Integer.MAX_VALUE);
             recordSense(slot, SENSE_NO_SENSE, ASC_NONE, 0);
-            return;
-        }
-        if (lba >= capBlocks || blocks > capBlocks - lba) {
-            failCheckCondition(slot, SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0x00, dataOutLen, res);
             return;
         }
         if (blocks > (long) MAX_TRANSFER_BYTES / blockSize) {
@@ -2553,7 +2625,60 @@ public final class VirtioScsiDevice implements MmioDevice {
             return;
         }
 
-        double energyCost = (double) blocks * OpticalScsiMediaBackend.COST_PER_SECTOR_WRITE;
+        long skipBytesLong = 0L;
+        long effectiveLba = lba;
+        long effectiveBlocks = blocks;
+        if (isSaoPregap) {
+            // MMC-3 CD-ROM SAO pregap: libburn writes signed negative LBAs (-150..-1, e.g. 0xFFFFFF6A)
+            // before Track 1 Index 01 (LBA 0). Discard pregap sectors without writing them to burned.iso,
+            // and handle writes that straddle LBA 0 (e.g. -6..+9) seamlessly.
+            long endSigned = (long) rawSignedLba + blocks;
+            if (endSigned <= 0L) {
+                OpticalScsiMediaBackend.PowerCheckResult powerRes = opt.checkPowerAndBusyState();
+                if (powerRes == OpticalScsiMediaBackend.PowerCheckResult.GUI_BUSY) {
+                    failCheckCondition(
+                        slot,
+                        SENSE_NOT_READY,
+                        ASC_LOGICAL_UNIT_NOT_READY,
+                        ASCQ_NOT_READY_OPERATION_IN_PROGRESS,
+                        dataOutLen,
+                        res);
+                    return;
+                }
+                if (powerRes == OpticalScsiMediaBackend.PowerCheckResult.NO_POWER) {
+                    failCheckCondition(
+                        slot,
+                        SENSE_NOT_READY,
+                        ASC_LOGICAL_UNIT_NOT_READY,
+                        ASCQ_NOT_READY_CAUSE_NOT_REPORTABLE,
+                        dataOutLen,
+                        res);
+                    return;
+                }
+                opt.markScsiBurnActivity();
+                int totalBytes = (int) totalBytesLong;
+                int consumed = 0;
+                while (consumed < totalBytes) {
+                    int chunk = Math.min(DMA_CHUNK_BYTES, totalBytes - consumed);
+                    outStream.readAt(this, (long) reqHdrLen + (long) consumed, dmaChunk, 0, chunk);
+                    consumed += chunk;
+                }
+                res.resid = (int) Math.min(Math.max(0L, dataOutLen - (long) consumed), (long) Integer.MAX_VALUE);
+                recordSense(slot, SENSE_NO_SENSE, ASC_NONE, 0);
+                return;
+            }
+            long pregapBlocks = -(long) rawSignedLba;
+            skipBytesLong = pregapBlocks * blockSize;
+            effectiveLba = 0L;
+            effectiveBlocks = endSigned;
+        }
+
+        if (effectiveLba >= capBlocks || effectiveBlocks > capBlocks - effectiveLba) {
+            failCheckCondition(slot, SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE, 0x00, dataOutLen, res);
+            return;
+        }
+
+        double energyCost = (double) effectiveBlocks * OpticalScsiMediaBackend.COST_PER_SECTOR_WRITE;
         OpticalScsiMediaBackend.PowerCheckResult powerRes = opt.tryDebitPower(energyCost);
         if (powerRes == OpticalScsiMediaBackend.PowerCheckResult.GUI_BUSY) {
             failCheckCondition(
@@ -2592,12 +2717,21 @@ public final class VirtioScsiDevice implements MmioDevice {
             return;
         }
 
-        long curByteOff = lba * blockSize;
+        int skipBytes = (int) skipBytesLong;
+        int skipped = 0;
+        while (skipped < skipBytes) {
+            int chunk = Math.min(DMA_CHUNK_BYTES, skipBytes - skipped);
+            outStream.readAt(this, (long) reqHdrLen + (long) skipped, dmaChunk, 0, chunk);
+            skipped += chunk;
+        }
+
+        long curByteOff = effectiveLba * blockSize;
+        int writeBytes = totalBytes - skipBytes;
         int transferred = 0;
         try {
-            while (transferred < totalBytes) {
-                int chunk = Math.min(DMA_CHUNK_BYTES, totalBytes - transferred);
-                outStream.readAt(this, (long) reqHdrLen + (long) transferred, dmaChunk, 0, chunk);
+            while (transferred < writeBytes) {
+                int chunk = Math.min(DMA_CHUNK_BYTES, writeBytes - transferred);
+                outStream.readAt(this, (long) reqHdrLen + (long) skipBytes + (long) transferred, dmaChunk, 0, chunk);
                 opt.write(curByteOff, dmaChunk, 0, chunk);
                 curByteOff += (long) chunk;
                 transferred += chunk;
@@ -2607,7 +2741,7 @@ public final class VirtioScsiDevice implements MmioDevice {
             return;
         }
 
-        long residLong = dataOutLen - (long) transferred;
+        long residLong = dataOutLen - (long) totalBytes;
         res.resid = (int) Math.min(Math.max(0L, residLong), (long) Integer.MAX_VALUE);
         recordSense(slot, SENSE_NO_SENSE, ASC_NONE, 0);
     }
@@ -2627,7 +2761,18 @@ public final class VirtioScsiDevice implements MmioDevice {
             OpticalScsiMediaBackend opt = slot.getOpticalBackend();
             if (slot.isOpticalBurner() && opt != null && !opt.isReadOnly()) {
                 try {
-                    boolean notifyCap = opt.commitSyncOrClose(false, false);
+                    boolean autoCloseSaoDao = opt.isSessionOpen() && (opt.isCueSheetActive()
+                        || (opt.isDaoWriteMode() && opt.getReservedBlocks() > 0L
+                            && opt.getWrittenBlocks() >= opt.getReservedBlocks()));
+                    boolean notifyCap;
+                    if (autoCloseSaoDao) {
+                        notifyCap = opt.commitSyncOrClose(true, true);
+                    } else {
+                        if (opt.isTestWrite() && opt.isCueSheetActive()) {
+                            opt.setCueSheetActive(false);
+                        }
+                        notifyCap = opt.commitSyncOrClose(false, false);
+                    }
                     if (notifyCap) {
                         emitCapacityParamChangeLocked(slot);
                     }
@@ -2656,10 +2801,6 @@ public final class VirtioScsiDevice implements MmioDevice {
             failCheckCondition(slot, SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT, 0x00, dataInCap, res);
             return;
         }
-        if (slot.isBlankOpticalMedia()) {
-            failCheckCondition(slot, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_CDB, 0x00, dataInCap, res);
-            return;
-        }
         boolean msf = (cdb[1] & 0x02) != 0;
         int format = cdb[2] & 0x0F;
         if (format == 0) {
@@ -2668,6 +2809,37 @@ public final class VirtioScsiDevice implements MmioDevice {
         }
         int track = cdb[6] & 0xFF;
         int allocLen = readU16BE(cdb, 7);
+
+        if (format == 4) {
+            // MMC-3 Format 0x04 (ATIP): valid on blank AND written CD-R / CD-RW media.
+            OpticalScsiMediaBackend opt = slot.getOpticalBackend();
+            DiscMediaType mt = (opt != null) ? opt.getMediaType() : null;
+            if (!slot.isOpticalBurner() || (mt != DiscMediaType.CDR && mt != DiscMediaType.CDRW)) {
+                failCheckCondition(slot, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_CDB, 0x00, dataInCap, res);
+                return;
+            }
+            byte[] data = new byte[28];
+            putU16BE(data, 0, data.length - 2); // ATIP Data Length = 26
+            data[4] = 0x41; // Indicative Target Writing Power = 4, Reference Speed = 1
+            data[5] = 0x40; // URU = 1
+            data[6] = (byte) (mt == DiscMediaType.CDRW ? 0x40 : 0x00); // Bit 6: Erasable (CD-RW)
+            // ATIP Start Time of Lead-in: 97:26:00
+            data[8] = 97;
+            data[9] = 26;
+            data[10] = 0;
+            // ATIP Last Possible Start Time of Lead-out (MSF)
+            int[] loMsf = lbaToMsf(opt.getCapacityBlocks());
+            data[12] = (byte) loMsf[0];
+            data[13] = (byte) loMsf[1];
+            data[14] = (byte) loMsf[2];
+            writeDataInPayload(data, allocLen, inStream, respHdrLen, dataInCap, res);
+            return;
+        }
+
+        if (slot.isBlankOpticalMedia()) {
+            failCheckCondition(slot, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_CDB, 0x00, dataInCap, res);
+            return;
+        }
         long leadOutLba = slot.getTotalBlocks();
 
         if (format == 0) {
@@ -2889,10 +3061,10 @@ public final class VirtioScsiDevice implements MmioDevice {
             putU16BE(fRandomWrite, 12, 32); // Blocking = 32 sectors (BD cluster)
             features.add(fRandomWrite);
 
-            // 0x0021: Incremental Streaming Writable
+            // 0x0021: Incremental Streaming Writable (excludes BD-RE 0x0043 which is Random Writable 0x0020)
             byte[] fIncWrite = new byte[12];
             putU16BE(fIncWrite, 0, 0x0021);
-            fIncWrite[2] = (byte) ((isWritableProfile && !ro) ? 0x05 : 0x04);
+            fIncWrite[2] = (byte) ((isWritableProfile && currentProfile != 0x0043 && !ro) ? 0x05 : 0x04);
             fIncWrite[3] = 8;
             putU16BE(fIncWrite, 4, 0x0100); // Bit 8 = Mode 1 (2048B)
             fIncWrite[6] = 0x01; // BUF=1
@@ -2900,18 +3072,20 @@ public final class VirtioScsiDevice implements MmioDevice {
             fIncWrite[8] = 16; // Link Size = 16
             features.add(fIncWrite);
 
-            // 0x0023: Formattable (CD-RW / DVD-RW / BD-RE)
+            // 0x0023: Formattable (CD-RW / DVD-RW / BD-RE — remains Current even if finalized so RW can be erased)
+            OpticalScsiMediaBackend optCfg = slot.getOpticalBackend();
+            boolean erasableNow = (optCfg != null && optCfg.isErasable());
             byte[] fFormattable = new byte[4];
             putU16BE(fFormattable, 0, 0x0023);
             fFormattable[2] = (byte) (((currentProfile == 0x000A || currentProfile == 0x0014
-                || currentProfile == 0x0043) && !ro) ? 0x01 : 0x00);
+                || currentProfile == 0x0043) && (!ro || erasableNow)) ? 0x01 : 0x00);
             fFormattable[3] = 0;
             features.add(fFormattable);
 
-            // 0x0026: Restricted Overwrite (DVD-RW)
+            // 0x0026: Restricted Overwrite (not Current on DVD-RW Sequential 0x0014)
             byte[] fRestrOw = new byte[4];
             putU16BE(fRestrOw, 0, 0x0026);
-            fRestrOw[2] = (byte) ((currentProfile == 0x0014 && !ro) ? 0x01 : 0x00);
+            fRestrOw[2] = 0x00;
             fRestrOw[3] = 0;
             features.add(fRestrOw);
 
@@ -3050,18 +3224,26 @@ public final class VirtioScsiDevice implements MmioDevice {
 
         int statusByte;
         int flagsByte = 0x20; // URU=1 (Unrestricted Use)
-        boolean isCdWritable = false;
+        DiscMediaType optMt = (opt != null) ? opt.getMediaType() : null;
+        boolean isCdWritable = (opt != null && slot.isOpticalBurner()
+            && (optMt == DiscMediaType.CDR || optMt == DiscMediaType.CDRW));
 
         if (opt == null || !slot.isOpticalBurner()
-            || opt.getMediaType()
-                .isAlwaysReadOnly()
+            || optMt.isAlwaysReadOnly()
             || opt.isFinalized()
             || opt.isServerIsoBacked()) {
             int erasableBit = (opt != null && slot.isOpticalBurner() && opt.isErasable()) ? 0x10 : 0x00;
-            statusByte = 0x0E | erasableBit; // Complete disc (0x02) | Complete last session (0x0C)
+            if (opt != null && opt.isBlank()) {
+                statusByte = erasableBit; // Empty disc (0x00) | Empty last session (0x00)
+            } else {
+                statusByte = 0x0E | erasableBit; // Complete disc (0x02) | Complete last session (0x0C)
+            }
+            if (opt != null && slot.isOpticalBurner()
+                && optMt == DiscMediaType.EVDRW
+                && (!opt.isBlank() || opt.isFormatted())) {
+                flagsByte |= 0x03; // BD-RE Background Format complete
+            }
         } else {
-            DiscMediaType mt = opt.getMediaType();
-            isCdWritable = (mt == DiscMediaType.CDR || mt == DiscMediaType.CDRW);
             int erasableBit = opt.isErasable() ? 0x10 : 0x00;
             if (opt.isBlank()) {
                 statusByte = erasableBit; // Empty disc (0x00) | Empty last session (0x00)
@@ -3070,7 +3252,7 @@ public final class VirtioScsiDevice implements MmioDevice {
             } else {
                 statusByte = 0x0E | erasableBit; // Complete disc (0x02) | Complete session (0x0C)
             }
-            if (mt == DiscMediaType.EVDRW && !opt.isBlank()) {
+            if (optMt == DiscMediaType.EVDRW && (!opt.isBlank() || opt.isFormatted())) {
                 flagsByte |= 0x03; // BD-RE Background Format complete
             }
         }
@@ -3153,14 +3335,17 @@ public final class VirtioScsiDevice implements MmioDevice {
             return;
         }
 
-        boolean nwaValid = !ro && (isBlank || nwa < capBlocks);
+        DiscMediaType mt = (opt != null) ? opt.getMediaType() : null;
+        boolean nwaValid = !ro && opt != null
+            && (isBlank || opt.isSessionOpen() || mt == DiscMediaType.EVDRW)
+            && nwa < capBlocks;
         boolean lraValid = !isBlank && writtenBlocks > 0L;
         long trackLimit = (reserved > 0L && reserved <= capBlocks) ? reserved : capBlocks;
         long freeBlocks = nwaValid ? Math.max(0L, trackLimit - nwa) : 0L;
         long trackSize;
         if (reserved > 0L) {
             trackSize = reserved;
-        } else if (isBlank) {
+        } else if (isBlank || mt == DiscMediaType.EVDRW) {
             trackSize = capBlocks;
         } else {
             trackSize = writtenBlocks;
@@ -3215,15 +3400,17 @@ public final class VirtioScsiDevice implements MmioDevice {
         }
         OpticalScsiMediaBackend opt = slot.getOpticalBackend();
         boolean isBlank = (opt != null && opt.isBlank());
+        boolean isFormatted = !isBlank || (opt != null && opt.isFormatted());
         boolean isErasable = (opt != null && slot.isOpticalBurner() && opt.isErasable());
+        DiscMediaType mt = (opt != null) ? opt.getMediaType() : null;
         long capBlocks = slot.getOpticalCapacityBlocks();
-        long curBlocks = isBlank ? capBlocks : slot.getTotalBlocks();
+        long curBlocks = (isBlank || mt == DiscMediaType.EVDRW) ? capBlocks : slot.getTotalBlocks();
 
         int numExtra = isErasable ? 1 : 0;
         byte[] data = new byte[4 + (1 + numExtra) * 8];
         data[3] = (byte) ((1 + numExtra) * 8);
         putU32BE(data, 4, (int) Math.min(curBlocks, 0xFFFF_FFFFL));
-        data[8] = (byte) (isBlank ? 0x01 : 0x02); // 0x01=Unformatted, 0x02=Formatted
+        data[8] = (byte) (isFormatted ? 0x02 : 0x01); // 0x01=Unformatted, 0x02=Formatted
         data[9] = 0x00;
         data[10] = 0x08;
         data[11] = 0x00; // 2048B
@@ -3327,6 +3514,54 @@ public final class VirtioScsiDevice implements MmioDevice {
         writeDataInPayload(data, allocLen, inStream, respHdrLen, dataInCap, res);
     }
 
+    private void executeSendCueSheet(TargetState slot, byte[] cdb, DescStream outStream, int reqHdrLen, long dataOutLen,
+        CmdResult res) throws TrapException {
+        if (!slot.isOpticalBurner()) {
+            failCheckCondition(slot, SENSE_DATA_PROTECT, ASC_WRITE_PROTECTED, 0x00, dataOutLen, res);
+            return;
+        }
+        if (!slot.hasMedia()) {
+            failCheckCondition(slot, SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT, 0x00, dataOutLen, res);
+            return;
+        }
+        OpticalScsiMediaBackend opt = slot.getOpticalBackend();
+        if (opt == null || slot.isReadOnlyEffective() || opt.isReadOnly() || opt.isServerIsoBacked()) {
+            failCheckCondition(slot, SENSE_DATA_PROTECT, ASC_WRITE_PROTECTED, 0x00, dataOutLen, res);
+            return;
+        }
+        OpticalScsiMediaBackend.PowerCheckResult powerRes = opt.checkPowerAndBusyState();
+        if (powerRes == OpticalScsiMediaBackend.PowerCheckResult.GUI_BUSY) {
+            failCheckCondition(
+                slot,
+                SENSE_NOT_READY,
+                ASC_LOGICAL_UNIT_NOT_READY,
+                ASCQ_NOT_READY_OPERATION_IN_PROGRESS,
+                dataOutLen,
+                res);
+            return;
+        }
+        if (powerRes == OpticalScsiMediaBackend.PowerCheckResult.NO_POWER) {
+            failCheckCondition(
+                slot,
+                SENSE_NOT_READY,
+                ASC_LOGICAL_UNIT_NOT_READY,
+                ASCQ_NOT_READY_CAUSE_NOT_REPORTABLE,
+                dataOutLen,
+                res);
+            return;
+        }
+        int cueLen = ((cdb[6] & 0xFF) << 16) | ((cdb[7] & 0xFF) << 8) | (cdb[8] & 0xFF);
+        if (cueLen < 8 || cueLen > 4096 || (cueLen % 8) != 0 || (long) cueLen > dataOutLen) {
+            failCheckCondition(slot, SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD_IN_CDB, 0x00, dataOutLen, res);
+            return;
+        }
+        byte[] cueBuf = new byte[cueLen];
+        outStream.readAt(this, (long) reqHdrLen, cueBuf, 0, cueLen);
+        opt.setCueSheetActive(true);
+        res.resid = (int) Math.min(Math.max(0L, dataOutLen - (long) cueLen), (long) Integer.MAX_VALUE);
+        recordSense(slot, SENSE_NO_SENSE, ASC_NONE, 0);
+    }
+
     private void executeBlank(TargetState slot, byte[] cdb, CmdResult res) {
         if (!slot.hasMedia()) {
             failCheckCondition(slot, SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT, 0x00, 0L, res);
@@ -3415,7 +3650,7 @@ public final class VirtioScsiDevice implements MmioDevice {
             return;
         }
         try {
-            opt.blankMedia();
+            opt.formatMedia();
             emitCapacityParamChangeLocked(slot);
         } catch (IOException e) {
             failCheckCondition(slot, SENSE_MEDIUM_ERROR, ASC_WRITE_ERROR, 0x00, dataOutLen, res);

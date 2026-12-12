@@ -96,6 +96,8 @@ gui.ocriscv.screen_t4.esc_guest=ESC -> 系统
 gui.ocriscv.screen_t4.filter_crisp=滤镜: 锐利
 gui.ocriscv.screen_t4.filter_smooth=滤镜: 平滑
 gui.ocriscv.screen_t4.close=关闭
+gui.ocriscv.screen_t4.paste=粘贴
+gui.ocriscv.screen_t4.clipboard_too_large=[剪贴板 > 64 KB]
 gui.ocriscv.screen_t4.no_keyboard=[无键盘]
 gui.ocriscv.screen_t4.keyboard_required=请先连接 OC 键盘再输入!
 

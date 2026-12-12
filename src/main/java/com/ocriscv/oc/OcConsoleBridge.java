@@ -2625,8 +2625,8 @@ public final class OcConsoleBridge {
     private static final byte[] SEQ_F10 = new byte[] { 0x1B, '[', '2', '1', '~' };
     private static final byte[] SEQ_F11 = new byte[] { 0x1B, '[', '2', '3', '~' };
     private static final byte[] SEQ_F12 = new byte[] { 0x1B, '[', '2', '4', '~' };
-    private static final byte[] SEQ_PASTE_START = new byte[] { 0x1B, '[', '2', '0', '0', '~' };
-    private static final byte[] SEQ_PASTE_END = new byte[] { 0x1B, '[', '2', '0', '1', '~' };
+    static final byte[] SEQ_PASTE_START = new byte[] { 0x1B, '[', '2', '0', '0', '~' };
+    static final byte[] SEQ_PASTE_END = new byte[] { 0x1B, '[', '2', '0', '1', '~' };
 
     /**
      * Translates an OpenComputers {@code key_down} event into Linux terminal UART RX bytes.
@@ -2756,6 +2756,39 @@ public final class OcConsoleBridge {
     }
 
     /**
+     * Sanitizes clipboard text for safe terminal delivery: collapses {@code \r\n} and {@code \n}
+     * to {@code \r}, and strips {@code NUL}, C0 control characters other than {@code \t} and
+     * {@code \r} (including {@code ESC 0x1B}), {@code DEL 0x7F}, and C1 CSI {@code U+009B} to
+     * prevent {@code ESC[201~} bracketed-paste breakout while preserving all printable ASCII and
+     * full UTF-8.
+     */
+    public static String sanitizeClipboardForTerminal(String text) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        int len = text.length();
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            char ch = text.charAt(i);
+            if (ch == '\r') {
+                if (i + 1 < len && text.charAt(i + 1) == '\n') {
+                    i++;
+                }
+                sb.append('\r');
+            } else if (ch == '\n') {
+                sb.append('\r');
+            } else if (ch == '\t') {
+                sb.append('\t');
+            } else if (ch < 0x20 || ch == 0x7F || ch == '\u009B') {
+                continue;
+            } else {
+                sb.append(ch);
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
      * Feeds pasted clipboard text into the Linux UART RX buffer as UTF-8 bytes, atomically
      * reserving space for {@code ESC[201~} when bracketed paste mode ({@code ESC[?2004h}) is
      * active so the guest is never trapped in paste mode on large pastes.
@@ -2777,11 +2810,15 @@ public final class OcConsoleBridge {
         if (sink == null || text == null || text.isEmpty()) {
             return;
         }
+        String sanitized = sanitizeClipboardForTerminal(text);
+        if (sanitized.isEmpty()) {
+            return;
+        }
         boolean wrapPaste;
         synchronized (gridLock) {
             wrapPaste = this.bracketedPaste;
         }
-        byte[] payload = text.getBytes(StandardCharsets.UTF_8);
+        byte[] payload = sanitized.getBytes(StandardCharsets.UTF_8);
         if (sink instanceof BoundedReplySink) {
             BoundedReplySink bounded = (BoundedReplySink) sink;
             if (wrapPaste) {

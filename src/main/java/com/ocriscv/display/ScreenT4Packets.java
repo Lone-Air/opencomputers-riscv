@@ -18,11 +18,12 @@ public final class ScreenT4Packets {
     /** Forge GUI ID for {@link com.ocriscv.display.client.GuiScreenT4} (ID 1 is Optical Burner). */
     public static final int GUI_SCREEN_T4 = 2;
 
-    /** SimpleNetworkWrapper discriminator IDs (IDs 0 and 1 are used by Optical Burner packets). */
+    /** SimpleNetworkWrapper discriminator IDs (IDs 0,1 Optical Burner; 2..5 ScreenT4; 6,7 Disc Maker; 8 Clipboard). */
     public static final int PACKET_ID_TILE = 2;
     public static final int PACKET_ID_INPUT = 3;
     public static final int PACKET_ID_SYNC_REQ = 4;
     public static final int PACKET_ID_CONTROL = 5;
+    public static final int PACKET_ID_CLIPBOARD = 8;
 
     /** Maximum queued Netty-to-server-tick tasks to guard against client packet floods. */
     private static final int MAX_PENDING_SERVER_TASKS = 4096;
@@ -115,6 +116,11 @@ public final class ScreenT4Packets {
             PacketScreenT4Control.Handler.class,
             PacketScreenT4Control.class,
             PACKET_ID_CONTROL,
+            Side.SERVER);
+        channel.registerMessage(
+            PacketScreenT4Clipboard.Handler.class,
+            PacketScreenT4Clipboard.class,
+            PACKET_ID_CLIPBOARD,
             Side.SERVER);
     }
 

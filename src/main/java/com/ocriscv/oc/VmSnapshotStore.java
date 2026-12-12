@@ -19,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedInputStream;
@@ -135,6 +136,8 @@ public final class VmSnapshotStore {
         public long lastModified;
         public long dataCrc32;
         public boolean hasInlineImage;
+        // Optional v0.15.1+ world-save-relative backing path fallback for relocated world folders.
+        public String worldRelativePath;
         // Optional v0.15+ optical burner target metadata (omitted in v0.14 snapshots for full backward compatibility).
         public boolean opticalBurner;
         public String discMediaType;
@@ -172,6 +175,9 @@ public final class VmSnapshotStore {
             }
             if (hostPath != null) {
                 tag.setString("hostPath", hostPath);
+            }
+            if (worldRelativePath != null && !worldRelativePath.isEmpty()) {
+                tag.setString("worldRelPath", worldRelativePath);
             }
             if (volumeLabel != null) {
                 tag.setString("volumeLabel", volumeLabel);
@@ -231,6 +237,7 @@ public final class VmSnapshotStore {
             meta.lastModified = tag.getLong("lastModified");
             meta.dataCrc32 = tag.getLong("dataCrc32");
             meta.hasInlineImage = tag.getBoolean("hasInlineImage");
+            meta.worldRelativePath = tag.hasKey("worldRelPath") ? tag.getString("worldRelPath") : null;
             meta.opticalBurner = tag.hasKey("opticalBurner") && tag.getBoolean("opticalBurner");
             meta.discMediaType = tag.hasKey("discMediaType") ? tag.getString("discMediaType") : null;
             meta.discUuid = tag.hasKey("discUuid") ? tag.getString("discUuid") : null;
@@ -257,6 +264,8 @@ public final class VmSnapshotStore {
         public long lastModified;
         public long dataCrc32;
         public boolean hasInlineImage;
+        // Optional v0.15.1+ world-save-relative backing path fallback for relocated world folders.
+        public String worldRelativePath;
 
         public BlockSlotMeta(int slotIndex, BackingKind kind, String hostPath, String componentAddr, String volumeLabel,
             long capacityBytes, boolean readOnly) {
@@ -269,12 +278,32 @@ public final class VmSnapshotStore {
             this.readOnly = readOnly;
         }
 
+        public BlockSlotMeta withResolvedHostPath(String resolvedHostPath) {
+            BlockSlotMeta copy = new BlockSlotMeta(
+                slotIndex,
+                kind,
+                resolvedHostPath,
+                componentAddr,
+                volumeLabel,
+                capacityBytes,
+                readOnly);
+            copy.fileLength = this.fileLength;
+            copy.lastModified = this.lastModified;
+            copy.dataCrc32 = this.dataCrc32;
+            copy.hasInlineImage = this.hasInlineImage;
+            copy.worldRelativePath = this.worldRelativePath;
+            return copy;
+        }
+
         public NBTTagCompound toNbt(NBTTagCompound deviceState) {
             NBTTagCompound tag = new NBTTagCompound();
             tag.setInteger("slotIndex", slotIndex);
             tag.setString("kind", kind.name());
             if (hostPath != null) {
                 tag.setString("hostPath", hostPath);
+            }
+            if (worldRelativePath != null && !worldRelativePath.isEmpty()) {
+                tag.setString("worldRelPath", worldRelativePath);
             }
             if (componentAddr != null) {
                 tag.setString("componentAddr", componentAddr);
@@ -322,6 +351,7 @@ public final class VmSnapshotStore {
             meta.lastModified = tag.getLong("lastModified");
             meta.dataCrc32 = tag.getLong("dataCrc32");
             meta.hasInlineImage = tag.getBoolean("hasInlineImage");
+            meta.worldRelativePath = tag.hasKey("worldRelPath") ? tag.getString("worldRelPath") : null;
             return meta;
         }
     }
@@ -478,6 +508,148 @@ public final class VmSnapshotStore {
             return null;
         }
         return new File(dir, fileName);
+    }
+
+    /**
+     * Resolves the current Minecraft world save root directory, preferring the parent of
+     * {@code <worldSave>/ocriscv/snapshots} when {@code snapDir} follows the standard layout
+     * (covering both live Minecraft servers and unit-test snapshot overrides).
+     */
+    public static File resolveWorldSaveDirectory(File snapDir) {
+        if (snapDir != null) {
+            File parent = snapDir.getParentFile();
+            if (parent != null && "snapshots".equalsIgnoreCase(snapDir.getName())
+                && "ocriscv".equalsIgnoreCase(parent.getName())
+                && parent.getParentFile() != null) {
+                return parent.getParentFile();
+            }
+        }
+        try {
+            File saveRoot = DimensionManager.getCurrentSaveRootDirectory();
+            if (saveRoot != null) {
+                return saveRoot;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            MinecraftServer server = MinecraftServer.getServer();
+            if (server != null && server.worldServers != null
+                && server.worldServers.length > 0
+                && server.worldServers[0] != null
+                && server.worldServers[0].getSaveHandler() != null) {
+                File worldDir = server.worldServers[0].getSaveHandler()
+                    .getWorldDirectory();
+                if (worldDir != null) {
+                    return worldDir;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    /**
+     * Computes a forward-slash-normalized relative path from {@code worldSaveDir} to
+     * {@code targetFile} when {@code targetFile} resides strictly inside {@code worldSaveDir};
+     * returns {@code null} otherwise (e.g. external server-wide ISO directories).
+     */
+    public static String toWorldRelativePath(File worldSaveDir, File targetFile) {
+        if (worldSaveDir == null || targetFile == null) {
+            return null;
+        }
+        try {
+            String rootCanon = worldSaveDir.getCanonicalPath();
+            String fileCanon = targetFile.getCanonicalPath();
+            String prefix = rootCanon.endsWith(File.separator) ? rootCanon : (rootCanon + File.separator);
+            if (!fileCanon.startsWith(prefix) || fileCanon.length() <= prefix.length()) {
+                return null;
+            }
+            String rel = fileCanon.substring(prefix.length())
+                .replace('\\', '/');
+            if (rel.isEmpty() || rel.startsWith("/") || rel.indexOf(':') >= 0) {
+                return null;
+            }
+            return rel;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    /**
+     * Resolves a snapshot-recorded backing file ({@code .svhd}, {@code .iso}, raw image) on
+     * restore: tries the stored canonical {@code hostPath} first, then falls back safely to the
+     * matching path relative to the current world save directory (via stored
+     * {@code worldRelativePath} or legacy {@code ocriscv/}/{@code opencomputers/} suffix parsing)
+     * when a world folder has been copied or relocated.
+     */
+    public static File resolveHostBackingFile(String hostPath, String worldRelativePath, File snapDir) {
+        File direct = (hostPath != null && !hostPath.isEmpty()) ? new File(hostPath) : null;
+        if (direct != null && direct.isFile()) {
+            return direct;
+        }
+        File worldSaveDir = resolveWorldSaveDirectory(snapDir);
+        if (worldSaveDir != null && worldSaveDir.isDirectory()) {
+            if (worldRelativePath != null && !worldRelativePath.isEmpty()) {
+                File relCandidate = resolveSafeRelativeFile(worldSaveDir, worldRelativePath);
+                if (relCandidate != null && relCandidate.isFile()) {
+                    return relCandidate;
+                }
+            }
+            String legacyRel = extractLegacyWorldRelativeSuffix(hostPath);
+            if (legacyRel != null) {
+                File legacyCandidate = resolveSafeRelativeFile(worldSaveDir, legacyRel);
+                if (legacyCandidate != null && legacyCandidate.isFile()) {
+                    return legacyCandidate;
+                }
+            }
+        }
+        return direct;
+    }
+
+    private static File resolveSafeRelativeFile(File worldSaveDir, String relPath) {
+        if (worldSaveDir == null || relPath == null || relPath.isEmpty()) {
+            return null;
+        }
+        String norm = relPath.replace('\\', '/');
+        if (norm.startsWith("/") || norm.indexOf(':') >= 0 || norm.indexOf('\0') >= 0) {
+            return null;
+        }
+        String[] segments = norm.split("/");
+        if (segments.length == 0) {
+            return null;
+        }
+        File cur = worldSaveDir;
+        for (int i = 0; i < segments.length; i++) {
+            String seg = segments[i];
+            if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) {
+                return null;
+            }
+            cur = new File(cur, seg);
+        }
+        try {
+            String rootCanon = worldSaveDir.getCanonicalPath();
+            String candCanon = cur.getCanonicalPath();
+            String prefix = rootCanon.endsWith(File.separator) ? rootCanon : (rootCanon + File.separator);
+            if (!candCanon.startsWith(prefix)) {
+                return null;
+            }
+            return cur;
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static String extractLegacyWorldRelativeSuffix(String hostPath) {
+        if (hostPath == null || hostPath.isEmpty()) {
+            return null;
+        }
+        String norm = hostPath.replace('\\', '/');
+        String lower = norm.toLowerCase(Locale.ROOT);
+        int ocRiscvIdx = lower.lastIndexOf("/ocriscv/");
+        int ocIdx = lower.lastIndexOf("/opencomputers/");
+        int chosen = Math.max(ocRiscvIdx, ocIdx);
+        if (chosen < 0 || chosen + 1 >= norm.length()) {
+            return null;
+        }
+        return norm.substring(chosen + 1);
     }
 
     /** Computes standard CRC32 over a byte array (used for unmanaged drive change detection). */

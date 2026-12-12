@@ -2,12 +2,13 @@ CC          ?= gcc
 AR          ?= ar
 PYTHON      ?= python3
 PREFIX      ?= /usr/local
+BINDIR      ?= $(PREFIX)/bin
 LIBDIR      ?= $(PREFIX)/lib
 INCLUDEDIR  ?= $(PREFIX)/include
 PKGCONFIGDIR ?= $(LIBDIR)/pkgconfig
 DESTDIR     ?=
 
-VERSION     := 0.14.0
+VERSION     := 0.15.1
 SOVERSION   := 1
 
 CFLAGS      ?= -O2 -Wall -Wextra -std=c11
@@ -103,6 +104,14 @@ install: $(SHARED_SONAME) $(SHARED_LIB) $(STATIC_LIB) liboc.pc
 			echo "Installed Python oc & oc_gfx -> $(DESTDIR)$$SITE_DIR"; \
 		fi; \
 	fi
+	@if [ -f python/py_burn.py ]; then \
+		mkdir -p "$(DESTDIR)$(BINDIR)"; \
+		cp -f python/py_burn.py "$(DESTDIR)$(BINDIR)/oc-burn"; \
+		chmod 755 "$(DESTDIR)$(BINDIR)/oc-burn"; \
+		cp -f python/py_burn.py "$(DESTDIR)$(BINDIR)/py_burn.py"; \
+		chmod 755 "$(DESTDIR)$(BINDIR)/py_burn.py"; \
+		echo "Installed oc-burn & py_burn.py -> $(DESTDIR)$(BINDIR)"; \
+	fi
 	@if [ -z "$(DESTDIR)" ]; then \
 		for f in /etc/ld-musl-*.path; do \
 			if [ -f "$$f" ] && ! grep -qxF "$(LIBDIR)" "$$f" 2>/dev/null; then \
@@ -120,7 +129,9 @@ uninstall:
 	      "$(DESTDIR)$(LIBDIR)/$(STATIC_LIB)" \
 	      "$(DESTDIR)$(INCLUDEDIR)/oc.h" \
 	      "$(DESTDIR)$(INCLUDEDIR)/oc_gfx.h" \
-	      "$(DESTDIR)$(PKGCONFIGDIR)/liboc.pc"
+	      "$(DESTDIR)$(PKGCONFIGDIR)/liboc.pc" \
+	      "$(DESTDIR)$(BINDIR)/oc-burn" \
+	      "$(DESTDIR)$(BINDIR)/py_burn.py"
 	@if command -v "$(PYTHON)" >/dev/null 2>&1; then \
 		SITE_DIR=$$("$(PYTHON)" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])' 2>/dev/null); \
 		if [ -n "$$SITE_DIR" ]; then \

@@ -799,8 +799,9 @@ public class OcWorldBridgeTest {
             "README.md", "include/oc.h", "include/oc_gfx.h", "src/oc.c", "src/oc_gfx.c", "examples/oc_ls.c",
             "examples/oc_invoke.c", "examples/oc_redstone.c", "examples/oc_events.c", "examples/oc_gfx_demo.c",
             "python/oc/__init__.py", "python/oc/constants.py", "python/oc/protocol.py", "python/oc/bridge.py",
-            "python/oc/native.py", "python/oc_gfx.py", "examples/python/py_ls.py", "examples/python/py_redstone.py",
-            "examples/python/py_transposer.py", "examples/python/py_geolyzer.py", "examples/python/py_gfx_demo.py" };
+            "python/oc/native.py", "python/oc_gfx.py", "python/py_burn.py", "examples/python/py_burn.py",
+            "examples/python/py_ls.py", "examples/python/py_redstone.py", "examples/python/py_transposer.py",
+            "examples/python/py_geolyzer.py", "examples/python/py_gfx_demo.py" };
         File sdkRoot = new File("sdk/liboc");
         File lootRoot = new File("src/main/resources/assets/ocriscv/loot/liboc_sdk");
         assertTrue("sdk/liboc directory must exist", sdkRoot.isDirectory());

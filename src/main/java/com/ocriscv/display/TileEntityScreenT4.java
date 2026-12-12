@@ -1,6 +1,8 @@
 package com.ocriscv.display;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -26,6 +28,7 @@ import net.minecraftforge.common.util.ForgeDirection;
 
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
+import com.ocriscv.oc.OcConsoleBridge;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioInputDevice;
 
@@ -92,6 +95,12 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     public static final int TURBO_FAST_MOTION_DIRTY_THRESHOLD = 512;
     /** Minimum ticks between consecutive full-sync restarts per player (same resolution). */
     private static final long FULL_SYNC_COOLDOWN_TICKS = 20L;
+    /** Per-player token-bucket burst capacity for clipboard paste (64 KiB). */
+    public static final int CLIPBOARD_RATE_BURST_BYTES = 64 * 1024;
+    /** Per-player token-bucket sustained refill rate for clipboard paste (32 KiB/s). */
+    public static final int CLIPBOARD_RATE_REFILL_BYTES_PER_SEC = 32 * 1024;
+    /** Maximum tracked player UUID buckets on an origin screen before oldest-entry eviction. */
+    private static final int MAX_CLIPBOARD_RATE_BUCKETS = 64;
 
     /**
      * Host-side listener receiving validated keyboard and pixel-accurate mouse events from players
@@ -115,6 +124,26 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     public interface GuiLifecycleInputListener extends InputListener {
 
         void onGuiClosed(UUID playerId);
+    }
+
+    /**
+     * Optional extended {@link InputListener} receiving validated clipboard paste chunks from
+     * players interacting with this Tier 4 screen.
+     */
+    public interface ClipboardInputListener extends InputListener {
+
+        void onClipboard(String text, String playerName, boolean start, boolean end);
+    }
+
+    private static final class ClipboardRateBucket {
+
+        double tokens;
+        long lastNanos;
+
+        ClipboardRateBucket(double tokens, long lastNanos) {
+            this.tokens = tokens;
+            this.lastNanos = lastNanos;
+        }
     }
 
     private static final class PendingControl {
@@ -178,6 +207,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private final Map<UUID, PlayerSyncCursor> fullSyncQueues = new HashMap<UUID, PlayerSyncCursor>();
     private final Map<UUID, Long> lastFullSyncTick = new HashMap<UUID, Long>();
     private final Map<UUID, Integer> lastFullSyncResGen = new HashMap<UUID, Integer>();
+    private final Map<UUID, ClipboardRateBucket> clipboardRateBuckets = new HashMap<UUID, ClipboardRateBucket>();
     private final ConcurrentLinkedQueue<PendingControl> pendingControls = new ConcurrentLinkedQueue<PendingControl>();
 
     // Optional host attachments (used by RiscVArchitecture)
@@ -992,9 +1022,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             donor.fullSyncQueues.clear();
             donor.lastFullSyncTick.clear();
             donor.lastFullSyncResGen.clear();
+            donor.clipboardRateBuckets.clear();
         }
-        if (donorGuiPlayers != null && !donorGuiPlayers.isEmpty()) {
-            synchronized (this.syncStateLock) {
+        synchronized (this.syncStateLock) {
+            this.clipboardRateBuckets.clear();
+            if (donorGuiPlayers != null && !donorGuiPlayers.isEmpty()) {
                 this.guiOpenPlayers.addAll(donorGuiPlayers);
             }
         }
@@ -1905,6 +1937,125 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         }
     }
 
+    private boolean tryConsumeClipboardQuota(UUID playerId, int utf8Bytes, long nowNanos) {
+        if (playerId == null || utf8Bytes <= 0 || utf8Bytes > CLIPBOARD_RATE_BURST_BYTES) {
+            return false;
+        }
+        synchronized (syncStateLock) {
+            ClipboardRateBucket bucket = clipboardRateBuckets.get(playerId);
+            if (bucket == null) {
+                if (clipboardRateBuckets.size() >= MAX_CLIPBOARD_RATE_BUCKETS) {
+                    UUID oldestKey = null;
+                    long oldestNanos = Long.MAX_VALUE;
+                    for (Map.Entry<UUID, ClipboardRateBucket> entry : clipboardRateBuckets.entrySet()) {
+                        if (entry.getValue().lastNanos < oldestNanos) {
+                            oldestNanos = entry.getValue().lastNanos;
+                            oldestKey = entry.getKey();
+                        }
+                    }
+                    if (oldestKey != null) {
+                        clipboardRateBuckets.remove(oldestKey);
+                    }
+                }
+                bucket = new ClipboardRateBucket(CLIPBOARD_RATE_BURST_BYTES, nowNanos);
+                clipboardRateBuckets.put(playerId, bucket);
+            } else {
+                long elapsedNanos = nowNanos - bucket.lastNanos;
+                if (elapsedNanos > 0L) {
+                    double refill = (elapsedNanos * (double) CLIPBOARD_RATE_REFILL_BYTES_PER_SEC) / 1_000_000_000.0D;
+                    bucket.tokens = Math.min(CLIPBOARD_RATE_BURST_BYTES, bucket.tokens + refill);
+                    bucket.lastNanos = nowNanos;
+                } else if (elapsedNanos < 0L) {
+                    bucket.lastNanos = nowNanos;
+                }
+            }
+            if (bucket.tokens < utf8Bytes) {
+                return false;
+            }
+            bucket.tokens -= utf8Bytes;
+            return true;
+        }
+    }
+
+    /**
+     * Handles a validated client clipboard paste chunk on the server thread.
+     *
+     * <p>
+     * Authoritatively enforces {@link #hasKeyboard()} and per-player token-bucket rate limiting on
+     * the multiblock origin. When an active VM listener is bound, dispatches exclusively to it
+     * without broadcasting over the OpenComputers cable (strict Multi-TTY isolation); when no
+     * listener is attached, emits a standard OpenComputers {@code "clipboard"} signal for OpenOS
+     * Lua / bare-metal guests.
+     */
+    public void handlePlayerClipboard(EntityPlayerMP player, String text, boolean start, boolean end) {
+        handlePlayerClipboard(player, text, start, end, System.nanoTime());
+    }
+
+    void handlePlayerClipboard(EntityPlayerMP player, String text, boolean start, boolean end, long nowNanos) {
+        if (worldObj == null || worldObj.isRemote || player == null || text == null || text.isEmpty()) {
+            return;
+        }
+        TileEntityScreenT4 orig = getOrigin();
+        if (orig != this) {
+            orig.handlePlayerClipboard(player, text, start, end, nowNanos);
+            return;
+        }
+        if (!hasKeyboard()) {
+            return;
+        }
+        byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
+        if (utf8.length == 0 || utf8.length > PacketScreenT4Clipboard.MAX_CHUNK_UTF8_BYTES) {
+            return;
+        }
+        if (!tryConsumeClipboardQuota(player.getUniqueID(), utf8.length, nowNanos)) {
+            return;
+        }
+
+        String playerName = player.getCommandSenderName();
+        InputListener listener = this.inputListener;
+        VirtioInputDevice virtio = this.attachedVirtioInput;
+        Uart16550Device uart = this.attachedUart;
+
+        if (listener instanceof ClipboardInputListener) {
+            ((ClipboardInputListener) listener).onClipboard(text, playerName, start, end);
+        }
+        if (virtio != null) {
+            String normalized = PacketScreenT4Clipboard.normalizeLf(text);
+            int maxChars = Math.min(normalized.length(), 128);
+            for (int i = 0; i < maxChars; i++) {
+                virtio.pushAsciiChar(normalized.charAt(i));
+            }
+        }
+        if (uart != null) {
+            String sanitized = OcConsoleBridge.sanitizeClipboardForTerminal(text);
+            if (!sanitized.isEmpty()) {
+                byte[] sanitizedBytes = sanitized.getBytes(StandardCharsets.UTF_8);
+                int avail = uart.getAvailableRxSpace();
+                if (avail > 0) {
+                    int take = Uart16550Device
+                        .truncateUtf8Boundary(sanitizedBytes, Math.min(sanitizedBytes.length, avail));
+                    if (take > 0) {
+                        if (take == sanitizedBytes.length) {
+                            uart.pushRxBytes(sanitizedBytes);
+                        } else {
+                            uart.pushRxBytes(Arrays.copyOf(sanitizedBytes, take));
+                        }
+                    }
+                }
+            }
+        }
+        // Strict Multi-TTY isolation: when a VM listener is attached (listener != null), NEVER
+        // broadcast clipboard text over the OC cable network.
+        if (listener == null && screenNode != null && screenNode.network() != null) {
+            screenNode.sendToReachable(
+                "computer.signal",
+                "clipboard",
+                screenNode.address(),
+                PacketScreenT4Clipboard.normalizeLf(text),
+                playerName);
+        }
+    }
+
     /**
      * Translates an LWJGL 2 key press into ANSI/VT100 serial bytes for {@link Uart16550Device}
      * (so serial console / GRUB / shell input works seamlessly from {@code GuiScreenT4}).
@@ -2225,6 +2376,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             fullSyncQueues.clear();
             lastFullSyncTick.clear();
             lastFullSyncResGen.clear();
+            clipboardRateBuckets.clear();
         }
         inputListener = null;
         attachedVirtioInput = null;

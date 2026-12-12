@@ -96,6 +96,8 @@ gui.ocriscv.screen_t4.esc_guest=ESC -> Guest
 gui.ocriscv.screen_t4.filter_crisp=Filter: Crisp
 gui.ocriscv.screen_t4.filter_smooth=Filter: Smooth
 gui.ocriscv.screen_t4.close=Close
+gui.ocriscv.screen_t4.paste=Paste
+gui.ocriscv.screen_t4.clipboard_too_large=[Clipboard > 64 KB]
 gui.ocriscv.screen_t4.no_keyboard=[No Keyboard]
 gui.ocriscv.screen_t4.keyboard_required=Attach OC Keyboard to type!
 

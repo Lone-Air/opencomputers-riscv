@@ -1,4 +1,4 @@
-# liboc — OpenComputers RISC-V C11 & Python 3 SDK (v0.15.0)
+# liboc — OpenComputers RISC-V C11 & Python 3 SDK (v0.15.1)
 
 Zero-dependency **pure C11** (`liboc.so.1` / `liboc.a`) and **pure Python 3 stdlib** (`oc` / `oc_gfx`) SDK for unprivileged RISC-V Linux programs running on **OpenComputers RISC-V**:
 
@@ -89,31 +89,38 @@ It updates `/etc/inittab` (`hvc0` getty with `xterm-256color`), adds `hvc0` to `
 - `py_transposer.py [side]` — Stream inventories with `ValueProxy` (`with` auto-dispose, iteration & indexing).
 - `py_geolyzer.py [x z y w d]` — Scan nearby blocks and draw an ASCII hardness slice.
 - `py_gfx_demo.py [--frames N]` — Pure-Python TrueColor 2D animated demo via `oc_gfx.Gfx`.
-- `py_burn.py info|burn|blank|close ...` — Zero-dependency pure-Python 3 Linux `SG_IO` optical disc burner directly on `/dev/sr0` (inspect drive/disc, burn `.iso`, Test Write `--test`, finalize, and erase `-RW` without installing `xorriso`).
+- `py_burn.py` (`python/py_burn.py`, `examples/python/py_burn.py`, installed as `oc-burn` & `py_burn.py` in `$PREFIX/bin`) — Zero-dependency pure-Python 3 Linux `SG_IO` optical disc burner with automatic `/dev/sr*` burner detection (list drives, inspect drive/disc, burn `.iso`, Test Write `--test`, finalize, and erase `-RW` without installing `xorriso`).
 
 ## Burning Real Optical Discs from Linux (`/dev/sr0`, MMC-3/5)
 
-Connect an **Optical Disc Burner** (`ocriscv:optical_burner`, supplied with OC power) with a blank `CD-R`/`CD-RW`/`DVD-R`/`DVD-RW`/`EVD-R`/`EVD-RW` disc. Linux exposes it as a writable MMC-3/5 optical burner (`/dev/sr0`, `/sys/block/sr0/ro == 0`), while standard **Optical Drives** (`ocriscv:optical_drive`) remain strictly read-only (`ro == 1`).
+Connect an **Optical Disc Burner** (`ocriscv:optical_burner`, supplied with OC power) with a blank `CD-R`/`CD-RW`/`DVD-R`/`DVD-RW`/`EVD-R`/`EVD-RW` disc. Connected Optical Disc Burners always enumerate first at SCSI Target 0 (`/dev/sr0`, `/sys/block/sr0/ro == 0`), while standard read-only **Optical Drives** (`ocriscv:optical_drive`) follow (`/dev/sr1`, `ro == 1`).
 
-### Option 1 — Zero-Dependency Built-In `py_burn.py` (Works Offline!)
+### Option 1 — Zero-Dependency Built-In `oc-burn` / `py_burn.py` (Works Offline!)
+
+Running `sh /mnt/sdk/install.sh` (or `make install`) installs executable `oc-burn` and `py_burn.py` directly into `/usr/local/bin/` (and both are also available directly on the SDK floppy at `/mnt/sdk/python/py_burn.py` and `/mnt/sdk/examples/python/py_burn.py`). Omitting the device path automatically selects the first writable Optical Disc Burner:
 
 ```sh
-python3 /mnt/sdk/examples/python/py_burn.py info /dev/sr0
-python3 /mnt/sdk/examples/python/py_burn.py burn my_backup.iso /dev/sr0
+oc-burn list
+oc-burn info
+oc-burn burn my_backup.iso                 # auto-detects burner (or: oc-burn burn /dev/sr0 my_backup.iso)
+oc-burn burn my_backup.iso --blank         # auto-erase a non-blank -RW disc before burning
 mount -t iso9660 /dev/sr0 /mnt && ls /mnt
 # Rewritable (-RW) discs can be erased and reused:
-umount /mnt && python3 /mnt/sdk/examples/python/py_burn.py blank /dev/sr0
+umount /mnt && oc-burn blank               # or: python3 /mnt/sdk/python/py_burn.py blank /dev/sr0
 ```
 
 ### Option 2 — Standard Linux Tools (`xorriso`, `growisofs`, `wodim`)
 
 ```sh
 apk add xorriso
-# Build & burn an ISO 9660 directory directly onto CD/DVD/EVD:
-xorriso -as cdrecord -v dev=/dev/sr0 -eject my_image.iso
+# Build & burn an ISO 9660 directory directly onto CD/DVD/EVD (TAO or DAO/SAO):
+xorriso -as cdrecord -v dev=/dev/sr0 -dao my_image.iso
 # Or author + burn on the fly:
 xorriso -dev /dev/sr0 -blank as_needed -volid MY_DISC -map /path/to/files / -commit
 mount -t iso9660 /dev/sr0 /mnt
+# Inspect CD-R/CD-RW ATIP or blank rewritable media directly:
+xorriso -as cdrecord -atip dev=/dev/sr0
+xorriso -dev /dev/sr0 -blank as_needed
 # DVD/EVD burning with growisofs or CD burning with wodim also work natively:
 growisofs -dvd-compat -Z /dev/sr0=my_image.iso
 wodim dev=/dev/sr0 -v -dao my_image.iso

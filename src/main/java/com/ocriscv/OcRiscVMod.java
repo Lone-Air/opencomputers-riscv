@@ -8,6 +8,7 @@ import java.util.concurrent.Callable;
 
 import net.minecraft.init.Blocks;
 import net.minecraft.item.ItemStack;
+import net.minecraft.network.NetworkSystem;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.chunk.Chunk;
 import net.minecraftforge.common.MinecraftForge;
@@ -51,6 +52,7 @@ import cpw.mods.fml.common.Mod;
 import cpw.mods.fml.common.SidedProxy;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLPreInitializationEvent;
+import cpw.mods.fml.common.event.FMLServerAboutToStartEvent;
 import cpw.mods.fml.common.event.FMLServerStartingEvent;
 import cpw.mods.fml.common.event.FMLServerStoppedEvent;
 import cpw.mods.fml.common.event.FMLServerStoppingEvent;
@@ -105,31 +107,77 @@ public class OcRiscVMod {
     public static ItemOcBridgeCard itemOcBridgeCard;
 
     private static volatile boolean serverStopping;
+    private static volatile Boolean minecraftServerTerminatingOverrideForTest;
 
     /**
      * Returns {@code true} while the Minecraft server is shutting down (between
-     * {@link FMLServerStoppingEvent} and {@link FMLServerStoppedEvent}, or inside the dedicated
-     * server JVM shutdown hook), signaling {@link RiscVArchitecture#save} to write full atomic
-     * external {@code .ocsnap} VM snapshots instead of routine zero-lag autosave markers.
+     * {@link FMLServerStoppingEvent} and {@link FMLServerStoppedEvent}, when the live
+     * {@link MinecraftServer} is terminating via direct {@code stopServer()}/{@code SIGTERM}/
+     * {@code SIGINT}/crash-finally, or inside the dedicated server JVM shutdown hook), signaling
+     * {@link RiscVArchitecture#save} to write full atomic external {@code .ocsnap} VM snapshots
+     * instead of routine zero-lag autosave markers.
      */
     public static boolean isServerStopping() {
-        if (serverStopping) {
+        if (serverStopping || isMinecraftServerTerminating()) {
             return true;
         }
-        try {
-            MinecraftServer server = MinecraftServer.getServer();
-            if (server != null && (!server.isServerRunning() || server.isServerStopped())) {
-                return true;
-            }
-        } catch (Throwable ignored) {}
         String threadName = Thread.currentThread()
             .getName();
         return threadName != null && threadName.contains("Server Shutdown");
     }
 
+    /**
+     * Inspects the live {@link MinecraftServer} instance (when present) to detect termination even
+     * when {@link FMLServerStoppingEvent} is bypassed (e.g. JVM {@code SIGTERM}/{@code SIGINT}/
+     * {@code Ctrl+C} shutdown hook invoking {@link MinecraftServer#stopServer()} directly).
+     * Never returns {@code true} during server startup, initial chunk loading, normal runtime, or
+     * standalone unit tests where {@link MinecraftServer#getServer()} is {@code null}.
+     */
+    public static boolean isMinecraftServerTerminating() {
+        Boolean override = minecraftServerTerminatingOverrideForTest;
+        if (override != null) {
+            return override.booleanValue();
+        }
+        try {
+            return isMinecraftServerTerminating(MinecraftServer.getServer());
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * Evaluates termination state for an explicit {@link MinecraftServer} instance: returns
+     * {@code true} when {@code srv != null} and {@link MinecraftServer#isServerStopped()},
+     * {@code !srv.isServerRunning()}, or {@link NetworkSystem#isAlive} has been cleared by
+     * {@link NetworkSystem#terminateEndpoints()} at the beginning of
+     * {@link MinecraftServer#stopServer()}.
+     */
+    public static boolean isMinecraftServerTerminating(MinecraftServer srv) {
+        if (srv == null) {
+            return false;
+        }
+        try {
+            if (srv.isServerStopped() || !srv.isServerRunning()) {
+                return true;
+            }
+            NetworkSystem net = srv.func_147137_ag();
+            return net != null && !net.isAlive;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /** Overrides the server-stopping flag for standalone unit tests. */
     public static void setServerStoppingForTest(boolean stopping) {
         serverStopping = stopping;
+    }
+
+    /**
+     * Overrides {@link #isMinecraftServerTerminating()} for standalone unit tests ({@code null}
+     * restores live {@link MinecraftServer#getServer()} inspection).
+     */
+    public static void setMinecraftServerTerminatingOverrideForTest(Boolean terminating) {
+        minecraftServerTerminatingOverrideForTest = terminating;
     }
 
     @Mod.EventHandler
@@ -209,6 +257,12 @@ public class OcRiscVMod {
     }
 
     @Mod.EventHandler
+    public void onServerAboutToStart(FMLServerAboutToStartEvent event) {
+        serverStopping = false;
+        RiscVArchitecture.endAutosaveCooperativeYield();
+    }
+
+    @Mod.EventHandler
     public void onServerStarting(FMLServerStartingEvent event) {
         serverStopping = false;
         RiscVArchitecture.endAutosaveCooperativeYield();
@@ -217,6 +271,7 @@ public class OcRiscVMod {
     @Mod.EventHandler
     public void onServerStopping(FMLServerStoppingEvent event) {
         serverStopping = true;
+        RiscVArchitecture.markAllActiveVmChunksModifiedForShutdown();
         RiscVArchitecture.beginAutosaveCooperativeYield(10_000_000_000L);
         SparseDiskBlockBackend.flushAllCoalescedSyncs();
     }
@@ -253,6 +308,7 @@ public class OcRiscVMod {
             if (event == null || event.world == null || event.world.isRemote) {
                 return;
             }
+            RiscVArchitecture.ensureExternalSnapshotsSavedForUnloadingWorld(event.world);
             RiscVArchitecture.flushActiveArchitecturesForWorld(event.world);
             SparseDiskBlockBackend.flushAllCoalescedSyncs();
         }
@@ -276,7 +332,7 @@ public class OcRiscVMod {
             }
             int tick = currentServerTickCounter();
             if (event.phase == TickEvent.Phase.START) {
-                if (tick > 0 && (tick % MC_AUTOSAVE_INTERVAL_TICKS) == 0) {
+                if (!isServerStopping() && tick > 0 && (tick % MC_AUTOSAVE_INTERVAL_TICKS) == 0) {
                     RiscVArchitecture.beginAutosaveCooperativeYield(AUTOSAVE_YIELD_MAX_NANOS);
                 }
                 // Drain Netty-marshalled T4 screen control/input/sync packets strictly on the
@@ -288,12 +344,14 @@ public class OcRiscVMod {
                 return;
             }
             if (event.phase == TickEvent.Phase.END) {
-                if (tick > 0 && (tick % MC_AUTOSAVE_INTERVAL_TICKS) == (MC_AUTOSAVE_INTERVAL_TICKS - 1)) {
-                    // Tick 899 END -> yield during the ~50ms window before tick 900 saveAllWorlds().
-                    RiscVArchitecture.beginAutosaveCooperativeYield(AUTOSAVE_YIELD_MAX_NANOS);
-                } else if (RiscVArchitecture.isAutosaveYieldActive()) {
-                    // Tick 900 END (autosave finished) or any normal tick -> resume immediately.
-                    RiscVArchitecture.endAutosaveCooperativeYield();
+                if (!isServerStopping()) {
+                    if (tick > 0 && (tick % MC_AUTOSAVE_INTERVAL_TICKS) == (MC_AUTOSAVE_INTERVAL_TICKS - 1)) {
+                        // Tick 899 END -> yield during the ~50ms window before tick 900 saveAllWorlds().
+                        RiscVArchitecture.beginAutosaveCooperativeYield(AUTOSAVE_YIELD_MAX_NANOS);
+                    } else if (RiscVArchitecture.isAutosaveYieldActive()) {
+                        // Tick 900 END (autosave finished) or any normal tick -> resume immediately.
+                        RiscVArchitecture.endAutosaveCooperativeYield();
+                    }
                 }
                 RiscVArchitecture.flushAllPendingConsolesOnServerThread();
                 RiscVArchitecture.drainAllOcBridgesOnServerThread();
