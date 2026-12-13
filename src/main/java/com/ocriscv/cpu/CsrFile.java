@@ -18,6 +18,12 @@ public final class CsrFile {
     public static final int CSR_FRM = 0x002;
     public static final int CSR_FCSR = 0x003;
 
+    // Unprivileged Vector CSRs (RVV 1.0)
+    public static final int CSR_VSTART = 0x008;
+    public static final int CSR_VXSAT = 0x009;
+    public static final int CSR_VXRM = 0x00A;
+    public static final int CSR_VCSR = 0x00F;
+
     // Supervisor Trap Setup
     public static final int CSR_SSTATUS = 0x100;
     public static final int CSR_SIE = 0x104;
@@ -63,10 +69,16 @@ public final class CsrFile {
     public static final int CSR_MCYCLE = 0xB00;
     public static final int CSR_MINSTRET = 0xB02;
 
-    // Unprivileged Counter Shadows (read-only)
+    // Unprivileged Counter Shadows & Vector Read-Only CSRs
     public static final int CSR_CYCLE = 0xC00;
     public static final int CSR_TIME = 0xC01;
     public static final int CSR_INSTRET = 0xC02;
+    public static final int CSR_VL = 0xC20;
+    public static final int CSR_VTYPE = 0xC21;
+    public static final int CSR_VLENB = 0xC22;
+
+    /** Default invalid vector type (vill = 1) per RVV 1.0 reset state. */
+    public static final long VTYPE_VILL = 0x8000_0000_0000_0000L;
 
     // Machine Information Registers (read-only)
     public static final int CSR_MVENDORID = 0xF11;
@@ -88,12 +100,21 @@ public final class CsrFile {
         | (1L << 18)
         | (1L << 20);
 
+    /** RV64GC + V (bit 21: Vector Extension 1.0). */
+    public static final long MISA_RV64GCV = MISA_RV64GC | (1L << 21);
+
     // mstatus / sstatus bit definitions
     public static final long MSTATUS_SIE = 1L << 1;
     public static final long MSTATUS_MIE = 1L << 3;
     public static final long MSTATUS_SPIE = 1L << 5;
     public static final long MSTATUS_MPIE = 1L << 7;
     public static final long MSTATUS_SPP = 1L << 8;
+    public static final int MSTATUS_VS_SHIFT = 9;
+    public static final long MSTATUS_VS_MASK = 3L << 9;
+    public static final long MSTATUS_VS_OFF = 0L;
+    public static final long MSTATUS_VS_INITIAL = 1L << 9;
+    public static final long MSTATUS_VS_CLEAN = 2L << 9;
+    public static final long MSTATUS_VS_DIRTY = 3L << 9;
     public static final int MSTATUS_MPP_SHIFT = 11;
     public static final long MSTATUS_MPP_MASK = 3L << 11;
     public static final long MSTATUS_MPP_MACHINE = 3L << 11;
@@ -117,6 +138,7 @@ public final class CsrFile {
         | MSTATUS_SPIE
         | MSTATUS_MPIE
         | MSTATUS_SPP
+        | MSTATUS_VS_MASK
         | MSTATUS_MPP_MASK
         | MSTATUS_FS_MASK
         | MSTATUS_MPRV
@@ -128,6 +150,7 @@ public final class CsrFile {
 
     private static final long SSTATUS_WRITE_MASK = MSTATUS_SIE | MSTATUS_SPIE
         | MSTATUS_SPP
+        | MSTATUS_VS_MASK
         | MSTATUS_FS_MASK
         | MSTATUS_SUM
         | MSTATUS_MXR;
@@ -193,6 +216,12 @@ public final class CsrFile {
     // Floating-point control & status register (bits [7:5] = frm, bits [4:0] = fflags)
     private int fcsr;
 
+    // RVV 1.0 vector CSRs
+    private long vstart;
+    private int vcsr;
+    private long vl;
+    private long vtype = VTYPE_VILL;
+
     /** Host-supplied wall/uptime clock (or CLINT mtime) returned by CSR_TIME. */
     private long timeValue;
 
@@ -219,6 +248,10 @@ public final class CsrFile {
         stval = 0L;
         satp = 0L;
         fcsr = 0;
+        vstart = 0L;
+        vcsr = 0;
+        vl = 0L;
+        vtype = VTYPE_VILL;
     }
 
     /**
@@ -262,7 +295,7 @@ public final class CsrFile {
         if (((next & MSTATUS_MPP_MASK) >>> MSTATUS_MPP_SHIFT) == 2L) {
             next = (next & ~MSTATUS_MPP_MASK) | prevMpp;
         }
-        if ((next & MSTATUS_FS_MASK) == MSTATUS_FS_DIRTY) {
+        if ((next & MSTATUS_FS_MASK) == MSTATUS_FS_DIRTY || (next & MSTATUS_VS_MASK) == MSTATUS_VS_DIRTY) {
             next |= MSTATUS_SD;
         }
         this.mstatus = next;
@@ -274,6 +307,14 @@ public final class CsrFile {
 
     public void markFpDirty() {
         mstatus = (mstatus & ~MSTATUS_FS_MASK) | MSTATUS_FS_DIRTY | MSTATUS_SD;
+    }
+
+    public boolean isVectorEnabled() {
+        return (mstatus & MSTATUS_VS_MASK) != MSTATUS_VS_OFF;
+    }
+
+    public void markVectorDirty() {
+        mstatus = (mstatus & ~MSTATUS_VS_MASK) | MSTATUS_VS_DIRTY | MSTATUS_SD;
     }
 
     public long getMedeleg() {
@@ -486,6 +527,66 @@ public final class CsrFile {
         fcsr = value & 0xFF;
     }
 
+    public long getVstart() {
+        return vstart;
+    }
+
+    public void setVstart(long value) {
+        vstart = value & 0xFFFFL;
+        markVectorDirty();
+    }
+
+    public void setVstartRaw(long value) {
+        vstart = value & 0xFFFFL;
+    }
+
+    public int getVcsr() {
+        return vcsr & 0x7;
+    }
+
+    public void setVcsr(int value) {
+        vcsr = value & 0x7;
+        markVectorDirty();
+    }
+
+    public void setVcsrRaw(int value) {
+        vcsr = value & 0x7;
+    }
+
+    public int getVxsat() {
+        return vcsr & 0x1;
+    }
+
+    public void setVxsat(int value) {
+        vcsr = (vcsr & ~0x1) | (value & 0x1);
+        markVectorDirty();
+    }
+
+    public int getVxrm() {
+        return (vcsr >>> 1) & 0x3;
+    }
+
+    public void setVxrm(int value) {
+        vcsr = (vcsr & 0x1) | ((value & 0x3) << 1);
+        markVectorDirty();
+    }
+
+    public long getVl() {
+        return vl;
+    }
+
+    public void setVl(long value) {
+        vl = value;
+    }
+
+    public long getVtype() {
+        return vtype;
+    }
+
+    public void setVtype(long value) {
+        vtype = value;
+    }
+
     public long getMcycle() {
         return mcycle;
     }
@@ -532,6 +633,28 @@ public final class CsrFile {
             case CSR_FCSR:
                 checkFpAccess(csr, pc);
                 return fcsr & 0xFFL;
+
+            case CSR_VSTART:
+                checkVectorAccess(csr, pc);
+                return vstart;
+            case CSR_VXSAT:
+                checkVectorAccess(csr, pc);
+                return vcsr & 0x1L;
+            case CSR_VXRM:
+                checkVectorAccess(csr, pc);
+                return (vcsr >>> 1) & 0x3L;
+            case CSR_VCSR:
+                checkVectorAccess(csr, pc);
+                return vcsr & 0x7L;
+            case CSR_VL:
+                checkVectorAccess(csr, pc);
+                return vl;
+            case CSR_VTYPE:
+                checkVectorAccess(csr, pc);
+                return vtype;
+            case CSR_VLENB:
+                checkVectorAccess(csr, pc);
+                return VectorUnit.VLENB;
 
             case CSR_SSTATUS:
                 return mstatus & SSTATUS_READ_MASK;
@@ -646,6 +769,23 @@ public final class CsrFile {
             case CSR_FCSR:
                 checkFpAccess(csr, pc);
                 setFcsr((int) value);
+                break;
+
+            case CSR_VSTART:
+                checkVectorAccess(csr, pc);
+                setVstart(value);
+                break;
+            case CSR_VXSAT:
+                checkVectorAccess(csr, pc);
+                setVxsat((int) value);
+                break;
+            case CSR_VXRM:
+                checkVectorAccess(csr, pc);
+                setVxrm((int) value);
+                break;
+            case CSR_VCSR:
+                checkVectorAccess(csr, pc);
+                setVcsr((int) value);
                 break;
 
             case CSR_SSTATUS:
@@ -778,6 +918,15 @@ public final class CsrFile {
         }
     }
 
+    private void checkVectorAccess(int csr, long pc) throws TrapException {
+        if (!isVectorEnabled()) {
+            throw new TrapException(
+                TrapException.CAUSE_ILLEGAL_INSN,
+                csr,
+                String.format("Vector CSR 0x%03x accessed with mstatus.VS=0 at pc=0x%016x", csr, pc));
+        }
+    }
+
     private void checkCounterAccess(int bit, int csr, long pc, int priv) throws TrapException {
         long mask = 1L << bit;
         if (priv == PRIV_S && (mcounteren & mask) == 0L) {
@@ -817,6 +966,10 @@ public final class CsrFile {
         nbt.setLong("stval", stval);
         nbt.setLong("satp", satp);
         nbt.setInteger("fcsr", fcsr);
+        nbt.setLong("vstart", vstart);
+        nbt.setInteger("vcsr", vcsr);
+        nbt.setLong("vl", vl);
+        nbt.setLong("vtype", vtype);
         nbt.setLong("timeValue", timeValue);
     }
 
@@ -850,6 +1003,11 @@ public final class CsrFile {
             setSatp(nbt.getLong("satp"));
         }
         fcsr = nbt.getInteger("fcsr") & 0xFF;
+        vstart = nbt.getLong("vstart") & 0xFFFFL;
+        vcsr = nbt.getInteger("vcsr") & 0x7;
+        long loadedVl = nbt.getLong("vl");
+        vl = (loadedVl < 0L || loadedVl > (long) VectorUnit.VLEN) ? (long) VectorUnit.VLEN : loadedVl;
+        vtype = nbt.hasKey("vtype") ? nbt.getLong("vtype") : VTYPE_VILL;
         timeValue = nbt.getLong("timeValue");
     }
 }

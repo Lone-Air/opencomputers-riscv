@@ -18,8 +18,8 @@ public final class NativeCpuBridge {
     public static final int EXIT_MMIO_READ = 5;
     public static final int EXIT_MMIO_WRITE = 6;
 
-    // Fixed length and element indices for the csrs[29] state synchronization array.
-    public static final int CSR_ARRAY_LEN = 29;
+    // Fixed length and element indices for the csrs[33] state synchronization array.
+    public static final int CSR_ARRAY_LEN = 33;
     public static final int CSR_IDX_PC = 0;
     public static final int CSR_IDX_PRIVILEGE = 1;
     public static final int CSR_IDX_HOST_SBI_ENABLED = 2;
@@ -49,6 +49,10 @@ public final class NativeCpuBridge {
     public static final int CSR_IDX_SATP = 26;
     public static final int CSR_IDX_FCSR = 27;
     public static final int CSR_IDX_TIME_VALUE = 28;
+    public static final int CSR_IDX_VSTART = 29;
+    public static final int CSR_IDX_VCSR = 30;
+    public static final int CSR_IDX_VL = 31;
+    public static final int CSR_IDX_VTYPE = 32;
 
     // Fixed length and element indices for clintParams[6] passed to runSlice().
     public static final int CLINT_PARAMS_LEN = 6;
@@ -122,6 +126,10 @@ public final class NativeCpuBridge {
 
     public static native void syncStateFromNative(long handle, long[] regs, long[] fregs, long[] csrs);
 
+    public static native void syncVectorRegsToNative(long handle, long[] vregs);
+
+    public static native void syncVectorRegsFromNative(long handle, long[] vregs);
+
     // Sparse RAM snapshot export / import
     public static native byte[] exportRamSparse(long handle);
 
@@ -152,9 +160,12 @@ public final class NativeCpuBridge {
     public static native long getJitVmExitSteps(long handle);
 
     // Native linear 32bpp VRAM aperture (zero JNI VM-exit framebuffer fast path)
-    public static native void nativeConfigureVram(long handle, long base, int width, int height);
+    public static native void nativeConfigureVram(long handle, long base, int width, int height, int apertureBytes,
+        boolean clearMemory);
 
     public static native void nativeWriteVramPixels(long handle, int[] srcPixels, boolean markDirty, boolean hasWrites);
+
+    public static native int nativeReadVramWords(long handle, int wordOffset, int[] dst, int count);
 
     public static native boolean nativeDrainVramDirtyTiles(long handle, int[] dstPixels, long[] outDirtyBits);
 

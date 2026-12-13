@@ -61,6 +61,7 @@ import com.ocriscv.optical.ReadOnlyFileSystem;
 import com.ocriscv.optical.ServerIsoRegistry;
 import com.ocriscv.optical.TileEntityOpticalBurner;
 import com.ocriscv.optical.TileEntityOpticalDrive;
+import com.ocriscv.platform.BochsDisplayPciDevice;
 import com.ocriscv.platform.ClintDevice;
 import com.ocriscv.platform.DeviceTreeBuilder;
 import com.ocriscv.platform.Edk2FirmwareAssets;
@@ -71,6 +72,7 @@ import com.ocriscv.platform.OcFloppyBlockBackend;
 import com.ocriscv.platform.OpticalScsiMediaBackend;
 import com.ocriscv.platform.PFlashCfi01Device;
 import com.ocriscv.platform.PhysicalBus;
+import com.ocriscv.platform.PciEcamHostBridge;
 import com.ocriscv.platform.PlicDevice;
 import com.ocriscv.platform.QemuFwCfgMmioDevice;
 import com.ocriscv.platform.SbiHandler;
@@ -78,6 +80,7 @@ import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.platform.SysconDevice;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioBlockDevice;
+import com.ocriscv.platform.VirtioPciBlockDevice;
 import com.ocriscv.platform.VirtioConsoleDevice;
 import com.ocriscv.platform.VirtioGfxChannelDevice;
 import com.ocriscv.platform.VirtioGpuDevice;
@@ -85,6 +88,7 @@ import com.ocriscv.platform.VirtioInputDevice;
 import com.ocriscv.platform.VirtioNetDevice;
 import com.ocriscv.platform.VirtioOcBridgeDevice;
 import com.ocriscv.platform.VirtioScsiDevice;
+import com.ocriscv.platform.XhciUsbPciDevice;
 import com.ocriscv.storage.DriverLargeHdd;
 import com.ocriscv.storage.OcRaidHelper;
 import com.ocriscv.storage.TileEntityDataDownloader;
@@ -966,6 +970,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private PFlashCfi01Device pflash1;
     private QemuFwCfgMmioDevice fwCfg;
     private GoldfishRtcDevice goldfishRtc;
+    /**
+     * Generic PCIe host bridge (EDK II mode only): HDDs attach as VirtIO-PCI modern block devices
+     * ({@code 00:01.0}, {@code 00:02.0}, ...) instead of VirtIO-MMIO. {@code null} otherwise.
+     */
+    private volatile PciEcamHostBridge pciHost;
+    private volatile BochsDisplayPciDevice bochsDisplay;
+    private volatile XhciUsbPciDevice xhciUsb;
     private volatile File edk2NvramFile;
     private volatile String edk2NvramFileName;
     private final Object edk2NvramIoLock = new Object();
@@ -1048,6 +1059,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private volatile boolean linuxMode;
     private volatile boolean edk2Mode;
     private volatile boolean edk2OsEntered;
+    private volatile boolean edk2PreOsGpuScanoutSeen;
+    private volatile boolean edk2ExitBootServicesObserved;
 
     private final Object telemetryLock = new Object();
     private volatile ExecutionMode activeExecutionMode = ExecutionMode.JAVA_INTERPRETER;
@@ -1702,6 +1715,19 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return;
         }
         physicalBus.clearDevices();
+        PciEcamHostBridge oldPci = this.pciHost;
+        this.pciHost = null;
+        this.bochsDisplay = null;
+        this.xhciUsb = null;
+        if (oldPci != null) {
+            oldPci.detachAll();
+            for (int i = 0; i < virtioBlocks.size(); i++) {
+                VirtioBlockDevice core = virtioBlocks.get(i);
+                if (core != null) {
+                    core.setInterruptSink(null);
+                }
+            }
+        }
         physicalBus.registerDevice(syscon);
         physicalBus.registerDevice(clint);
         physicalBus.registerDevice(plic);
@@ -1757,6 +1783,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         if (virtioInputPointer != null) {
             virtioInputPointer.poll();
+        }
+        XhciUsbPciDevice xhci = this.xhciUsb;
+        if (xhci != null) {
+            xhci.poll();
         }
         if (virtioScsi != null) {
             virtioScsi.pollEvents();
@@ -2181,6 +2211,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.virtioInput = null;
         this.virtioInputPointer = null;
         this.virtioGpu = null;
+        this.bochsDisplay = null;
         detachGraphicsAccelerator();
         this.screenT4WasPixelMode = false;
         this.screenT4WasVirtioGpu = false;
@@ -2223,12 +2254,24 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         bindScreenT4Listener(orig);
     }
 
-    private boolean isScreenT4PixelKeyboardInputActive() {
+    private boolean isScreenT4VirtioKeyboardInputActive() {
         VirtioInputDevice dev = this.virtioInput;
         return this.screenT4WasPixelMode && !isUefiActive() && dev != null && dev.isDriverReady();
     }
 
-    private boolean isScreenT4PixelPointerInputActive() {
+    private boolean isScreenT4XhciKeyboardInputActive() {
+        XhciUsbPciDevice xhci = this.xhciUsb;
+        return this.screenT4WasPixelMode && !isUefiActive()
+            && !isScreenT4VirtioKeyboardInputActive()
+            && xhci != null
+            && xhci.isKeyboardReady();
+    }
+
+    private boolean isScreenT4PixelKeyboardInputActive() {
+        return isScreenT4VirtioKeyboardInputActive() || isScreenT4XhciKeyboardInputActive();
+    }
+
+    private boolean isScreenT4VirtioPointerInputActive() {
         VirtioInputDevice ptr = this.virtioInputPointer;
         if (ptr != null) {
             return this.screenT4WasPixelMode && !isUefiActive() && ptr.isDriverReady();
@@ -2236,6 +2279,18 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         // Backward-compatible fallback for legacy v0.13 snapshots without split virtioInputPointer.
         VirtioInputDevice kbd = this.virtioInput;
         return this.screenT4WasPixelMode && !isUefiActive() && kbd != null && kbd.isDriverReady();
+    }
+
+    private boolean isScreenT4XhciPointerInputActive() {
+        XhciUsbPciDevice xhci = this.xhciUsb;
+        return this.screenT4WasPixelMode && !isUefiActive()
+            && !isScreenT4VirtioPointerInputActive()
+            && xhci != null
+            && xhci.isTabletReady();
+    }
+
+    private boolean isScreenT4PixelPointerInputActive() {
+        return isScreenT4VirtioPointerInputActive() || isScreenT4XhciPointerInputActive();
     }
 
     private VirtioInputDevice activePixelPointerDevice() {
@@ -2278,10 +2333,45 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
+    private void flushXhciInputAndIrq(XhciUsbPciDevice xhci) {
+        if (xhci == null) {
+            return;
+        }
+        if (isNativeRamActive()) {
+            // Defer native RAM xHCI TRB/Event Ring DMA to the OC Worker Thread (pollVirtioNet / runSlice)
+            // so the Netty/server thread never races NativeCpuBridge.runSlice() or destroy().
+            this.pendingVirtioInputFlush = true;
+            return;
+        }
+        if (Thread.currentThread() == this.activeWorkerThread) {
+            xhci.poll();
+            flushConsoleIrq();
+            return;
+        }
+        if (!javaSliceExecLock.tryLock()) {
+            this.pendingVirtioInputFlush = true;
+            return;
+        }
+        try {
+            if (isNativeRamActive()) {
+                this.pendingVirtioInputFlush = true;
+                return;
+            }
+            xhci.poll();
+            flushConsoleIrq();
+        } finally {
+            javaSliceExecLock.unlock();
+        }
+    }
+
     private void releaseHeldVirtioKeys() {
         VirtioInputDevice kbd = this.virtioInput;
         if (kbd != null && kbd.releaseAllPressedKeys() > 0) {
             flushVirtioInputAndIrq(kbd);
+        }
+        XhciUsbPciDevice xhci = this.xhciUsb;
+        if (xhci != null && xhci.releaseAllPressedKeys() > 0) {
+            flushXhciInputAndIrq(xhci);
         }
     }
 
@@ -2527,8 +2617,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     void drainPendingPixelPaste(boolean deferNativeRam, boolean markPendingFlush) {
-        VirtioInputDevice dev = this.virtioInput;
-        if (dev == null || !isScreenT4PixelKeyboardInputActive()) {
+        boolean useVirtio = isScreenT4VirtioKeyboardInputActive();
+        boolean useXhci = !useVirtio && isScreenT4XhciKeyboardInputActive();
+        VirtioInputDevice dev = useVirtio ? this.virtioInput : null;
+        XhciUsbPciDevice xhci = useXhci ? this.xhciUsb : null;
+        if (dev == null && xhci == null) {
             return;
         }
         boolean releaseMods;
@@ -2545,15 +2638,22 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
 
         boolean pushedAny = false;
-        if (releaseMods && dev.releaseAllPressedKeys() > 0) {
-            pushedAny = true;
+        if (releaseMods) {
+            if (dev != null && dev.releaseAllPressedKeys() > 0) {
+                pushedAny = true;
+            }
+            if (xhci != null && xhci.releaseAllPressedKeys() > 0) {
+                pushedAny = true;
+            }
         }
 
         int synthesized = 0;
         int scanned = 0;
         while (synthesized < PIXEL_PASTE_DRAIN_CHARS_PER_STEP && scanned < 256
-            && isScreenT4PixelKeyboardInputActive()
-            && dev.getPendingEventCount() < PIXEL_PASTE_EVENT_LOW_WATER) {
+            && ((dev != null && isScreenT4VirtioKeyboardInputActive()
+                && dev.getPendingEventCount() < PIXEL_PASTE_EVENT_LOW_WATER)
+                || (xhci != null && isScreenT4XhciKeyboardInputActive()
+                    && xhci.getPendingKeyboardReportCount() < 32))) {
             char ch;
             synchronized (pasteQueueLock) {
                 if (pendingPixelPasteCount <= 0 || pendingPixelPasteBuf == null) {
@@ -2567,7 +2667,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 pendingPixelPasteCount--;
             }
             scanned++;
-            if (dev.pushAsciiChar(ch)) {
+            boolean ok = (dev != null) ? dev.pushAsciiChar(ch) : xhci.pushAsciiChar(ch);
+            if (ok) {
                 synthesized++;
                 pushedAny = true;
             }
@@ -2576,16 +2677,15 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (pushedAny && markPendingFlush) {
             if (deferNativeRam) {
                 this.pendingVirtioInputFlush = true;
-            } else {
+            } else if (dev != null) {
                 flushVirtioInputAndIrq(dev);
+            } else if (xhci != null) {
+                flushXhciInputAndIrq(xhci);
             }
         }
     }
 
-    private void pushPixelPointerMove(VirtioInputDevice dev, int px, int py, int screenWidth, int screenHeight) {
-        if (dev == null) {
-            return;
-        }
+    private int[] mapPixelPointerCoords(int px, int py, int screenWidth, int screenHeight) {
         int srcW = screenWidth;
         int srcH = screenHeight;
         if (this.screenT4WasGfxAccel) {
@@ -2607,8 +2707,23 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 srcH = fb.getHeight();
             }
         }
-        int[] mapped = ScreenT4Buffer.mapPointerThroughLetterbox(px, py, screenWidth, screenHeight, srcW, srcH);
+        return ScreenT4Buffer.mapPointerThroughLetterbox(px, py, screenWidth, screenHeight, srcW, srcH);
+    }
+
+    private void pushPixelPointerMove(VirtioInputDevice dev, int px, int py, int screenWidth, int screenHeight) {
+        if (dev == null) {
+            return;
+        }
+        int[] mapped = mapPixelPointerCoords(px, py, screenWidth, screenHeight);
         dev.pushMouseMovePixel(mapped[0], mapped[1], mapped[2], mapped[3]);
+    }
+
+    private void pushXhciPointerMove(XhciUsbPciDevice xhci, int px, int py, int screenWidth, int screenHeight) {
+        if (xhci == null) {
+            return;
+        }
+        int[] mapped = mapPixelPointerCoords(px, py, screenWidth, screenHeight);
+        xhci.pushMouseMovePixel(mapped[0], mapped[1], mapped[2], mapped[3]);
     }
 
     private void flushConsoleIrq() {
@@ -2791,8 +2906,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         @Override
         public void onKeyEvent(int lwjglKeyCode, int linuxKeyCode, char typedChar, boolean pressed, int modifiers) {
-            if (isScreenT4PixelKeyboardInputActive()) {
-                // Pixel mode: route EXCLUSIVELY to VirtIO Keyboard (IRQ 11), never ttyS0/hvc0!
+            if (isScreenT4VirtioKeyboardInputActive()) {
+                // Pixel mode with VirtIO-Input (e.g. Linux): route EXCLUSIVELY to VirtIO Keyboard (IRQ 11),
+                // never xHCI and never ttyS0/hvc0 (zero double-input!).
                 VirtioInputDevice dev = virtioInput;
                 if (dev != null && linuxKeyCode > 0) {
                     dev.pushKey(linuxKeyCode, pressed);
@@ -2800,18 +2916,34 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 }
                 return;
             }
-            // Release any lingering key still held in VirtIO Keyboard if a mode switch happened
-            // between key-down and key-up so guest evdev never gets stuck autorepeating.
+            if (isScreenT4XhciKeyboardInputActive()) {
+                // Pixel mode with USB xHCI HID Keyboard (e.g. LiberNT/Windows): route EXCLUSIVELY to xHCI!
+                XhciUsbPciDevice xhci = xhciUsb;
+                int effLinuxKey = (linuxKeyCode > 0) ? linuxKeyCode : VirtioInputDevice.lwjglToLinuxKey(lwjglKeyCode);
+                if (xhci != null && effLinuxKey > 0) {
+                    xhci.pushLinuxKey(effLinuxKey, pressed);
+                    flushXhciInputAndIrq(xhci);
+                }
+                return;
+            }
+            // Release any lingering key still held in VirtIO or xHCI Keyboard if a mode switch happened
+            // between key-down and key-up so guest input drivers never get stuck autorepeating.
             if (!pressed) {
                 VirtioInputDevice dev = virtioInput;
                 if (dev != null && linuxKeyCode > 0 && dev.isKeyPressed(linuxKeyCode)) {
                     dev.pushKey(linuxKeyCode, false);
                     flushVirtioInputAndIrq(dev);
                 }
+                XhciUsbPciDevice xhci = xhciUsb;
+                int effLinuxKey = (linuxKeyCode > 0) ? linuxKeyCode : VirtioInputDevice.lwjglToLinuxKey(lwjglKeyCode);
+                if (xhci != null && effLinuxKey > 0 && xhci.isLinuxKeyPressed(effLinuxKey)) {
+                    xhci.pushLinuxKey(effLinuxKey, false);
+                    flushXhciInputAndIrq(xhci);
+                }
                 return;
             }
             // Text mode (or UEFI / pre-driver): route EXCLUSIVELY to OcConsoleBridge (ttyS0/hvc0), never
-            // VirtIO-Input!
+            // VirtIO-Input or xHCI!
             forwardScreenT4KeyToConsole(lwjglKeyCode, typedChar, modifiers);
             flushConsoleIrq();
             if (isNativeRamActive()) {
@@ -2821,11 +2953,19 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         @Override
         public void onMouseMove(int px, int py, int screenWidth, int screenHeight, int heldButton, int keyMods) {
-            if (isScreenT4PixelPointerInputActive()) {
+            if (isScreenT4VirtioPointerInputActive()) {
                 VirtioInputDevice dev = activePixelPointerDevice();
                 if (dev != null) {
                     pushPixelPointerMove(dev, px, py, screenWidth, screenHeight);
                     flushVirtioInputAndIrq(dev);
+                }
+                return;
+            }
+            if (isScreenT4XhciPointerInputActive()) {
+                XhciUsbPciDevice xhci = xhciUsb;
+                if (xhci != null) {
+                    pushXhciPointerMove(xhci, px, py, screenWidth, screenHeight);
+                    flushXhciInputAndIrq(xhci);
                 }
                 return;
             }
@@ -2848,12 +2988,21 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         @Override
         public void onMouseButton(int button, boolean pressed, int px, int py, int screenWidth, int screenHeight,
             int keyMods) {
-            if (isScreenT4PixelPointerInputActive()) {
+            if (isScreenT4VirtioPointerInputActive()) {
                 VirtioInputDevice dev = activePixelPointerDevice();
                 if (dev != null) {
                     pushPixelPointerMove(dev, px, py, screenWidth, screenHeight);
                     dev.pushMouseButton(button, pressed);
                     flushVirtioInputAndIrq(dev);
+                }
+                return;
+            }
+            if (isScreenT4XhciPointerInputActive()) {
+                XhciUsbPciDevice xhci = xhciUsb;
+                if (xhci != null) {
+                    pushXhciPointerMove(xhci, px, py, screenWidth, screenHeight);
+                    xhci.pushMouseButton(button, pressed);
+                    flushXhciInputAndIrq(xhci);
                 }
                 return;
             }
@@ -2875,12 +3024,21 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         @Override
         public void onMouseScroll(int delta, int px, int py, int screenWidth, int screenHeight, int keyMods) {
-            if (isScreenT4PixelPointerInputActive()) {
+            if (isScreenT4VirtioPointerInputActive()) {
                 VirtioInputDevice dev = activePixelPointerDevice();
                 if (dev != null) {
                     pushPixelPointerMove(dev, px, py, screenWidth, screenHeight);
                     dev.pushMouseWheel(delta);
                     flushVirtioInputAndIrq(dev);
+                }
+                return;
+            }
+            if (isScreenT4XhciPointerInputActive()) {
+                XhciUsbPciDevice xhci = xhciUsb;
+                if (xhci != null) {
+                    pushXhciPointerMove(xhci, px, py, screenWidth, screenHeight);
+                    xhci.pushMouseWheel(delta);
+                    flushXhciInputAndIrq(xhci);
                 }
                 return;
             }
@@ -3145,6 +3303,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.edk2NvramFileName = null;
         this.edk2Mode = false;
         this.edk2OsEntered = false;
+        this.edk2PreOsGpuScanoutSeen = false;
+        this.edk2ExitBootServicesObserved = false;
         OcConsoleBridge bridge = this.consoleBridge;
         if (bridge != null) {
             bridge.setAllowGuestWindowResize(false);
@@ -3164,7 +3324,17 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (c != null && (c.getPc() & (1L << 63)) != 0L) {
             this.edk2OsEntered = true;
             VirtioGpuDevice gpu = this.virtioGpu;
-            boolean hadVisibleGop = (gpu != null && gpu.hasVisibleScanoutContent());
+            BochsDisplayPciDevice bochs = this.bochsDisplay;
+            FramebufferDevice fb = this.framebuffer;
+            boolean hadVisibleGop = (gpu != null && gpu.hasVisibleScanoutContent())
+                || (bochs != null && bochs.isDisplayEnabled()
+                    && (this.edk2ExitBootServicesObserved || (fb != null && fb.hasPixelWrites())));
+            if (!this.edk2ExitBootServicesObserved) {
+                this.edk2ExitBootServicesObserved = true;
+                if (fb != null) {
+                    fb.clearPixelWritesFlag();
+                }
+            }
             OcConsoleBridge bridge = this.consoleBridge;
             if (bridge != null) {
                 bridge.restorePhysicalSize();
@@ -4176,6 +4346,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 if (gpu != null) {
                     gpu.setDisplaySize(t4Buf.getWidth(), t4Buf.getHeight());
                 }
+                if (this.bochsDisplay != null) {
+                    this.bochsDisplay.setPreferredResolution(t4Buf.getWidth(), t4Buf.getHeight());
+                }
                 if (gfx != null) {
                     gfx.resize(t4Buf.getWidth(), t4Buf.getHeight());
                 }
@@ -4185,26 +4358,41 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
 
             updateEdk2OsTransition();
+            if (this.edk2Mode && !this.edk2ExitBootServicesObserved) {
+                if (gpu != null && gpu.hasActiveScanout()) {
+                    this.edk2PreOsGpuScanoutSeen = true;
+                } else if (this.edk2PreOsGpuScanoutSeen) {
+                    this.edk2ExitBootServicesObserved = true;
+                    if (fb != null) {
+                        fb.clearPixelWritesFlag();
+                    }
+                }
+            }
             int mode = t4Buf.getDisplayMode();
             boolean uefiActive = isUefiActive();
             boolean gfxActive = (gfx != null && gfx.hasPresentedFrame());
             boolean fbHasWrites = (fb != null && fb.hasPixelWrites());
-            boolean uefiGopActive = uefiActive && fbHasWrites;
+            boolean uefiGopActive = uefiActive && !this.edk2ExitBootServicesObserved && fbHasWrites;
+            BochsDisplayPciDevice bochs = this.bochsDisplay;
+            boolean bochsActiveAuto = (bochs != null && bochs.isDisplayEnabled()
+                && (bochs.isOsModeSet()
+                    || ((this.edk2ExitBootServicesObserved || this.edk2OsEntered) && fbHasWrites)));
             boolean gpuActiveAuto = (gpu != null && gpu.hasActiveScanout() && gpu.hasVisibleScanoutContent());
             boolean gpuActivePixel = (gpu != null && gpu.hasActiveScanout()
                 && (gpu.hasVisibleScanoutContent() || (!fbHasWrites && !gfxActive)));
             // In MODE_AUTO, display UEFI GOP graphical bootloaders (such as GRUB gfxterm) while
             // UEFI boot services are active, then snap immediately back to OcConsoleBridge on
             // ExitBootServices() so Linux simpledrm/fbcon text writes never hijack terminal mouse;
-            // once Linux is running, switch to pixel mode automatically ONLY when a real graphical
-            // driver (oc_gfx or virtio-gpu with visible scanout content) is presenting!
+            // once an OS is running, switch to pixel mode automatically ONLY when a real graphical
+            // driver (oc_gfx, virtio-gpu, or PCI bochs-display such as LiberNT qemuvga.sys) is
+            // presenting!
             // In MODE_PIXEL, keep ConOut visible during UEFI when GOP/gfx/gpu have not written any
             // pixels yet so console-only GRUB configs are not blanked by an untouched black buffer.
             boolean usePixels;
             if (mode == ScreenT4Buffer.MODE_PIXEL) {
                 usePixels = !(uefiActive && !fbHasWrites && !gfxActive && !gpuActivePixel);
             } else if (mode == ScreenT4Buffer.MODE_AUTO) {
-                usePixels = gfxActive || gpuActiveAuto || uefiGopActive;
+                usePixels = gfxActive || gpuActiveAuto || uefiGopActive || bochsActiveAuto;
             } else {
                 usePixels = false;
             }
@@ -4729,8 +4917,31 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 if (isAllowedClassicKeyboardSignal(sourceAddr, boundScreen)) {
                     int charCode = toIntArg(args[1]);
                     int keyCode = toIntArg(args[2]);
-                    consoleBridge.feedKeyDown(activeSink, charCode, keyCode);
-                    pushedAny = true;
+                    if (isScreenT4XhciKeyboardInputActive()) {
+                        XhciUsbPciDevice xhci = this.xhciUsb;
+                        if (xhci != null && xhci.pushLwjglKey(keyCode, true)) {
+                            xhci.poll();
+                            pushedAny = true;
+                        }
+                    } else {
+                        consoleBridge.feedKeyDown(activeSink, charCode, keyCode);
+                        pushedAny = true;
+                    }
+                }
+            } else if ("key_up".equals(name) && args != null && args.length >= 3) {
+                String sourceAddr = args[0] != null ? String.valueOf(args[0]) : null;
+                String boundScreen = consoleBridge.getBoundScreenAddress();
+                if (isAllowedClassicKeyboardSignal(sourceAddr, boundScreen)) {
+                    int keyCode = toIntArg(args[2]);
+                    XhciUsbPciDevice xhci = this.xhciUsb;
+                    int effLinuxKey = VirtioInputDevice.lwjglToLinuxKey(keyCode);
+                    if (xhci != null && (isScreenT4XhciKeyboardInputActive()
+                        || (effLinuxKey > 0 && xhci.isLinuxKeyPressed(effLinuxKey)))) {
+                        if (xhci.pushLwjglKey(keyCode, false)) {
+                            xhci.poll();
+                            pushedAny = true;
+                        }
+                    }
                 }
             } else if ("clipboard".equals(name) && args != null && args.length >= 2 && args[1] != null) {
                 String sourceAddr = args[0] != null ? String.valueOf(args[0]) : null;
@@ -7285,6 +7496,68 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
+    /**
+     * Creates the generic PCIe host bridge, attaches each {@code cores} entry as a
+     * {@link VirtioPciBlockDevice} at bus-0 slot {@code i + 1} and maps ECAM, the 32-bit memory
+     * window and the I/O window on the {@link PhysicalBus}.
+     */
+    private PciEcamHostBridge attachPciHostWithBlocks(List<VirtioBlockDevice> cores) {
+        PciEcamHostBridge bridge = new PciEcamHostBridge(plic);
+        for (int i = 0; i < cores.size(); i++) {
+            bridge.attachDevice(i + 1, new VirtioPciBlockDevice(cores.get(i)));
+        }
+        this.pciHost = bridge;
+        physicalBus.registerDevice(bridge);
+        physicalBus.registerDevice(bridge.getMmioWindow());
+        physicalBus.registerDevice(bridge.getIoWindow());
+        return bridge;
+    }
+
+    /** Generic PCIe host bridge in EDK II mode, or {@code null}. */
+    public PciEcamHostBridge getPciHost() {
+        return pciHost;
+    }
+
+    /** QEMU {@code bochs-display} PCI display controller in EDK II mode (when T4 graphics active), or {@code null}. */
+    public BochsDisplayPciDevice getBochsDisplay() {
+        return bochsDisplay;
+    }
+
+    /** QEMU-compatible PCI USB xHCI host controller ({@code 1b36:000d}) in EDK II mode, or {@code null}. */
+    public XhciUsbPciDevice getXhciUsb() {
+        return xhciUsb;
+    }
+
+    private XhciUsbPciDevice attachXhciUsbToPciHost(PciEcamHostBridge bridge) {
+        if (bridge == null || cpu == null || cpu.getRam() == null) {
+            return null;
+        }
+        XhciUsbPciDevice xhci = new XhciUsbPciDevice(cpu.getRam());
+        bridge.attachDevice(XhciUsbPciDevice.DEFAULT_PCI_SLOT, xhci);
+        this.xhciUsb = xhci;
+        return xhci;
+    }
+
+    private BochsDisplayPciDevice attachBochsDisplayToPciHost(PciEcamHostBridge bridge, FramebufferDevice fb) {
+        if (bridge == null || fb == null) {
+            return null;
+        }
+        final BochsDisplayPciDevice bochs = new BochsDisplayPciDevice(fb, fb.getWidth(), fb.getHeight());
+        bochs.setModeListener(new BochsDisplayPciDevice.ModeListener() {
+
+            @Override
+            public void onModeEnabled(int width, int height, int bpp) {
+                RiscVCpu c = cpu;
+                if (edk2OsEntered || (c != null && (c.getPc() & (1L << 63)) != 0L)) {
+                    bochs.setOsModeSet(true);
+                }
+            }
+        });
+        bridge.attachDevice(BochsDisplayPciDevice.DEFAULT_PCI_SLOT, bochs);
+        this.bochsDisplay = bochs;
+        return bochs;
+    }
+
     private void setScsiTargetBinding(int target, ScsiTargetBinding binding) {
         synchronized (diskAttachmentLock) {
             scsiTargetBindings[target] = binding;
@@ -7374,13 +7647,24 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.uefiFirmware = null;
 
         closeVirtioBlocks();
+        List<VirtioBlockDevice> pciCores = new ArrayList<VirtioBlockDevice>();
         if (newBackends != null) {
             for (int i = 0; i < newBackends.size(); i++) {
                 VirtioBlockDevice dev = new VirtioBlockDevice(i, cpu.getRam(), plic, newBackends.get(i));
                 VmSnapshotStore.BlockSlotMeta meta = (newMetas != null && i < newMetas.size()) ? newMetas.get(i)
                     : inferBlockSlotMeta(i, dev);
                 addBootVirtioBlockDevice(dev, meta);
-                physicalBus.registerDevice(dev);
+                pciCores.add(dev);
+            }
+        }
+        // EDK II mode: expose HDDs exclusively as VirtIO-PCI modern block devices behind the QEMU-virt
+        // generic PCIe host bridge (00:01.0, 00:02.0, ...) - never duplicated on VirtIO-MMIO.
+        if (OcRiscVConfig.edk2VirtioPciBlock) {
+            attachPciHostWithBlocks(pciCores);
+            attachXhciUsbToPciHost(this.pciHost);
+        } else {
+            for (int i = 0; i < pciCores.size(); i++) {
+                physicalBus.registerDevice(pciCores.get(i));
             }
         }
         attachVirtioScsiController(newScsiTargets);
@@ -7408,6 +7692,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         int t4Mode = (activeT4 != null) ? activeT4.getBuffer()
             .getDisplayMode() : ScreenT4Buffer.MODE_AUTO;
         boolean exposeVirtioGpu = (this.virtioGpu != null) && (t4Mode != ScreenT4Buffer.MODE_TEXT);
+        if (this.pciHost != null && exposeVirtioGpu && this.framebuffer != null) {
+            attachBochsDisplayToPciHost(this.pciHost, this.framebuffer);
+        }
 
         // Mount QEMU-virt-compatible TianoCore EDK II hardware devices:
         // PFlash0 (0x2000_0000 RO code), PFlash1 (0x2200_0000 RW persistent NVRAM),
@@ -7448,6 +7735,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.edk2NvramFile = nvramFile;
         this.edk2Mode = true;
         this.edk2OsEntered = false;
+        this.edk2PreOsGpuScanoutSeen = false;
+        this.edk2ExitBootServicesObserved = false;
 
         physicalBus.registerDevice(codeFlash);
         physicalBus.registerDevice(varsFlash);
@@ -7463,7 +7752,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             .setPflashEnabled(true)
             .setFwCfgEnabled(true)
             .setGoldfishRtcEnabled(true)
-            .setVirtioBlkCount(virtioBlocks.size())
+            .setPciEcamEnabled(this.pciHost != null)
+            .setVirtioBlkCount(this.pciHost != null ? 0 : virtioBlocks.size())
             .setVirtioNetEnabled(this.virtioNet != null)
             .setVirtioConsoleEnabled(this.virtioConsole != null)
             .setVirtioInputEnabled(this.virtioInput != null || this.virtioInputPointer != null)
@@ -7494,7 +7784,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         cpu.setReg(RiscVCpu.REG_A0, 0L);
         cpu.setReg(RiscVCpu.REG_A1, dtbAddr);
         CsrFile csrs = cpu.getCsrs();
-        csrs.setMisa(CsrFile.MISA_RV64GC);
+        csrs.setMisa(CsrFile.MISA_RV64GCV);
         csrs.setSatp(0L);
         csrs.setMstatus(0x8000_0002_0000_6000L);
         csrs.setMie(0L);
@@ -9688,6 +9978,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (edk2Mode) {
             meta.setBoolean(VmSnapshotStore.NBT_EDK2_MODE, true);
             meta.setBoolean(VmSnapshotStore.NBT_EDK2_OS_ENTERED, edk2OsEntered);
+            meta.setBoolean(VmSnapshotStore.NBT_EDK2_EXIT_BOOT_SERVICES, edk2ExitBootServicesObserved);
             try {
                 meta.setLong(VmSnapshotStore.NBT_EDK2_FIRMWARE_CRC32, Edk2FirmwareAssets.getCodeFirmwareCrc32());
             } catch (IOException e) {
@@ -9722,6 +10013,40 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
             if (goldfishRtc != null) {
                 meta.setTag(VmSnapshotStore.NBT_GOLDFISH_RTC, goldfishRtc.saveState());
+            }
+            PciEcamHostBridge pci = this.pciHost;
+            if (pci != null) {
+                NBTTagCompound pciTag = new NBTTagCompound();
+                pci.save(pciTag);
+                meta.setTag(VmSnapshotStore.NBT_PCI_ECAM, pciTag);
+            }
+            BochsDisplayPciDevice bochs = this.bochsDisplay;
+            if (bochs != null) {
+                NBTTagCompound bochsTag = new NBTTagCompound();
+                bochs.saveState(bochsTag);
+                meta.setTag(VmSnapshotStore.NBT_BOCHS_DISPLAY, bochsTag);
+                if (framebuffer != null) {
+                    try {
+                        byte[] offscreenSparse = framebuffer.exportOffscreenVramSparse();
+                        if (offscreenSparse != null && offscreenSparse.length > 0) {
+                            inlineBlocks.add(
+                                new VmSnapshotStore.InlineBlockPayload(
+                                    VmSnapshotStore.BOCHS_OFFSCREEN_VRAM_INLINE_SLOT,
+                                    offscreenSparse));
+                        }
+                    } catch (IOException e) {
+                        OcRiscVMod.LOG.warn(
+                            "Failed encoding Bochs offscreen VRAM for machine {}: {}",
+                            machineAddr,
+                            e.getMessage());
+                    }
+                }
+            }
+            XhciUsbPciDevice xhci = this.xhciUsb;
+            if (xhci != null) {
+                NBTTagCompound xhciTag = new NBTTagCompound();
+                xhci.saveState(xhciTag);
+                meta.setTag(VmSnapshotStore.NBT_XHCI_USB, xhciTag);
             }
         }
         for (int i = 0; i < virtioBlocks.size(); i++) {
@@ -10114,6 +10439,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         final FramebufferDevice[] restoredFb = new FramebufferDevice[1];
         final byte[][] restoredGfxPixels = new byte[1][];
         final byte[][] restoredPFlash1Bytes = new byte[1][];
+        final byte[][] restoredBochsOffscreenVram = new byte[1][];
         boolean ownershipTransferred = false;
 
         try {
@@ -10581,6 +10907,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                             restoredPFlash1Bytes[0] = imageBytes;
                             return;
                         }
+                        if (slotIndex == VmSnapshotStore.BOCHS_OFFSCREEN_VRAM_INLINE_SLOT) {
+                            restoredBochsOffscreenVram[0] = imageBytes;
+                            return;
+                        }
                         if (slotIndex >= VmSnapshotStore.SCSI_INLINE_SLOT_BASE) {
                             int target = slotIndex - VmSnapshotStore.SCSI_INLINE_SLOT_BASE;
                             if (target < 0 || target >= VirtioScsiDevice.MAX_TARGETS) {
@@ -10735,11 +11065,31 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             detachOcBridge();
             registerCoreDevices();
 
+            boolean restorePci = restoredEdk2Mode && meta.hasKey(VmSnapshotStore.NBT_PCI_ECAM);
+            List<VirtioBlockDevice> restoredPciCores = new ArrayList<VirtioBlockDevice>();
             for (int i = 0; i < openedBackends.size(); i++) {
                 VirtioBlockDevice dev = new VirtioBlockDevice(i, cpu.getRam(), plic, openedBackends.get(i));
-                dev.load(savedDevStates.get(i));
                 addBootVirtioBlockDevice(dev, openedMetas.get(i));
-                physicalBus.registerDevice(dev);
+                if (restorePci) {
+                    restoredPciCores.add(dev);
+                } else {
+                    dev.load(savedDevStates.get(i));
+                    physicalBus.registerDevice(dev);
+                }
+            }
+            if (restorePci) {
+                PciEcamHostBridge bridge = attachPciHostWithBlocks(restoredPciCores);
+                for (int i = 0; i < restoredPciCores.size(); i++) {
+                    restoredPciCores.get(i)
+                        .load(savedDevStates.get(i));
+                }
+                if (meta.hasKey(VmSnapshotStore.NBT_XHCI_USB)) {
+                    XhciUsbPciDevice xhci = attachXhciUsbToPciHost(bridge);
+                    if (xhci != null) {
+                        xhci.loadState(meta.getCompoundTag(VmSnapshotStore.NBT_XHCI_USB));
+                    }
+                }
+                bridge.load(meta.getCompoundTag(VmSnapshotStore.NBT_PCI_ECAM));
             }
             if (hasVirtioScsiSnapshot[0]) {
                 VirtioScsiDevice scsi = new VirtioScsiDevice(cpu.getRam(), plic);
@@ -10812,6 +11162,23 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     this.framebuffer.attachNativeSession(this.nativeSession);
                 }
                 physicalBus.registerDevice(this.framebuffer);
+                if (restorePci && this.pciHost != null && meta.hasKey(VmSnapshotStore.NBT_BOCHS_DISPLAY)) {
+                    BochsDisplayPciDevice bochs = attachBochsDisplayToPciHost(this.pciHost, this.framebuffer);
+                    this.pciHost.load(meta.getCompoundTag(VmSnapshotStore.NBT_PCI_ECAM));
+                    if (bochs != null) {
+                        bochs.loadState(meta.getCompoundTag(VmSnapshotStore.NBT_BOCHS_DISPLAY));
+                    }
+                    if (restoredBochsOffscreenVram[0] != null) {
+                        try {
+                            this.framebuffer.importOffscreenVramSparse(restoredBochsOffscreenVram[0]);
+                        } catch (IOException e) {
+                            OcRiscVMod.LOG.warn(
+                                "Failed to restore Bochs offscreen VRAM ({}): {}",
+                                snapFile.getName(),
+                                e.getMessage());
+                        }
+                    }
+                }
             }
             if (meta.getBoolean("hasVirtioInput")) {
                 this.virtioInput = new VirtioInputDevice(cpu.getRam(), plic, VirtioInputDevice.DeviceRole.KEYBOARD);
@@ -11006,6 +11373,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 this.edk2NvramFile = restoredNvramFile;
                 this.edk2Mode = true;
                 this.edk2OsEntered = restoredEdk2OsEntered;
+                this.edk2ExitBootServicesObserved = meta.hasKey(VmSnapshotStore.NBT_EDK2_EXIT_BOOT_SERVICES)
+                    ? (meta.getBoolean(VmSnapshotStore.NBT_EDK2_EXIT_BOOT_SERVICES) || restoredEdk2OsEntered)
+                    : restoredEdk2OsEntered;
+                this.edk2PreOsGpuScanoutSeen = false;
 
                 physicalBus.registerDevice(restoredPf0);
                 physicalBus.registerDevice(restoredPf1);

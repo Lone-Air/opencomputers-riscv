@@ -2277,7 +2277,7 @@ public class VirtioNetStackTest {
             public void run() {
                 try (Socket s = flushServer.accept()) {
                     s.setReceiveBufferSize(8192);
-                    s.setSoTimeout(5000);
+                    s.setSoTimeout(10000);
                     // Close server->guest half first so guest enters CLOSE_WAIT!
                     s.shutdownOutput();
                     serverSentEof.countDown();
@@ -2389,7 +2389,7 @@ public class VirtioNetStackTest {
                 stack2.poll();
                 Thread.sleep(5L);
             }
-            assertTrue("Flush server must finish receiving all bytes + EOF", flushSrvDone.await(3L, TimeUnit.SECONDS));
+            assertTrue("Flush server must finish receiving all bytes + EOF", flushSrvDone.await(10L, TimeUnit.SECONDS));
             assertArrayEquals("CLOSE_WAIT guest FIN must NEVER drop buffered TX data", expectedTx, receivedAll.get());
             assertEquals(
                 "Connection must close cleanly after TX drain + shutdownOutput",

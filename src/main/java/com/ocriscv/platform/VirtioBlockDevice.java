@@ -303,6 +303,15 @@ public final class VirtioBlockDevice implements MmioDevice {
         }
     }
 
+    /**
+     * Optional interrupt output override: when set, the device drives this sink instead of its
+     * dedicated PLIC source (used by {@link VirtioPciBlockDevice} to route via PCI INTx).
+     */
+    public interface InterruptSink {
+
+        void setInterruptLevel(boolean high);
+    }
+
     private static final class Descriptor {
 
         final long addr;
@@ -320,6 +329,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     private final RamMemory ram;
     private final PlicDevice plic;
     private BlockBackend backend;
+    private volatile InterruptSink interruptSink;
 
     // Reusable per-device scratch buffers to eliminate per-descriptor heap allocations and JNI calls.
     private final byte[] descBuf = new byte[16];
@@ -341,6 +351,8 @@ public final class VirtioBlockDevice implements MmioDevice {
     private int lastUsedIdx;
     private int interruptStatus;
     private int configGeneration;
+    /** Diagnostic count of completed requests since construction (not snapshotted). */
+    private volatile long completedRequests;
 
     public VirtioBlockDevice(int slotIndex, RamMemory ram, PlicDevice plic, BlockBackend backend) {
         if (slotIndex < 0 || slotIndex >= MAX_SLOTS) {
@@ -393,7 +405,80 @@ public final class VirtioBlockDevice implements MmioDevice {
         return features;
     }
 
+    /**
+     * Routes this device's interrupt output to {@code sink} (or back to its dedicated PLIC source
+     * when {@code null}) and immediately re-drives the current level.
+     */
+    public void setInterruptSink(InterruptSink sink) {
+        this.interruptSink = sink;
+        updateIrq();
+    }
+
+    public InterruptSink getInterruptSink() {
+        return interruptSink;
+    }
+
+    // Transport-neutral state accessors (used by VirtioPciBlockDevice's common configuration).
+
+    int getDeviceFeaturesSelect() {
+        return deviceFeaturesSel;
+    }
+
+    int getDriverFeaturesSelect() {
+        return driverFeaturesSel;
+    }
+
+    long getDriverFeatures() {
+        return driverFeatures;
+    }
+
+    int getQueueSelect() {
+        return queueSel;
+    }
+
+    int getQueueNum() {
+        return queueNum;
+    }
+
+    boolean isQueueReady() {
+        return queueReady;
+    }
+
+    public int getDeviceStatus() {
+        return status;
+    }
+
+    int getConfigGeneration() {
+        return configGeneration;
+    }
+
+    long getQueueDescAddr() {
+        return queueDesc;
+    }
+
+    long getQueueDriverAddr() {
+        return queueAvail;
+    }
+
+    long getQueueDeviceAddr() {
+        return queueUsed;
+    }
+
+    /** Diagnostic count of virtqueue requests completed since construction. */
+    public long getCompletedRequests() {
+        return completedRequests;
+    }
+
+    public int getInterruptStatus() {
+        return interruptStatus;
+    }
+
     private void updateIrq() {
+        InterruptSink sink = interruptSink;
+        if (sink != null) {
+            sink.setInterruptLevel(interruptStatus != 0);
+            return;
+        }
         if (plic != null) {
             plic.setIrqLevel(getIrqNumber(), interruptStatus != 0);
         }
@@ -616,6 +701,7 @@ public final class VirtioBlockDevice implements MmioDevice {
 
                 processedAny = true;
                 processed++;
+                completedRequests++;
             }
         } catch (TrapException ignored) {
             // Malformed guest ring pointers; abort processing cleanly.

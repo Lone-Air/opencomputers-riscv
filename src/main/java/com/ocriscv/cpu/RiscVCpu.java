@@ -37,6 +37,7 @@ public final class RiscVCpu {
     private final CsrFile csrs = new CsrFile();
     private final Mmu mmu = new Mmu();
     private final FpUnit fpUnit = new FpUnit();
+    private final VectorUnit vectorUnit = new VectorUnit();
     private final MemoryBus bus;
     private final RamMemory ram;
 
@@ -63,6 +64,7 @@ public final class RiscVCpu {
     public void reset(long entryPc) {
         Arrays.fill(regs, 0L);
         fpUnit.reset();
+        vectorUnit.reset();
         csrs.reset();
         mmu.flushTlb();
         pc = entryPc;
@@ -92,6 +94,10 @@ public final class RiscVCpu {
 
     public FpUnit getFpUnit() {
         return fpUnit;
+    }
+
+    public VectorUnit getVectorUnit() {
+        return vectorUnit;
     }
 
     public void flushTlb() {
@@ -359,7 +365,7 @@ public final class RiscVCpu {
         return mpp != PRIV_M;
     }
 
-    private byte memRead8(long va) throws TrapException {
+    byte memRead8(long va) throws TrapException {
         if (!needsDataTranslation()) {
             return bus.read8(va);
         }
@@ -367,7 +373,7 @@ public final class RiscVCpu {
         return bus.read8(pa);
     }
 
-    private short memRead16(long va) throws TrapException {
+    short memRead16(long va) throws TrapException {
         if (!needsDataTranslation()) {
             return bus.read16(va);
         }
@@ -382,7 +388,7 @@ public final class RiscVCpu {
         return (short) (lo | (hi << 8));
     }
 
-    private int memRead32(long va) throws TrapException {
+    int memRead32(long va) throws TrapException {
         if (!needsDataTranslation()) {
             return bus.read32(va);
         }
@@ -398,7 +404,7 @@ public final class RiscVCpu {
         return res;
     }
 
-    private long memRead64(long va) throws TrapException {
+    long memRead64(long va) throws TrapException {
         if (!needsDataTranslation()) {
             return bus.read64(va);
         }
@@ -414,13 +420,13 @@ public final class RiscVCpu {
         return res;
     }
 
-    private void memWrite8(long va, int val) throws TrapException {
+    void memWrite8(long va, int val) throws TrapException {
         long pa = needsDataTranslation() ? mmu.translate(va, Mmu.AccessType.STORE, privilege, csrs, bus) : va;
         invalidateReservationIfOverlaps(pa, 1);
         bus.write8(pa, val);
     }
 
-    private void memWrite16(long va, int val) throws TrapException {
+    void memWrite16(long va, int val) throws TrapException {
         if (!needsDataTranslation()) {
             invalidateReservationIfOverlaps(va, 2);
             bus.write16(va, val);
@@ -441,7 +447,7 @@ public final class RiscVCpu {
         bus.write8(pa1, (val >>> 8) & 0xFF);
     }
 
-    private void memWrite32(long va, int val) throws TrapException {
+    void memWrite32(long va, int val) throws TrapException {
         if (!needsDataTranslation()) {
             invalidateReservationIfOverlaps(va, 4);
             bus.write32(va, val);
@@ -463,7 +469,7 @@ public final class RiscVCpu {
         }
     }
 
-    private void memWrite64(long va, long val) throws TrapException {
+    void memWrite64(long va, long val) throws TrapException {
         if (!needsDataTranslation()) {
             invalidateReservationIfOverlaps(va, 8);
             bus.write64(va, val);
@@ -590,19 +596,21 @@ public final class RiscVCpu {
                 setReg(rd, val);
                 break;
             }
-            case 0x07: { // LOAD-FP (FLW, FLD)
-                fpUnit.requireFpEnabled(csrs, insn, pc);
-                long addr = regs[rs1] + immI(insn);
-                if (funct3 == 2) { // FLW
-                    int bits = memRead32(addr);
-                    fpUnit.setRawReg(rd, FpUnit.boxFloatBits(bits));
-                    csrs.markFpDirty();
-                } else if (funct3 == 3) { // FLD
-                    long bits = memRead64(addr);
-                    fpUnit.setRawReg(rd, bits);
-                    csrs.markFpDirty();
+            case 0x07: { // LOAD-FP (FLW, FLD) + Vector Load (RVV 1.0)
+                if (funct3 == 2 || funct3 == 3) {
+                    fpUnit.requireFpEnabled(csrs, insn, pc);
+                    long addr = regs[rs1] + immI(insn);
+                    if (funct3 == 2) { // FLW
+                        int bits = memRead32(addr);
+                        fpUnit.setRawReg(rd, FpUnit.boxFloatBits(bits));
+                        csrs.markFpDirty();
+                    } else { // FLD
+                        long bits = memRead64(addr);
+                        fpUnit.setRawReg(rd, bits);
+                        csrs.markFpDirty();
+                    }
                 } else {
-                    throw illegal(insn);
+                    vectorUnit.executeVectorLoad(insn, this, csrs, pc);
                 }
                 break;
             }
@@ -627,15 +635,17 @@ public final class RiscVCpu {
                 }
                 break;
             }
-            case 0x27: { // STORE-FP (FSW, FSD)
-                fpUnit.requireFpEnabled(csrs, insn, pc);
-                long addr = regs[rs1] + immS(insn);
-                if (funct3 == 2) { // FSW
-                    memWrite32(addr, (int) fpUnit.getRawReg(rs2));
-                } else if (funct3 == 3) { // FSD
-                    memWrite64(addr, fpUnit.getRawReg(rs2));
+            case 0x27: { // STORE-FP (FSW, FSD) + Vector Store (RVV 1.0)
+                if (funct3 == 2 || funct3 == 3) {
+                    fpUnit.requireFpEnabled(csrs, insn, pc);
+                    long addr = regs[rs1] + immS(insn);
+                    if (funct3 == 2) { // FSW
+                        memWrite32(addr, (int) fpUnit.getRawReg(rs2));
+                    } else { // FSD
+                        memWrite64(addr, fpUnit.getRawReg(rs2));
+                    }
                 } else {
-                    throw illegal(insn);
+                    vectorUnit.executeVectorStore(insn, this, csrs, pc);
                 }
                 break;
             }
@@ -648,6 +658,10 @@ public final class RiscVCpu {
             }
             case 0x53: { // OP-FP
                 fpUnit.executeOpFp(insn, this, csrs, pc);
+                break;
+            }
+            case 0x57: { // OP-V (RVV 1.0)
+                vectorUnit.executeOpV(insn, this, csrs, pc);
                 break;
             }
             case 0x13: { // OP-IMM (64-bit)
@@ -1255,65 +1269,74 @@ public final class RiscVCpu {
     private void executeCsr(int insn, int rd, int funct3, int rs1) throws TrapException {
         int csr = (insn >>> 20) & 0xFFF;
         boolean wrote = false;
-        switch (funct3) {
-            case 1: { // CSRRW
-                long src = regs[rs1];
-                long oldVal = (rd != 0) ? csrs.read(csr, pc, privilege) : 0L;
-                csrs.write(csr, src, pc, privilege);
-                wrote = true;
-                setReg(rd, oldVal);
-                break;
-            }
-            case 2: { // CSRRS
-                long src = regs[rs1];
-                long oldVal = csrs.read(csr, pc, privilege);
-                if (rs1 != 0) {
-                    csrs.write(csr, oldVal | src, pc, privilege);
+        try {
+            switch (funct3) {
+                case 1: { // CSRRW
+                    long src = regs[rs1];
+                    long oldVal = (rd != 0) ? csrs.read(csr, pc, privilege) : 0L;
+                    csrs.write(csr, src, pc, privilege);
                     wrote = true;
+                    setReg(rd, oldVal);
+                    break;
                 }
-                setReg(rd, oldVal);
-                break;
-            }
-            case 3: { // CSRRC
-                long src = regs[rs1];
-                long oldVal = csrs.read(csr, pc, privilege);
-                if (rs1 != 0) {
-                    csrs.write(csr, oldVal & ~src, pc, privilege);
+                case 2: { // CSRRS
+                    long src = regs[rs1];
+                    long oldVal = csrs.read(csr, pc, privilege);
+                    if (rs1 != 0) {
+                        csrs.write(csr, oldVal | src, pc, privilege);
+                        wrote = true;
+                    }
+                    setReg(rd, oldVal);
+                    break;
+                }
+                case 3: { // CSRRC
+                    long src = regs[rs1];
+                    long oldVal = csrs.read(csr, pc, privilege);
+                    if (rs1 != 0) {
+                        csrs.write(csr, oldVal & ~src, pc, privilege);
+                        wrote = true;
+                    }
+                    setReg(rd, oldVal);
+                    break;
+                }
+                case 5: { // CSRRWI
+                    long zimm = rs1 & 0x1FL;
+                    long oldVal = (rd != 0) ? csrs.read(csr, pc, privilege) : 0L;
+                    csrs.write(csr, zimm, pc, privilege);
                     wrote = true;
+                    setReg(rd, oldVal);
+                    break;
                 }
-                setReg(rd, oldVal);
-                break;
-            }
-            case 5: { // CSRRWI
-                long zimm = rs1 & 0x1FL;
-                long oldVal = (rd != 0) ? csrs.read(csr, pc, privilege) : 0L;
-                csrs.write(csr, zimm, pc, privilege);
-                wrote = true;
-                setReg(rd, oldVal);
-                break;
-            }
-            case 6: { // CSRRSI
-                long zimm = rs1 & 0x1FL;
-                long oldVal = csrs.read(csr, pc, privilege);
-                if (zimm != 0L) {
-                    csrs.write(csr, oldVal | zimm, pc, privilege);
-                    wrote = true;
+                case 6: { // CSRRSI
+                    long zimm = rs1 & 0x1FL;
+                    long oldVal = csrs.read(csr, pc, privilege);
+                    if (zimm != 0L) {
+                        csrs.write(csr, oldVal | zimm, pc, privilege);
+                        wrote = true;
+                    }
+                    setReg(rd, oldVal);
+                    break;
                 }
-                setReg(rd, oldVal);
-                break;
-            }
-            case 7: { // CSRRCI
-                long zimm = rs1 & 0x1FL;
-                long oldVal = csrs.read(csr, pc, privilege);
-                if (zimm != 0L) {
-                    csrs.write(csr, oldVal & ~zimm, pc, privilege);
-                    wrote = true;
+                case 7: { // CSRRCI
+                    long zimm = rs1 & 0x1FL;
+                    long oldVal = csrs.read(csr, pc, privilege);
+                    if (zimm != 0L) {
+                        csrs.write(csr, oldVal & ~zimm, pc, privilege);
+                        wrote = true;
+                    }
+                    setReg(rd, oldVal);
+                    break;
                 }
-                setReg(rd, oldVal);
-                break;
+                default:
+                    throw illegal(insn);
             }
-            default:
-                throw illegal(insn);
+        } catch (TrapException e) {
+            // Privileged spec §3.1.16 / §4.1.9: mtval/stval holds the faulting instruction encoding
+            // (required by Linux riscv_v_first_use_handler() on lazy VS=Off CSR accesses such as vlenb).
+            if (e.getCauseCode() == TrapException.CAUSE_ILLEGAL_INSN) {
+                throw new TrapException(TrapException.CAUSE_ILLEGAL_INSN, insn & 0xFFFF_FFFFL, e.getMessage());
+            }
+            throw e;
         }
         if (wrote && csr == CsrFile.CSR_SATP) {
             mmu.flushTlb();
@@ -1385,6 +1408,10 @@ public final class RiscVCpu {
         fpUnit.save(fpTag);
         nbt.setTag("fp", fpTag);
 
+        NBTTagCompound vecTag = new NBTTagCompound();
+        vectorUnit.save(vecTag);
+        nbt.setTag("vec", vecTag);
+
         NBTTagCompound csrTag = new NBTTagCompound();
         csrs.save(csrTag);
         nbt.setTag("csrs", csrTag);
@@ -1414,6 +1441,10 @@ public final class RiscVCpu {
         fpUnit.reset();
         if (nbt.hasKey("fp")) {
             fpUnit.load(nbt.getCompoundTag("fp"));
+        }
+        vectorUnit.reset();
+        if (nbt.hasKey("vec")) {
+            vectorUnit.load(nbt.getCompoundTag("vec"));
         }
         if (nbt.hasKey("csrs")) {
             csrs.load(nbt.getCompoundTag("csrs"));

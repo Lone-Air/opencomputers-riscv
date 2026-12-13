@@ -56,15 +56,26 @@ import org.junit.Test;
 
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
+import com.ocriscv.cpu.CsrFile;
+import com.ocriscv.cpu.NativeExecutionSession;
 import com.ocriscv.cpu.NativeLoader;
 import com.ocriscv.cpu.RamMemory;
+import com.ocriscv.cpu.VectorUnit;
 import com.ocriscv.display.GraphicsAcceleratorEnvironment;
 import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.optical.TileEntityOpticalDrive;
+import com.ocriscv.platform.BochsDisplayPciDevice;
+import com.ocriscv.platform.Edk2FirmwareAssets;
+import com.ocriscv.platform.FramebufferDevice;
 import com.ocriscv.platform.GfxAccelDevice;
+import com.ocriscv.platform.MmioDevice;
+import com.ocriscv.platform.PciDevice;
+import com.ocriscv.platform.PciEcamHostBridge;
+import com.ocriscv.platform.PlicDevice;
 import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioScsiDevice;
+import com.ocriscv.platform.XhciUsbPciDevice;
 
 import cpw.mods.fml.common.gameevent.TickEvent;
 import li.cil.oc.api.fs.FileSystem;
@@ -2256,6 +2267,280 @@ public class VmSnapshotTest {
                     .hasMedia());
         } finally {
             archB.close();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. v0.19.0 Snapshot Completeness: RVV 1.0 + Native Sync + PLIC 64 + PCI/Bochs/xHCI
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testRvv10VectorStateAndPlic64SnapshotRoundTripWithNativeSync() throws Exception {
+        OcRiscVConfig.enableNativeAccelerator = NativeLoader.isAvailable();
+        OcRiscVConfig.enableNativeJit = true;
+
+        final String machineUuid = "vm-rvv10-plic64-snap";
+        final int ramSize = 16 * 1024 * 1024;
+        final File snapFile = new File(snapshotDir, machineUuid + ".ocsnap");
+        final NBTTagCompound savedNbt = new NBTTagCompound();
+
+        SnapSimEnv env = new SnapSimEnv(machineUuid, buildUartSpinLinuxImage());
+        long[] expectedVregs = new long[64];
+        for (int i = 0; i < 64; i++) {
+            expectedVregs[i] = 0x5A00_0000_0000_00A5L ^ ((long) (i + 1) * 0x0102_0304_0506_0708L);
+        }
+
+        RiscVArchitecture arch1 = env.createArch(ramSize);
+        assertTrue(arch1.initialize());
+        try {
+            bootArchIntoLinux(arch1, 10);
+            assertTrue(arch1.isLinuxMode());
+
+            // Populate RVV 1.0 registers, CSRs, mstatus.VS=DIRTY + SD, and high PLIC sources (32..35)
+            CsrFile csrs1 = arch1.getCpu().getCsrs();
+            csrs1.setMisa(CsrFile.MISA_RV64GCV);
+            csrs1.setMstatus((csrs1.getMstatus() & ~CsrFile.MSTATUS_VS_MASK) | CsrFile.MSTATUS_VS_DIRTY);
+            csrs1.setVtype(0x11L); // e32, m2 -> vlmax=8
+            csrs1.setVl(7L);
+            csrs1.setVstart(2L);
+            csrs1.setVcsr(5); // vxrm=2, vxsat=1
+            VectorUnit vec1 = arch1.getCpu().getVectorUnit();
+            for (int i = 0; i < 64; i++) {
+                vec1.setRawLong(i, expectedVregs[i]);
+            }
+            // Push into native session, then scramble Java copies so save() MUST pull from native C!
+            NativeExecutionSession sess1 = arch1.getNativeSession();
+            if (sess1 != null && sess1.isOpen()) {
+                sess1.pushCpuStateToNative(arch1.getCpu());
+                for (int i = 0; i < 64; i++) {
+                    vec1.setRawLong(i, 0L);
+                }
+                csrs1.setVl(0L);
+                csrs1.setVtype(CsrFile.VTYPE_VILL);
+            }
+
+            // Configure high PLIC sources 32..35 (PCI INTx sources on QEMU-virt)
+            Field plicField = RiscVArchitecture.class.getDeclaredField("plic");
+            plicField.setAccessible(true);
+            PlicDevice plic1 = (PlicDevice) plicField.get(arch1);
+            plic1.write32(32L * 4L, 5);
+            plic1.write32(35L * 4L, 7);
+            plic1.write32(PlicDevice.ENABLE_CTX1_HI_OFFSET, (1 << 0) | (1 << 3)); // sources 32 & 35
+            plic1.setIrqLevel(35, true);
+
+            OcRiscVMod.setServerStoppingForTest(true);
+            arch1.save(savedNbt);
+            OcRiscVMod.setServerStoppingForTest(false);
+            assertTrue("Expected shutdown .ocsnap to exist", snapFile.isFile());
+        } finally {
+            arch1.close();
+        }
+
+        // Restore into fresh arch2 and verify BOTH Java state AND bidirectional push to native C!
+        RiscVArchitecture arch2 = env.createArch(ramSize);
+        assertTrue(arch2.initialize());
+        try {
+            arch2.load(savedNbt);
+            assertTrue(arch2.isInitialized());
+            assertTrue(arch2.isLinuxMode());
+            assertFalse(snapFile.exists());
+
+            CsrFile csrs2 = arch2.getCpu().getCsrs();
+            VectorUnit vec2 = arch2.getCpu().getVectorUnit();
+            assertEquals(CsrFile.MSTATUS_VS_DIRTY, csrs2.getMstatus() & CsrFile.MSTATUS_VS_MASK);
+            assertTrue("mstatus.SD must reflect VS==DIRTY", (csrs2.getMstatus() & CsrFile.MSTATUS_SD) != 0L);
+            assertEquals(0x11L, csrs2.getVtype());
+            assertEquals(7L, csrs2.getVl());
+            assertEquals(2L, csrs2.getVstart());
+            assertEquals(5, csrs2.getVcsr());
+            for (int i = 0; i < 64; i++) {
+                assertEquals("Java restored vreg word " + i, expectedVregs[i], vec2.getRawLong(i));
+            }
+
+            // Verify native session received all 64 vector words + vector CSRs on restore!
+            NativeExecutionSession sess2 = arch2.getNativeSession();
+            if (sess2 != null && sess2.isOpen()) {
+                for (int i = 0; i < 64; i++) {
+                    vec2.setRawLong(i, 0L);
+                }
+                csrs2.setVl(0L);
+                csrs2.setVtype(CsrFile.VTYPE_VILL);
+                sess2.pullCpuStateFromNative(arch2.getCpu());
+                assertEquals(0x11L, csrs2.getVtype());
+                assertEquals(7L, csrs2.getVl());
+                assertEquals(2L, csrs2.getVstart());
+                assertEquals(5, csrs2.getVcsr());
+                for (int i = 0; i < 64; i++) {
+                    assertEquals("Native restored vreg word " + i, expectedVregs[i], vec2.getRawLong(i));
+                }
+            }
+
+            // Verify 64-source PLIC high-word state restored intact
+            Field plicField = RiscVArchitecture.class.getDeclaredField("plic");
+            plicField.setAccessible(true);
+            PlicDevice plic2 = (PlicDevice) plicField.get(arch2);
+            assertEquals(5, plic2.read32(32L * 4L));
+            assertEquals(7, plic2.read32(35L * 4L));
+            assertEquals((1 << 0) | (1 << 3), plic2.read32(PlicDevice.ENABLE_CTX1_HI_OFFSET));
+            assertEquals(35, plic2.read32(PlicDevice.CLAIM_CTX1_OFFSET));
+        } finally {
+            arch2.close();
+        }
+
+        // Backward compatibility: pre-v0.19.0 NBT (no vec/vtype/vl/vstart/vcsr, 32-source PLIC) loads cleanly!
+        NBTTagCompound legacyCpuTag = new NBTTagCompound();
+        RiscVArchitecture archLegacy = env.createArch(ramSize);
+        assertTrue(archLegacy.initialize());
+        try {
+            archLegacy.getCpu().saveStateWithoutRam(legacyCpuTag);
+            legacyCpuTag.removeTag("vec");
+            NBTTagCompound legacyCsrs = legacyCpuTag.getCompoundTag("csrs");
+            legacyCsrs.removeTag("vtype");
+            legacyCsrs.removeTag("vl");
+            legacyCsrs.removeTag("vstart");
+            legacyCsrs.removeTag("vcsr");
+            archLegacy.getCpu().loadStateWithoutRam(legacyCpuTag);
+            assertEquals(CsrFile.VTYPE_VILL, archLegacy.getCpu().getCsrs().getVtype());
+            assertEquals(0L, archLegacy.getCpu().getCsrs().getVl());
+            assertEquals(0L, archLegacy.getCpu().getVectorUnit().getRawLong(0));
+
+            PlicDevice legacyPlic = new PlicDevice();
+            NBTTagCompound plicNbt = new NBTTagCompound();
+            int[] oldPrios = new int[32];
+            oldPrios[10] = 4;
+            plicNbt.setIntArray("plicPriorities", oldPrios);
+            plicNbt.setIntArray("plicEnables", new int[] { 0, 1 << 10 });
+            plicNbt.setIntArray("plicThresholds", new int[] { 0, 0 });
+            plicNbt.setInteger("plicLevels", 1 << 10);
+            plicNbt.setInteger("plicPending", 1 << 10);
+            plicNbt.setInteger("plicClaimed", 0);
+            legacyPlic.load(plicNbt);
+            assertEquals(4, legacyPlic.read32(10L * 4L));
+            assertEquals(0, legacyPlic.read32(35L * 4L));
+            assertEquals(10, legacyPlic.read32(PlicDevice.CLAIM_CTX1_OFFSET));
+        } finally {
+            archLegacy.close();
+        }
+    }
+
+    @Test
+    public void testEdk2PciBochsOffscreenVramAndXhciSnapshotRoundTrip() throws Exception {
+        Assume.assumeTrue("Requires EDK II firmware assets", Edk2FirmwareAssets.isAvailable());
+        OcRiscVConfig.enableNativeAccelerator = NativeLoader.isAvailable();
+        OcRiscVConfig.enableNativeJit = true;
+
+        final String machineUuid = "vm-edk2-pci-bochs-xhci";
+        final int ramSize = 128 * 1024 * 1024;
+        final File snapFile = new File(snapshotDir, machineUuid + ".ocsnap");
+        final NBTTagCompound savedNbt = new NBTTagCompound();
+
+        TileEntityScreenT4 screen1 = new TileEntityScreenT4();
+        screen1.getBuffer().setResolution(800, 600);
+        GraphicsAcceleratorEnvironment gpu1 = new GraphicsAcceleratorEnvironment(null);
+        SnapSimEnv env1 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.EDK2_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env1.addGenericComponent("screen-t4-1", TileEntityScreenT4.COMPONENT_NAME, screen1);
+        env1.addGenericComponent("riscv-gpu-1", GraphicsAcceleratorEnvironment.COMPONENT_NAME, gpu1);
+
+        RiscVArchitecture arch1 = env1.createArch(ramSize);
+        assertTrue(arch1.initialize());
+        try {
+            bootArchIntoLinux(arch1, 20);
+            assertTrue("Expected EDK II mode active", arch1.isEdk2Mode());
+            PciEcamHostBridge pci1 = arch1.getPciHost();
+            BochsDisplayPciDevice bochs1 = arch1.getBochsDisplay();
+            XhciUsbPciDevice xhci1 = arch1.getXhciUsb();
+            FramebufferDevice fb1 = arch1.getFramebuffer();
+            assertNotNull("PciEcamHostBridge must be attached in EDK II mode", pci1);
+            assertNotNull("BochsDisplayPciDevice must be attached when ScreenT4 is present", bochs1);
+            assertNotNull("XhciUsbPciDevice must be attached in EDK II mode", xhci1);
+            assertNotNull("FramebufferDevice must be attached", fb1);
+
+            // Configure Bochs PCI BAR0/BAR2, DISPI 800x600x32 mode, scanout + offscreen 16 MiB VRAM
+            long bochsEcam = (long) BochsDisplayPciDevice.DEFAULT_PCI_SLOT << 15;
+            pci1.write32(bochsEcam + PciDevice.REG_BAR0, 0x4000_0000);
+            pci1.write32(bochsEcam + PciDevice.REG_BAR0 + 8L, 0x4100_0000);
+            pci1.write16(bochsEcam + PciDevice.REG_COMMAND, PciDevice.CMD_MEM_SPACE);
+            MmioDevice pciMmio1 = pci1.getMmioWindow();
+            long dispiOff = (0x4100_0000L - PciEcamHostBridge.MMIO_BASE) + BochsDisplayPciDevice.MMIO_DISPI_OFFSET;
+            pciMmio1.write16(dispiOff + BochsDisplayPciDevice.VBE_DISPI_INDEX_XRES * 2L, 800);
+            pciMmio1.write16(dispiOff + BochsDisplayPciDevice.VBE_DISPI_INDEX_YRES * 2L, 600);
+            pciMmio1.write16(dispiOff + BochsDisplayPciDevice.VBE_DISPI_INDEX_BPP * 2L, 32);
+            pciMmio1.write16(
+                dispiOff + BochsDisplayPciDevice.VBE_DISPI_INDEX_ENABLE * 2L,
+                BochsDisplayPciDevice.VBE_DISPI_ENABLED | BochsDisplayPciDevice.VBE_DISPI_LFB_ENABLED);
+            bochs1.setOsModeSet(true);
+            pciMmio1.write32((12L * 800L + 34L) * 4L, 0x0012_3456);
+            pciMmio1.write32(0x0040_0000L, 0xCAFE_BABE);
+            pciMmio1.write32(0x00FF_FFFCL, 0xFEED_FACE);
+            fb1.syncJavaToNativeVram();
+
+            // Configure xHCI BAR0 + pending HID reports
+            long xhciEcam = (long) XhciUsbPciDevice.DEFAULT_PCI_SLOT << 15;
+            pci1.write32(xhciEcam + PciDevice.REG_BAR0, 0x4200_0000);
+            pci1.write16(xhciEcam + PciDevice.REG_COMMAND, PciDevice.CMD_MEM_SPACE | PciDevice.CMD_BUS_MASTER);
+            assertTrue(xhci1.pushLinuxKey(30, true));
+            xhci1.pushMouseMove(2222, 3333);
+
+            OcRiscVMod.setServerStoppingForTest(true);
+            arch1.save(savedNbt);
+            OcRiscVMod.setServerStoppingForTest(false);
+            assertTrue("Expected EDK II shutdown .ocsnap", snapFile.isFile());
+        } finally {
+            arch1.close();
+        }
+
+        // Restore into arch2 and verify PCI BARs, Bochs scanout + 16 MiB offscreen VRAM (Java + Native), and xHCI!
+        TileEntityScreenT4 screen2 = new TileEntityScreenT4();
+        screen2.getBuffer().setResolution(800, 600);
+        GraphicsAcceleratorEnvironment gpu2 = new GraphicsAcceleratorEnvironment(null);
+        SnapSimEnv env2 = new SnapSimEnv(
+            machineUuid,
+            RiscVArchitecture.EDK2_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII));
+        env2.addGenericComponent("screen-t4-1", TileEntityScreenT4.COMPONENT_NAME, screen2);
+        env2.addGenericComponent("riscv-gpu-1", GraphicsAcceleratorEnvironment.COMPONENT_NAME, gpu2);
+
+        RiscVArchitecture arch2 = env2.createArch(ramSize);
+        assertTrue(arch2.initialize());
+        try {
+            arch2.load(savedNbt);
+            assertTrue(arch2.isInitialized());
+            assertTrue(arch2.isEdk2Mode());
+            assertFalse(snapFile.exists());
+
+            BochsDisplayPciDevice bochs2 = arch2.getBochsDisplay();
+            XhciUsbPciDevice xhci2 = arch2.getXhciUsb();
+            FramebufferDevice fb2 = arch2.getFramebuffer();
+            assertNotNull(bochs2);
+            assertNotNull(xhci2);
+            assertNotNull(fb2);
+
+            assertEquals(0x4000_0000L, bochs2.getBarAddress(BochsDisplayPciDevice.BAR_VRAM));
+            assertEquals(0x4100_0000L, bochs2.getBarAddress(BochsDisplayPciDevice.BAR_MMIO));
+            assertEquals(0x4000_0000L, fb2.getNativeVramBase());
+            assertTrue(bochs2.isDisplayEnabled());
+            assertTrue(bochs2.isOsModeSet());
+            assertEquals(800, bochs2.getActiveWidth());
+            assertEquals(600, bochs2.getActiveHeight());
+            assertEquals(0x0012_3456, fb2.getPixelRgb24(34, 12));
+            assertEquals(0xCAFE_BABE, fb2.read32(0x0040_0000L));
+            assertEquals(0xFEED_FACE, fb2.read32(0x00FF_FFFCL));
+
+            NativeExecutionSession sess2 = arch2.getNativeSession();
+            if (sess2 != null && sess2.isOpen()) {
+                int[] nativeOff = new int[1];
+                assertEquals(1, sess2.readVramWords(0x0040_0000 >>> 2, nativeOff, 1));
+                assertEquals("Native offscreen VRAM must be restored from .ocsnap", 0xCAFE_BABE, nativeOff[0]);
+            }
+
+            assertEquals(0x4200_0000L, xhci2.getBarAddress(XhciUsbPciDevice.BAR_INDEX));
+            assertEquals(1, xhci2.getPendingKeyboardReportCount());
+            assertEquals(1, xhci2.getPendingTabletReportCount());
+            assertEquals(2222, xhci2.getTabletAbsX());
+            assertEquals(3333, xhci2.getTabletAbsY());
+        } finally {
+            arch2.close();
         }
     }
 

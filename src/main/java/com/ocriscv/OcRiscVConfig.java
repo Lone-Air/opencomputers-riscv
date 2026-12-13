@@ -66,6 +66,12 @@ public final class OcRiscVConfig {
     public static boolean enableDebugLogging = false;
     public static boolean enableNativeAccelerator = true;
     public static boolean enableNativeJit = true;
+    /**
+     * When {@code true} (default), EDK II UEFI mode exposes HDDs as VirtIO-PCI modern block devices
+     * behind a QEMU-{@code virt} generic PCIe host bridge (required by Windows/NT-family guests);
+     * when {@code false}, HDDs stay on legacy VirtIO-MMIO.
+     */
+    public static boolean edk2VirtioPciBlock = true;
     public static int t4ScreenMaxWidth = DEFAULT_T4_SCREEN_MAX_WIDTH;
     public static int t4ScreenMaxHeight = DEFAULT_T4_SCREEN_MAX_HEIGHT;
     public static int t4PixelsPerBlock = DEFAULT_T4_PIXELS_PER_BLOCK;
@@ -222,6 +228,12 @@ public final class OcRiscVConfig {
             Configuration.CATEGORY_GENERAL,
             true,
             "Enable QEMU TCG-style x86_64 dynamic binary translation (JIT) inside the JNI native accelerator (requires enableNativeAccelerator=true).");
+
+        edk2VirtioPciBlock = cfg.getBoolean(
+            "edk2VirtioPciBlock",
+            Configuration.CATEGORY_GENERAL,
+            true,
+            "If true, EDK II UEFI mode attaches HDDs as VirtIO-PCI 1.0 block devices (1af4:1042) on a QEMU-virt PCIe ECAM host bridge (needed by Windows/NT-family guests); if false, HDDs use legacy VirtIO-MMIO.");
 
         t4ScreenMaxWidth = cfg.getInt(
             "t4ScreenMaxWidth",

@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
@@ -26,6 +27,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.zip.CRC32;
+
+import javax.imageio.ImageIO;
 
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -50,13 +53,17 @@ import com.ocriscv.firmware.Pe32PlusLoader;
 import com.ocriscv.firmware.UefiConstants;
 import com.ocriscv.optical.Iso9660FileSystem;
 import com.ocriscv.optical.ReadOnlyFileSystem;
+import com.ocriscv.platform.BochsDisplayPciDevice;
 import com.ocriscv.platform.Edk2FirmwareAssets;
 import com.ocriscv.platform.PFlashCfi01Device;
+import com.ocriscv.platform.PciEcamHostBridge;
 import com.ocriscv.platform.QemuFwCfgMmioDevice;
 import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.platform.Uart16550Device;
 import com.ocriscv.platform.VirtioGpuDevice;
+import com.ocriscv.platform.VirtioPciBlockDevice;
 import com.ocriscv.platform.VirtioScsiDevice;
+import com.ocriscv.platform.XhciUsbPciDevice;
 import com.ocriscv.storage.UefiNvramStore;
 import com.ocriscv.storage.disk.GptImageRepair;
 
@@ -90,6 +97,7 @@ import li.cil.oc.api.network.Node;
 public class Edk2UefiBootTest {
 
     private static final File REAL_ALPINE_SVHD = new File("/root/mcmods/7b30549a-af11-44cd-af8c-33ccc52d484d.svhd");
+    private static final File REAL_LIBERNT_SVHD = new File("/root/mcmods/LiberNT.svhd");
     private static final int ISO_SECTOR = 2048;
     private static final int MAX_CHUNK_NBT_BYTES = 20 * 1024;
     private static final int RAM_64M = 64 * 1024 * 1024;
@@ -395,6 +403,34 @@ public class Edk2UefiBootTest {
                 if (!sawLogin && (text.contains("localhost login:") || screen.contains("localhost login:"))) {
                     sawLogin = true;
                     boot1Ms = (System.nanoTime() - t0) / 1_000_000L;
+                    // Alpine's root disk must be driven by Linux virtio_pci (1af4:1042 @ 00:01.0) via ECAM.
+                    PciEcamHostBridge pciHost = arch1.getPciHost();
+                    assertNotNull("EDK II mode must expose HDDs on the PCIe host bridge", pciHost);
+                    VirtioPciBlockDevice vpci = (VirtioPciBlockDevice) pciHost
+                        .getDevice(1);
+                    assertNotNull("Alpine HDD must sit at PCI 00:01.0", vpci);
+                    assertTrue("Linux must enable PCI memory decode", vpci.isMemoryDecodeEnabled());
+                    long bar = vpci.getBarAddress(VirtioPciBlockDevice.BAR_INDEX);
+                    assertTrue(
+                        "BAR4 must be assigned inside the 0x4000_0000 window: 0x" + Long.toHexString(bar),
+                        bar >= 0x4000_0000L && bar < 0x5000_0000L);
+                    assertEquals(
+                        "Linux virtio_blk must reach DRIVER_OK | FEATURES_OK | DRIVER | ACK",
+                        0x0F,
+                        vpci.getCore()
+                            .getDeviceStatus() & 0x0F);
+                    // Verify PCI USB xHCI (1b36:000d @ 00:0A.0) coexists cleanly with Alpine Linux (0 undecoded MMIO)
+                    XhciUsbPciDevice alpineXhci = arch1.getXhciUsb();
+                    assertNotNull("EDK II mode must attach XhciUsbPciDevice at 00:0A.0", alpineXhci);
+                    long xhciBar0 = alpineXhci.getBarAddress(XhciUsbPciDevice.BAR_INDEX);
+                    assertTrue(
+                        "xHCI BAR0 must be assigned inside 0x4000_0000 window: 0x" + Long.toHexString(xhciBar0),
+                        xhciBar0 >= 0x4000_0000L && xhciBar0 < 0x5000_0000L);
+                    assertEquals("Zero undecoded PCI MMIO accesses expected", 0L, pciHost.getUndecodedMmioAccesses());
+                    assertEquals("Zero spurious xHCI keyboard reports on Alpine boot", 0L,
+                        alpineXhci.getKeyboardCompletedReports());
+                    assertEquals("Zero spurious xHCI tablet reports on Alpine boot", 0L,
+                        alpineXhci.getTabletCompletedReports());
                     // Verify Analyzer now reports Linux (EDK II UEFI)!
                     assertTrue("edk2OsEntered must be true at localhost login:", arch1.isEdk2OsEntered());
                     assertFalse("isEdk2PreOsActive must be false at localhost login:", arch1.isEdk2PreOsActive());
@@ -695,13 +731,17 @@ public class Edk2UefiBootTest {
                 String allText = log.toString() + "\n" + arch.getConsoleBridge().getScreenText();
                 if (!verifiedGopPixels && allText.contains("EDK2-GOP-BLT-OK")) {
                     VirtioGpuDevice vgpu = arch.getVirtioGpu();
+                    BochsDisplayPciDevice bochs = arch.getBochsDisplay();
                     assertTrue("VirtioGpuDxe must configure an active 2D scanout", vgpu.hasActiveScanout());
-                    assertTrue("VirtioGpuDxe must flush visible non-blank GOP pixels", vgpu.hasVisibleScanoutContent());
+                    boolean gopVisible = vgpu.hasVisibleScanoutContent()
+                        || (bochs != null && bochs.isDisplayEnabled() && arch.getFramebuffer() != null
+                            && arch.getFramebuffer().hasPixelWrites());
+                    assertTrue("EDK II GOP (QemuVideoDxe or VirtioGpuDxe) must flush visible non-blank pixels", gopVisible);
 
                     arch.syncT4DisplayOnServerThread();
                     int nonBlack = countNonBlackPixels(screenT4.getBuffer());
                     assertTrue(
-                        "T4 ScreenT4Buffer must contain non-blank GOP pixels painted by EDK II VirtioGpuDxe (nonBlack="
+                        "T4 ScreenT4Buffer must contain non-blank GOP pixels painted by EDK II (nonBlack="
                             + nonBlack
                             + ")",
                         nonBlack > 1000);
@@ -710,14 +750,23 @@ public class Edk2UefiBootTest {
                         "Expected orange-red 0xFF4020 GOP Blt pixel in ScreenT4Buffer",
                         screenContainsColorApprox(screenT4.getBuffer(), 0xFF, 0x40, 0x20));
 
-                    // Verify T4 keyboard input during EDK II GOP routes to UART (0x1000_0000), NOT VirtIO-Input!
+                    // Verify T4 keyboard input during EDK II GOP routes to UART (0x1000_0000), NOT VirtIO-Input or xHCI!
                     assertTrue("Must still be in EDK II pre-OS while GOP app waits", arch.isEdk2PreOsActive());
                     assertFalse("VirtIO-Input has no EDK II driver", arch.getVirtioInput().isDriverReady());
                     int rxBefore = arch.getUart().getRxCount();
+                    long xhciKbdBefore = arch.getXhciUsb().getKeyboardCompletedReports();
                     screenT4.getInputListener().onKeyEvent(34, 34, 'g', true, 0); // LWJGL KEY_G = 34
                     assertTrue(
                         "T4 keyboard press during EDK II GOP MUST enqueue into UART RX!",
                         arch.getUart().getRxCount() > rxBefore);
+                    assertEquals(
+                        "T4 keyboard during EDK II pre-OS MUST NOT duplicate into xHCI HID keyboard!",
+                        0,
+                        arch.getXhciUsb().getPendingKeyboardReportCount());
+                    assertEquals(
+                        "T4 keyboard during EDK II pre-OS MUST NOT complete xHCI HID keyboard reports!",
+                        xhciKbdBefore,
+                        arch.getXhciUsb().getKeyboardCompletedReports());
                     verifiedGopPixels = true;
                     sentContinueKeyViaT4 = true;
                 }
@@ -734,6 +783,11 @@ public class Edk2UefiBootTest {
                         vgpu.hasVisibleScanoutContent());
                     // Syncing T4 MODE_AUTO must now snap back cleanly to OcConsoleBridge text!
                     arch.syncT4DisplayOnServerThread();
+                    if (arch.getFramebuffer() != null) {
+                        assertFalse(
+                            "Pre-OS EDK II GOP pixel-writes flag must be cleared on ExitBootServices",
+                            arch.getFramebuffer().hasPixelWrites());
+                    }
                     // Let app finish into SBI SRST shutdown (or send 'q' if waiting).
                     pushUartBytes(arch.getUart(), "q".getBytes(StandardCharsets.US_ASCII));
                 }
@@ -1576,6 +1630,416 @@ public class Edk2UefiBootTest {
     // -------------------------------------------------------------------------
     // Real RV64 PE32+ EFI Applications & Spec-Compliant FAT12 / FAT32 / El Torito Builders
     // -------------------------------------------------------------------------
+
+    // -------------------------------------------------------------------------
+    // Live LiberNT (NT 10 RISC-V) probe via EDK II + PCIe ECAM + VirtIO-PCI block (opt-in diagnostic)
+    // -------------------------------------------------------------------------
+
+    /**
+     * Opt-in long-running live probe ({@code OCRISCV_LIBERNT_LIVE=1}): boots a /tmp copy of
+     * {@code /root/mcmods/LiberNT.svhd} through EDK II with the boot disk on VirtIO-PCI
+     * ({@code 1af4:1042} at {@code 00:01.0}) plus a VirtIO-GPU T4 screen, logging UART output,
+     * PCI/VirtIO progress and T4 snapshots to {@code OCRISCV_LIBERNT_OUT} (default: temp dir).
+     */
+    @Test
+    public void testLiveLiberNtSvhdBootViaEdk2VirtioPci() throws Exception {
+        Assume.assumeTrue("Opt-in: set OCRISCV_LIBERNT_LIVE=1", "1".equals(System.getenv("OCRISCV_LIBERNT_LIVE")));
+        Assume.assumeTrue("LiberNT .svhd required at " + REAL_LIBERNT_SVHD, REAL_LIBERNT_SVHD.isFile());
+        Assume.assumeTrue("Native TCG-JIT library required", NativeLoader.isAvailable());
+        String outEnv = System.getenv("OCRISCV_LIBERNT_OUT");
+        File outDir = (outEnv != null && !outEnv.isEmpty()) ? new File(outEnv) : tempDir;
+        assertTrue(outDir.isDirectory() || outDir.mkdirs());
+        String secEnv = System.getenv("OCRISCV_LIBERNT_SECONDS");
+        long budgetSec = (secEnv != null && !secEnv.isEmpty()) ? Long.parseLong(secEnv) : 600L;
+        String ramEnv = System.getenv("OCRISCV_LIBERNT_RAM_MIB");
+        int ramMiB = (ramEnv != null && !ramEnv.isEmpty()) ? Integer.parseInt(ramEnv) : 512;
+        OcRiscVConfig.maxRamMiB = Math.max(OcRiscVConfig.maxRamMiB, ramMiB);
+        OcRiscVConfig.uefiBootTimeoutSeconds = 0;
+
+        String hddAddr = "hdd-libernt-" + shortUuid();
+        File ocHddDir = new File(new File(tempDir, "opencomputers"), hddAddr);
+        assertTrue(ocHddDir.mkdirs());
+        File disksDir = new File(new File(tempDir, "ocriscv"), "disks");
+        assertTrue(disksDir.mkdirs());
+        File tmpSvhd = new File(disksDir, hddAddr + ".svhd");
+        File uartLog = new File(outDir, "libernt_uart.log");
+        File progressLog = new File(outDir, "libernt_progress.log");
+        StringBuilder progress = new StringBuilder();
+        RiscVArchitecture arch = null;
+        try {
+            // Copy LiberNT .svhd into isolated /tmp/ directory (NEVER mutate original!).
+            Files.copy(REAL_LIBERNT_SVHD.toPath(), tmpSvhd.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            long capacity;
+            try (SparseDiskBlockBackend probe = new SparseDiskBlockBackend(tmpSvhd, 512L * 1024L * 1024L, true)) {
+                capacity = probe.getSizeBytes();
+            }
+            TileEntityScreenT4 screenT4 = new TileEntityScreenT4();
+            screenT4.getBuffer()
+                .setDisplayMode(ScreenT4Buffer.MODE_AUTO);
+            screenT4.getBuffer()
+                .setResolution(1024, 768);
+            Edk2SimEnv env = new Edk2SimEnv("vm-libernt-" + shortUuid(), edk2Magic());
+            env.addHostFilesystem(hddAddr, ocHddDir, capacity, "libernt");
+            env.addGenericComponent("gpu-1", "gpu", new DummyEnvironment());
+            env.addGenericComponent("screen-t4-1", TileEntityScreenT4.COMPONENT_NAME, screenT4);
+            arch = env.createArch(ramMiB * 1024 * 1024);
+            assertTrue(arch.initialize());
+            bootArch(arch);
+            assertTrue(arch.isEdk2Mode());
+            assertEquals(1, arch.getVirtioBlockCount());
+            PciEcamHostBridge pci = arch.getPciHost();
+            assertNotNull("EDK II mode must attach the PCIe host bridge", pci);
+            VirtioPciBlockDevice vpci = (VirtioPciBlockDevice) pci
+                .getDevice(1);
+            assertNotNull(vpci);
+            BochsDisplayPciDevice bochs = arch.getBochsDisplay();
+            assertNotNull("EDK II mode with T4 MODE_AUTO must attach BochsDisplayPciDevice", bochs);
+            XhciUsbPciDevice xhci = arch.getXhciUsb();
+            assertNotNull("EDK II mode must attach XhciUsbPciDevice at 00:0A.0", xhci);
+            progress.append(String.format(Locale.ROOT, "capacity=%d ramMiB=%d%n", capacity, ramMiB));
+
+            long t0 = System.nanoTime();
+            long deadline = t0 + budgetSec * 1_000_000_000L;
+            long nextDump = t0;
+            int dumpIdx = 0;
+            StringBuilder uart = new StringBuilder();
+            String lastScreenText = "";
+            String lastPhase = "";
+            boolean osEntered = false;
+            int enterKicks = 0;
+            boolean interactionOptIn = "1".equals(System.getenv("OCRISCV_LIBERNT_INTERACT"));
+            int interactStage = 0;
+            long interactNextNanos = 0L;
+            int[] beforePixels = null;
+            int[] movedPixels = null;
+            int movedDiffPixels = 0;
+            int clickedDiffPixels = 0;
+            int keyedDiffPixels = 0;
+            OcRiscVConfig.maxSliceMillis = 20;
+            while (System.nanoTime() < deadline) {
+                ExecutionResult res = stepOnce(arch);
+                if (res instanceof ExecutionResult.Error) {
+                    progress.append("ERROR: ")
+                        .append(((ExecutionResult.Error) res).message)
+                        .append('\n');
+                    break;
+                }
+                if (res instanceof ExecutionResult.Shutdown) {
+                    progress.append("SHUTDOWN reboot=")
+                        .append(((ExecutionResult.Shutdown) res).reboot)
+                        .append('\n');
+                    break;
+                }
+                if (!osEntered && arch.isEdk2OsEntered()) {
+                    osEntered = true;
+                    progress.append(String.format(Locale.ROOT, "[%6d ms] OS entered (high-VA)%n", ms(t0)));
+                }
+                String screen = arch.getConsoleBridge()
+                    .getScreenText();
+                if (!screen.equals(lastScreenText)) {
+                    appendNewScreenLines(lastScreenText, screen, uart);
+                    lastScreenText = screen;
+                }
+                if (arch.isEdk2PreOsActive() && enterKicks < 3
+                    && (screen.contains("Press any key") || screen.contains("Windows Boot Manager")
+                        || screen.contains("Choose an operating system"))) {
+                    pushUartBytes(arch.getUart(), "\r".getBytes(StandardCharsets.US_ASCII));
+                    enterKicks++;
+                }
+                if (res instanceof ExecutionResult.Sleep && ((ExecutionResult.Sleep) res).ticks > 0) {
+                    arch.getClint()
+                        .tick(osEntered ? 50_000L : 250_000L, arch.getCpu()
+                            .getCsrs());
+                }
+                String phase = String.format(
+                    Locale.ROOT,
+                    "bar4=0x%x cmd=0x%x vstatus=0x%x reqs=%d intxLine=%d undecoded=%d bochs=0x%x/0x%x:%dx%d(sets=%d,os=%s,on=%s,unblk=%s) xhci=0x%x(run=%s,cmds=%d,rst=%d,kbd=%s/%d/%d,tab=%s/%d/%d,irq=%d)",
+                    vpci.getBarAddress(VirtioPciBlockDevice.BAR_INDEX),
+                    vpci.getCommand(),
+                    vpci.getCore()
+                        .getDeviceStatus(),
+                    vpci.getCore()
+                        .getCompletedRequests() / 1000L * 1000L,
+                    vpci.getInterruptLine(),
+                    pci.getUndecodedMmioAccesses(),
+                    bochs.getBarAddress(BochsDisplayPciDevice.BAR_VRAM),
+                    bochs.getBarAddress(BochsDisplayPciDevice.BAR_MMIO),
+                    bochs.getActiveWidth(),
+                    bochs.getActiveHeight(),
+                    bochs.getModeSetCount(),
+                    bochs.isOsModeSet(),
+                    bochs.isDisplayEnabled(),
+                    bochs.isUnblanked(),
+                    xhci.getBarAddress(XhciUsbPciDevice.BAR_INDEX),
+                    xhci.isRunning(),
+                    xhci.getCommandsProcessed(),
+                    xhci.getPortResets(),
+                    xhci.isKeyboardReady(),
+                    xhci.getKeyboardControlTransfers(),
+                    xhci.getKeyboardCompletedReports(),
+                    xhci.isTabletReady(),
+                    xhci.getTabletControlTransfers(),
+                    xhci.getTabletCompletedReports(),
+                    xhci.getIrqRaises());
+                if (!phase.equals(lastPhase)) {
+                    progress.append(String.format(Locale.ROOT, "[%6d ms] %s%n", ms(t0), phase));
+                    lastPhase = phase;
+                }
+                long nowNanos = System.nanoTime();
+                if (interactionOptIn && osEntered) {
+                    if (interactStage == 0 && xhci.isKeyboardReady() && xhci.isTabletReady()
+                        && uart.toString().contains("Storage expansion offered")) {
+                        arch.syncT4DisplayOnServerThread();
+                        int nonBlack = countNonBlackPixels(screenT4.getBuffer());
+                        if (nonBlack > 120_000) {
+                            interactStage = 1;
+                            interactNextNanos = nowNanos + 5_000_000_000L;
+                            progress.append(String.format(
+                                Locale.ROOT,
+                                "[%6d ms] INTERACT stage 1: desktop + OOBE + xHCI HID ready (nonBlack=%d), settling 5s%n",
+                                ms(t0),
+                                nonBlack));
+                        }
+                    } else if (interactStage == 1 && nowNanos >= interactNextNanos) {
+                        arch.syncT4DisplayOnServerThread();
+                        beforePixels = snapshotT4Pixels(screenT4.getBuffer());
+                        writeT4Png(screenT4.getBuffer(), new File(outDir, "libernt_xhci_before.png"));
+                        // Step A: Move cursor to "Not now" radio button (382, 330) & left-click via T4 -> xHCI Tablet
+                        screenT4.getInputListener()
+                            .onMouseMove(382, 330, 1024, 768, -1, 0);
+                        interactStage = 2;
+                        interactNextNanos = nowNanos + 2_000_000_000L;
+                        progress.append(String.format(
+                            Locale.ROOT,
+                            "[%6d ms] INTERACT stage 2: moved mouse -> 'Not now' (382, 330)%n",
+                            ms(t0)));
+                    } else if (interactStage == 2 && nowNanos >= interactNextNanos) {
+                        arch.syncT4DisplayOnServerThread();
+                        movedPixels = snapshotT4Pixels(screenT4.getBuffer());
+                        movedDiffPixels = countDiffPixels(beforePixels, movedPixels);
+                        writeT4Png(screenT4.getBuffer(), new File(outDir, "libernt_xhci_moved.png"));
+                        screenT4.getInputListener()
+                            .onMouseButton(0, true, 382, 330, 1024, 768, 0);
+                        interactStage = 3;
+                        interactNextNanos = nowNanos + 600_000_000L;
+                        progress.append(String.format(
+                            Locale.ROOT,
+                            "[%6d ms] INTERACT stage 3: movedDiff=%d, LMB down @ (382, 330)%n",
+                            ms(t0),
+                            movedDiffPixels));
+                    } else if (interactStage == 3 && nowNanos >= interactNextNanos) {
+                        screenT4.getInputListener()
+                            .onMouseButton(0, false, 382, 330, 1024, 768, 0);
+                        screenT4.getInputListener()
+                            .onMouseScroll(1, 382, 330, 1024, 768, 0);
+                        interactStage = 4;
+                        interactNextNanos = nowNanos + 3_000_000_000L;
+                        progress.append(String.format(
+                            Locale.ROOT,
+                            "[%6d ms] INTERACT stage 4: LMB up + wheel @ (382, 330)%n",
+                            ms(t0)));
+                    } else if (interactStage == 4 && nowNanos >= interactNextNanos) {
+                        arch.syncT4DisplayOnServerThread();
+                        writeT4Png(screenT4.getBuffer(), new File(outDir, "libernt_xhci_notnow.png"));
+                        // Step B: Move cursor to Start button (24, 748) & click to open Start Menu!
+                        screenT4.getInputListener()
+                            .onMouseMove(24, 748, 1024, 768, -1, 0);
+                        screenT4.getInputListener()
+                            .onMouseButton(0, true, 24, 748, 1024, 768, 0);
+                        interactStage = 5;
+                        interactNextNanos = nowNanos + 600_000_000L;
+                        progress.append(String.format(
+                            Locale.ROOT,
+                            "[%6d ms] INTERACT stage 5: moved & LMB down @ Start (24, 748)%n",
+                            ms(t0)));
+                    } else if (interactStage == 5 && nowNanos >= interactNextNanos) {
+                        screenT4.getInputListener()
+                            .onMouseButton(0, false, 24, 748, 1024, 768, 0);
+                        interactStage = 6;
+                        interactNextNanos = nowNanos + 4_000_000_000L;
+                        progress.append(String.format(
+                            Locale.ROOT,
+                            "[%6d ms] INTERACT stage 6: LMB up @ Start (24, 748)%n",
+                            ms(t0)));
+                    } else if (interactStage == 6 && nowNanos >= interactNextNanos) {
+                        arch.syncT4DisplayOnServerThread();
+                        int[] clickedPixels = snapshotT4Pixels(screenT4.getBuffer());
+                        clickedDiffPixels = countDiffPixels(beforePixels, clickedPixels);
+                        writeT4Png(screenT4.getBuffer(), new File(outDir, "libernt_xhci_click_proof.png"));
+                        // Step C: Send real keyboard input via T4 -> xHCI USB Keyboard ('cmd')!
+                        screenT4.getInputListener()
+                            .onKeyEvent(46, 46, 'c', true, 0);
+                        screenT4.getInputListener()
+                            .onKeyEvent(46, 46, 'c', false, 0);
+                        screenT4.getInputListener()
+                            .onKeyEvent(50, 50, 'm', true, 0);
+                        screenT4.getInputListener()
+                            .onKeyEvent(50, 50, 'm', false, 0);
+                        screenT4.getInputListener()
+                            .onKeyEvent(32, 32, 'd', true, 0);
+                        screenT4.getInputListener()
+                            .onKeyEvent(32, 32, 'd', false, 0);
+                        interactStage = 7;
+                        interactNextNanos = nowNanos + 4_000_000_000L;
+                        progress.append(String.format(
+                            Locale.ROOT,
+                            "[%6d ms] INTERACT stage 7: clickedDiff=%d, sent keyboard 'cmd'%n",
+                            ms(t0),
+                            clickedDiffPixels));
+                    } else if (interactStage == 7 && nowNanos >= interactNextNanos) {
+                        arch.syncT4DisplayOnServerThread();
+                        int[] keyedPixels = snapshotT4Pixels(screenT4.getBuffer());
+                        keyedDiffPixels = countDiffPixels(beforePixels, keyedPixels);
+                        writeT4Png(screenT4.getBuffer(), new File(outDir, "libernt_xhci_after_key.png"));
+                        progress.append(String.format(
+                            Locale.ROOT,
+                            "[%6d ms] INTERACT stage 8 DONE: movedDiff=%d clickedDiff=%d keyedDiff=%d kbdRep=%d tabRep=%d%n",
+                            ms(t0),
+                            movedDiffPixels,
+                            clickedDiffPixels,
+                            keyedDiffPixels,
+                            xhci.getKeyboardCompletedReports(),
+                            xhci.getTabletCompletedReports()));
+                        interactStage = 8;
+                        break;
+                    }
+                }
+                if (nowNanos >= nextDump) {
+                    nextDump = nowNanos + 10_000_000_000L;
+                    arch.syncT4DisplayOnServerThread();
+                    writeT4Png(
+                        screenT4.getBuffer(),
+                        new File(outDir, String.format(Locale.ROOT, "libernt_t4_%02d.png", dumpIdx)));
+                    writeFile(
+                        new File(outDir, String.format(Locale.ROOT, "libernt_screen_%02d.txt", dumpIdx)),
+                        screen.getBytes(StandardCharsets.UTF_8));
+                    dumpIdx++;
+                    writeFile(uartLog, uart.toString().getBytes(StandardCharsets.UTF_8));
+                    writeFile(progressLog, progress.toString().getBytes(StandardCharsets.UTF_8));
+                }
+            }
+            arch.syncT4DisplayOnServerThread();
+            writeT4Png(screenT4.getBuffer(), new File(outDir, "libernt_t4_final.png"));
+            writeFile(
+                new File(outDir, "libernt_screen_final.txt"),
+                arch.getConsoleBridge()
+                    .getScreenText()
+                    .getBytes(StandardCharsets.UTF_8));
+            NativeExecutionSession ns = arch.getNativeSession();
+            progress.append(String.format(
+                Locale.ROOT,
+                "END [%d ms] pc=0x%x priv=%d satp=0x%x jitSteps=%d jitFallbackSteps=%d reqs=%d osEntered=%s xhciKbdRep=%d xhciTabRep=%d%n",
+                ms(t0),
+                arch.getCpu()
+                    .getPc(),
+                arch.getCpu()
+                    .getPrivilege(),
+                arch.getCpu()
+                    .getCsrs()
+                    .getSatp(),
+                ns != null ? ns.getJitExecSteps() : -1L,
+                ns != null ? ns.getJitFallbackSteps() : -1L,
+                vpci.getCore()
+                    .getCompletedRequests(),
+                osEntered,
+                xhci.getKeyboardCompletedReports(),
+                xhci.getTabletCompletedReports()));
+            writeFile(uartLog, uart.toString().getBytes(StandardCharsets.ISO_8859_1));
+            writeFile(progressLog, progress.toString().getBytes(StandardCharsets.UTF_8));
+            assertEquals(
+                "TCG-JIT fallback steps MUST be 0 during LiberNT boot!",
+                0L,
+                ns != null ? ns.getJitFallbackSteps() : -1L);
+            assertEquals("Zero undecoded PCI MMIO accesses expected", 0L, pci.getUndecodedMmioAccesses());
+            if (interactionOptIn) {
+                assertTrue("xHCI Keyboard must be enumerated and configured by LiberNT", xhci.isKeyboardReady());
+                assertTrue("xHCI Tablet must be enumerated and configured by LiberNT", xhci.isTabletReady());
+                assertTrue("Expected completed xHCI Tablet reports > 0", xhci.getTabletCompletedReports() > 0L);
+                assertTrue("Expected completed xHCI Keyboard reports > 0", xhci.getKeyboardCompletedReports() > 0L);
+                assertTrue("Expected framebuffer pixels to change after live click (diff=" + clickedDiffPixels + ")",
+                    clickedDiffPixels > 500);
+            }
+            System.out.println("[LiberNT-Live] " + progress);
+        } finally {
+            OcRiscVConfig.maxSliceMillis = 50;
+            if (arch != null) {
+                arch.close();
+            }
+            if (tmpSvhd.exists() && !tmpSvhd.delete()) {
+                tmpSvhd.deleteOnExit();
+            }
+        }
+    }
+
+    private static long ms(long t0) {
+        return (System.nanoTime() - t0) / 1_000_000L;
+    }
+
+    private static int[] snapshotT4Pixels(ScreenT4Buffer buf) {
+        int w = buf.getWidth();
+        int h = buf.getHeight();
+        int[] out = new int[w * h];
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                out[y * w + x] = buf.getPixel(x, y);
+            }
+        }
+        return out;
+    }
+
+    private static int countDiffPixels(int[] a, int[] b) {
+        if (a == null || b == null) {
+            return 0;
+        }
+        int n = Math.min(a.length, b.length);
+        int diff = 0;
+        for (int i = 0; i < n; i++) {
+            if ((a[i] & 0x00FF_FFFF) != (b[i] & 0x00FF_FFFF)) {
+                diff++;
+            }
+        }
+        return diff;
+    }
+
+    private static void appendNewScreenLines(String prevScreen, String curScreen, StringBuilder out) {
+        String[] prev = prevScreen.isEmpty() ? new String[0] : prevScreen.split("\n", -1);
+        String[] cur = curScreen.split("\n", -1);
+        String lastPrevNonBlank = "";
+        for (int i = prev.length - 1; i >= 0; i--) {
+            String t = prev[i].trim();
+            if (!t.isEmpty()) {
+                lastPrevNonBlank = t;
+                break;
+            }
+        }
+        int start = 0;
+        if (!lastPrevNonBlank.isEmpty()) {
+            for (int i = cur.length - 1; i >= 0; i--) {
+                if (cur[i].trim().equals(lastPrevNonBlank)) {
+                    start = i + 1;
+                    break;
+                }
+            }
+        }
+        for (int i = start; i < cur.length; i++) {
+            String t = cur[i].trim();
+            if (!t.isEmpty()) {
+                out.append(t).append('\n');
+            }
+        }
+    }
+
+    private static void writeT4Png(ScreenT4Buffer buf, File out) throws IOException {
+        int w = buf.getWidth();
+        int h = buf.getHeight();
+        BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                img.setRGB(x, y, buf.getPixel(x, y) & 0x00FF_FFFF);
+            }
+        }
+        ImageIO.write(img, "png", out);
+    }
 
     private static byte[] buildElToritoIsoTestAppPe() {
         return buildBannerShutdownAppPe("EDK2-ELTORITO-ISO-OK\r\n");
@@ -2980,12 +3444,15 @@ public class Edk2UefiBootTest {
                 stepOnce(arch);
                 arch.syncT4DisplayOnServerThread();
                 VirtioGpuDevice gpu = arch.getVirtioGpu();
-                if (gpu != null && gpu.hasVisibleScanoutContent()) {
+                BochsDisplayPciDevice bochs = arch.getBochsDisplay();
+                if ((gpu != null && gpu.hasVisibleScanoutContent())
+                    || (bochs != null && bochs.isDisplayEnabled() && arch.getFramebuffer() != null
+                        && arch.getFramebuffer().hasPixelWrites())) {
                     sawVisibleGop = true;
                     break;
                 }
             }
-            assertTrue("EDK II VirtioGpuDxe must present visible GOP scanout on T4", sawVisibleGop);
+            assertTrue("EDK II GOP (QemuVideoDxe or VirtioGpuDxe) must present visible scanout on T4", sawVisibleGop);
             assertTrue("Still in EDK II pre-OS prior to kernel jump", arch.isEdk2PreOsActive());
 
             // Inject stale pre-OS BdsDxe warning line into OcConsoleBridge (UART stream)

@@ -89,18 +89,27 @@ public final class VmSnapshotStore {
     public static final int GFX_ACCEL_INLINE_SLOT = 2000;
     /** Reserved inline payload slot ID for sparse TianoCore EDK II PFlash1 NVRAM state. */
     public static final int PFLASH1_NVRAM_INLINE_SLOT = UefiNvramStore.PFLASH1_NVRAM_INLINE_SLOT;
+    /** Reserved inline payload slot ID for sparse PCI Bochs 16 MiB offscreen VRAM pages (v0.19.0+). */
+    public static final int BOCHS_OFFSCREEN_VRAM_INLINE_SLOT = 2002;
     /** Optional backward-compatible metadata keys for the split VirtIO-Input tablet/pointer device (IRQ 18). */
     public static final String NBT_HAS_VIRTIO_INPUT_POINTER = "hasVirtioInputPointer";
     public static final String NBT_VIRTIO_INPUT_POINTER = "virtioInputPointer";
     /** Optional backward-compatible metadata keys for TianoCore EDK II UEFI platform state (v0.16.0+). */
     public static final String NBT_EDK2_MODE = "edk2Mode";
     public static final String NBT_EDK2_OS_ENTERED = "edk2OsEntered";
+    public static final String NBT_EDK2_EXIT_BOOT_SERVICES = "edk2ExitBootServicesObserved";
     public static final String NBT_EDK2_FIRMWARE_CRC32 = "edk2FirmwareCrc32";
     public static final String NBT_EDK2_NVRAM_FILE_NAME = "edk2NvramFileName";
     public static final String NBT_PFLASH0 = "pflash0";
     public static final String NBT_PFLASH1 = "pflash1";
     public static final String NBT_FW_CFG = "fwCfg";
     public static final String NBT_GOLDFISH_RTC = "goldfishRtc";
+    /** EDK II generic PCIe host bridge config space (VirtIO-PCI block & Bochs display BARs/Command/INTx). */
+    public static final String NBT_PCI_ECAM = "pciEcam";
+    /** Optional EDK II Bochs-display PCI adapter register state ({@code 1234:1111 CC_0300}). */
+    public static final String NBT_BOCHS_DISPLAY = "bochsDisplay";
+    /** Optional EDK II PCI USB xHCI host controller + virtual HID state ({@code 1b36:000d CC_0C0330}). */
+    public static final String NBT_XHCI_USB = "xhciUsb";
 
     private static volatile File snapshotDirOverride;
 

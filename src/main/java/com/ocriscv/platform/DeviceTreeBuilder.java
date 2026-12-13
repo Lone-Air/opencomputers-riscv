@@ -85,13 +85,20 @@ public final class DeviceTreeBuilder {
         /**
          * When {@code true}, emits TianoCore EDK II platform nodes ({@code /flash@20000000},
          * {@code /fw-cfg@10100000}, {@code /soc/rtc@101000}), accurate
-         * {@code riscv,isa = "rv64imafdc_zicsr_zifencei_zba_zbb_zbs"}, and omits stale direct-boot
+         * {@code riscv,isa = "rv64imafdcv_zicsr_zifencei_zba_zbb_zbs"}, and omits stale direct-boot
          * {@code /chosen/bootargs} and {@code linux,initrd-*}.
          */
         public boolean edk2Mode;
         public boolean pflashEnabled;
         public boolean fwCfgEnabled;
         public boolean goldfishRtcEnabled;
+        /**
+         * When {@code true}, emits the QEMU-{@code virt} generic PCIe host bridge
+         * {@code /soc/pci@30000000} ({@code pci-host-ecam-generic}, ECAM {@code 0x3000_0000},
+         * 32-bit MMIO window {@code 0x4000_0000}, I/O window {@code 0x0300_0000}, INTx on PLIC
+         * IRQs {@code 32..35}) backed by {@link PciEcamHostBridge}.
+         */
+        public boolean pciEcamEnabled;
 
         public Config(long ramBase, long ramSize) {
             this.ramBase = ramBase;
@@ -175,10 +182,15 @@ public final class DeviceTreeBuilder {
             this.goldfishRtcEnabled = enabled;
             return this;
         }
+
+        public Config setPciEcamEnabled(boolean enabled) {
+            this.pciEcamEnabled = enabled;
+            return this;
+        }
     }
 
-    public static final String ISA_LEGACY = "rv64imafdc_zicsr_zifencei_zba_zbb_zbs";
-    public static final String ISA_EDK2 = "rv64imafdc_zicsr_zifencei_zba_zbb_zbs";
+    public static final String ISA_LEGACY = "rv64imafdcv_zicsr_zifencei_zba_zbb_zbs";
+    public static final String ISA_EDK2 = "rv64imafdcv_zicsr_zifencei_zba_zbb_zbs";
 
     private static final int PHANDLE_CPU_INTC = 1;
     private static final int PHANDLE_PLIC = 2;
@@ -762,6 +774,11 @@ public final class DeviceTreeBuilder {
             w.endNode();
         }
 
+        // /soc/pci@30000000 (QEMU virt generic PCIe host bridge, ECAM + INTx on PLIC IRQs 32..35)
+        if (config.pciEcamEnabled) {
+            emitPciEcamNode(w);
+        }
+
         w.endNode(); // soc
 
         // /poweroff
@@ -783,6 +800,55 @@ public final class DeviceTreeBuilder {
         w.endNode(); // root
 
         return w.finish();
+    }
+
+    /** PCI {@code phys.hi} address-space codes for {@code ranges} (IEEE 1275 PCI binding). */
+    private static final int PCI_SPACE_IO = 0x0100_0000;
+    private static final int PCI_SPACE_MEM32 = 0x0200_0000;
+
+    private static void emitPciEcamNode(FdtWriter w) {
+        w.beginNode("pci@" + Long.toHexString(PciEcamHostBridge.ECAM_BASE));
+        w.propU32Array("interrupt-map-mask", 0x1800, 0, 0, 7);
+        int[] map = new int[4 * 4 * 6];
+        int idx = 0;
+        for (int slot = 0; slot < 4; slot++) {
+            for (int pin = 1; pin <= 4; pin++) {
+                map[idx++] = slot << 11;
+                map[idx++] = 0;
+                map[idx++] = 0;
+                map[idx++] = pin;
+                map[idx++] = PHANDLE_PLIC;
+                map[idx++] = PciEcamHostBridge.intxIrqFor(slot, pin);
+            }
+        }
+        w.propU32Array("interrupt-map", map);
+        w.propU32Array(
+            "ranges",
+            PCI_SPACE_IO,
+            0,
+            0,
+            (int) (PciEcamHostBridge.PIO_BASE >>> 32),
+            (int) PciEcamHostBridge.PIO_BASE,
+            (int) (PciEcamHostBridge.PIO_SIZE >>> 32),
+            (int) PciEcamHostBridge.PIO_SIZE,
+            PCI_SPACE_MEM32,
+            (int) (PciEcamHostBridge.MMIO_BASE >>> 32),
+            (int) PciEcamHostBridge.MMIO_BASE,
+            (int) (PciEcamHostBridge.MMIO_BASE >>> 32),
+            (int) PciEcamHostBridge.MMIO_BASE,
+            (int) (PciEcamHostBridge.MMIO_SIZE >>> 32),
+            (int) PciEcamHostBridge.MMIO_SIZE);
+        w.propU64Array("reg", PciEcamHostBridge.ECAM_BASE, PciEcamHostBridge.ECAM_SIZE);
+        w.propEmpty("dma-coherent");
+        w.propU32Array("bus-range", 0, PciEcamHostBridge.BUS_COUNT - 1);
+        w.propU32("linux,pci-domain", 0);
+        w.propString("device_type", "pci");
+        w.propString("compatible", "pci-host-ecam-generic");
+        w.propString("status", "okay");
+        w.propU32("#size-cells", 2);
+        w.propU32("#interrupt-cells", 1);
+        w.propU32("#address-cells", 3);
+        w.endNode();
     }
 
     private static final class FdtWriter {

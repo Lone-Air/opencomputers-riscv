@@ -1,5 +1,6 @@
 package com.ocriscv.platform;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -45,6 +46,8 @@ public final class FramebufferDevice implements MmioDevice {
     public static final String FORMAT_NAME = "x8r8g8b8";
 
     private static final int MAX_NBT_COMPRESSED_BYTES = 256 * 1024;
+    private static final int OFFSCREEN_SPARSE_MAGIC = 0x4F46_5631; // "OFV1"
+    private static final int OFFSCREEN_SPARSE_PAGE_WORDS = 1024; // 4 KiB pages
 
     private static final String NBT_WIDTH = "fbWidth";
     private static final String NBT_HEIGHT = "fbHeight";
@@ -68,9 +71,12 @@ public final class FramebufferDevice implements MmioDevice {
     private volatile int tilesY;
     private volatile int totalTiles;
     private volatile int[] pixels;
+    private volatile int apertureBytes;
+    private volatile int[] offscreenVram;
     private volatile AtomicLongArray dirtyTileBits;
     private volatile boolean pixelWritten;
     private volatile boolean directPublishDirty;
+    private volatile long nativeVramBase = BASE_ADDR;
     private volatile NativeExecutionSession nativeSession;
     private volatile PresentListener presentListener;
     private final long[] nativeDirtyScratch = new long[64];
@@ -102,8 +108,18 @@ public final class FramebufferDevice implements MmioDevice {
         this.tilesY = ty;
         this.totalTiles = total;
         this.pixels = new int[w * h];
+        this.offscreenVram = allocateOffscreenVram(w * h, this.apertureBytes);
         this.dirtyTileBits = new AtomicLongArray(Math.max(1, words));
         this.pixelWritten = false;
+    }
+
+    private static int[] allocateOffscreenVram(int scanoutPixels, int apertureBytes) {
+        if (apertureBytes <= 0) {
+            return null;
+        }
+        int totalWords = Math.min((int) (MAX_SIZE >>> 2), apertureBytes >>> 2);
+        int extra = totalWords - scanoutPixels;
+        return extra > 0 ? new int[extra] : null;
     }
 
     private static int clampDimension(int val, int min, int max) {
@@ -120,31 +136,119 @@ public final class FramebufferDevice implements MmioDevice {
      * Reconfigures the active framebuffer resolution, clearing pixels and resetting dirty state.
      */
     public void configure(int newWidth, int newHeight) {
+        configure(newWidth, newHeight, true);
+    }
+
+    /**
+     * Reconfigures the active framebuffer resolution. When {@code clearPixels} is {@code false} and
+     * the clamped dimensions match the current buffer, existing pixels are preserved.
+     */
+    public void configure(int newWidth, int newHeight, boolean clearPixels) {
         synchronized (resizeLock) {
-            configureInternal(newWidth, newHeight);
+            int clampedW = clampDimension(newWidth, MIN_WIDTH, MAX_WIDTH);
+            int clampedH = clampDimension(newHeight, MIN_HEIGHT, MAX_HEIGHT);
+            boolean sameDims = (clampedW == this.width && clampedH == this.height && this.pixels != null);
             NativeExecutionSession session = this.nativeSession;
+            if (!clearPixels && sameDims) {
+                if (session != null && session.isOpen()) {
+                    drainNativeVramLocked(session);
+                    drainOffscreenVramLocked(session);
+                    session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, false);
+                    syncFullVramToNativeLocked(session, false, this.pixelWritten);
+                }
+                return;
+            }
+            configureInternal(clampedW, clampedH);
             if (session != null && session.isOpen()) {
-                session.configureVram(BASE_ADDR, this.width, this.height);
+                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
                 session.writeVramPixels(null, false, false);
             }
         }
     }
 
     /**
-     * Attaches a native execution session so guest VRAM loads/stores at {@link #BASE_ADDR} execute
-     * directly in native C (zero JNI VM-exit) and synchronizes current Java pixels into native VRAM.
+     * Configures the total byte size of the VRAM backing aperture (up to {@link #MAX_SIZE} = 16 MiB)
+     * so PCI display drivers (e.g. LiberNT {@code qemuvga.sys} / WDDM {@code VidMm}) can allocate
+     * offscreen surfaces and redirection bitmaps above the active {@code width x height} scanout
+     * with full read/write persistence across Java, C-interpreter, and x86-64 TCG-JIT engines.
+     */
+    public void setApertureBytes(int bytes) {
+        int clamped = (bytes <= 0) ? 0 : (int) Math.min(MAX_SIZE, bytes & ~3L);
+        synchronized (resizeLock) {
+            if (this.apertureBytes == clamped) {
+                return;
+            }
+            NativeExecutionSession session = this.nativeSession;
+            if (session != null && session.isOpen()) {
+                drainNativeVramLocked(session);
+                drainOffscreenVramLocked(session);
+            }
+            int[] prevOffscreen = this.offscreenVram;
+            this.apertureBytes = clamped;
+            int[] nextOffscreen = allocateOffscreenVram(this.width * this.height, clamped);
+            if (prevOffscreen != null && nextOffscreen != null) {
+                System.arraycopy(prevOffscreen, 0, nextOffscreen, 0, Math.min(prevOffscreen.length, nextOffscreen.length));
+            }
+            this.offscreenVram = nextOffscreen;
+            if (session != null && session.isOpen()) {
+                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, false);
+                syncFullVramToNativeLocked(session, false, this.pixelWritten);
+            }
+        }
+    }
+
+    /** Returns the configured total VRAM aperture size in bytes (at least {@code width * height * 4}). */
+    public int getApertureBytes() {
+        int scanout = this.width * this.height * BYTES_PER_PIXEL;
+        return Math.max(scanout, this.apertureBytes);
+    }
+
+    /**
+     * Updates the physical guest address accelerated by the native C VRAM fast path (e.g. a
+     * dynamically assigned PCI display BAR0 inside {@code 0x4000_0000..0x4FFF_FFFF}), preserving
+     * current pixels. Pass {@link #BASE_ADDR} to restore the default static MMIO aperture.
+     */
+    public void setNativeVramBase(long baseAddr) {
+        long target = (baseAddr != 0L) ? baseAddr : BASE_ADDR;
+        synchronized (resizeLock) {
+            if (this.nativeVramBase == target) {
+                return;
+            }
+            NativeExecutionSession session = this.nativeSession;
+            if (session != null && session.isOpen()) {
+                drainNativeVramLocked(session);
+                drainOffscreenVramLocked(session);
+            }
+            this.nativeVramBase = target;
+            if (session != null && session.isOpen()) {
+                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, false);
+                syncFullVramToNativeLocked(session, false, this.pixelWritten);
+            }
+        }
+    }
+
+    /** Returns the physical guest base address currently accelerated in native VRAM. */
+    public long getNativeVramBase() {
+        return nativeVramBase;
+    }
+
+    /**
+     * Attaches a native execution session so guest VRAM loads/stores at {@link #getNativeVramBase()}
+     * execute directly in native C (zero JNI VM-exit) and synchronizes current Java pixels into
+     * native VRAM.
      */
     public void attachNativeSession(NativeExecutionSession session) {
         synchronized (resizeLock) {
             NativeExecutionSession prev = this.nativeSession;
             if (prev != null && prev != session && prev.isOpen()) {
                 drainNativeVramLocked(prev);
-                prev.configureVram(0L, 0, 0);
+                drainOffscreenVramLocked(prev);
+                prev.configureVram(0L, 0, 0, 0, true);
             }
             this.nativeSession = session;
             if (session != null && session.isOpen()) {
-                session.configureVram(BASE_ADDR, this.width, this.height);
-                session.writeVramPixels(this.pixels, false, this.pixelWritten);
+                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
+                syncFullVramToNativeLocked(session, false, this.pixelWritten);
             }
         }
     }
@@ -159,7 +263,8 @@ public final class FramebufferDevice implements MmioDevice {
             this.nativeSession = null;
             if (prev != null && prev.isOpen()) {
                 drainNativeVramLocked(prev);
-                prev.configureVram(0L, 0, 0);
+                drainOffscreenVramLocked(prev);
+                prev.configureVram(0L, 0, 0, 0, true);
             }
         }
     }
@@ -170,8 +275,9 @@ public final class FramebufferDevice implements MmioDevice {
     }
 
     /**
-     * Drains any dirty tiles from native VRAM into Java's {@code pixels[]} and {@code dirtyTileBits}
-     * (used before snapshots, UEFI GOP reads, and host inspection).
+     * Drains any dirty tiles (and offscreen VRAM aperture words) from native VRAM into Java's
+     * {@code pixels[]}, {@code offscreenVram[]}, and {@code dirtyTileBits} (used before snapshots,
+     * UEFI GOP reads, and host inspection).
      */
     public void snapshotVramToJava() {
         NativeExecutionSession session = this.nativeSession;
@@ -182,13 +288,14 @@ public final class FramebufferDevice implements MmioDevice {
             NativeExecutionSession cur = this.nativeSession;
             if (cur != null && cur.isOpen()) {
                 drainNativeVramLocked(cur);
+                drainOffscreenVramLocked(cur);
             }
         }
     }
 
     /**
-     * Pushes Java's {@code pixels[]} and dimensions into native VRAM (used after snapshot restore,
-     * NBT load, or host-side UEFI GOP Blt writes).
+     * Pushes Java's {@code pixels[]} (and any non-zero offscreen VRAM) and dimensions into native
+     * VRAM (used after snapshot restore, NBT load, or host-side UEFI GOP Blt writes).
      */
     public void syncJavaToNativeVram() {
         NativeExecutionSession session = this.nativeSession;
@@ -198,10 +305,50 @@ public final class FramebufferDevice implements MmioDevice {
         synchronized (resizeLock) {
             NativeExecutionSession cur = this.nativeSession;
             if (cur != null && cur.isOpen()) {
-                cur.configureVram(BASE_ADDR, this.width, this.height);
-                cur.writeVramPixels(this.pixels, false, this.pixelWritten);
+                cur.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, false);
+                syncFullVramToNativeLocked(cur, false, this.pixelWritten);
             }
         }
+    }
+
+    private void drainOffscreenVramLocked(NativeExecutionSession session) {
+        if (session == null || !session.isOpen()) {
+            return;
+        }
+        int[] off = this.offscreenVram;
+        int[] buf = this.pixels;
+        if (off != null && off.length > 0 && buf != null) {
+            session.readVramWords(buf.length, off, off.length);
+        }
+    }
+
+    private boolean hasNonZeroOffscreenLocked() {
+        int[] off = this.offscreenVram;
+        if (off == null) {
+            return false;
+        }
+        for (int i = 0; i < off.length; i++) {
+            if (off[i] != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void syncFullVramToNativeLocked(NativeExecutionSession session, boolean markDirty, boolean hasWrites) {
+        int[] buf = this.pixels;
+        if (buf == null) {
+            return;
+        }
+        int[] off = this.offscreenVram;
+        if (off != null && off.length > 0 && hasNonZeroOffscreenLocked()) {
+            int[] combined = new int[buf.length + off.length];
+            System.arraycopy(buf, 0, combined, 0, buf.length);
+            System.arraycopy(off, 0, combined, buf.length, off.length);
+            session.writeVramPixels(combined, markDirty, hasWrites);
+            return;
+        }
+        session.writeVramPixels(buf, markDirty, hasWrites);
     }
 
     public void setPresentListener(PresentListener listener) {
@@ -230,13 +377,14 @@ public final class FramebufferDevice implements MmioDevice {
                 }
             }
         }
-        if (hasWrites || anyDirty) {
-            this.directPublishDirty = true;
-        }
-        if (hasWrites && !this.pixelWritten) {
+        boolean newlyWritten = hasWrites && !this.pixelWritten;
+        if (newlyWritten) {
             this.pixelWritten = true;
         }
-        return hasWrites || anyDirty;
+        if (anyDirty || newlyWritten) {
+            this.directPublishDirty = true;
+        }
+        return anyDirty || newlyWritten;
     }
 
     @Override
@@ -390,18 +538,47 @@ public final class FramebufferDevice implements MmioDevice {
     // MmioDevice 1 / 2 / 4 / 8-byte little-endian pixel memory access
     // -------------------------------------------------------------------------
 
+    private int readVramWord(int wordIdx) {
+        int[] buf = pixels;
+        if (wordIdx < 0) {
+            return 0;
+        }
+        if (wordIdx < buf.length) {
+            return buf[wordIdx];
+        }
+        int[] off = offscreenVram;
+        int offIdx = wordIdx - buf.length;
+        return (off != null && offIdx < off.length) ? off[offIdx] : 0;
+    }
+
+    private void writeVramWord(int wordIdx, int value) {
+        int[] buf = pixels;
+        if (wordIdx < 0) {
+            return;
+        }
+        if (wordIdx < buf.length) {
+            int oldVal = buf[wordIdx];
+            buf[wordIdx] = value;
+            if (value != oldVal || !pixelWritten) {
+                markPixelDirty(wordIdx, width, tilesX, dirtyTileBits);
+            }
+            return;
+        }
+        int[] off = offscreenVram;
+        int offIdx = wordIdx - buf.length;
+        if (off != null && offIdx < off.length) {
+            off[offIdx] = value;
+        }
+    }
+
     @Override
     public int read8(long offset) {
         if (offset < 0L) {
             return 0;
         }
-        int[] buf = pixels;
-        int pixelIdx = (int) (offset >>> 2);
-        if (pixelIdx < 0 || pixelIdx >= buf.length) {
-            return 0;
-        }
+        int wordIdx = (int) (offset >>> 2);
         int shift = (int) ((offset & 3L) << 3);
-        return (buf[pixelIdx] >>> shift) & 0xFF;
+        return (readVramWord(wordIdx) >>> shift) & 0xFF;
     }
 
     @Override
@@ -410,13 +587,9 @@ public final class FramebufferDevice implements MmioDevice {
             return 0;
         }
         if ((offset & 3L) <= 2L) {
-            int[] buf = pixels;
-            int pixelIdx = (int) (offset >>> 2);
-            if (pixelIdx < 0 || pixelIdx >= buf.length) {
-                return 0;
-            }
+            int wordIdx = (int) (offset >>> 2);
             int shift = (int) ((offset & 3L) << 3);
-            return (buf[pixelIdx] >>> shift) & 0xFFFF;
+            return (readVramWord(wordIdx) >>> shift) & 0xFFFF;
         }
         return read8(offset) | (read8(offset + 1L) << 8);
     }
@@ -427,12 +600,7 @@ public final class FramebufferDevice implements MmioDevice {
             return 0;
         }
         if ((offset & 3L) == 0L) {
-            int[] buf = pixels;
-            int pixelIdx = (int) (offset >>> 2);
-            if (pixelIdx < 0 || pixelIdx >= buf.length) {
-                return 0;
-            }
-            return buf[pixelIdx];
+            return readVramWord((int) (offset >>> 2));
         }
         return read8(offset) | (read8(offset + 1L) << 8) | (read8(offset + 2L) << 16) | (read8(offset + 3L) << 24);
     }
@@ -443,11 +611,9 @@ public final class FramebufferDevice implements MmioDevice {
             return 0L;
         }
         if ((offset & 3L) == 0L) {
-            int[] buf = pixels;
             int idx0 = (int) (offset >>> 2);
-            long lo = (idx0 >= 0 && idx0 < buf.length) ? (buf[idx0] & 0xFFFF_FFFFL) : 0L;
-            int idx1 = idx0 + 1;
-            long hi = (idx1 >= 0 && idx1 < buf.length) ? (buf[idx1] & 0xFFFF_FFFFL) : 0L;
+            long lo = readVramWord(idx0) & 0xFFFF_FFFFL;
+            long hi = readVramWord(idx0 + 1) & 0xFFFF_FFFFL;
             return lo | (hi << 32);
         }
         long lo = read32(offset) & 0xFFFF_FFFFL;
@@ -460,19 +626,11 @@ public final class FramebufferDevice implements MmioDevice {
         if (offset < 0L) {
             return;
         }
-        int[] buf = pixels;
-        int pixelIdx = (int) (offset >>> 2);
-        if (pixelIdx < 0 || pixelIdx >= buf.length) {
-            return;
-        }
+        int wordIdx = (int) (offset >>> 2);
         int shift = (int) ((offset & 3L) << 3);
         int mask = ~(0xFF << shift);
-        int oldVal = buf[pixelIdx];
-        int newVal = (oldVal & mask) | ((value & 0xFF) << shift);
-        buf[pixelIdx] = newVal;
-        if (newVal != oldVal || !pixelWritten) {
-            markPixelDirty(pixelIdx, width, tilesX, dirtyTileBits);
-        }
+        int oldVal = readVramWord(wordIdx);
+        writeVramWord(wordIdx, (oldVal & mask) | ((value & 0xFF) << shift));
     }
 
     @Override
@@ -481,19 +639,11 @@ public final class FramebufferDevice implements MmioDevice {
             return;
         }
         if ((offset & 3L) <= 2L) {
-            int[] buf = pixels;
-            int pixelIdx = (int) (offset >>> 2);
-            if (pixelIdx < 0 || pixelIdx >= buf.length) {
-                return;
-            }
+            int wordIdx = (int) (offset >>> 2);
             int shift = (int) ((offset & 3L) << 3);
             int mask = ~(0xFFFF << shift);
-            int oldVal = buf[pixelIdx];
-            int newVal = (oldVal & mask) | ((value & 0xFFFF) << shift);
-            buf[pixelIdx] = newVal;
-            if (newVal != oldVal || !pixelWritten) {
-                markPixelDirty(pixelIdx, width, tilesX, dirtyTileBits);
-            }
+            int oldVal = readVramWord(wordIdx);
+            writeVramWord(wordIdx, (oldVal & mask) | ((value & 0xFFFF) << shift));
             return;
         }
         write8(offset, value & 0xFF);
@@ -506,16 +656,7 @@ public final class FramebufferDevice implements MmioDevice {
             return;
         }
         if ((offset & 3L) == 0L) {
-            int[] buf = pixels;
-            int pixelIdx = (int) (offset >>> 2);
-            if (pixelIdx < 0 || pixelIdx >= buf.length) {
-                return;
-            }
-            int oldVal = buf[pixelIdx];
-            buf[pixelIdx] = value;
-            if (value != oldVal || !pixelWritten) {
-                markPixelDirty(pixelIdx, width, tilesX, dirtyTileBits);
-            }
+            writeVramWord((int) (offset >>> 2), value);
             return;
         }
         write8(offset, value & 0xFF);
@@ -530,28 +671,9 @@ public final class FramebufferDevice implements MmioDevice {
             return;
         }
         if ((offset & 3L) == 0L) {
-            int[] buf = pixels;
-            int w = width;
-            int tx = tilesX;
-            AtomicLongArray bits = dirtyTileBits;
             int idx0 = (int) (offset >>> 2);
-            int lo = (int) value;
-            int hi = (int) (value >>> 32);
-            if (idx0 >= 0 && idx0 < buf.length) {
-                int old0 = buf[idx0];
-                buf[idx0] = lo;
-                if (lo != old0 || !pixelWritten) {
-                    markPixelDirty(idx0, w, tx, bits);
-                }
-            }
-            int idx1 = idx0 + 1;
-            if (idx1 >= 0 && idx1 < buf.length) {
-                int old1 = buf[idx1];
-                buf[idx1] = hi;
-                if (hi != old1 || !pixelWritten) {
-                    markPixelDirty(idx1, w, tx, bits);
-                }
-            }
+            writeVramWord(idx0, (int) value);
+            writeVramWord(idx0 + 1, (int) (value >>> 32));
             return;
         }
         write32(offset, (int) value);
@@ -640,19 +762,77 @@ public final class FramebufferDevice implements MmioDevice {
             return false;
         }
         synchronized (resizeLock) {
+            boolean wasJavaDirectDirty = this.directPublishDirty;
             NativeExecutionSession session = this.nativeSession;
             boolean nativeDirty = (session != null && session.isOpen()) && drainNativeVramLocked(session);
-            if (!forceFull && !this.directPublishDirty && !nativeDirty) {
+            if (!forceFull && !wasJavaDirectDirty && !nativeDirty && !this.directPublishDirty) {
                 return false;
             }
             this.directPublishDirty = false;
             int w = this.width;
             int h = this.height;
+            int tx = this.tilesX;
+            int total = this.totalTiles;
             int[] src = this.pixels;
             if (src == null || w <= 0 || h <= 0) {
                 return false;
             }
-            listener.onFramePresented(src, w, h, 0, h - 1);
+            int dirtyMinY = 0;
+            int dirtyMaxY = h - 1;
+            if (!forceFull && tx > 0 && total > 0) {
+                int dirtyMinTy = Integer.MAX_VALUE;
+                int dirtyMaxTy = -1;
+                if (nativeDirty) {
+                    int nWords = Math.min(this.dirtyTileBits.length(), nativeDirtyScratch.length);
+                    for (int i = 0; i < nWords; i++) {
+                        long word = nativeDirtyScratch[i];
+                        if (word != 0L) {
+                            int firstTile = (i << 6) + Long.numberOfTrailingZeros(word);
+                            int lastTile = Math.min(total - 1, (i << 6) + (63 - Long.numberOfLeadingZeros(word)));
+                            if (firstTile < total) {
+                                int firstRow = firstTile / tx;
+                                if (firstRow < dirtyMinTy) {
+                                    dirtyMinTy = firstRow;
+                                }
+                            }
+                            if (lastTile >= 0) {
+                                int lastRow = lastTile / tx;
+                                if (lastRow > dirtyMaxTy) {
+                                    dirtyMaxTy = lastRow;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (wasJavaDirectDirty || dirtyMinTy > dirtyMaxTy) {
+                    AtomicLongArray bits = this.dirtyTileBits;
+                    int bWords = bits.length();
+                    for (int i = 0; i < bWords; i++) {
+                        long word = bits.get(i);
+                        if (word != 0L) {
+                            int firstTile = (i << 6) + Long.numberOfTrailingZeros(word);
+                            int lastTile = Math.min(total - 1, (i << 6) + (63 - Long.numberOfLeadingZeros(word)));
+                            if (firstTile < total) {
+                                int firstRow = firstTile / tx;
+                                if (firstRow < dirtyMinTy) {
+                                    dirtyMinTy = firstRow;
+                                }
+                            }
+                            if (lastTile >= 0) {
+                                int lastRow = lastTile / tx;
+                                if (lastRow > dirtyMaxTy) {
+                                    dirtyMaxTy = lastRow;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (dirtyMinTy <= dirtyMaxTy) {
+                    dirtyMinY = Math.max(0, dirtyMinTy * TILE_SIZE);
+                    dirtyMaxY = Math.min(h - 1, (dirtyMaxTy + 1) * TILE_SIZE - 1);
+                }
+            }
+            listener.onFramePresented(src, w, h, dirtyMinY, dirtyMaxY);
             return true;
         }
     }
@@ -751,11 +931,16 @@ public final class FramebufferDevice implements MmioDevice {
     public void reset() {
         synchronized (resizeLock) {
             Arrays.fill(pixels, 0);
+            int[] off = this.offscreenVram;
+            if (off != null) {
+                Arrays.fill(off, 0);
+            }
             int len = dirtyTileBits.length();
             for (int i = 0; i < len; i++) {
                 dirtyTileBits.set(i, 0L);
             }
             pixelWritten = false;
+            directPublishDirty = false;
             NativeExecutionSession session = this.nativeSession;
             if (session != null && session.isOpen()) {
                 session.writeVramPixels(null, false, false);
@@ -769,6 +954,7 @@ public final class FramebufferDevice implements MmioDevice {
             NativeExecutionSession session = this.nativeSession;
             if (session != null && session.isOpen()) {
                 drainNativeVramLocked(session);
+                drainOffscreenVramLocked(session);
             }
             nbt.setInteger(NBT_WIDTH, width);
             nbt.setInteger(NBT_HEIGHT, height);
@@ -800,8 +986,132 @@ public final class FramebufferDevice implements MmioDevice {
             }
             NativeExecutionSession session = this.nativeSession;
             if (session != null && session.isOpen()) {
-                session.configureVram(BASE_ADDR, this.width, this.height);
-                session.writeVramPixels(this.pixels, false, this.pixelWritten);
+                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
+                syncFullVramToNativeLocked(session, false, this.pixelWritten);
+            }
+        }
+    }
+
+    /**
+     * Encodes any non-zero 4 KiB pages of the offscreen VRAM aperture (bytes above the active
+     * {@code width x height} scanout, e.g. PCI Bochs 16 MiB BAR0 surfaces) for external snapshots.
+     * Returns {@code null} when no offscreen VRAM aperture is allocated or all offscreen words are
+     * zero.
+     */
+    public byte[] exportOffscreenVramSparse() throws IOException {
+        synchronized (resizeLock) {
+            NativeExecutionSession session = this.nativeSession;
+            if (session != null && session.isOpen()) {
+                drainOffscreenVramLocked(session);
+            }
+            int[] off = this.offscreenVram;
+            if (off == null || off.length == 0) {
+                return null;
+            }
+            int pageCount = 0;
+            for (int base = 0; base < off.length; base += OFFSCREEN_SPARSE_PAGE_WORDS) {
+                int end = Math.min(off.length, base + OFFSCREEN_SPARSE_PAGE_WORDS);
+                for (int i = base; i < end; i++) {
+                    if (off[i] != 0) {
+                        pageCount++;
+                        break;
+                    }
+                }
+            }
+            if (pageCount == 0) {
+                return null;
+            }
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(Math.min(off.length * 4, pageCount * 4104 + 16));
+            DataOutputStream dos = new DataOutputStream(baos);
+            dos.writeInt(OFFSCREEN_SPARSE_MAGIC);
+            dos.writeInt(off.length);
+            dos.writeInt(pageCount);
+            byte[] pageBytes = new byte[OFFSCREEN_SPARSE_PAGE_WORDS * 4];
+            for (int base = 0; base < off.length; base += OFFSCREEN_SPARSE_PAGE_WORDS) {
+                int end = Math.min(off.length, base + OFFSCREEN_SPARSE_PAGE_WORDS);
+                boolean nonZero = false;
+                for (int i = base; i < end; i++) {
+                    if (off[i] != 0) {
+                        nonZero = true;
+                        break;
+                    }
+                }
+                if (!nonZero) {
+                    continue;
+                }
+                int count = end - base;
+                dos.writeInt(base);
+                dos.writeInt(count);
+                for (int i = 0; i < count; i++) {
+                    int w = off[base + i];
+                    int p = i << 2;
+                    pageBytes[p] = (byte) (w & 0xFF);
+                    pageBytes[p + 1] = (byte) ((w >>> 8) & 0xFF);
+                    pageBytes[p + 2] = (byte) ((w >>> 16) & 0xFF);
+                    pageBytes[p + 3] = (byte) ((w >>> 24) & 0xFF);
+                }
+                dos.write(pageBytes, 0, count << 2);
+            }
+            dos.flush();
+            return baos.toByteArray();
+        }
+    }
+
+    /**
+     * Restores sparse non-zero offscreen VRAM pages produced by {@link #exportOffscreenVramSparse()}
+     * and synchronizes the full VRAM aperture to any attached native execution session.
+     */
+    public void importOffscreenVramSparse(byte[] encoded) throws IOException {
+        if (encoded == null || encoded.length == 0) {
+            return;
+        }
+        synchronized (resizeLock) {
+            DataInputStream dis = new DataInputStream(new ByteArrayInputStream(encoded));
+            int magic = dis.readInt();
+            if (magic != OFFSCREEN_SPARSE_MAGIC) {
+                throw new IOException("Invalid offscreen VRAM snapshot magic: 0x" + Integer.toHexString(magic));
+            }
+            int savedWords = dis.readInt();
+            int pageCount = dis.readInt();
+            int maxOffWords = (int) (MAX_SIZE >>> 2) - this.pixels.length;
+            if (savedWords < 0 || savedWords > maxOffWords || pageCount < 0
+                || pageCount > (maxOffWords / OFFSCREEN_SPARSE_PAGE_WORDS) + 1) {
+                throw new IOException("Invalid offscreen VRAM snapshot header: words=" + savedWords + " pages="
+                    + pageCount);
+            }
+            int neededAperture = (this.pixels.length + savedWords) << 2;
+            if (this.apertureBytes < neededAperture) {
+                this.apertureBytes = (int) Math.min(MAX_SIZE, neededAperture & ~3L);
+            }
+            int[] off = this.offscreenVram;
+            if (off == null || off.length < savedWords) {
+                off = allocateOffscreenVram(this.pixels.length, Math.max(this.apertureBytes, neededAperture));
+                this.offscreenVram = off;
+            }
+            if (off != null) {
+                Arrays.fill(off, 0);
+            }
+            byte[] pageBytes = new byte[OFFSCREEN_SPARSE_PAGE_WORDS * 4];
+            for (int p = 0; p < pageCount; p++) {
+                int base = dis.readInt();
+                int count = dis.readInt();
+                if (base < 0 || count <= 0 || count > OFFSCREEN_SPARSE_PAGE_WORDS || off == null
+                    || (long) base + (long) count > off.length) {
+                    throw new IOException("Invalid offscreen VRAM sparse page bounds: base=" + base + " count="
+                        + count);
+                }
+                dis.readFully(pageBytes, 0, count << 2);
+                for (int i = 0; i < count; i++) {
+                    int bi = i << 2;
+                    off[base + i] = (pageBytes[bi] & 0xFF) | ((pageBytes[bi + 1] & 0xFF) << 8)
+                        | ((pageBytes[bi + 2] & 0xFF) << 16)
+                        | ((pageBytes[bi + 3] & 0xFF) << 24);
+                }
+            }
+            NativeExecutionSession session = this.nativeSession;
+            if (session != null && session.isOpen()) {
+                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
+                syncFullVramToNativeLocked(session, false, this.pixelWritten);
             }
         }
     }
@@ -815,6 +1125,7 @@ public final class FramebufferDevice implements MmioDevice {
             NativeExecutionSession session = this.nativeSession;
             if (session != null && session.isOpen()) {
                 drainNativeVramLocked(session);
+                drainOffscreenVramLocked(session);
             }
             dos.writeInt(width);
             dos.writeInt(height);
@@ -858,7 +1169,7 @@ public final class FramebufferDevice implements MmioDevice {
                 pixelWritten = false;
                 NativeExecutionSession session = this.nativeSession;
                 if (session != null && session.isOpen()) {
-                    session.configureVram(BASE_ADDR, this.width, this.height);
+                    session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
                     session.writeVramPixels(null, false, false);
                 }
                 return;
@@ -880,8 +1191,8 @@ public final class FramebufferDevice implements MmioDevice {
             markAllDirty();
             NativeExecutionSession session = this.nativeSession;
             if (session != null && session.isOpen()) {
-                session.configureVram(BASE_ADDR, this.width, this.height);
-                session.writeVramPixels(this.pixels, false, true);
+                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
+                syncFullVramToNativeLocked(session, false, true);
             }
         }
     }

@@ -87,6 +87,7 @@ public final class NativeExecutionSession implements AutoCloseable {
     // Reusable per-session scratch arrays to avoid heap allocation in hot execution slices.
     private final long[] regsBuf = new long[32];
     private final long[] fregsBuf = new long[32];
+    private final long[] vregsBuf = new long[VectorUnit.VREG_LONGS];
     private final long[] csrsBuf = new long[NativeCpuBridge.CSR_ARRAY_LEN];
     private final long[] clintParams = new long[NativeCpuBridge.CLINT_PARAMS_LEN];
     private final long[] outMeta = new long[NativeCpuBridge.OUT_META_LEN];
@@ -300,13 +301,22 @@ public final class NativeExecutionSession implements AutoCloseable {
      * linear 32bpp VRAM aperture for zero-VM-exit framebuffer reads and writes.
      */
     public void configureVram(long base, int width, int height) {
+        configureVram(base, width, height, 0, true);
+    }
+
+    /**
+     * Configures the native linear 32bpp VRAM aperture with an optional larger backing size
+     * {@code apertureBytes} (up to 16 MiB) for PCI display offscreen VRAM surfaces beyond the active
+     * {@code width x height} scanout.
+     */
+    public void configureVram(long base, int width, int height, int apertureBytes, boolean clearMemory) {
         handleGuard.lock.readLock()
             .lock();
         try {
             synchronized (vramLock) {
                 long h = handleGuard.handle;
                 if (h != 0L) {
-                    NativeCpuBridge.nativeConfigureVram(h, base, width, height);
+                    NativeCpuBridge.nativeConfigureVram(h, base, width, height, apertureBytes, clearMemory);
                 }
             }
         } finally {
@@ -328,6 +338,27 @@ public final class NativeExecutionSession implements AutoCloseable {
                 if (h != 0L) {
                     NativeCpuBridge.nativeWriteVramPixels(h, srcPixels, markDirty, hasWrites);
                 }
+            }
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    /**
+     * Reads up to {@code count} 32-bit words from the native VRAM aperture starting at
+     * {@code wordOffset} (including offscreen PCI VRAM beyond the active scanout).
+     */
+    public int readVramWords(int wordOffset, int[] dst, int count) {
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            synchronized (vramLock) {
+                long h = handleGuard.handle;
+                if (h == 0L) {
+                    return 0;
+                }
+                return NativeCpuBridge.nativeReadVramWords(h, wordOffset, dst, count);
             }
         } finally {
             handleGuard.lock.readLock()
@@ -542,6 +573,11 @@ public final class NativeExecutionSession implements AutoCloseable {
             fregsBuf[i] = fp.getRawReg(i);
         }
 
+        VectorUnit vec = cpu.getVectorUnit();
+        for (int i = 0; i < VectorUnit.VREG_LONGS; i++) {
+            vregsBuf[i] = vec.getRawLong(i);
+        }
+
         CsrFile csrs = cpu.getCsrs();
         csrsBuf[NativeCpuBridge.CSR_IDX_PC] = cpu.getPc();
         csrsBuf[NativeCpuBridge.CSR_IDX_PRIVILEGE] = cpu.getPrivilege();
@@ -572,6 +608,10 @@ public final class NativeExecutionSession implements AutoCloseable {
         csrsBuf[NativeCpuBridge.CSR_IDX_SATP] = csrs.getSatp();
         csrsBuf[NativeCpuBridge.CSR_IDX_FCSR] = csrs.getFcsr() & 0xFFL;
         csrsBuf[NativeCpuBridge.CSR_IDX_TIME_VALUE] = csrs.getTimeValue();
+        csrsBuf[NativeCpuBridge.CSR_IDX_VSTART] = csrs.getVstart();
+        csrsBuf[NativeCpuBridge.CSR_IDX_VCSR] = csrs.getVcsr() & 0x7L;
+        csrsBuf[NativeCpuBridge.CSR_IDX_VL] = csrs.getVl();
+        csrsBuf[NativeCpuBridge.CSR_IDX_VTYPE] = csrs.getVtype();
     }
 
     /**
@@ -589,6 +629,7 @@ public final class NativeExecutionSession implements AutoCloseable {
             long h = requireOpenHandleLocked();
             packCpuState(cpu);
             NativeCpuBridge.syncStateToNative(h, regsBuf, fregsBuf, csrsBuf);
+            NativeCpuBridge.syncVectorRegsToNative(h, vregsBuf);
         } finally {
             handleGuard.lock.readLock()
                 .unlock();
@@ -610,6 +651,7 @@ public final class NativeExecutionSession implements AutoCloseable {
             long h = requireOpenHandleLocked();
             packCpuState(cpu);
             NativeCpuBridge.syncCpuRegsToNative(h, regsBuf, fregsBuf, csrsBuf);
+            NativeCpuBridge.syncVectorRegsToNative(h, vregsBuf);
         } finally {
             handleGuard.lock.readLock()
                 .unlock();
@@ -629,6 +671,7 @@ public final class NativeExecutionSession implements AutoCloseable {
         try {
             long h = requireOpenHandleLocked();
             NativeCpuBridge.syncStateFromNative(h, regsBuf, fregsBuf, csrsBuf);
+            NativeCpuBridge.syncVectorRegsFromNative(h, vregsBuf);
         } finally {
             handleGuard.lock.readLock()
                 .unlock();
@@ -641,6 +684,11 @@ public final class NativeExecutionSession implements AutoCloseable {
         FpUnit fp = cpu.getFpUnit();
         for (int i = 0; i < 32; i++) {
             fp.setRawReg(i, fregsBuf[i]);
+        }
+
+        VectorUnit vec = cpu.getVectorUnit();
+        for (int i = 0; i < VectorUnit.VREG_LONGS; i++) {
+            vec.setRawLong(i, vregsBuf[i]);
         }
 
         cpu.setPc(csrsBuf[NativeCpuBridge.CSR_IDX_PC]);
@@ -678,6 +726,10 @@ public final class NativeExecutionSession implements AutoCloseable {
         csrs.setSatp(csrsBuf[NativeCpuBridge.CSR_IDX_SATP]);
         csrs.setFcsrRaw((int) (csrsBuf[NativeCpuBridge.CSR_IDX_FCSR] & 0xFFL));
         csrs.setTimeValue(csrsBuf[NativeCpuBridge.CSR_IDX_TIME_VALUE]);
+        csrs.setVstartRaw(csrsBuf[NativeCpuBridge.CSR_IDX_VSTART]);
+        csrs.setVcsrRaw((int) (csrsBuf[NativeCpuBridge.CSR_IDX_VCSR] & 0x7L));
+        csrs.setVl(csrsBuf[NativeCpuBridge.CSR_IDX_VL]);
+        csrs.setVtype(csrsBuf[NativeCpuBridge.CSR_IDX_VTYPE]);
 
         cpu.flushTlb();
     }
@@ -862,9 +914,10 @@ public final class NativeExecutionSession implements AutoCloseable {
                 }
 
                 // Check wall-clock deadline and cooperative yield periodically on MMIO bursts
-                // (every 16 MMIO ops, or on every VirtIO/GfxAccel/SCSI/Tablet MMIO access) so heavy disk/console/gfx
+                // (every 16 MMIO ops, or on every VirtIO-MMIO/VirtIO-PCI BAR/GfxAccel/SCSI/Tablet access) so heavy disk/gfx
                 // I/O cannot overrun maxSliceMillis or stall server autosave/pause.
-                if ((mmioExitCount & 15) == 0 || (mmioAddr >= 0x1000_1000L && mmioAddr < 0x1002_0000L)) {
+                if ((mmioExitCount & 15) == 0 || (mmioAddr >= 0x1000_1000L && mmioAddr < 0x1002_0000L)
+                    || (mmioAddr >= 0x4000_0000L && mmioAddr < 0x5000_0000L)) {
                     if ((deadlineNanos != 0L && System.nanoTime() - deadlineNanos >= 0L)
                         || (yieldCheck != null && yieldCheck.shouldYield())) {
                         finalExitCode = NativeCpuBridge.EXIT_BUDGET;

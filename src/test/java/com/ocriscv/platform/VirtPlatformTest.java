@@ -741,7 +741,7 @@ public class VirtPlatformTest {
         Map<String, byte[]> cpu0 = tree.get("/cpus/cpu@0");
         assertNotNull(cpu0);
         assertEquals("riscv", propStr(cpu0.get("compatible")));
-        assertEquals("rv64imafdc_zicsr_zifencei_zba_zbb_zbs", propStr(cpu0.get("riscv,isa")));
+        assertEquals("rv64imafdcv_zicsr_zifencei_zba_zbb_zbs", propStr(cpu0.get("riscv,isa")));
         assertEquals("riscv,sv39", propStr(cpu0.get("mmu-type")));
         assertEquals("okay", propStr(cpu0.get("status")));
 
@@ -762,7 +762,7 @@ public class VirtPlatformTest {
         Map<String, byte[]> plic = tree.get("/soc/plic@c000000");
         assertNotNull(plic);
         assertEquals(2, readBe32(plic.get("phandle"), 0));
-        assertEquals(31, readBe32(plic.get("riscv,ndev"), 0));
+        assertEquals(63, readBe32(plic.get("riscv,ndev"), 0));
         assertEquals(11, readBe32(plic.get("interrupts-extended"), 4));
         assertEquals(9, readBe32(plic.get("interrupts-extended"), 12));
 
