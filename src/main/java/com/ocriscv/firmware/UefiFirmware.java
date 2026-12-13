@@ -415,6 +415,7 @@ public final class UefiFirmware {
     private final boolean fdtGfxAccelEnabled;
     private final boolean fdtOcBridgeEnabled;
     private final boolean fdtVirtioScsiEnabled;
+    private final boolean fdtVirtioSoundEnabled;
     private int fdtBlkCount;
     private boolean fdtVirtioConsoleEnabled;
 
@@ -497,6 +498,7 @@ public final class UefiFirmware {
         this.fdtGfxAccelEnabled = DeviceTreeBuilder.isThreadDefaultGfxAccel();
         this.fdtOcBridgeEnabled = DeviceTreeBuilder.isThreadDefaultOcBridge();
         this.fdtVirtioScsiEnabled = DeviceTreeBuilder.isThreadDefaultVirtioScsi();
+        this.fdtVirtioSoundEnabled = DeviceTreeBuilder.isThreadDefaultVirtioSound();
         this.firmwareBase = alignDown(ramEnd - FIRMWARE_RESERVE_BYTES, UefiConstants.PAGE_SIZE);
         this.stubBase = firmwareBase + STUB_PAGE_OFFSET;
         this.stubEnd = stubBase + (long) MAX_SERVICE_ID * STUB_STRIDE;
@@ -3351,23 +3353,30 @@ public final class UefiFirmware {
         long fbBase = (framebuffer != null) ? framebuffer.getBaseAddress() : 0L;
         int fbW = (framebuffer != null) ? framebuffer.getWidth() : 0;
         int fbH = (framebuffer != null) ? framebuffer.getHeight() : 0;
-        byte[] dtb = DeviceTreeBuilder.build(
-            ramBase,
-            ramSize,
-            0L,
-            0L,
-            null,
-            fdtBlkCount,
-            virtioNetEnabled,
-            fdtVirtioConsoleEnabled,
-            fbBase,
-            fbW,
-            fbH,
-            virtioInputEnabled,
-            virtioGpuEnabled,
-            fdtGfxAccelEnabled,
-            fdtOcBridgeEnabled,
-            fdtVirtioScsiEnabled);
+        boolean prevSound = DeviceTreeBuilder.isThreadDefaultVirtioSound();
+        DeviceTreeBuilder.setThreadDefaultVirtioSound(fdtVirtioSoundEnabled);
+        byte[] dtb;
+        try {
+            dtb = DeviceTreeBuilder.build(
+                ramBase,
+                ramSize,
+                0L,
+                0L,
+                null,
+                fdtBlkCount,
+                virtioNetEnabled,
+                fdtVirtioConsoleEnabled,
+                fbBase,
+                fbW,
+                fbH,
+                virtioInputEnabled,
+                virtioGpuEnabled,
+                fdtGfxAccelEnabled,
+                fdtOcBridgeEnabled,
+                fdtVirtioScsiEnabled);
+        } finally {
+            DeviceTreeBuilder.setThreadDefaultVirtioSound(prevSound);
+        }
         long maxFdtBytes = STACK_AREA_OFFSET - FDT_AREA_OFFSET;
         if (dtb.length <= maxFdtBytes) {
             ram.writeBytes(fdtBase, dtb);

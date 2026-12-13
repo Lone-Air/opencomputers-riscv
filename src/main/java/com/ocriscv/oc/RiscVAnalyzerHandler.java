@@ -11,8 +11,14 @@ import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.IChatComponent;
 import net.minecraftforge.common.util.FakePlayer;
+import net.minecraftforge.common.util.ForgeDirection;
 import net.minecraftforge.event.entity.player.EntityInteractEvent;
 import net.minecraftforge.event.entity.player.PlayerInteractEvent;
+
+import com.ocriscv.net.BlockNetworkConduit;
+import com.ocriscv.net.NetworkConduitGeometry;
+import com.ocriscv.net.OcModemBridge;
+import com.ocriscv.net.TileEntityNetworkConduit;
 
 import cpw.mods.fml.common.eventhandler.Event;
 import cpw.mods.fml.common.eventhandler.EventPriority;
@@ -43,10 +49,17 @@ public final class RiscVAnalyzerHandler {
         /** 1-based rack slot index when inside a {@link Rack}, or {@code -1} for standalone hosts. */
         public final int rackSlot;
         public final RiscVArchitecture.ExecutionDiagnostics diagnostics;
+        public final RiscVArchitecture.NetworkDiagnostics networkDiagnostics;
 
         public AnalyzedTarget(int rackSlot, RiscVArchitecture.ExecutionDiagnostics diagnostics) {
+            this(rackSlot, diagnostics, null);
+        }
+
+        public AnalyzedTarget(int rackSlot, RiscVArchitecture.ExecutionDiagnostics diagnostics,
+            RiscVArchitecture.NetworkDiagnostics networkDiagnostics) {
             this.rackSlot = rackSlot;
             this.diagnostics = diagnostics;
+            this.networkDiagnostics = networkDiagnostics;
         }
     }
 
@@ -75,6 +88,16 @@ public final class RiscVAnalyzerHandler {
         }
 
         TileEntity tileEntity = event.world.getTileEntity(event.x, event.y, event.z);
+        if (tileEntity instanceof TileEntityNetworkConduit) {
+            TileEntityNetworkConduit conduit = (TileEntityNetworkConduit) tileEntity;
+            NetworkConduitGeometry.SubPartHit hit = BlockNetworkConduit
+                .raytracePlayer(event.world, event.x, event.y, event.z, player, conduit);
+            List<IChatComponent> conduitMsgs = buildConduitHitMessages(conduit, hit);
+            for (int i = 0; i < conduitMsgs.size(); i++) {
+                player.addChatMessage(conduitMsgs.get(i));
+            }
+            return;
+        }
         emitDiagnosticsForTarget(tileEntity, player);
     }
 
@@ -137,7 +160,7 @@ public final class RiscVAnalyzerHandler {
         if (target instanceof MachineHost) {
             RiscVArchitecture arch = resolveRunningRiscVArchitecture(((MachineHost) target).machine());
             if (arch != null) {
-                results.add(new AnalyzedTarget(-1, arch.getExecutionDiagnostics()));
+                results.add(new AnalyzedTarget(-1, arch.getExecutionDiagnostics(), arch.getNetworkDiagnostics()));
             }
         }
         if (target instanceof Rack) {
@@ -148,7 +171,8 @@ public final class RiscVAnalyzerHandler {
                 if (mountable instanceof MachineHost) {
                     RiscVArchitecture arch = resolveRunningRiscVArchitecture(((MachineHost) mountable).machine());
                     if (arch != null) {
-                        results.add(new AnalyzedTarget(slot + 1, arch.getExecutionDiagnostics()));
+                        results.add(
+                            new AnalyzedTarget(slot + 1, arch.getExecutionDiagnostics(), arch.getNetworkDiagnostics()));
                     }
                 }
             }
@@ -161,14 +185,127 @@ public final class RiscVAnalyzerHandler {
      * hosted by {@code target}.
      */
     public static List<IChatComponent> buildDiagnosticMessages(Object target) {
+        if (target instanceof TileEntityNetworkConduit) {
+            return buildConduitHitMessages((TileEntityNetworkConduit) target, null);
+        }
         List<AnalyzedTarget> running = collectRunningTargets(target);
-        List<IChatComponent> lines = new ArrayList<IChatComponent>(running.size() * 2);
+        List<IChatComponent> lines = new ArrayList<IChatComponent>(running.size() * 3);
         for (int i = 0; i < running.size(); i++) {
             AnalyzedTarget entry = running.get(i);
             lines.add(formatExecutionModeLine(entry.rackSlot, entry.diagnostics));
             lines.add(formatRuntimeLine(entry.rackSlot, entry.diagnostics));
+            if (entry.networkDiagnostics != null) {
+                lines.add(formatNetworkLine(entry.rackSlot, entry.networkDiagnostics));
+            }
         }
         return lines;
+    }
+
+    public static ChatComponentTranslation formatNetworkLine(int rackSlot,
+        RiscVArchitecture.NetworkDiagnostics netDiag) {
+        String mac = netDiag.getMac() != null ? netDiag.getMac() : "-";
+        String ip = netDiag.getLanIp() != null ? netDiag.getLanIp() : "-";
+        String uuid = netDiag.getOcNetUuid();
+        String shortUuid = (uuid != null && !uuid.isEmpty()) ? OcModemBridge.shortUuid(uuid) : "offline";
+        String linkStatus;
+        if (!netDiag.isLinkUp()) {
+            linkStatus = "DOWN";
+        } else if (netDiag.isExternalActive() && netDiag.isLanActive()) {
+            linkStatus = "UP (NAT+LAN)";
+        } else if (netDiag.isLanActive()) {
+            linkStatus = "UP (LAN)";
+        } else {
+            linkStatus = "UP (NAT)";
+        }
+        ChatComponentTranslation line;
+        if (rackSlot > 0) {
+            line = new ChatComponentTranslation(
+                "chat.ocriscv.analyzer.rack.network",
+                Integer.valueOf(rackSlot),
+                mac,
+                ip,
+                shortUuid,
+                linkStatus);
+        } else {
+            line = new ChatComponentTranslation("chat.ocriscv.analyzer.network", mac, ip, shortUuid, linkStatus);
+        }
+        line.getChatStyle()
+            .setColor(netDiag.isLinkUp() ? EnumChatFormatting.GREEN : EnumChatFormatting.GRAY);
+        return line;
+    }
+
+    /**
+     * Builds localized Analyzer messages for a {@link TileEntityNetworkConduit}, detailing the
+     * specifically aimed {@link TileEntityNetworkConduit.JackPort} or
+     * {@link TileEntityNetworkConduit.CableChannel} (or a conduit summary when {@code hit} is null).
+     */
+    public static List<IChatComponent> buildConduitHitMessages(TileEntityNetworkConduit conduit,
+        NetworkConduitGeometry.SubPartHit hit) {
+        List<IChatComponent> lines = new ArrayList<IChatComponent>(2);
+        if (conduit == null) {
+            return lines;
+        }
+        if (hit != null && hit.type == NetworkConduitGeometry.PartType.JACK) {
+            TileEntityNetworkConduit.JackPort jp = conduit.getJack(hit.index);
+            if (jp != null) {
+                String faceName = jp.getFace()
+                    .name();
+                String linkLabel = jp.linked ? "LINK UP" : "LINK DOWN";
+                String outId = jp.getOuterAddress() != null ? OcModemBridge.shortUuid(jp.getOuterAddress()) : "-";
+                String inId = jp.getInnerAddress() != null ? OcModemBridge.shortUuid(jp.getInnerAddress()) : "-";
+                ChatComponentTranslation line = new ChatComponentTranslation(
+                    "chat.ocriscv.analyzer.conduit.jack",
+                    faceName,
+                    Integer.valueOf(jp.getQuadrant()),
+                    linkLabel,
+                    outId,
+                    inId);
+                line.getChatStyle()
+                    .setColor(jp.linked ? EnumChatFormatting.GREEN : EnumChatFormatting.YELLOW);
+                lines.add(line);
+                return lines;
+            }
+        }
+        if (hit != null && hit.type == NetworkConduitGeometry.PartType.CABLE) {
+            TileEntityNetworkConduit.CableChannel ch = conduit.getChannel(hit.index);
+            if (ch != null) {
+                String colorName = NetworkConduitGeometry.getCableColorName(ch.color);
+                String faces = formatConnectedFaces(ch.facePortMask);
+                String nodeId = ch.getNodeAddress() != null ? OcModemBridge.shortUuid(ch.getNodeAddress()) : "-";
+                ChatComponentTranslation line = new ChatComponentTranslation(
+                    "chat.ocriscv.analyzer.conduit.cable",
+                    Integer.valueOf(hit.index),
+                    colorName,
+                    faces,
+                    nodeId);
+                line.getChatStyle()
+                    .setColor(EnumChatFormatting.AQUA);
+                lines.add(line);
+                return lines;
+            }
+        }
+        ChatComponentTranslation summary = new ChatComponentTranslation(
+            "chat.ocriscv.analyzer.conduit.summary",
+            Integer.valueOf(conduit.getChannelCount()),
+            Integer.valueOf(conduit.getJackCount()));
+        summary.getChatStyle()
+            .setColor(EnumChatFormatting.AQUA);
+        lines.add(summary);
+        return lines;
+    }
+
+    private static String formatConnectedFaces(int facePortMask) {
+        StringBuilder sb = new StringBuilder(32);
+        for (int f = 0; f < ForgeDirection.VALID_DIRECTIONS.length; f++) {
+            ForgeDirection dir = ForgeDirection.VALID_DIRECTIONS[f];
+            if ((facePortMask & NetworkConduitGeometry.facePortsMask(dir)) != 0) {
+                if (sb.length() > 0) {
+                    sb.append(',');
+                }
+                sb.append(dir.name());
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : "NONE";
     }
 
     public static ChatComponentTranslation formatExecutionModeLine(int rackSlot,

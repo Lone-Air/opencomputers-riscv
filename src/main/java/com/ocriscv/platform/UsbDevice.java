@@ -84,6 +84,30 @@ public interface UsbDevice {
     /** Invoked when the host issues xHCI Reset Endpoint or {@code CLEAR_FEATURE(ENDPOINT_HALT)}. */
     default void onEndpointReset(int dci) {}
 
+    /**
+     * Processes an Isochronous OUT transfer payload from the guest on endpoint {@code dci} (e.g.
+     * UAC 1.0 playback EP2 OUT, DCI 4).
+     *
+     * @return number of bytes accepted ({@code 0..length})
+     */
+    default int handleIsochOut(int dci, byte[] data, int offset, int length) {
+        return length;
+    }
+
+    /**
+     * Produces an Isochronous IN transfer payload for the guest on endpoint {@code dci} (e.g.
+     * UAC 1.0 capture EP3 IN, DCI 7) up to {@code maxLength} bytes. Returning fewer bytes than
+     * {@code maxLength} produces a normal USB short packet.
+     */
+    default byte[] handleIsochIn(int dci, int maxLength) {
+        return new byte[0];
+    }
+
+    /** Returns {@code true} if an Isochronous endpoint ({@code dci}) currently has an active stream. */
+    default boolean isIsochStreamActive(int dci) {
+        return false;
+    }
+
     /** Saves persistent device state to NBT (optional for dynamically hot-plugged devices). */
     default void save(NBTTagCompound tag) {}
 

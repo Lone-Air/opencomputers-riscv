@@ -19,6 +19,8 @@ import java.nio.channels.SelectionKey;
 import java.nio.channels.Selector;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -69,7 +71,14 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
     public static final int SUBNET_BROADCAST_IP = NetPacketUtil.ipToInt(10, 0, 2, 255);
     public static final int BROADCAST_IP = NetPacketUtil.ipToInt(255, 255, 255, 255);
 
+    /** In-game multi-VM virtual LAN subnet ({@code 10.0.0.0/8}) sharing {@code 10.0.2.2} &amp; {@code 10.0.2.3}. */
+    public static final int LAN_SUBNET = NetPacketUtil.ipToInt(10, 0, 0, 0);
+    public static final int LAN_SUBNET_MASK = NetPacketUtil.ipToInt(255, 0, 0, 0);
+    public static final int LAN_SUBNET_BROADCAST_IP = NetPacketUtil.ipToInt(10, 255, 255, 255);
+    public static final int OC_MODEM_BRIDGE_IP = OcModemBridge.BRIDGE_IP;
+
     public static final byte[] GATEWAY_MAC = new byte[] { 0x52, 0x54, 0x00, 0x12, 0x35, 0x02 };
+    public static final byte[] OC_MODEM_BRIDGE_MAC = OcModemBridge.BRIDGE_MAC;
 
     public static final int MAX_TCP_SOCKETS = 64;
     public static final int MAX_UDP_SOCKETS = 32;
@@ -571,11 +580,18 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
     private final DnsResolver dnsResolver;
     private final IcmpProber icmpProber;
     private final byte[] guestMac = new byte[6];
+    private final int leasedGuestIp;
+    private final int subnetMask;
+    private final int subnetBroadcastIp;
     private final ConcurrentLinkedQueue<byte[]> rxQueue = new ConcurrentLinkedQueue<byte[]>();
     private final AtomicInteger rxQueueSize = new AtomicInteger(0);
     private final AtomicInteger ipIdCounter = new AtomicInteger(1);
     private final AtomicInteger seqSeed = new AtomicInteger(0x1020_3040);
     private final AtomicLong accessEpoch = new AtomicLong(1L);
+
+    private volatile OcVmNetEndpoint lanEndpoint;
+    private volatile OcModemBridge modemBridge;
+    private volatile Runnable rxWakeCallback;
 
     private final Map<TcpKey, TcpConn> tcpConns = new HashMap<TcpKey, TcpConn>();
     private final Map<UdpKey, UdpBinding> udpBindings = new HashMap<UdpKey, UdpBinding>();
@@ -601,18 +617,23 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
     private volatile boolean closed;
 
     public UserModeNetStack(NetAccessPolicy policy) {
-        this(policy, VirtioNetDevice.DEFAULT_MAC, SYSTEM_DNS_RESOLVER, SYSTEM_ICMP_PROBER);
+        this(policy, VirtioNetDevice.DEFAULT_MAC, GUEST_IP, SUBNET_MASK, SYSTEM_DNS_RESOLVER, SYSTEM_ICMP_PROBER);
     }
 
     public UserModeNetStack(NetAccessPolicy policy, byte[] guestMac) {
-        this(policy, guestMac, SYSTEM_DNS_RESOLVER, SYSTEM_ICMP_PROBER);
+        this(policy, guestMac, GUEST_IP, SUBNET_MASK, SYSTEM_DNS_RESOLVER, SYSTEM_ICMP_PROBER);
     }
 
     public UserModeNetStack(NetAccessPolicy policy, byte[] guestMac, DnsResolver dnsResolver) {
-        this(policy, guestMac, dnsResolver, SYSTEM_ICMP_PROBER);
+        this(policy, guestMac, GUEST_IP, SUBNET_MASK, dnsResolver, SYSTEM_ICMP_PROBER);
     }
 
     public UserModeNetStack(NetAccessPolicy policy, byte[] guestMac, DnsResolver dnsResolver, IcmpProber icmpProber) {
+        this(policy, guestMac, GUEST_IP, SUBNET_MASK, dnsResolver, icmpProber);
+    }
+
+    public UserModeNetStack(NetAccessPolicy policy, byte[] guestMac, int leasedGuestIp, int subnetMask,
+        DnsResolver dnsResolver, IcmpProber icmpProber) {
         if (policy == null) {
             throw new IllegalArgumentException("policy must not be null");
         }
@@ -624,6 +645,9 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         } else {
             System.arraycopy(VirtioNetDevice.DEFAULT_MAC, 0, this.guestMac, 0, 6);
         }
+        this.leasedGuestIp = (leasedGuestIp != 0) ? leasedGuestIp : GUEST_IP;
+        this.subnetMask = (subnetMask != 0) ? subnetMask : SUBNET_MASK;
+        this.subnetBroadcastIp = (this.leasedGuestIp & this.subnetMask) | ~this.subnetMask;
 
         Selector sel = null;
         try {
@@ -670,8 +694,124 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         this.icmpExecutor = icmpExec;
     }
 
+    /**
+     * Derives a deterministic, persistent, locally-administered unicast MAC address
+     * ({@code 52:54:XX:XX:XX:XX}) from SHA-256 of {@code machineNodeAddress}, avoiding collisions
+     * with {@link #GATEWAY_MAC}, {@link #OC_MODEM_BRIDGE_MAC}, and broadcast.
+     */
+    public static byte[] deriveVmMac(String machineNodeAddress) {
+        if (machineNodeAddress == null || machineNodeAddress.isEmpty()) {
+            return Arrays.copyOf(VirtioNetDevice.DEFAULT_MAC, 6);
+        }
+        byte[] hash = sha256(machineNodeAddress);
+        byte[] mac = new byte[] { 0x52, 0x54, hash[0], hash[1], hash[2], hash[3] };
+        if (Arrays.equals(mac, GATEWAY_MAC) || Arrays.equals(mac, OC_MODEM_BRIDGE_MAC)
+            || Arrays.equals(mac, NetPacketUtil.BROADCAST_MAC)) {
+            mac[5] ^= 0x10;
+        }
+        return mac;
+    }
+
+    /**
+     * Derives a deterministic, persistent VM LAN IPv4 address inside {@code 10.0.0.0/8}
+     * ({@code 10.<1..254>.<0..255>.<1..254>}, strictly excluding {@code 10.0.2.0/24}) from SHA-256
+     * of {@code machineNodeAddress}.
+     */
+    public static int deriveVmLanIp(String machineNodeAddress) {
+        if (machineNodeAddress == null || machineNodeAddress.isEmpty()) {
+            return GUEST_IP;
+        }
+        byte[] hash = sha256(machineNodeAddress);
+        int b1 = 1 + ((hash[4] & 0xFF) % 254);
+        int b2 = hash[5] & 0xFF;
+        int b3 = 1 + ((hash[6] & 0xFF) % 254);
+        return NetPacketUtil.ipToInt(10, b1, b2, b3);
+    }
+
+    private static byte[] sha256(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return md.digest(input.getBytes(StandardCharsets.UTF_8));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 must be available in standard JVM", e);
+        }
+    }
+
     public NetAccessPolicy getPolicy() {
         return policy;
+    }
+
+    public byte[] getGuestMac() {
+        return Arrays.copyOf(guestMac, 6);
+    }
+
+    public void setGuestMac(byte[] mac) {
+        if (mac != null && mac.length == 6 && (mac[0] & 1) == 0) {
+            System.arraycopy(mac, 0, this.guestMac, 0, 6);
+        }
+    }
+
+    public int getLeasedGuestIp() {
+        return leasedGuestIp;
+    }
+
+    public int getSubnetMask() {
+        return subnetMask;
+    }
+
+    public OcVmNetEndpoint getLanEndpoint() {
+        return lanEndpoint;
+    }
+
+    public OcModemBridge getModemBridge() {
+        return modemBridge;
+    }
+
+    /**
+     * Attaches an {@link OcVmNetEndpoint} and automatically wires the virtual {@link OcModemBridge}
+     * at {@code 10.0.2.3} ({@code oc-modem.oc}) onto both this stack and the endpoint.
+     */
+    public OcModemBridge attachVirtualLan(OcVmNetEndpoint endpoint, Runnable rxWakeCallback) {
+        this.lanEndpoint = endpoint;
+        this.rxWakeCallback = rxWakeCallback;
+        if (endpoint == null) {
+            this.modemBridge = null;
+            return null;
+        }
+        OcModemBridge bridge = new OcModemBridge(endpoint, new OcModemBridge.FrameEmitter() {
+
+            @Override
+            public void emitBridgeRxFrame(byte[] ethFrame) {
+                enqueueRxFrame(ethFrame);
+                Runnable wake = UserModeNetStack.this.rxWakeCallback;
+                if (wake != null) {
+                    wake.run();
+                }
+            }
+
+            @Override
+            public int nextIpId() {
+                return UserModeNetStack.this.nextIpId();
+            }
+
+            @Override
+            public byte[] getGuestMac() {
+                return UserModeNetStack.this.getGuestMac();
+            }
+
+            @Override
+            public int getGuestIp() {
+                return UserModeNetStack.this.leasedGuestIp;
+            }
+        });
+        this.modemBridge = bridge;
+        endpoint.setModemBridge(bridge);
+        return bridge;
+    }
+
+    /** Enqueues an inbound raw L2 Ethernet frame received from the OC virtual LAN (lock-free). */
+    public void enqueueLanRxFrame(byte[] rawEthFrame) {
+        enqueueRxFrame(rawEthFrame);
     }
 
     public boolean isExternalAccessActive() {
@@ -736,12 +876,114 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         if ((frame[6] & 1) == 0) {
             System.arraycopy(frame, 6, guestMac, 0, 6);
         }
+
         int etherType = NetPacketUtil.getU16(frame, 12);
-        if (etherType == NetPacketUtil.ETH_TYPE_ARP) {
-            handleArp(frame);
-        } else if (etherType == NetPacketUtil.ETH_TYPE_IPV4) {
-            handleIpv4(frame);
+        OcVmNetEndpoint lan = this.lanEndpoint;
+        OcModemBridge bridge = this.modemBridge;
+        boolean lanActive = (lan != null && lan.isActive());
+
+        // 1. Virtual OC Modem Bridge destination (10.0.2.3, MAC 52:54:00:12:35:03)
+        if (macEquals(frame, 0, OC_MODEM_BRIDGE_MAC)) {
+            if (bridge != null) {
+                bridge.onGuestTxFrame(frame);
+            }
+            return;
         }
+
+        // 2. Virtual SLIRP Gateway destination (10.0.2.2, MAC 52:54:00:12:35:02)
+        if (macEquals(frame, 0, GATEWAY_MAC)) {
+            if (etherType == NetPacketUtil.ETH_TYPE_ARP) {
+                handleArp(frame);
+            } else if (etherType == NetPacketUtil.ETH_TYPE_IPV4) {
+                if (bridge != null && extractIpv4DstIp(frame) == OC_MODEM_BRIDGE_IP) {
+                    bridge.onGuestTxFrame(frame);
+                } else {
+                    handleIpv4(frame);
+                }
+            }
+            return;
+        }
+
+        // 3. Broadcast / Multicast destination
+        boolean isBroadcast = macEquals(frame, 0, NetPacketUtil.BROADCAST_MAC);
+        boolean isMulticast = !isBroadcast && ((frame[0] & 1) != 0);
+        if (isBroadcast || isMulticast) {
+            if (etherType == NetPacketUtil.ETH_TYPE_ARP) {
+                int targetIp = extractArpTargetIp(frame);
+                if (targetIp == GATEWAY_IP) {
+                    handleArp(frame);
+                    return;
+                }
+                if (targetIp == OC_MODEM_BRIDGE_IP && bridge != null) {
+                    bridge.handleArp(frame);
+                    return;
+                }
+                if (lanActive) {
+                    lan.enqueueEthernetFrame(frame);
+                }
+                return;
+            }
+            if (etherType == NetPacketUtil.ETH_TYPE_IPV4 && isDhcpClientRequestFrame(frame)) {
+                handleIpv4(frame);
+                return;
+            }
+            if (lanActive) {
+                lan.enqueueEthernetFrame(frame);
+            }
+            return;
+        }
+
+        // 4. Any other unicast MAC -> direct L2 virtual LAN forwarding over OC Switch/Relay!
+        if (lanActive) {
+            lan.enqueueEthernetFrame(frame);
+        }
+    }
+
+    private static boolean macEquals(byte[] frame, int off, byte[] expected) {
+        if (frame == null || expected == null || frame.length < off + 6 || expected.length < 6) {
+            return false;
+        }
+        return frame[off] == expected[0] && frame[off + 1] == expected[1]
+            && frame[off + 2] == expected[2]
+            && frame[off + 3] == expected[3]
+            && frame[off + 4] == expected[4]
+            && frame[off + 5] == expected[5];
+    }
+
+    private static int extractArpTargetIp(byte[] frame) {
+        if (frame.length < NetPacketUtil.ETH_HEADER_LEN + 28) {
+            return 0;
+        }
+        return NetPacketUtil.getU32(frame, NetPacketUtil.ETH_HEADER_LEN + 24);
+    }
+
+    private static int extractIpv4DstIp(byte[] frame) {
+        if (frame.length < NetPacketUtil.ETH_HEADER_LEN + NetPacketUtil.IPV4_MIN_HEADER_LEN) {
+            return 0;
+        }
+        return NetPacketUtil.getU32(frame, NetPacketUtil.ETH_HEADER_LEN + 16);
+    }
+
+    private boolean isDhcpClientRequestFrame(byte[] frame) {
+        int ipOff = NetPacketUtil.ETH_HEADER_LEN;
+        if (frame.length < ipOff + NetPacketUtil.IPV4_MIN_HEADER_LEN + NetPacketUtil.UDP_HEADER_LEN) {
+            return false;
+        }
+        int verIhl = frame[ipOff] & 0xFF;
+        if ((verIhl >>> 4) != 4) {
+            return false;
+        }
+        int ihl = (verIhl & 0x0F) * 4;
+        if (ihl < NetPacketUtil.IPV4_MIN_HEADER_LEN || frame.length < ipOff + ihl + NetPacketUtil.UDP_HEADER_LEN) {
+            return false;
+        }
+        if ((frame[ipOff + 9] & 0xFF) != NetPacketUtil.IP_PROTO_UDP) {
+            return false;
+        }
+        int dstIp = NetPacketUtil.getU32(frame, ipOff + 16);
+        int dstPort = NetPacketUtil.getU16(frame, ipOff + ihl + 2);
+        return dstPort == DHCP_SERVER_PORT
+            && (dstIp == BROADCAST_IP || dstIp == GATEWAY_IP || dstIp == subnetBroadcastIp);
     }
 
     // -------------------------------------------------------------------------
@@ -820,7 +1062,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         // Per RFC 1812: forwarded packets with TTL <= 1 expire at the gateway -> ICMP Time Exceeded (11/0).
         if (ttl <= 1 && dstIp != GATEWAY_IP
             && dstIp != BROADCAST_IP
-            && dstIp != SUBNET_BROADCAST_IP
+            && dstIp != subnetBroadcastIp
             && dstIp != 0
             && srcIp != 0) {
             boolean isIcmpError = (proto == NetPacketUtil.IP_PROTO_ICMP) && l4Len >= 1
@@ -882,7 +1124,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         }
 
         // Ignore broadcast, unspecified, or loopback-to-guest-self targets
-        if (dstIp == 0 || dstIp == BROADCAST_IP || dstIp == SUBNET_BROADCAST_IP || dstIp == srcIp) {
+        if (dstIp == 0 || dstIp == BROADCAST_IP || dstIp == subnetBroadcastIp || dstIp == srcIp) {
             return;
         }
 
@@ -981,7 +1223,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         int dataLen = udpLen - NetPacketUtil.UDP_HEADER_LEN;
 
         if (dstPort == DHCP_SERVER_PORT
-            && (dstIp == BROADCAST_IP || dstIp == GATEWAY_IP || dstIp == SUBNET_BROADCAST_IP)) {
+            && (dstIp == BROADCAST_IP || dstIp == GATEWAY_IP || dstIp == subnetBroadcastIp)) {
             handleDhcp(frame, dataOff, dataLen);
             return;
         }
@@ -989,7 +1231,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             handleDnsQuery(srcIp, srcPort, frame, dataOff, dataLen);
             return;
         }
-        if (dstIp == GATEWAY_IP || dstIp == BROADCAST_IP || dstIp == SUBNET_BROADCAST_IP || dstIp == 0) {
+        if (dstIp == GATEWAY_IP || dstIp == BROADCAST_IP || dstIp == subnetBroadcastIp || dstIp == 0) {
             return;
         }
         handleOutboundUdp(srcIp, srcPort, dstIp, dstPort, frame, dataOff, dataLen);
@@ -1049,7 +1291,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         if (msgType == DHCP_MSG_DISCOVER) {
             replyType = DHCP_MSG_OFFER;
         } else if (msgType == DHCP_MSG_REQUEST) {
-            if (hasRequestedIp && requestedIp != GUEST_IP && requestedIp != 0) {
+            if (hasRequestedIp && requestedIp != leasedGuestIp && requestedIp != 0) {
                 replyType = DHCP_MSG_NAK;
             } else {
                 replyType = DHCP_MSG_ACK;
@@ -1069,7 +1311,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         NetPacketUtil.putU32(header, 4, xid);
         NetPacketUtil.putU16(header, 10, flags);
         if (replyType != DHCP_MSG_NAK) {
-            NetPacketUtil.putU32(header, 16, GUEST_IP); // yiaddr
+            NetPacketUtil.putU32(header, 16, leasedGuestIp); // yiaddr
         }
         NetPacketUtil.putU32(header, 20, GATEWAY_IP); // siaddr
         System.arraycopy(chaddr, 0, header, 28, 16);
@@ -1090,8 +1332,8 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             out.write(4);
             writeBe32(out, DHCP_LEASE_SECONDS);
 
-            // Option 1: Subnet Mask (255.255.255.0)
-            writeDhcpIpOption(out, 1, SUBNET_MASK);
+            // Option 1: Subnet Mask
+            writeDhcpIpOption(out, 1, subnetMask);
 
             // Option 3: Router (10.0.2.2)
             writeDhcpIpOption(out, 3, GATEWAY_IP);
@@ -1099,8 +1341,8 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             // Option 6: DNS Server (10.0.2.2)
             writeDhcpIpOption(out, 6, GATEWAY_IP);
 
-            // Option 28: Broadcast Address (10.0.2.255)
-            writeDhcpIpOption(out, 28, SUBNET_BROADCAST_IP);
+            // Option 28: Broadcast Address
+            writeDhcpIpOption(out, 28, subnetBroadcastIp);
 
             // Option 26: Interface MTU (1500)
             out.write(26);
@@ -1119,7 +1361,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         byte[] dhcpPayload = out.toByteArray();
         boolean useBroadcast = (flags & 0x8000) != 0 || replyType == DHCP_MSG_NAK;
         byte[] dstMac = useBroadcast ? NetPacketUtil.BROADCAST_MAC : clientMac;
-        int dstIp = useBroadcast ? BROADCAST_IP : GUEST_IP;
+        int dstIp = useBroadcast ? BROADCAST_IP : leasedGuestIp;
 
         enqueueRxFrame(
             NetPacketUtil.buildUdpFrame(
@@ -1204,6 +1446,10 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             sendDnsReply(guestIp, guestPort, txId, queryFlags, DNS_RCODE_NOERROR, questionBytes, null);
             return;
         }
+        // Local in-game .oc DNS (never touches host DNS; works even when real internet is disabled).
+        if (tryHandleLocalOcDns(guestIp, guestPort, txId, queryFlags, hostname, qtype, questionBytes)) {
+            return;
+        }
         if (!policy.isDnsAllowed(hostname)) {
             sendDnsReply(guestIp, guestPort, txId, queryFlags, DNS_RCODE_REFUSED, questionBytes, null);
             return;
@@ -1235,6 +1481,63 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         } catch (RejectedExecutionException e) {
             sendDnsReply(guestIp, guestPort, txId, queryFlags, DNS_RCODE_SERVFAIL, questionBytes, null);
         }
+    }
+
+    private boolean tryHandleLocalOcDns(int guestIp, int guestPort, int txId, int queryFlags, String hostname,
+        int qtype, byte[] questionBytes) {
+        if (hostname == null) {
+            return false;
+        }
+        OcVmNetEndpoint lan = this.lanEndpoint;
+        OcModemBridge bridge = this.modemBridge;
+        if (lan == null && bridge == null) {
+            return false;
+        }
+        String lower = hostname.trim()
+            .toLowerCase(Locale.ROOT);
+        while (lower.endsWith(".")) {
+            lower = lower.substring(0, lower.length() - 1);
+        }
+        boolean isOcDomain = lower.endsWith(".oc") && lower.length() > 3;
+        boolean isModemLanAlias = "oc-modem.lan".equals(lower);
+        if (!isOcDomain && !isModemLanAlias) {
+            return false;
+        }
+
+        int resolvedIp = 0;
+        if ("oc-modem.oc".equals(lower) || isModemLanAlias) {
+            if (bridge != null) {
+                resolvedIp = OC_MODEM_BRIDGE_IP;
+            }
+        } else if ("gateway.oc".equals(lower)) {
+            resolvedIp = GATEWAY_IP;
+        } else {
+            String label = lower.substring(0, lower.length() - 3);
+            if ("self".equals(label)) {
+                resolvedIp = leasedGuestIp;
+            } else if (lan != null) {
+                String ownAddr = lan.getLocalAddress();
+                if (ownAddr != null && label.length() >= 4
+                    && ownAddr.toLowerCase(Locale.ROOT)
+                        .startsWith(label)) {
+                    resolvedIp = leasedGuestIp;
+                } else {
+                    resolvedIp = lan.resolvePeerIp(label);
+                }
+            }
+        }
+
+        if (resolvedIp == 0) {
+            sendDnsReply(guestIp, guestPort, txId, queryFlags, DNS_RCODE_NXDOMAIN, questionBytes, null);
+            return true;
+        }
+        if (qtype == DNS_TYPE_A || qtype == DNS_TYPE_ANY) {
+            List<InetAddress> ans = Collections.singletonList(NetPacketUtil.intToInetAddress(resolvedIp));
+            sendDnsReply(guestIp, guestPort, txId, queryFlags, DNS_RCODE_NOERROR, questionBytes, ans);
+        } else {
+            sendDnsReply(guestIp, guestPort, txId, queryFlags, DNS_RCODE_NOERROR, questionBytes, null);
+        }
+        return true;
     }
 
     private void resolveDnsAsync(long epoch, int guestIp, int guestPort, byte[] dstMac, int txId, int queryFlags,
@@ -2385,6 +2688,10 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
         rxQueue.clear();
         rxQueueSize.set(0);
         ipToHostname.clear();
+        OcModemBridge bridge = this.modemBridge;
+        if (bridge != null) {
+            bridge.reset(false);
+        }
     }
 
     @Override

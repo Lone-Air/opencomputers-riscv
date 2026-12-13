@@ -1,5 +1,6 @@
 package com.ocriscv.optical.net;
 
+import com.ocriscv.audio.AudioPackets;
 import com.ocriscv.display.ScreenT4Packets;
 import com.ocriscv.storage.net.PacketDataDownloaderAction;
 import com.ocriscv.storage.net.PacketDataDownloaderSync;
@@ -54,5 +55,6 @@ public final class OcRiscVNetwork {
             PacketDataDownloaderSync.class,
             PACKET_ID_DATA_DOWNLOADER_SYNC,
             Side.CLIENT);
+        AudioPackets.registerMessages(INSTANCE);
     }
 }

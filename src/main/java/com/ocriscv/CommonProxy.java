@@ -4,6 +4,8 @@ import java.util.List;
 
 import net.minecraft.entity.player.EntityPlayer;
 
+import com.ocriscv.audio.PacketAudioMicControl;
+import com.ocriscv.audio.PacketAudioStream;
 import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.optical.TileEntityOpticalBurner;
 import com.ocriscv.optical.TileEntityOpticalDiscMaker;
@@ -27,6 +29,14 @@ public class CommonProxy {
      */
     public void registerRenderers() {
         // No-op on dedicated server.
+    }
+
+    /**
+     * Returns the registered {@code ISimpleBlockRenderingHandler} render ID for
+     * {@code BlockNetworkConduit} ({@code -1} on dedicated servers).
+     */
+    public int getNetworkConduitRenderId() {
+        return -1;
     }
 
     /**
@@ -94,6 +104,16 @@ public class CommonProxy {
      * dedicated servers).
      */
     public void onScreenT4Unloaded(TileEntityScreenT4 screen) {
+        // No-op on dedicated server.
+    }
+
+    /** Handles an incoming S-&gt;C {@link PacketAudioStream} packet on the client (no-op on dedicated servers). */
+    public void handleAudioStreamPacket(PacketAudioStream packet) {
+        // No-op on dedicated server.
+    }
+
+    /** Handles an incoming S-&gt;C {@link PacketAudioMicControl} beacon on the client (no-op on dedicated servers). */
+    public void handleAudioMicControlPacket(PacketAudioMicControl packet) {
         // No-op on dedicated server.
     }
 }

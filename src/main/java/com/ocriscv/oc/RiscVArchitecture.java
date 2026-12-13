@@ -24,6 +24,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.locks.LockSupport;
@@ -41,6 +42,9 @@ import net.minecraft.world.gen.ChunkProviderServer;
 
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
+import com.ocriscv.audio.AudioHostChannel;
+import com.ocriscv.audio.AudioServerManager;
+import com.ocriscv.audio.SoundCardEnvironment;
 import com.ocriscv.cpu.CsrFile;
 import com.ocriscv.cpu.ElfLoader;
 import com.ocriscv.cpu.NativeCpuBridge;
@@ -56,7 +60,10 @@ import com.ocriscv.display.ScreenT4Buffer;
 import com.ocriscv.display.ScreenT4DirectSwapchain;
 import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.firmware.UefiFirmware;
+import com.ocriscv.net.NetPacketUtil;
 import com.ocriscv.net.OcInternetAccessPolicy;
+import com.ocriscv.net.OcModemBridge;
+import com.ocriscv.net.OcVmNetEndpoint;
 import com.ocriscv.net.UserModeNetStack;
 import com.ocriscv.optical.DiscMediaType;
 import com.ocriscv.optical.Iso9660FileSystem;
@@ -83,6 +90,7 @@ import com.ocriscv.platform.SbiHandler;
 import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.platform.SysconDevice;
 import com.ocriscv.platform.Uart16550Device;
+import com.ocriscv.platform.UsbAudioDevice;
 import com.ocriscv.platform.UsbMassStorageDevice;
 import com.ocriscv.platform.VirtioBlockDevice;
 import com.ocriscv.platform.VirtioPciBlockDevice;
@@ -90,6 +98,7 @@ import com.ocriscv.platform.VirtioConsoleDevice;
 import com.ocriscv.platform.VirtioGfxChannelDevice;
 import com.ocriscv.platform.VirtioGpuDevice;
 import com.ocriscv.platform.VirtioInputDevice;
+import com.ocriscv.platform.VirtioSoundDevice;
 import com.ocriscv.platform.VirtioNetDevice;
 import com.ocriscv.platform.VirtioOcBridgeDevice;
 import com.ocriscv.platform.VirtioScsiDevice;
@@ -373,6 +382,51 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
+    /** Thread-safe snapshot of a running RISC-V VM's virtual network identity and link status. */
+    public static final class NetworkDiagnostics {
+
+        private final String mac;
+        private final String lanIp;
+        private final String ocNetUuid;
+        private final boolean linkUp;
+        private final boolean lanActive;
+        private final boolean externalActive;
+
+        public NetworkDiagnostics(String mac, String lanIp, String ocNetUuid, boolean linkUp, boolean lanActive,
+            boolean externalActive) {
+            this.mac = mac;
+            this.lanIp = lanIp;
+            this.ocNetUuid = ocNetUuid;
+            this.linkUp = linkUp;
+            this.lanActive = lanActive;
+            this.externalActive = externalActive;
+        }
+
+        public String getMac() {
+            return mac;
+        }
+
+        public String getLanIp() {
+            return lanIp;
+        }
+
+        public String getOcNetUuid() {
+            return ocNetUuid;
+        }
+
+        public boolean isLinkUp() {
+            return linkUp;
+        }
+
+        public boolean isLanActive() {
+            return lanActive;
+        }
+
+        public boolean isExternalActive() {
+            return externalActive;
+        }
+    }
+
     /** Weak identity key so {@link Machine} lookup never invokes proxy {@code hashCode()}/{@code equals()}. */
     private static final class MachineIdentityKey extends WeakReference<Machine> {
 
@@ -409,6 +463,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private static final ReferenceQueue<Machine> ACTIVE_ARCH_QUEUE = new ReferenceQueue<Machine>();
     private static final Map<MachineIdentityKey, RiscVArchitecture> ACTIVE_ARCHITECTURES = new HashMap<MachineIdentityKey, RiscVArchitecture>();
+    private static final ConcurrentLinkedQueue<OcVmNetEndpoint> PENDING_DETACH_ENDPOINTS = new ConcurrentLinkedQueue<OcVmNetEndpoint>();
     private static final int TELEMETRY_WINDOW = 8;
     private static final int DUTY_WINDOW = 16;
     /** Minimum instructions in a slice to qualify as an active busy slice for active MIPS reporting. */
@@ -560,6 +615,51 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     continue;
                 }
                 arch.drainOcBridgeOnServerThread();
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * Detaches any muted {@link OcVmNetEndpoint} instances whose owning VM closed or rebooted on an
+     * OpenComputers worker thread, strictly on the Minecraft Server Thread.
+     */
+    public static void clearPendingDetachEndpoints() {
+        OcVmNetEndpoint ep;
+        while ((ep = PENDING_DETACH_ENDPOINTS.poll()) != null) {
+            try {
+                ep.detach(false);
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    /**
+     * Drains queued outbound in-game virtual LAN and OC modem packets across all active running
+     * Linux RISC-V machines strictly on the Minecraft Server Thread ({@code ServerTickEvent.Phase.END}).
+     */
+    public static void drainAllVmNetEndpointsOnServerThread() {
+        clearPendingDetachEndpoints();
+        List<RiscVArchitecture> snapshot;
+        synchronized (ACTIVE_ARCHITECTURES) {
+            expungeStaleArchitecturesLocked();
+            if (ACTIVE_ARCHITECTURES.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<RiscVArchitecture>(ACTIVE_ARCHITECTURES.values());
+        }
+        for (int i = 0; i < snapshot.size(); i++) {
+            RiscVArchitecture arch = snapshot.get(i);
+            if (arch == null || !arch.linuxMode || arch.virtioNet == null) {
+                continue;
+            }
+            Machine m = arch.machine;
+            if (m == null) {
+                continue;
+            }
+            try {
+                if (!safeMachineIsRunning(m) || safeMachineIsPaused(m)) {
+                    continue;
+                }
+                arch.drainVmNetEndpointOnServerThread();
             } catch (Throwable ignored) {}
         }
     }
@@ -1029,9 +1129,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private int scsiFloppyFlushTickCounter;
     private VirtioNetDevice virtioNet;
     private volatile OcInternetAccessPolicy activeNetPolicy;
+    private volatile OcVmNetEndpoint vmNetEndpoint;
+    private NBTTagCompound pendingVmNetEndpointState;
     private volatile boolean netPolicySyncDirty;
     private boolean netPolicySyncedOnce;
     private boolean lastInternetCardPresent;
+    private boolean lastLanAllowed;
     private volatile boolean peripheralSyncDirty;
     private volatile boolean screenT4TopologyDirty;
     private NBTTagCompound pendingVirtioNetState;
@@ -1066,6 +1169,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private volatile GraphicsAcceleratorEnvironment attachedGfxAccelEnv;
     private VirtioOcBridgeDevice virtioOcBridge;
     private volatile OcBridgeEnvironment attachedOcBridgeEnv;
+    private volatile AudioHostChannel audioHostChannel;
+    private volatile UsbAudioDevice usbAudioDevice;
+    private volatile VirtioSoundDevice virtioSoundDevice;
+    private volatile SoundCardEnvironment attachedSoundCardEnv;
+    private volatile UUID registeredAudioHostUuid;
+    /** Maximum hart-0 WFI park duration (~1 ms) while virtual audio playback or capture is active. */
+    private static final long AUDIO_ACTIVE_WFI_CAP_NANOS = 1_000_000L;
     private static final int DIRECT_BACKEND_NONE = 0;
     private static final int DIRECT_BACKEND_GFX_ACCEL = 1;
     private static final int DIRECT_BACKEND_VIRTIO_GPU = 2;
@@ -1357,14 +1467,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.decoupledCpuModeOverride = enabled;
     }
 
-    interface UartTxObserver {
+    public interface UartTxObserver {
 
         void onUartTx(byte[] bytes);
     }
 
     private volatile UartTxObserver uartTxObserver;
 
-    void setUartTxObserverForTest(UartTxObserver observer) {
+    public void setUartTxObserverForTest(UartTxObserver observer) {
         this.uartTxObserver = observer;
     }
 
@@ -1452,8 +1562,36 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return virtioNet;
     }
 
+    public OcVmNetEndpoint getVmNetEndpoint() {
+        return vmNetEndpoint;
+    }
+
     public boolean isVirtioNetAttached() {
         return virtioNet != null && virtioNet.isLinkUp();
+    }
+
+    /**
+     * Returns live virtual network telemetry (MAC, LAN IP, OC Net UUID, Link status) for Analyzer
+     * display, or {@code null} when this VM has no attached VirtIO-Net controller (e.g. M-mode BIOS).
+     */
+    public NetworkDiagnostics getNetworkDiagnostics() {
+        VirtioNetDevice net = this.virtioNet;
+        if (net == null) {
+            return null;
+        }
+        String macStr = OcModemBridge.formatMac(net.getMacAddress());
+        String ipStr = NetPacketUtil.ipv4IntToString(UserModeNetStack.GUEST_IP);
+        boolean extActive = false;
+        VirtioNetDevice.NetBackend b = net.getBackend();
+        if (b instanceof UserModeNetStack) {
+            UserModeNetStack stack = (UserModeNetStack) b;
+            ipStr = NetPacketUtil.ipv4IntToString(stack.getLeasedGuestIp());
+            extActive = stack.isExternalAccessActive();
+        }
+        OcVmNetEndpoint ep = this.vmNetEndpoint;
+        String ocUuid = (ep != null) ? ep.getLocalAddress() : null;
+        boolean lanActive = (ep != null && ep.isActive());
+        return new NetworkDiagnostics(macStr, ipStr, ocUuid, net.isLinkUp(), lanActive, extActive);
     }
 
     public FramebufferDevice getFramebuffer() {
@@ -1529,6 +1667,22 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     public boolean hasOcBridge() {
         return virtioOcBridge != null && virtioOcBridge.isPortAvailable();
+    }
+
+    public AudioHostChannel getAudioHostChannel() {
+        return audioHostChannel;
+    }
+
+    public UsbAudioDevice getUsbAudioDevice() {
+        return usbAudioDevice;
+    }
+
+    public VirtioSoundDevice getVirtioSoundDevice() {
+        return virtioSoundDevice;
+    }
+
+    public boolean hasSoundCardAudio() {
+        return audioHostChannel != null && (usbAudioDevice != null || virtioSoundDevice != null);
     }
 
     public TileEntityScreenT4 getAttachedScreenT4() {
@@ -2247,6 +2401,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     if (!session.hasHartPendingWakeupIrq(callingHart) && !stopAllHartsRequested) {
                         long parkNanos = (clint != null) ? clint.nextDeadlineNanos(callingHart, WFI_MAX_PARK_NANOS)
                             : WFI_MAX_PARK_NANOS;
+                        parkNanos = capWfiParkNanosForAudio(callingHart, parkNanos);
                         if (parkNanos > 0L) {
                             parkHartSafely(callingHart, parkNanos);
                         }
@@ -2429,6 +2584,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         detachEdk2Devices(false);
         closeNativeSession();
         detachOcBridge();
+        detachAudioDevices(false);
         closeVirtioBlocks();
         resetTelemetry();
         this.pendingVirtioInputFlush = false;
@@ -2612,6 +2768,20 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private void closeVirtioNet() {
+        closeVirtioNet(false);
+    }
+
+    private void closeVirtioNet(boolean onServerThread) {
+        OcVmNetEndpoint ep = this.vmNetEndpoint;
+        if (ep != null) {
+            this.vmNetEndpoint = null;
+            if (onServerThread) {
+                ep.detach(false);
+            } else {
+                ep.muteImmediate(false);
+                PENDING_DETACH_ENDPOINTS.offer(ep);
+            }
+        }
         if (virtioNet != null) {
             virtioNet.close();
             virtioNet = null;
@@ -2620,7 +2790,57 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         netPolicySyncDirty = false;
         netPolicySyncedOnce = false;
         lastInternetCardPresent = false;
+        lastLanAllowed = false;
         pendingVirtioNetState = null;
+        pendingVmNetEndpointState = null;
+    }
+
+    private String resolveVmIdentitySeed() {
+        if (machine == null || machine.node() == null) {
+            return null;
+        }
+        String addr = machine.node()
+            .address();
+        return (addr != null && !addr.isEmpty()) ? addr : null;
+    }
+
+    private UserModeNetStack createAndWireNetStack(OcInternetAccessPolicy effectivePolicy, boolean allowServerAttach) {
+        String seed = resolveVmIdentitySeed();
+        byte[] vmMac = (seed != null) ? UserModeNetStack.deriveVmMac(seed) : VirtioNetDevice.DEFAULT_MAC;
+        int leasedIp = (seed != null) ? UserModeNetStack.deriveVmLanIp(seed) : UserModeNetStack.GUEST_IP;
+        int subnetMask = (seed != null) ? UserModeNetStack.LAN_SUBNET_MASK : UserModeNetStack.SUBNET_MASK;
+        final UserModeNetStack netStack = new UserModeNetStack(effectivePolicy, vmMac, leasedIp, subnetMask, null, null);
+        Runnable wakeVcpu = new Runnable() {
+
+            @Override
+            public void run() {
+                RiscVArchitecture.this.pendingVirtioInputFlush = true;
+                unparkHart(0);
+            }
+        };
+        OcVmNetEndpoint ep = new OcVmNetEndpoint(new OcVmNetEndpoint.EthRxSink() {
+
+            @Override
+            public void onLanEthFrameReceived(byte[] rawEthFrame) {
+                netStack.enqueueLanRxFrame(rawEthFrame);
+            }
+        }, wakeVcpu);
+        if (pendingVmNetEndpointState != null) {
+            ep.load(pendingVmNetEndpointState);
+            pendingVmNetEndpointState = null;
+        }
+        netStack.attachVirtualLan(ep, wakeVcpu);
+        this.vmNetEndpoint = ep;
+        boolean wantLan = OcInternetAccessPolicy.hasInternetCard(machine) && OcRiscVConfig.enableInGameVirtualLan;
+        if (allowServerAttach) {
+            if (wantLan) {
+                ep.attachToMachine(machine);
+            }
+            this.lastLanAllowed = wantLan;
+        } else {
+            this.netPolicySyncDirty = true;
+        }
+        return netStack;
     }
 
     private void tryRestorePendingVirtioNet(boolean allowComponentProbe) {
@@ -2634,16 +2854,24 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 if (allowComponentProbe) {
                     netPolicy.probeInternetComponent();
                 }
-                boolean allowed = netPolicy.isNetworkingEnabled();
-                UserModeNetStack netStack = new UserModeNetStack(netPolicy, VirtioNetDevice.DEFAULT_MAC);
-                netStack.setExternalAccessActive(allowed);
+                boolean cardPresent = OcInternetAccessPolicy.hasInternetCard(machine);
+                boolean externalAllowed = netPolicy.isNetworkingEnabled();
+                boolean lanAllowed = cardPresent && OcRiscVConfig.enableInGameVirtualLan;
+                boolean effectiveLinkUp = externalAllowed || lanAllowed;
+                UserModeNetStack netStack = createAndWireNetStack(netPolicy, allowComponentProbe);
+                netStack.setExternalAccessActive(externalAllowed);
                 this.activeNetPolicy = netPolicy;
-                this.virtioNet = new VirtioNetDevice(cpu.getRam(), plic, netStack, VirtioNetDevice.DEFAULT_MAC);
+                this.virtioNet = new VirtioNetDevice(cpu.getRam(), plic, netStack, netStack.getGuestMac());
                 physicalBus.registerDevice(this.virtioNet);
                 this.virtioNet.load(saved);
-                this.virtioNet.initLinkUp(allowed);
+                netStack.setGuestMac(this.virtioNet.getMacAddress());
+                this.virtioNet.initLinkUp(effectiveLinkUp);
             } else {
                 this.virtioNet.load(saved);
+                VirtioNetDevice.NetBackend b = this.virtioNet.getBackend();
+                if (b instanceof UserModeNetStack) {
+                    ((UserModeNetStack) b).setGuestMac(this.virtioNet.getMacAddress());
+                }
             }
             pendingVirtioNetState = null;
             this.netPolicySyncDirty = true;
@@ -2661,13 +2889,35 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     this.activeNetPolicy = policy;
                 }
             }
+            boolean cardPresent = OcInternetAccessPolicy.hasInternetCard(machine);
+            boolean externalAllowed = false;
             if (policy != null) {
                 policy.probeInternetComponent();
-                boolean allowed = policy.isNetworkingEnabled();
-                if (allowed != virtioNet.isLinkUp()) {
-                    virtioNet.setExternalAccessEnabled(allowed, false);
-                    flushVirtioNetAndIrq(virtioNet);
+                externalAllowed = policy.isNetworkingEnabled();
+            }
+            boolean lanAllowed = cardPresent && OcRiscVConfig.enableInGameVirtualLan;
+            OcVmNetEndpoint ep = this.vmNetEndpoint;
+            if (ep != null) {
+                if (lanAllowed) {
+                    ep.attachToMachine(machine);
+                } else if (ep.isActive()) {
+                    ep.detach(true);
                 }
+            }
+            boolean effectiveLinkUp = externalAllowed || lanAllowed;
+            if (effectiveLinkUp != virtioNet.isLinkUp()) {
+                if (!effectiveLinkUp) {
+                    virtioNet.setExternalAccessEnabled(false, false);
+                } else if (externalAllowed) {
+                    virtioNet.setExternalAccessEnabled(true, false);
+                } else {
+                    virtioNet.setLinkUp(true);
+                    VirtioNetDevice.NetBackend b = virtioNet.getBackend();
+                    if (b instanceof UserModeNetStack) {
+                        ((UserModeNetStack) b).setExternalAccessActive(false);
+                    }
+                }
+                flushVirtioNetAndIrq(virtioNet);
             }
         }
     }
@@ -2702,9 +2952,23 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (virtioGfxChannel != null) {
             virtioGfxChannel.poll();
         }
+        VirtioSoundDevice vsnd = this.virtioSoundDevice;
+        if (vsnd != null) {
+            vsnd.poll();
+        }
         if (goldfishRtc != null) {
             goldfishRtc.tick();
         }
+    }
+
+    private long capWfiParkNanosForAudio(int hartId, long parkNanos) {
+        if (hartId == 0 && parkNanos > AUDIO_ACTIVE_WFI_CAP_NANOS) {
+            AudioHostChannel audio = this.audioHostChannel;
+            if (audio != null && (audio.isPlaybackActive() || audio.isCaptureActive())) {
+                return AUDIO_ACTIVE_WFI_CAP_NANOS;
+            }
+        }
+        return parkNanos;
     }
 
     /**
@@ -2990,6 +3254,132 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 env.bindRuntimeDevice(bridge);
             }
         }
+    }
+
+    private boolean hasSoundCardComponent() {
+        return !findComponentsOfType(SoundCardEnvironment.COMPONENT_NAME).isEmpty();
+    }
+
+    private SoundCardEnvironment findSoundCardEnvironment() {
+        List<String> addrs = findComponentsOfType(SoundCardEnvironment.COMPONENT_NAME);
+        for (int i = 0; i < addrs.size(); i++) {
+            Component comp = findVisibleComponent(addrs.get(i));
+            if (comp != null && comp.host() instanceof SoundCardEnvironment) {
+                return (SoundCardEnvironment) comp.host();
+            }
+        }
+        return null;
+    }
+
+    private UUID resolveAudioHostUuid(SoundCardEnvironment env) {
+        if (env != null) {
+            return env.getAudioNodeUuid();
+        }
+        String addr = resolveMachineAddress();
+        if (addr != null && !addr.isEmpty()) {
+            try {
+                return UUID.fromString(addr);
+            } catch (IllegalArgumentException ignored) {
+                return UUID.nameUUIDFromBytes(("ocriscv:audio:" + addr).getBytes(StandardCharsets.UTF_8));
+            }
+        }
+        return UUID.randomUUID();
+    }
+
+    private void registerAudioHostWithServerManager(AudioHostChannel ch, SoundCardEnvironment env) {
+        if (ch == null) {
+            return;
+        }
+        UUID uuid = resolveAudioHostUuid(env);
+        int dimId = 0;
+        double hx = 0.0D;
+        double hy = 0.0D;
+        double hz = 0.0D;
+        if (env != null && env.getHost() != null) {
+            hx = env.getHost().xPosition();
+            hy = env.getHost().yPosition();
+            hz = env.getHost().zPosition();
+            World w = env.getHost().world();
+            if (w != null && w.provider != null) {
+                dimId = w.provider.dimensionId;
+            }
+        } else if (machine != null && machine.host() != null) {
+            hx = machine.host().xPosition();
+            hy = machine.host().yPosition();
+            hz = machine.host().zPosition();
+            World w = machine.host().world();
+            if (w != null && w.provider != null) {
+                dimId = w.provider.dimensionId;
+            }
+        }
+        UUID prevUuid = this.registeredAudioHostUuid;
+        if (prevUuid != null && !prevUuid.equals(uuid)) {
+            AudioServerManager.unregisterHost(prevUuid);
+        }
+        this.registeredAudioHostUuid = uuid;
+        AudioServerManager.registerHost(uuid, ch, env, dimId, hx, hy, hz);
+    }
+
+    private void detachAudioDevices(boolean emitUsbEventNow) {
+        UUID prevUuid = this.registeredAudioHostUuid;
+        this.registeredAudioHostUuid = null;
+        if (prevUuid != null) {
+            AudioServerManager.unregisterHost(prevUuid);
+        }
+        SoundCardEnvironment prevEnv = this.attachedSoundCardEnv;
+        this.attachedSoundCardEnv = null;
+        if (prevEnv != null) {
+            prevEnv.unbindRuntimeDevices();
+        }
+        XhciUsbPciDevice xhci = this.xhciUsb;
+        UsbAudioDevice prevUsb = this.usbAudioDevice;
+        this.usbAudioDevice = null;
+        if (xhci != null && prevUsb != null) {
+            xhci.detachAudioDevice(emitUsbEventNow);
+        }
+        VirtioSoundDevice prevVsnd = this.virtioSoundDevice;
+        this.virtioSoundDevice = null;
+        if (prevVsnd != null) {
+            prevVsnd.close();
+        }
+        AudioHostChannel prevCh = this.audioHostChannel;
+        this.audioHostChannel = null;
+        if (prevCh != null) {
+            prevCh.close();
+        }
+    }
+
+    private void attachAudioIfPresent(boolean emitUsbEventNow) {
+        detachAudioDevices(false);
+        if (cpu == null || physicalBus == null || plic == null) {
+            return;
+        }
+        if (!hasSoundCardComponent()) {
+            return;
+        }
+        AudioHostChannel ch = new AudioHostChannel();
+        this.audioHostChannel = ch;
+        SoundCardEnvironment env = findSoundCardEnvironment();
+        this.attachedSoundCardEnv = env;
+
+        XhciUsbPciDevice xhci = this.xhciUsb;
+        if (this.pciHost != null && xhci != null) {
+            // EDK II / PCIe mode: UAC 1.0 USB Audio on xHCI Port 3 (ZERO VirtIO-Sound duplicate!)
+            UsbAudioDevice usb = new UsbAudioDevice(ch);
+            this.usbAudioDevice = usb;
+            this.virtioSoundDevice = null;
+            xhci.attachAudioDevice(usb, emitUsbEventNow);
+        } else {
+            // Non-PCI direct-boot / built-in UEFI Linux mode: VirtIO-Sound MMIO fallback
+            VirtioSoundDevice vsnd = new VirtioSoundDevice(cpu.getRam(), plic, ch);
+            this.virtioSoundDevice = vsnd;
+            this.usbAudioDevice = null;
+            physicalBus.registerDevice(vsnd);
+        }
+        if (env != null) {
+            env.bindRuntimeDevices(ch, this.usbAudioDevice, this.virtioSoundDevice);
+        }
+        registerAudioHostWithServerManager(ch, env);
     }
 
     /**
@@ -4378,7 +4768,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private void closeVirtioBlocks() {
-        closeVirtioNet();
+        closeVirtioBlocks(false);
+    }
+
+    private void closeVirtioBlocks(boolean onServerThread) {
+        closeVirtioNet(onServerThread);
         closeVirtioScsi();
         List<VirtioBlockDevice> toClose;
         synchronized (diskAttachmentLock) {
@@ -4443,7 +4837,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         detachEdk2Devices(false);
         closeNativeSession();
         detachOcBridge();
-        closeVirtioBlocks();
+        detachAudioDevices(false);
+        closeVirtioBlocks(true);
         disposeAllValues();
         resetTelemetry();
         updateExecutionModeState(ExecutionMode.JAVA_INTERPRETER, "machine closed");
@@ -5342,6 +5737,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         && !(hartId == 0 && pendingVirtioInputFlush)) {
                         long parkNanos = (clint != null) ? clint.nextDeadlineNanos(hartId, WFI_MAX_PARK_NANOS)
                             : WFI_MAX_PARK_NANOS;
+                        parkNanos = capWfiParkNanosForAudio(hartId, parkNanos);
                         if (parkNanos > 0L) {
                             parkHartSafely(hartId, parkNanos);
                             session.pollHartAsyncSelf(hartId);
@@ -5565,7 +5961,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         break;
                     }
                     case NativeCpuBridge.EXIT_WFI: {
-                        if (pendingVirtioInputFlush) {
+                        AudioHostChannel activeAudio = this.audioHostChannel;
+                        if (pendingVirtioInputFlush
+                            || (activeAudio != null
+                                && (activeAudio.isPlaybackActive() || activeAudio.isCaptureActive()))) {
                             pollVirtioNet();
                             long plicPending = plic.getPendingMipBitsForHart(0);
                             long plicClear = (CsrFile.MIP_MEIP | CsrFile.MIP_SEIP) & ~plicPending;
@@ -6364,6 +6763,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         this.pendingConsoleResolutionSync = true;
                     }
                 } else if (OcBridgeEnvironment.COMPONENT_NAME.equals(compType)) {
+                    this.peripheralSyncDirty = true;
+                } else if (SoundCardEnvironment.COMPONENT_NAME.equals(compType)) {
                     this.peripheralSyncDirty = true;
                 } else if ("filesystem".equals(compType) || "drive".equals(compType)
                     || "disk_drive".equals(compType)
@@ -8923,6 +9324,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 detachEdk2Devices(false);
                 detachScreenT4Display(true);
                 detachOcBridge();
+                detachAudioDevices(false);
                 closeVirtioNet();
                 closeBackendsQuietly(scan.backends);
                 closeInitialScsiTargetsQuietly(scan.scsiTargets);
@@ -8943,6 +9345,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             } catch (IllegalArgumentException e) {
                 detachScreenT4Display(true);
                 detachOcBridge();
+                detachAudioDevices(false);
                 closeVirtioNet();
                 closeBackendsQuietly(scan.backends);
                 closeInitialScsiTargetsQuietly(scan.scsiTargets);
@@ -8967,6 +9370,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         } catch (IllegalArgumentException e) {
             detachScreenT4Display(true);
             detachOcBridge();
+            detachAudioDevices(false);
             closeVirtioNet();
             closeBackendsQuietly(scan.backends);
             closeInitialScsiTargetsQuietly(scan.scsiTargets);
@@ -8980,12 +9384,18 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return;
         }
         OcInternetAccessPolicy effectivePolicy = (netPolicy != null) ? netPolicy : createInternetAccessPolicy();
-        boolean initialAllowed = effectivePolicy.isNetworkingEnabled();
-        UserModeNetStack netStack = new UserModeNetStack(effectivePolicy, VirtioNetDevice.DEFAULT_MAC);
-        netStack.setExternalAccessActive(initialAllowed);
-        VirtioNetDevice net = new VirtioNetDevice(cpu.getRam(), plic, netStack, VirtioNetDevice.DEFAULT_MAC);
-        net.initLinkUp(initialAllowed);
+        boolean cardPresent = OcInternetAccessPolicy.hasInternetCard(machine);
+        boolean externalAllowed = effectivePolicy.isNetworkingEnabled();
+        boolean lanAllowed = cardPresent && OcRiscVConfig.enableInGameVirtualLan;
+        boolean effectiveLinkUp = externalAllowed || lanAllowed;
+        // Defer OC network graph attach strictly to the MC server thread (drainVmNetEndpointOnServerThread).
+        UserModeNetStack netStack = createAndWireNetStack(effectivePolicy, false);
+        netStack.setExternalAccessActive(externalAllowed);
+        VirtioNetDevice net = new VirtioNetDevice(cpu.getRam(), plic, netStack, netStack.getGuestMac());
+        net.initLinkUp(effectiveLinkUp);
         this.activeNetPolicy = effectivePolicy;
+        this.lastInternetCardPresent = cardPresent;
+        this.lastLanAllowed = lanAllowed;
         this.virtioNet = net;
         physicalBus.registerDevice(net);
     }
@@ -9191,6 +9601,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         attachScreenT4Display(gatedScreenT4);
         attachGraphicsAcceleratorIfPresent(gatedScreenT4);
         attachOcBridgeIfPresent();
+        attachAudioIfPresent(false);
 
         syscon.reset();
         clint.reset();
@@ -9279,7 +9690,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             .setVirtioGpuEnabled(exposeVirtioGpu)
             .setGfxAccelEnabled(this.gfxAccel != null)
             .setOcBridgeEnabled(this.virtioOcBridge != null)
-            .setVirtioScsiEnabled(this.virtioScsi != null);
+            .setVirtioScsiEnabled(this.virtioScsi != null)
+            .setVirtioSoundEnabled(this.virtioSoundDevice != null && this.pciHost == null);
         if (this.framebuffer != null) {
             dtbCfg.setFramebuffer(
                 this.framebuffer.getBaseAddress(),
@@ -9360,6 +9772,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         attachScreenT4Display(gatedScreenT4);
         attachGraphicsAcceleratorIfPresent(gatedScreenT4);
         attachOcBridgeIfPresent();
+        attachAudioIfPresent(false);
         syscon.reset();
         clint.reset();
         plic.reset();
@@ -9385,6 +9798,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         DeviceTreeBuilder.setThreadDefaultGfxAccel(this.gfxAccel != null);
         DeviceTreeBuilder.setThreadDefaultOcBridge(this.virtioOcBridge != null);
         DeviceTreeBuilder.setThreadDefaultVirtioScsi(this.virtioScsi != null);
+        DeviceTreeBuilder.setThreadDefaultVirtioSound(this.virtioSoundDevice != null);
         try {
             this.uefiFirmware = UefiFirmware.boot(
                 candidate,
@@ -9402,6 +9816,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 this.virtioGpu != null,
                 exposeGop);
         } finally {
+            DeviceTreeBuilder.setThreadDefaultVirtioSound(false);
             DeviceTreeBuilder.setThreadDefaultVirtioScsi(false);
             DeviceTreeBuilder.setThreadDefaultOcBridge(false);
             DeviceTreeBuilder.setThreadDefaultGfxAccel(false);
@@ -9451,6 +9866,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         attachScreenT4Display(gatedScreenT4);
         attachGraphicsAcceleratorIfPresent(gatedScreenT4);
         attachOcBridgeIfPresent();
+        attachAudioIfPresent(false);
         syscon.reset();
         clint.reset();
         plic.reset();
@@ -9469,6 +9885,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         DeviceTreeBuilder.setThreadDefaultGfxAccel(this.gfxAccel != null);
         DeviceTreeBuilder.setThreadDefaultOcBridge(this.virtioOcBridge != null);
         DeviceTreeBuilder.setThreadDefaultVirtioScsi(this.virtioScsi != null);
+        DeviceTreeBuilder.setThreadDefaultVirtioSound(this.virtioSoundDevice != null);
         boolean inputEnabled = (this.virtioInput != null || this.virtioInputPointer != null);
         if (this.framebuffer != null || inputEnabled || this.virtioGpu != null) {
             long fbBase = (this.framebuffer != null) ? this.framebuffer.getBaseAddress() : 0L;
@@ -9480,6 +9897,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             LinuxBootLoader.loadLinux(cfg, cpu);
         } finally {
             DeviceTreeBuilder.clearThreadDefaultDisplay();
+            DeviceTreeBuilder.setThreadDefaultVirtioSound(false);
             DeviceTreeBuilder.setThreadDefaultVirtioScsi(false);
             DeviceTreeBuilder.setThreadDefaultOcBridge(false);
             DeviceTreeBuilder.setThreadDefaultGfxAccel(false);
@@ -9623,31 +10041,74 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return;
         }
         boolean cardPresent = OcInternetAccessPolicy.hasInternetCard(machine);
+        boolean wantLan = cardPresent && OcRiscVConfig.enableInGameVirtualLan;
         boolean wasLinkUp = net.isLinkUp();
-        if (!this.netPolicySyncDirty && this.netPolicySyncedOnce && cardPresent == this.lastInternetCardPresent) {
+        if (!this.netPolicySyncDirty && this.netPolicySyncedOnce
+            && cardPresent == this.lastInternetCardPresent
+            && wantLan == this.lastLanAllowed) {
             return;
         }
         this.netPolicySyncDirty = false;
         this.netPolicySyncedOnce = true;
         this.lastInternetCardPresent = cardPresent;
+        this.lastLanAllowed = wantLan;
 
         OcInternetAccessPolicy policy = this.activeNetPolicy;
-        if (policy == null) {
-            VirtioNetDevice.NetBackend b = net.getBackend();
-            if (b instanceof UserModeNetStack && ((UserModeNetStack) b).getPolicy() instanceof OcInternetAccessPolicy) {
-                policy = (OcInternetAccessPolicy) ((UserModeNetStack) b).getPolicy();
+        UserModeNetStack stack = null;
+        VirtioNetDevice.NetBackend b = net.getBackend();
+        if (b instanceof UserModeNetStack) {
+            stack = (UserModeNetStack) b;
+            if (policy == null && stack.getPolicy() instanceof OcInternetAccessPolicy) {
+                policy = (OcInternetAccessPolicy) stack.getPolicy();
                 this.activeNetPolicy = policy;
             }
         }
-        boolean allowed = false;
+        boolean externalAllowed = false;
         if (policy != null) {
             policy.probeInternetComponent();
-            allowed = policy.isNetworkingEnabled();
+            externalAllowed = policy.isNetworkingEnabled();
         }
-        if (allowed != wasLinkUp) {
+        OcVmNetEndpoint ep = this.vmNetEndpoint;
+        if (ep != null) {
+            if (wantLan) {
+                ep.attachToMachine(machine);
+            } else if (ep.isActive()) {
+                ep.detach(true);
+            }
+        }
+        boolean effectiveLinkUp = externalAllowed || wantLan;
+        if (effectiveLinkUp != wasLinkUp) {
             // Defer guest-RAM RX ring DMA (e.g. TCP RST frames) safely when native RAM is active.
-            net.setExternalAccessEnabled(allowed, false);
+            if (!effectiveLinkUp) {
+                net.setExternalAccessEnabled(false, false);
+            } else if (externalAllowed) {
+                net.setExternalAccessEnabled(true, false);
+            } else {
+                net.setLinkUp(true);
+                if (stack != null) {
+                    stack.setExternalAccessActive(false);
+                }
+            }
             flushVirtioNetAndIrq(net);
+        } else if (stack != null && stack.isExternalAccessActive() != externalAllowed) {
+            stack.setExternalAccessActive(externalAllowed);
+            if (!externalAllowed) {
+                flushVirtioNetAndIrq(net);
+            }
+        }
+    }
+
+    /** Drains queued outbound virtual LAN / OC modem packets strictly on the Minecraft Server Thread. */
+    public void drainVmNetEndpointOnServerThread() {
+        if (!linuxMode || virtioNet == null || machine == null) {
+            return;
+        }
+        if (this.netPolicySyncDirty) {
+            syncNetPolicyOnServerThread();
+        }
+        OcVmNetEndpoint ep = this.vmNetEndpoint;
+        if (ep != null && ep.isActive()) {
+            ep.drainTxOnServerThread(OcRiscVConfig.getMaxLanPacketsPerTickClamped());
         }
     }
 
@@ -9671,7 +10132,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         boolean gfxMismatch = (gfx != null && gfx.isHardwareEnabled() != wantGfx)
             || (gfxCh != null && gfxCh.isPortAvailable() != wantGfx);
 
-        if (!this.peripheralSyncDirty && !bridgeMismatch && !gfxMismatch) {
+        boolean wantAudio = hasSoundCardComponent();
+        XhciUsbPciDevice xhci = this.xhciUsb;
+        SoundCardEnvironment currentSoundEnv = wantAudio ? findSoundCardEnvironment() : null;
+        boolean usbAudioMismatch = (xhci != null && (this.usbAudioDevice != null) != wantAudio);
+        boolean soundEnvMismatch = hasSoundCardAudio() && (currentSoundEnv != this.attachedSoundCardEnv);
+        boolean virtioAudioRemoved = (xhci == null && this.virtioSoundDevice != null && !wantAudio
+            && (this.attachedSoundCardEnv != null || this.registeredAudioHostUuid != null));
+
+        if (!this.peripheralSyncDirty && !bridgeMismatch && !gfxMismatch && !usbAudioMismatch && !soundEnvMismatch
+            && !virtioAudioRemoved) {
             return;
         }
         this.peripheralSyncDirty = false;
@@ -9742,6 +10212,62 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     this.attachedGfxAccelEnv = env;
                     env.bindRuntimeDevices(gfx, gfxCh, resolveAttachedScreenT4());
                 }
+            }
+        }
+
+        // Dynamic Sound Card ("riscv_audio") live hot-plug / hot-unplug / swap (strictly MC server thread!)
+        if (xhci != null) {
+            if (wantAudio && this.usbAudioDevice == null) {
+                AudioHostChannel ch = new AudioHostChannel();
+                UsbAudioDevice usb = new UsbAudioDevice(ch);
+                this.audioHostChannel = ch;
+                this.usbAudioDevice = usb;
+                // emitEventNow=false: defer xHCI Event Ring DMA + INTx safely to hart 0 pollVirtioNet()!
+                xhci.attachAudioDevice(usb, false);
+                this.attachedSoundCardEnv = currentSoundEnv;
+                if (currentSoundEnv != null) {
+                    currentSoundEnv.bindRuntimeDevices(ch, usb, null);
+                }
+                registerAudioHostWithServerManager(ch, currentSoundEnv);
+                this.pendingVirtioInputFlush = true;
+                unparkHart(0);
+            } else if (!wantAudio && this.usbAudioDevice != null) {
+                detachAudioDevices(false);
+                this.pendingVirtioInputFlush = true;
+                unparkHart(0);
+            } else if (wantAudio && this.usbAudioDevice != null && currentSoundEnv != this.attachedSoundCardEnv) {
+                SoundCardEnvironment prevEnv = this.attachedSoundCardEnv;
+                if (prevEnv != null) {
+                    prevEnv.unbindRuntimeDevices();
+                }
+                this.attachedSoundCardEnv = currentSoundEnv;
+                if (currentSoundEnv != null) {
+                    currentSoundEnv.bindRuntimeDevices(this.audioHostChannel, this.usbAudioDevice, null);
+                }
+                registerAudioHostWithServerManager(this.audioHostChannel, currentSoundEnv);
+            }
+        } else if (this.virtioSoundDevice != null) {
+            if (!wantAudio) {
+                UUID prevUuid = this.registeredAudioHostUuid;
+                this.registeredAudioHostUuid = null;
+                if (prevUuid != null) {
+                    AudioServerManager.unregisterHost(prevUuid);
+                }
+                SoundCardEnvironment prevEnv = this.attachedSoundCardEnv;
+                this.attachedSoundCardEnv = null;
+                if (prevEnv != null) {
+                    prevEnv.unbindRuntimeDevices();
+                }
+            } else if (currentSoundEnv != this.attachedSoundCardEnv) {
+                SoundCardEnvironment prevEnv = this.attachedSoundCardEnv;
+                if (prevEnv != null) {
+                    prevEnv.unbindRuntimeDevices();
+                }
+                this.attachedSoundCardEnv = currentSoundEnv;
+                if (currentSoundEnv != null) {
+                    currentSoundEnv.bindRuntimeDevices(this.audioHostChannel, null, this.virtioSoundDevice);
+                }
+                registerAudioHostWithServerManager(this.audioHostChannel, currentSoundEnv);
             }
         }
     }
@@ -12020,6 +12546,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         } else if (pendingVirtioNetState != null) {
             meta.setTag("virtioNet", pendingVirtioNetState.copy());
         }
+        if (vmNetEndpoint != null) {
+            NBTTagCompound epTag = new NBTTagCompound();
+            vmNetEndpoint.save(epTag);
+            meta.setTag("vmNetEndpoint", epTag);
+        } else if (pendingVmNetEndpointState != null) {
+            meta.setTag("vmNetEndpoint", pendingVmNetEndpointState.copy());
+        }
         if (framebuffer != null) {
             framebuffer.snapshotVramToJava();
             meta.setBoolean("hasFramebuffer", true);
@@ -12060,6 +12593,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             NBTTagCompound bridgeTag = new NBTTagCompound();
             virtioOcBridge.save(bridgeTag);
             meta.setTag("ocBridge", bridgeTag);
+        }
+        VirtioSoundDevice vsndSnap = this.virtioSoundDevice;
+        if (vsndSnap != null) {
+            meta.setBoolean(VmSnapshotStore.NBT_HAS_VIRTIO_SOUND, true);
+            NBTTagCompound vsndTag = new NBTTagCompound();
+            vsndSnap.save(vsndTag);
+            meta.setTag(VmSnapshotStore.NBT_VIRTIO_SOUND, vsndTag);
+        }
+        if (this.usbAudioDevice != null) {
+            meta.setBoolean(VmSnapshotStore.NBT_HAS_USB_AUDIO, true);
         }
         if (uefiFirmware != null && uefiFirmware.isBootServicesExited()) {
             NBTTagCompound uefiTag = new NBTTagCompound();
@@ -12437,6 +12980,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         closeVirtioBlocks();
         detachScreenT4Display(true);
         detachOcBridge();
+        detachAudioDevices(false);
         this.uefiFirmware = null;
         this.initialized = false;
         this.linuxMode = false;
@@ -13183,6 +13727,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             closeVirtioBlocks();
             detachScreenT4Display(false);
             detachOcBridge();
+            detachAudioDevices(false);
             registerCoreDevices();
 
             boolean restorePci = restoredEdk2Mode && meta.hasKey(VmSnapshotStore.NBT_PCI_ECAM);
@@ -13206,7 +13751,21 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 if (meta.hasKey(VmSnapshotStore.NBT_XHCI_USB)) {
                     XhciUsbPciDevice xhci = attachXhciUsbToPciHost(bridge);
                     if (xhci != null) {
-                        xhci.loadState(meta.getCompoundTag(VmSnapshotStore.NBT_XHCI_USB));
+                        NBTTagCompound xhciTag = meta.getCompoundTag(VmSnapshotStore.NBT_XHCI_USB);
+                        if (meta.getBoolean(VmSnapshotStore.NBT_HAS_USB_AUDIO) || xhciTag.hasKey("xhciAudio")) {
+                            AudioHostChannel ch = new AudioHostChannel();
+                            UsbAudioDevice usb = new UsbAudioDevice(ch);
+                            this.audioHostChannel = ch;
+                            this.usbAudioDevice = usb;
+                            xhci.attachAudioDevice(usb, false);
+                            SoundCardEnvironment env = findSoundCardEnvironment();
+                            this.attachedSoundCardEnv = env;
+                            if (env != null) {
+                                env.bindRuntimeDevices(ch, usb, null);
+                            }
+                            registerAudioHostWithServerManager(ch, env);
+                        }
+                        xhci.loadState(xhciTag);
                     }
                 }
                 bridge.load(meta.getCompoundTag(VmSnapshotStore.NBT_PCI_ECAM));
@@ -13367,6 +13926,24 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     env.bindRuntimeDevice(this.virtioOcBridge);
                 }
             }
+            if (!restorePci
+                && (meta.getBoolean(VmSnapshotStore.NBT_HAS_VIRTIO_SOUND)
+                    || meta.hasKey(VmSnapshotStore.NBT_VIRTIO_SOUND))) {
+                AudioHostChannel ch = new AudioHostChannel();
+                VirtioSoundDevice vsnd = new VirtioSoundDevice(cpu.getRam(), plic, ch);
+                if (meta.hasKey(VmSnapshotStore.NBT_VIRTIO_SOUND)) {
+                    vsnd.load(meta.getCompoundTag(VmSnapshotStore.NBT_VIRTIO_SOUND));
+                }
+                this.audioHostChannel = ch;
+                this.virtioSoundDevice = vsnd;
+                physicalBus.registerDevice(vsnd);
+                SoundCardEnvironment env = findSoundCardEnvironment();
+                this.attachedSoundCardEnv = env;
+                if (env != null) {
+                    env.bindRuntimeDevices(ch, null, vsnd);
+                }
+                registerAudioHostWithServerManager(ch, env);
+            }
             this.netPolicySyncDirty = true;
             this.peripheralSyncDirty = true;
             if (hasT4DisplayDevices()) {
@@ -13443,6 +14020,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             wireConsoleAndUart();
             syncLiveConsoleResolutionOnServerThread(this.attachedScreenT4);
 
+            if (meta.hasKey("vmNetEndpoint")) {
+                pendingVmNetEndpointState = (NBTTagCompound) meta.getCompoundTag("vmNetEndpoint")
+                    .copy();
+            } else {
+                pendingVmNetEndpointState = null;
+            }
             if (meta.hasKey("virtioNet")) {
                 pendingVirtioNetState = (NBTTagCompound) meta.getCompoundTag("virtioNet")
                     .copy();
@@ -13486,6 +14069,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 DeviceTreeBuilder.setThreadDefaultGfxAccel(this.gfxAccel != null);
                 DeviceTreeBuilder.setThreadDefaultOcBridge(this.virtioOcBridge != null);
                 DeviceTreeBuilder.setThreadDefaultVirtioScsi(this.virtioScsi != null);
+                DeviceTreeBuilder.setThreadDefaultVirtioSound(this.virtioSoundDevice != null);
                 try {
                     this.uefiFirmware = UefiFirmware.restoreRuntimeState(
                         meta.getCompoundTag("uefiRuntime"),
@@ -13499,6 +14083,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         this.virtioInput != null || this.virtioInputPointer != null,
                         this.virtioGpu != null);
                 } finally {
+                    DeviceTreeBuilder.setThreadDefaultVirtioSound(false);
                     DeviceTreeBuilder.setThreadDefaultVirtioScsi(false);
                     DeviceTreeBuilder.setThreadDefaultOcBridge(false);
                     DeviceTreeBuilder.setThreadDefaultGfxAccel(false);
@@ -13685,7 +14270,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             || uefiFirmware != null
             || edk2Mode
             || hasT4DisplayDevices()
-            || hasOcBridge();
+            || hasOcBridge()
+            || hasSoundCardAudio();
         if (shutdownOrUnload && initialized
             && (linuxMode || edk2Mode || allocatedRamBytes > (long) MAX_INLINE_NBT_RAM_BYTES)
             && (uefiFirmware == null || uefiFirmware.isBootServicesExited())) {
@@ -13810,6 +14396,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 tag.setTag("virtioNet", netTag);
             } else if (pendingVirtioNetState != null) {
                 tag.setTag("virtioNet", pendingVirtioNetState.copy());
+            }
+            if (vmNetEndpoint != null) {
+                NBTTagCompound epTag = new NBTTagCompound();
+                vmNetEndpoint.save(epTag);
+                tag.setTag("vmNetEndpoint", epTag);
+            } else if (pendingVmNetEndpointState != null) {
+                tag.setTag("vmNetEndpoint", pendingVmNetEndpointState.copy());
             }
 
             nbt.setTag(NBT_ROOT, tag);
@@ -13944,6 +14537,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.lastClassicMouseRow = 1;
         wireConsoleAndUart();
         syncLiveConsoleResolutionOnServerThread(this.attachedScreenT4);
+        if (tag.hasKey("vmNetEndpoint")) {
+            pendingVmNetEndpointState = (NBTTagCompound) tag.getCompoundTag("vmNetEndpoint")
+                .copy();
+        } else {
+            pendingVmNetEndpointState = null;
+        }
         if (tag.hasKey("virtioNet")) {
             pendingVirtioNetState = (NBTTagCompound) tag.getCompoundTag("virtioNet")
                 .copy();

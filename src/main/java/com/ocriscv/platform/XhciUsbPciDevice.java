@@ -119,8 +119,10 @@ public final class XhciUsbPciDevice extends PciDevice {
     public static final int PORT_KEYBOARD = 1;
     /** Root hub port 2 (1-based): Virtual USB HID Absolute Tablet Mouse. */
     public static final int PORT_TABLET = 2;
-    /** Root hub port 3 (1-based): Reserved empty USB 2.0 port for v0.22.0 UAC 1.0 Audio. */
-    public static final int PORT_AUDIO_RESERVED = 3;
+    /** Root hub port 3 (1-based): Virtual UAC 1.0 Full-Duplex USB Audio ({@link UsbAudioDevice}). */
+    public static final int PORT_AUDIO = 3;
+    /** Legacy alias for {@link #PORT_AUDIO}. */
+    public static final int PORT_AUDIO_RESERVED = PORT_AUDIO;
     /** Root hub ports 4..11 (1-based): 8 hot-plug USB Mass Storage BOT ports. */
     public static final int STORAGE_PORT_START = 4;
     public static final int STORAGE_PORT_END = 11;
@@ -241,6 +243,28 @@ public final class XhciUsbPciDevice extends PciDevice {
     public static final int TRB_IDT = 1 << 6;
     public static final int TRB_BSR = 1 << 9;
     public static final int TRB_DC = 1 << 9;
+    public static final int TRB_ISOCH_SIA = 1 << 31;
+
+    /** Real-time xHCI microframe period (125 us = 8 microframes per 1 ms USB frame). */
+    public static final long MICROFRAME_NANOS = 125_000L;
+    /** Real-time USB 2.0 Full-Speed Isochronous frame interval (1.000 ms). */
+    public static final long ISOCH_FRAME_NANOS = 1_000_000L;
+    /** Maximum Isochronous catch-up frames processed in a single {@link #poll()} burst (8 ms). */
+    public static final int MAX_ISOCH_BURST_FRAMES = 8;
+
+    /** Monotonic nanosecond clock abstraction (injectable for deterministic unit tests). */
+    public interface NanoClock {
+
+        long nanoTime();
+    }
+
+    private static final NanoClock SYSTEM_NANO_CLOCK = new NanoClock() {
+
+        @Override
+        public long nanoTime() {
+            return System.nanoTime();
+        }
+    };
 
     // Completion codes (xHCI 1.0 Table 130)
     public static final int COMP_SUCCESS = 1;
@@ -284,6 +308,8 @@ public final class XhciUsbPciDevice extends PciDevice {
     private static final int MAX_RING_STEPS = 256;
     private static final int MAX_BULK_TD_SEGS = 256;
     private static final int MAX_BULK_TRANSFER_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_ISOCH_TD_SEGS = 32;
+    private static final int MAX_ISOCH_TRANSFER_BYTES = 65536;
     private static final int MAX_LINK_HOPS = 32;
     private static final int MAX_ERST_SEGMENTS = 128;
     private static final byte[] EMPTY_BYTES = new byte[0];
@@ -935,6 +961,7 @@ public final class XhciUsbPciDevice extends PciDevice {
         int maxPacketSize;
         long dequeueAddr;
         boolean cycle;
+        long isochNextDueNanos;
 
         void reset() {
             state = EP_DISABLED;
@@ -942,6 +969,7 @@ public final class XhciUsbPciDevice extends PciDevice {
             maxPacketSize = 0;
             dequeueAddr = 0L;
             cycle = false;
+            isochNextDueNanos = 0L;
         }
     }
 
@@ -1009,12 +1037,16 @@ public final class XhciUsbPciDevice extends PciDevice {
     private int eventSegSize;
     private boolean eventRingReady;
 
-    // Diagnostics
+    // Diagnostics & monotonic timing
+    private volatile NanoClock nanoClock = SYSTEM_NANO_CLOCK;
+    private long runStartNanos = System.nanoTime();
     private long commandsProcessed;
     private long eventsPosted;
     private long portResets;
     private long irqRaises;
     private int mfindexCounter;
+    private long isochOutCompleted;
+    private long isochInCompleted;
 
     public XhciUsbPciDevice(RamMemory ram) {
         super(
@@ -1142,6 +1174,112 @@ public final class XhciUsbPciDevice extends PciDevice {
         }
         synchronized (stateLock) {
             return ports[portId - 1].device;
+        }
+    }
+
+    /** Overrides the monotonic nanosecond clock for deterministic unit tests. */
+    public void setNanoClockForTest(NanoClock clock) {
+        synchronized (stateLock) {
+            this.nanoClock = (clock != null) ? clock : SYSTEM_NANO_CLOCK;
+            this.runStartNanos = this.nanoClock.nanoTime() - ((long) (mfindexCounter & 0x3FFF) * MICROFRAME_NANOS);
+            for (int s = 1; s <= MAX_SLOTS; s++) {
+                SlotState sl = slots[s];
+                for (int dci = 1; dci <= MAX_DCI; dci++) {
+                    sl.eps[dci].isochNextDueNanos = 0L;
+                }
+            }
+        }
+    }
+
+    /**
+     * Attaches (or replaces) the virtual UAC 1.0 {@link UsbAudioDevice} on Root-Hub Port 3
+     * ({@link #PORT_AUDIO}), gating Port 3 presence on Sound Card installation.
+     */
+    public boolean attachAudioDevice(UsbAudioDevice audioDevice, boolean emitEventNow) {
+        if (audioDevice == null) {
+            return false;
+        }
+        synchronized (stateLock) {
+            if (ports[PORT_AUDIO - 1].device == audioDevice) {
+                return true;
+            }
+        }
+        return attachPortDevice(PORT_AUDIO, audioDevice, emitEventNow);
+    }
+
+    /**
+     * Detaches the virtual UAC 1.0 {@link UsbAudioDevice} from Root-Hub Port 3 ({@link #PORT_AUDIO}).
+     */
+    public UsbAudioDevice detachAudioDevice(boolean emitEventNow) {
+        UsbDevice prev = detachPortDevice(PORT_AUDIO, emitEventNow);
+        return (prev instanceof UsbAudioDevice) ? (UsbAudioDevice) prev : null;
+    }
+
+    /** Returns the currently attached {@link UsbAudioDevice} on Port 3, or {@code null}. */
+    public UsbAudioDevice getAudioDevice() {
+        UsbDevice dev = getPortDevice(PORT_AUDIO);
+        return (dev instanceof UsbAudioDevice) ? (UsbAudioDevice) dev : null;
+    }
+
+    /** Returns {@code true} when Port 3 has a {@link UsbAudioDevice} enumerated and configured by the guest. */
+    public boolean isAudioReady() {
+        synchronized (stateLock) {
+            UsbDevice dev = ports[PORT_AUDIO - 1].device;
+            if (!(dev instanceof UsbAudioDevice)) {
+                return false;
+            }
+            if (((UsbAudioDevice) dev).isConfigured()) {
+                return true;
+            }
+            for (int s = 1; s <= MAX_SLOTS; s++) {
+                SlotState sl = slots[s];
+                if (sl.enabled && sl.portId == PORT_AUDIO && sl.state == SLOT_CONFIGURED) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /** Returns {@code true} if any configured slot has a running Isochronous audio endpoint. */
+    public boolean hasActiveIsochAudio() {
+        synchronized (stateLock) {
+            if ((usbcmd & USBCMD_RS) == 0) {
+                return false;
+            }
+            UsbDevice dev = ports[PORT_AUDIO - 1].device;
+            if (dev instanceof UsbAudioDevice) {
+                UsbAudioDevice audio = (UsbAudioDevice) dev;
+                if (audio.getPlaybackAlt() != 0 || audio.getCaptureAlt() != 0) {
+                    return true;
+                }
+            }
+            for (int s = 1; s <= MAX_SLOTS; s++) {
+                SlotState sl = slots[s];
+                if (!sl.enabled || sl.state != SLOT_CONFIGURED) {
+                    continue;
+                }
+                for (int dci = 2; dci <= MAX_DCI; dci++) {
+                    EndpointState ep = sl.eps[dci];
+                    if (ep.state == EP_RUNNING
+                        && (ep.epType == EP_TYPE_ISOCH_OUT || ep.epType == EP_TYPE_ISOCH_IN)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    public long getIsochOutCompleted() {
+        synchronized (stateLock) {
+            return isochOutCompleted;
+        }
+    }
+
+    public long getIsochInCompleted() {
+        synchronized (stateLock) {
+            return isochInCompleted;
         }
     }
 
@@ -1454,6 +1592,23 @@ public final class XhciUsbPciDevice extends PciDevice {
                         deliveredAny = true;
                     }
                 }
+                // Pace active Isochronous endpoints (e.g. Port 3 UAC 1.0 Playback OUT & Capture IN) at 1.000 ms/frame.
+                long nowNanos = nanoClock.nanoTime();
+                for (int s = 1; s <= MAX_SLOTS; s++) {
+                    SlotState slot = slots[s];
+                    if (!slot.enabled || slot.state != SLOT_CONFIGURED) {
+                        continue;
+                    }
+                    for (int dci = 2; dci <= MAX_DCI; dci++) {
+                        EndpointState ep = slot.eps[dci];
+                        if (ep.state == EP_RUNNING
+                            && (ep.epType == EP_TYPE_ISOCH_OUT || ep.epType == EP_TYPE_ISOCH_IN)) {
+                            if (processIsochEndpointLocked(s, dci, nowNanos)) {
+                                deliveredAny = true;
+                            }
+                        }
+                    }
+                }
             }
             wantIntx = computeIntxAssertedLocked();
         }
@@ -1497,6 +1652,8 @@ public final class XhciUsbPciDevice extends PciDevice {
         eventSegBase = 0L;
         eventSegSize = 0;
         eventRingReady = false;
+        mfindexCounter = 0;
+        runStartNanos = nanoClock.nanoTime();
 
         for (int i = 0; i < MAX_PORTS; i++) {
             ports[i].reset(clearHostLiveState);
@@ -1668,10 +1825,7 @@ public final class XhciUsbPciDevice extends PciDevice {
         if (off < DB_BASE) {
             switch (off) {
                 case RT_MFINDEX:
-                    if ((usbcmd & USBCMD_RS) != 0) {
-                        mfindexCounter = (mfindexCounter + 1) & 0x3FFF;
-                    }
-                    return mfindexCounter;
+                    return computeMfindexLocked();
                 case RT_IR0_IMAN:
                     return iman;
                 case RT_IR0_IMOD:
@@ -1829,6 +1983,7 @@ public final class XhciUsbPciDevice extends PciDevice {
         if (nowRunning) {
             usbsts &= ~USBSTS_HCH;
             if (!wasRunning) {
+                runStartNanos = nanoClock.nanoTime() - ((long) (mfindexCounter & 0x3FFF) * MICROFRAME_NANOS);
                 // On 0->1 Run transition, notify ports that already have pending Connect Status Change.
                 for (int i = 0; i < MAX_PORTS; i++) {
                     PortState p = ports[i];
@@ -1838,9 +1993,25 @@ public final class XhciUsbPciDevice extends PciDevice {
                 }
             }
         } else {
+            if (wasRunning) {
+                mfindexCounter = computeMfindexLocked();
+            }
             usbsts |= USBSTS_HCH;
             cmdRingRunning = false;
         }
+    }
+
+    private int computeMfindexLocked() {
+        if ((usbcmd & USBCMD_RS) == 0) {
+            return mfindexCounter & 0x3FFF;
+        }
+        long elapsed = nanoClock.nanoTime() - runStartNanos;
+        if (elapsed < 0L) {
+            elapsed = 0L;
+        }
+        int idx = (int) ((elapsed / MICROFRAME_NANOS) & 0x3FFFL);
+        mfindexCounter = idx;
+        return idx;
     }
 
     private void handleCrcrWriteLocked(long val, boolean hasLo, boolean hasHi) {
@@ -2293,6 +2464,7 @@ public final class XhciUsbPciDevice extends PciDevice {
                     ep.maxPacketSize = (epDw1 >>> 16) & 0xFFFF;
                     ep.dequeueAddr = trDeq & ~0xFL;
                     ep.cycle = (trDeq & 1L) != 0L;
+                    ep.isochNextDueNanos = 0L;
                     putLe32(inEp, 0, epDw0);
                     ram.writeBytes(outCtx + (long) dci * 0x20L, inEp);
                 }
@@ -2366,6 +2538,7 @@ public final class XhciUsbPciDevice extends PciDevice {
             return;
         }
         ep.state = EP_STOPPED;
+        ep.isochNextDueNanos = 0L;
         UsbDevice dev = getDeviceForSlotLocked(slotId);
         if (dev != null) {
             dev.onEndpointReset(dci);
@@ -2388,7 +2561,21 @@ public final class XhciUsbPciDevice extends PciDevice {
             postCommandCompletionLocked(trbAddr, COMP_EP_NOT_ENABLED_ERROR, slotId);
             return;
         }
+        boolean wasRunning = (ep.state == EP_RUNNING);
         ep.state = EP_STOPPED;
+        ep.isochNextDueNanos = 0L;
+        if (wasRunning && advancePastLinksLocked(ep)) {
+            long stoppedAddr = ep.dequeueAddr;
+            try {
+                int st = ram.read32(stoppedAddr + 8L);
+                int c = ram.read32(stoppedAddr + 12L);
+                int t = (c >>> 10) & 0x3F;
+                boolean lenInvalid = (t == TRB_NOOP || t == TRB_EVENT_DATA);
+                int comp = lenInvalid ? COMP_STOPPED_LENGTH_INVALID : COMP_STOPPED;
+                int residual = lenInvalid ? 0 : (st & 0x1FFFF);
+                postTransferEventLocked(slotId, dci, stoppedAddr, comp, residual, false);
+            } catch (TrapException ignored) {}
+        }
         UsbDevice dev = getDeviceForSlotLocked(slotId);
         if (dev != null) {
             dev.onEndpointReset(dci);
@@ -2413,6 +2600,7 @@ public final class XhciUsbPciDevice extends PciDevice {
         }
         ep.dequeueAddr = param & ~0xFL;
         ep.cycle = (param & 1L) != 0L;
+        ep.isochNextDueNanos = 0L;
         long outCtx = resolveOutputCtxAddrLocked(slotId);
         if (outCtx != 0L) {
             writeEpStateToOutputLocked(outCtx, dci, ep.state, ep.dequeueAddr, ep.cycle);
@@ -2538,6 +2726,8 @@ public final class XhciUsbPciDevice extends PciDevice {
             processBulkOutLocked(slotId, dci);
         } else if (ep.epType == EP_TYPE_BULK_IN) {
             processBulkInLocked(slotId, dci);
+        } else if (ep.epType == EP_TYPE_ISOCH_OUT || ep.epType == EP_TYPE_ISOCH_IN) {
+            processIsochEndpointLocked(slotId, dci, nanoClock.nanoTime());
         }
     }
 
@@ -3357,6 +3547,264 @@ public final class XhciUsbPciDevice extends PciDevice {
         }
     }
 
+    /**
+     * Executes clock-paced Isochronous Transfer Descriptors ({@link #TRB_ISOCH} + optional chained
+     * {@link #TRB_NORMAL} + optional trailing {@link #TRB_EVENT_DATA}) on {@code (slotId, dci)} at
+     * real-time 1.000 ms USB frame intervals (max {@link #MAX_ISOCH_BURST_FRAMES} = 8 ms catch-up
+     * burst per poll) strictly on the VM execution thread so native guest RAM is never raced.
+     */
+    private boolean processIsochEndpointLocked(int slotId, int dci, long nowNanos) {
+        SlotState slot = slots[slotId];
+        EndpointState ep = slot.eps[dci];
+        UsbDevice dev = getDeviceForSlotLocked(slotId);
+        if (ep.state != EP_RUNNING) {
+            return false;
+        }
+        boolean isIn = (ep.epType == EP_TYPE_ISOCH_IN);
+        if (!advancePastLinksLocked(ep)) {
+            ep.isochNextDueNanos = 0L;
+            return false;
+        }
+        if (ep.isochNextDueNanos == 0L) {
+            ep.isochNextDueNanos = nowNanos;
+        }
+
+        boolean deliveredAny = false;
+        int framesProcessed = 0;
+        int noopGuard = 0;
+
+        while (ep.state == EP_RUNNING && framesProcessed < MAX_ISOCH_BURST_FRAMES && noopGuard < MAX_RING_STEPS
+            && nowNanos >= ep.isochNextDueNanos) {
+            if (!advancePastLinksLocked(ep)) {
+                ep.isochNextDueNanos = 0L;
+                break;
+            }
+            long firstAddr = ep.dequeueAddr;
+            int firstCtrl;
+            try {
+                firstCtrl = ram.read32(firstAddr + 12L);
+            } catch (TrapException ignored) {
+                break;
+            }
+            int firstType = (firstCtrl >>> 10) & 0x3F;
+            if (firstType == TRB_NOOP) {
+                ep.dequeueAddr = firstAddr + 16L;
+                if ((firstCtrl & TRB_IOC) != 0) {
+                    postTransferEventLocked(slotId, dci, firstAddr, COMP_SUCCESS, 0, false);
+                }
+                noopGuard++;
+                continue;
+            }
+            if (firstType != TRB_ISOCH && firstType != TRB_NORMAL) {
+                ep.dequeueAddr = firstAddr + 16L;
+                postTransferEventLocked(slotId, dci, firstAddr, COMP_TRB_ERROR, 0, false);
+                noopGuard++;
+                continue;
+            }
+
+            // Honor SIA=0 explicit 11-bit FrameID scheduling (xHCI 1.0 §4.11.2.3).
+            if (firstType == TRB_ISOCH && (firstCtrl & TRB_ISOCH_SIA) == 0) {
+                int targetFrame = (firstCtrl >>> 20) & 0x7FF;
+                int curFrame = (computeMfindexLocked() >>> 3) & 0x7FF;
+                int delta = ((targetFrame - curFrame + 1024) & 0x7FF) - 1024;
+                if (delta > 0 && delta < 512) {
+                    ep.isochNextDueNanos = nowNanos + ISOCH_FRAME_NANOS;
+                    break;
+                }
+            }
+
+            // Gather full Isoch TD: TRB_ISOCH + chained TRB_NORMAL + optional TRB_EVENT_DATA.
+            long[] segAddrs = new long[MAX_ISOCH_TD_SEGS];
+            long[] segBufs = new long[MAX_ISOCH_TD_SEGS];
+            int[] segLens = new int[MAX_ISOCH_TD_SEGS];
+            int[] segCtrls = new int[MAX_ISOCH_TD_SEGS];
+            int segCount = 0;
+            int totalLen = 0;
+            boolean hasEventData = false;
+            long eventDataParam = 0L;
+            int eventDataCtrl = 0;
+            boolean dmaError = false;
+            long errTrbAddr = firstAddr;
+
+            boolean inTd = true;
+            int tdSegs = 0;
+            while (inTd && tdSegs < MAX_ISOCH_TD_SEGS && advancePastLinksLocked(ep)) {
+                tdSegs++;
+                long trbAddr = ep.dequeueAddr;
+                long param;
+                int st;
+                int ctrl;
+                try {
+                    param = ram.read64(trbAddr);
+                    st = ram.read32(trbAddr + 8L);
+                    ctrl = ram.read32(trbAddr + 12L);
+                } catch (TrapException ignored) {
+                    errTrbAddr = trbAddr;
+                    dmaError = true;
+                    break;
+                }
+                int segType = (ctrl >>> 10) & 0x3F;
+                ep.dequeueAddr = trbAddr + 16L;
+                if (segType == TRB_EVENT_DATA) {
+                    hasEventData = true;
+                    eventDataParam = param;
+                    eventDataCtrl = ctrl;
+                    inTd = (ctrl & TRB_CHAIN) != 0;
+                    continue;
+                }
+                if (segType == TRB_NOOP) {
+                    inTd = (ctrl & TRB_CHAIN) != 0;
+                    continue;
+                }
+                if (segType != TRB_ISOCH && segType != TRB_NORMAL) {
+                    errTrbAddr = trbAddr;
+                    dmaError = true;
+                    break;
+                }
+                int len = st & 0x1FFFF;
+                if (segCount < MAX_ISOCH_TD_SEGS && totalLen + len <= MAX_ISOCH_TRANSFER_BYTES) {
+                    segAddrs[segCount] = trbAddr;
+                    segBufs[segCount] = param;
+                    segLens[segCount] = len;
+                    segCtrls[segCount] = ctrl;
+                    totalLen += len;
+                    segCount++;
+                } else {
+                    errTrbAddr = trbAddr;
+                    dmaError = true;
+                    break;
+                }
+                inTd = (ctrl & TRB_CHAIN) != 0;
+            }
+
+            if (inTd && !dmaError) {
+                errTrbAddr = (segCount > 0) ? segAddrs[segCount - 1] : firstAddr;
+                dmaError = true;
+            }
+            if (dmaError || segCount == 0) {
+                postTransferEventLocked(slotId, dci, errTrbAddr, COMP_TRB_ERROR, totalLen, false);
+                ep.isochNextDueNanos += ISOCH_FRAME_NANOS;
+                framesProcessed++;
+                deliveredAny = true;
+                continue;
+            }
+            if (dev == null) {
+                postTransferEventLocked(slotId, dci, segAddrs[0], COMP_USB_TRANSACTION_ERROR, totalLen, false);
+                ep.isochNextDueNanos += ISOCH_FRAME_NANOS;
+                framesProcessed++;
+                deliveredAny = true;
+                continue;
+            }
+
+            if (!isIn) {
+                // Isochronous OUT (e.g. Playback EP2 OUT, DCI 4)
+                byte[] outBuf = (totalLen > 0) ? new byte[totalLen] : EMPTY_BYTES;
+                int off = 0;
+                for (int i = 0; i < segCount; i++) {
+                    int len = segLens[i];
+                    if (len <= 0) {
+                        continue;
+                    }
+                    if ((segCtrls[i] & TRB_IDT) != 0) {
+                        byte[] imm = new byte[8];
+                        putLe64(imm, 0, segBufs[i]);
+                        System.arraycopy(imm, 0, outBuf, off, Math.min(len, 8));
+                    } else {
+                        try {
+                            ram.readBytes(segBufs[i], outBuf, off, len);
+                        } catch (TrapException ignored) {
+                            errTrbAddr = segAddrs[i];
+                            dmaError = true;
+                            break;
+                        }
+                    }
+                    off += len;
+                }
+                if (dmaError) {
+                    postTransferEventLocked(slotId, dci, errTrbAddr, COMP_TRB_ERROR, totalLen - off, false);
+                } else {
+                    if (totalLen > 0) {
+                        dev.handleIsochOut(dci, outBuf, 0, totalLen);
+                    }
+                    isochOutCompleted++;
+                    long lastAddr = segAddrs[segCount - 1];
+                    int lastCtrl = segCtrls[segCount - 1];
+                    if ((lastCtrl & TRB_IOC) != 0) {
+                        postTransferEventLocked(slotId, dci, lastAddr, COMP_SUCCESS, 0, false);
+                    }
+                    if (hasEventData && (eventDataCtrl & TRB_IOC) != 0) {
+                        postTransferEventLocked(slotId, dci, eventDataParam, COMP_SUCCESS, totalLen, true);
+                    }
+                }
+            } else {
+                // Isochronous IN (e.g. Capture EP3 IN, DCI 7)
+                byte[] payload = dev.handleIsochIn(dci, totalLen);
+                if (payload == null) {
+                    payload = EMPTY_BYTES;
+                }
+                int payloadOff = 0;
+                int totalWritten = 0;
+                long eventTrbAddr = segAddrs[segCount - 1];
+                int eventTrbCtrl = segCtrls[segCount - 1];
+                int eventResidual = 0;
+                boolean firstShortRecorded = false;
+                for (int i = 0; i < segCount; i++) {
+                    int reqLen = segLens[i];
+                    int avail = payload.length - payloadOff;
+                    int copy = Math.min(reqLen, avail);
+                    if (copy > 0) {
+                        try {
+                            ram.writeBytes(segBufs[i], payload, payloadOff, copy);
+                        } catch (TrapException ignored) {
+                            errTrbAddr = segAddrs[i];
+                            dmaError = true;
+                            break;
+                        }
+                        payloadOff += copy;
+                        totalWritten += copy;
+                    }
+                    int segRes = reqLen - copy;
+                    if (!firstShortRecorded) {
+                        eventTrbAddr = segAddrs[i];
+                        eventTrbCtrl = segCtrls[i];
+                        eventResidual = segRes;
+                        if (segRes > 0) {
+                            firstShortRecorded = true;
+                        }
+                    }
+                }
+                if (dmaError) {
+                    postTransferEventLocked(slotId, dci, errTrbAddr, COMP_TRB_ERROR, totalLen - totalWritten, false);
+                } else {
+                    isochInCompleted++;
+                    int totalResidual = totalLen - totalWritten;
+                    boolean shortPkt = totalResidual > 0;
+                    int code = shortPkt ? COMP_SHORT_PACKET : COMP_SUCCESS;
+                    if ((eventTrbCtrl & TRB_IOC) != 0 || (shortPkt && !hasEventData && (eventTrbCtrl & TRB_ISP) != 0)) {
+                        postTransferEventLocked(slotId, dci, eventTrbAddr, code, eventResidual, false);
+                    } else if (shortPkt && !hasEventData && (segCtrls[segCount - 1] & TRB_IOC) != 0) {
+                        postTransferEventLocked(slotId, dci, segAddrs[segCount - 1], code, segLens[segCount - 1],
+                            false);
+                    }
+                    if (hasEventData && (eventDataCtrl & TRB_IOC) != 0) {
+                        postTransferEventLocked(slotId, dci, eventDataParam, code, totalWritten, true);
+                    }
+                }
+            }
+
+            ep.isochNextDueNanos += ISOCH_FRAME_NANOS;
+            framesProcessed++;
+            deliveredAny = true;
+        }
+
+        // Clamp stale lag after pauses so catch-up bursts never exceed MAX_ISOCH_BURST_FRAMES (8 ms).
+        if (ep.isochNextDueNanos != 0L
+            && (nowNanos - ep.isochNextDueNanos) > (long) MAX_ISOCH_BURST_FRAMES * ISOCH_FRAME_NANOS) {
+            ep.isochNextDueNanos = nowNanos;
+        }
+        return deliveredAny;
+    }
+
     // -------------------------------------------------------------------------
     // Snapshot Persistence (VmSnapshotStore)
     // -------------------------------------------------------------------------
@@ -3397,7 +3845,7 @@ public final class XhciUsbPciDevice extends PciDevice {
             nbt.setLong("xhciEvBase", eventSegBase);
             nbt.setInteger("xhciEvSize", eventSegSize);
             nbt.setBoolean("xhciEvReady", eventRingReady);
-            nbt.setInteger("xhciMfidx", mfindexCounter & 0x3FFF);
+            nbt.setInteger("xhciMfidx", computeMfindexLocked() & 0x3FFF);
 
             NBTTagCompound kbdTag = new NBTTagCompound();
             kbdDevice.save(kbdTag);
@@ -3406,6 +3854,13 @@ public final class XhciUsbPciDevice extends PciDevice {
             NBTTagCompound tabTag = new NBTTagCompound();
             tabletDevice.save(tabTag);
             nbt.setTag("xhciTab", tabTag);
+
+            UsbDevice audioDev = ports[PORT_AUDIO - 1].device;
+            if (audioDev instanceof UsbAudioDevice) {
+                NBTTagCompound audioTag = new NBTTagCompound();
+                audioDev.save(audioTag);
+                nbt.setTag("xhciAudio", audioTag);
+            }
 
             NBTTagList portList = new NBTTagList();
             for (int i = 0; i < MAX_PORTS; i++) {
@@ -3478,12 +3933,16 @@ public final class XhciUsbPciDevice extends PciDevice {
                 eventRingReady = nbt.getBoolean("xhciEvReady") && erstsz > 0 && erstba != 0L && eventSegBase != 0L
                     && eventSegSize > 0;
                 mfindexCounter = nbt.getInteger("xhciMfidx") & 0x3FFF;
+                runStartNanos = nanoClock.nanoTime() - ((long) mfindexCounter * MICROFRAME_NANOS);
 
                 if (nbt.hasKey("xhciKbd")) {
                     kbdDevice.load(nbt.getCompoundTag("xhciKbd"));
                 }
                 if (nbt.hasKey("xhciTab")) {
                     tabletDevice.load(nbt.getCompoundTag("xhciTab"));
+                }
+                if (nbt.hasKey("xhciAudio") && ports[PORT_AUDIO - 1].device instanceof UsbAudioDevice) {
+                    ports[PORT_AUDIO - 1].device.load(nbt.getCompoundTag("xhciAudio"));
                 }
                 if (nbt.hasKey("xhciPorts")) {
                     NBTTagList portList = nbt.getTagList("xhciPorts", 10);

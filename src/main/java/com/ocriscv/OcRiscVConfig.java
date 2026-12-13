@@ -69,6 +69,25 @@ public final class OcRiscVConfig {
     public static final double MIN_VM_INPUT_MOUSE_SENSITIVITY = 0.1D;
     public static final double MAX_VM_INPUT_MOUSE_SENSITIVITY = 4.0D;
 
+    public static final boolean DEFAULT_ENABLE_IN_GAME_VIRTUAL_LAN = true;
+    public static final int DEFAULT_VIRTUAL_LAN_OC_PORT = 65022;
+    public static final int MIN_VIRTUAL_LAN_OC_PORT = 1;
+    public static final int MAX_VIRTUAL_LAN_OC_PORT = 65535;
+    public static final int DEFAULT_MAX_LAN_PACKETS_PER_TICK = 64;
+    public static final int MIN_MAX_LAN_PACKETS_PER_TICK = 1;
+    public static final int MAX_MAX_LAN_PACKETS_PER_TICK = 512;
+    public static final int DEFAULT_MAX_LAN_BROADCAST_PER_SEC = 64;
+    public static final int MIN_MAX_LAN_BROADCAST_PER_SEC = 1;
+    public static final int MAX_MAX_LAN_BROADCAST_PER_SEC = 1024;
+
+    public static final int DEFAULT_AUDIO_HEADPHONE_RANGE = 64;
+    public static final int MIN_AUDIO_HEADPHONE_RANGE = 8;
+    public static final int MAX_AUDIO_HEADPHONE_RANGE = 256;
+    public static final int DEFAULT_AUDIO_OPUS_STEREO_BITRATE_KBPS = 96;
+    public static final int DEFAULT_AUDIO_OPUS_MONO_BITRATE_KBPS = 64;
+    public static final int MIN_AUDIO_OPUS_BITRATE_KBPS = 16;
+    public static final int MAX_AUDIO_OPUS_BITRATE_KBPS = 256;
+
     private static final int DEFAULT_INSTRUCTIONS_PER_TICK_SLICE = 50000;
     private static final int DEFAULT_MIN_RAM_BYTES = 64 * 1024;
     private static final int DEFAULT_MAX_VALUE_HANDLES = 256;
@@ -121,6 +140,14 @@ public final class OcRiscVConfig {
     public static String vmInputReleaseKey = DEFAULT_VM_INPUT_RELEASE_KEY;
     public static boolean vmInputAutoCaptureOnClick = DEFAULT_VM_INPUT_AUTO_CAPTURE_ON_CLICK;
     public static double vmInputMouseSensitivity = DEFAULT_VM_INPUT_MOUSE_SENSITIVITY;
+    public static boolean enableInGameVirtualLan = DEFAULT_ENABLE_IN_GAME_VIRTUAL_LAN;
+    public static int virtualLanOcPort = DEFAULT_VIRTUAL_LAN_OC_PORT;
+    public static int maxLanPacketsPerTick = DEFAULT_MAX_LAN_PACKETS_PER_TICK;
+    public static int maxLanBroadcastPerSec = DEFAULT_MAX_LAN_BROADCAST_PER_SEC;
+    public static int audioHeadphoneRange = DEFAULT_AUDIO_HEADPHONE_RANGE;
+    public static int audioOpusStereoBitrateKbps = DEFAULT_AUDIO_OPUS_STEREO_BITRATE_KBPS;
+    public static int audioOpusMonoBitrateKbps = DEFAULT_AUDIO_OPUS_MONO_BITRATE_KBPS;
+    public static boolean audioForceNetworkCodecInSingleplayer = false;
 
     private OcRiscVConfig() {}
 
@@ -228,6 +255,34 @@ public final class OcRiscVConfig {
 
     public static double getVmInputMouseSensitivityClamped() {
         return clampVmInputMouseSensitivity(vmInputMouseSensitivity);
+    }
+
+    public static int getVirtualLanOcPortClamped() {
+        return Math.max(MIN_VIRTUAL_LAN_OC_PORT, Math.min(MAX_VIRTUAL_LAN_OC_PORT, virtualLanOcPort));
+    }
+
+    public static int getMaxLanPacketsPerTickClamped() {
+        return Math.max(MIN_MAX_LAN_PACKETS_PER_TICK, Math.min(MAX_MAX_LAN_PACKETS_PER_TICK, maxLanPacketsPerTick));
+    }
+
+    public static int getMaxLanBroadcastPerSecClamped() {
+        return Math.max(MIN_MAX_LAN_BROADCAST_PER_SEC, Math.min(MAX_MAX_LAN_BROADCAST_PER_SEC, maxLanBroadcastPerSec));
+    }
+
+    public static int getAudioHeadphoneRangeClamped() {
+        return Math.max(MIN_AUDIO_HEADPHONE_RANGE, Math.min(MAX_AUDIO_HEADPHONE_RANGE, audioHeadphoneRange));
+    }
+
+    public static int getAudioOpusStereoBitrateBps() {
+        int kbps = Math
+            .max(MIN_AUDIO_OPUS_BITRATE_KBPS, Math.min(MAX_AUDIO_OPUS_BITRATE_KBPS, audioOpusStereoBitrateKbps));
+        return kbps * 1000;
+    }
+
+    public static int getAudioOpusMonoBitrateBps() {
+        int kbps = Math
+            .max(MIN_AUDIO_OPUS_BITRATE_KBPS, Math.min(MAX_AUDIO_OPUS_BITRATE_KBPS, audioOpusMonoBitrateKbps));
+        return kbps * 1000;
     }
 
     /**
@@ -459,6 +514,66 @@ public final class OcRiscVConfig {
             MIN_VM_INPUT_MOUSE_SENSITIVITY,
             MAX_VM_INPUT_MOUSE_SENSITIVITY);
         vmInputMouseSensitivity = clampVmInputMouseSensitivity(sensProp.getDouble(DEFAULT_VM_INPUT_MOUSE_SENSITIVITY));
+
+        enableInGameVirtualLan = cfg.getBoolean(
+            "enableInGameVirtualLan",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_ENABLE_IN_GAME_VIRTUAL_LAN,
+            "If true, RISC-V VMs with an OpenComputers Internet Card attach a zero-slot private OC network endpoint for in-game VM<->VM L2 Ethernet LAN (10.0.0.0/8) and VM<->OC-Lua modem bridge (10.0.2.3 / oc-modem.oc) over Patch Cables, Jacks, Switches, and Relays.");
+
+        virtualLanOcPort = cfg.getInt(
+            "virtualLanOcPort",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_VIRTUAL_LAN_OC_PORT,
+            MIN_VIRTUAL_LAN_OC_PORT,
+            MAX_VIRTUAL_LAN_OC_PORT,
+            "OpenComputers network packet port used to encapsulate in-game VM<->VM raw L2 Ethernet II frames (1..65535, default: 65022).");
+
+        maxLanPacketsPerTick = cfg.getInt(
+            "maxLanPacketsPerTick",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_MAX_LAN_PACKETS_PER_TICK,
+            MIN_MAX_LAN_PACKETS_PER_TICK,
+            MAX_MAX_LAN_PACKETS_PER_TICK,
+            "Maximum outbound in-game virtual LAN / OC modem packets drained per VM per Minecraft server tick (1..512, default: 64).");
+
+        maxLanBroadcastPerSec = cfg.getInt(
+            "maxLanBroadcastPerSec",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_MAX_LAN_BROADCAST_PER_SEC,
+            MIN_MAX_LAN_BROADCAST_PER_SEC,
+            MAX_MAX_LAN_BROADCAST_PER_SEC,
+            "Maximum L2 broadcast/flood frames per VM per second allowed onto the in-game OC virtual LAN (broadcast storm cap, 1..1024, default: 64).");
+
+        audioHeadphoneRange = cfg.getInt(
+            "audioHeadphoneRange",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_AUDIO_HEADPHONE_RANGE,
+            MIN_AUDIO_HEADPHONE_RANGE,
+            MAX_AUDIO_HEADPHONE_RANGE,
+            "Maximum wireless distance in blocks for private stereo Headphones and Boom-Mic Headset playback/capture (8..256, default: 64).");
+
+        audioOpusStereoBitrateKbps = cfg.getInt(
+            "audioOpusStereoBitrateKbps",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_AUDIO_OPUS_STEREO_BITRATE_KBPS,
+            MIN_AUDIO_OPUS_BITRATE_KBPS,
+            MAX_AUDIO_OPUS_BITRATE_KBPS,
+            "Target RFC 6716 Opus CELT bitrate in kbps for multiplayer stereo Headphones/Headset audio streams (16..256, default: 96).");
+
+        audioOpusMonoBitrateKbps = cfg.getInt(
+            "audioOpusMonoBitrateKbps",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_AUDIO_OPUS_MONO_BITRATE_KBPS,
+            MIN_AUDIO_OPUS_BITRATE_KBPS,
+            MAX_AUDIO_OPUS_BITRATE_KBPS,
+            "Target RFC 6716 Opus CELT bitrate in kbps for multiplayer mono 3D Speaker and Microphone audio streams (16..256, default: 64).");
+
+        audioForceNetworkCodecInSingleplayer = cfg.getBoolean(
+            "audioForceNetworkCodecInSingleplayer",
+            Configuration.CATEGORY_GENERAL,
+            false,
+            "If true, disables the zero-copy same-JVM singleplayer direct audio ring buffer bypass and forces networked Opus/ADPCM encoding in singleplayer (useful for testing/benchmarking).");
 
         boolean migrated = false;
         if (readConfigVersion < CURRENT_CONFIG_VERSION) {

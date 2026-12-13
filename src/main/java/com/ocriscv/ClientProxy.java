@@ -4,8 +4,16 @@ import java.util.List;
 
 import net.minecraft.entity.player.EntityPlayer;
 
+import com.ocriscv.audio.PacketAudioMicControl;
+import com.ocriscv.audio.PacketAudioStream;
+import com.ocriscv.audio.client.AudioClientEngine;
+import com.ocriscv.audio.client.AudioClientKeyHandler;
+import com.ocriscv.audio.client.AudioClientMicCapture;
+import com.ocriscv.audio.client.AudioHudOverlay;
 import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.display.client.ScreenT4ClientHandler;
+import com.ocriscv.net.client.NetworkConduitBlockRenderer;
+import com.ocriscv.net.client.NetworkConduitHighlightRenderer;
 import com.ocriscv.optical.TileEntityOpticalBurner;
 import com.ocriscv.optical.TileEntityOpticalDiscMaker;
 import com.ocriscv.optical.gui.GuiOpticalBurner;
@@ -25,9 +33,21 @@ import cpw.mods.fml.relauncher.SideOnly;
 @SideOnly(Side.CLIENT)
 public class ClientProxy extends CommonProxy {
 
+    private int networkConduitRenderId = -1;
+
     @Override
     public void registerRenderers() {
         ScreenT4ClientHandler.registerClientRenderers();
+        networkConduitRenderId = NetworkConduitBlockRenderer.register();
+        NetworkConduitHighlightRenderer.register();
+        AudioClientEngine.register();
+        AudioClientKeyHandler.register();
+        AudioHudOverlay.register();
+    }
+
+    @Override
+    public int getNetworkConduitRenderId() {
+        return networkConduitRenderId;
     }
 
     @Override
@@ -87,5 +107,15 @@ public class ClientProxy extends CommonProxy {
     @Override
     public void onScreenT4Unloaded(TileEntityScreenT4 screen) {
         ScreenT4ClientHandler.onTileEntityUnloaded(screen);
+    }
+
+    @Override
+    public void handleAudioStreamPacket(PacketAudioStream packet) {
+        AudioClientEngine.handleStreamPacket(packet);
+    }
+
+    @Override
+    public void handleAudioMicControlPacket(PacketAudioMicControl packet) {
+        AudioClientMicCapture.handleMicControlPacket(packet);
     }
 }

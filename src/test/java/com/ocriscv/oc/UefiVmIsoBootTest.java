@@ -45,6 +45,7 @@ import com.ocriscv.firmware.Pe32PlusLoader;
 import com.ocriscv.firmware.UefiConstants;
 import com.ocriscv.firmware.UefiFirmware;
 import com.ocriscv.net.NetAccessPolicy;
+import com.ocriscv.net.OcModemBridge;
 import com.ocriscv.net.UserModeNetStack;
 import com.ocriscv.optical.Iso9660FileSystem;
 import com.ocriscv.optical.ReadOnlyFileSystem;
@@ -716,12 +717,14 @@ public class UefiVmIsoBootTest {
         }
 
         boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        boolean prevLan = OcRiscVConfig.enableInGameVirtualLan;
         OcRiscVConfig.enableNativeAccelerator = false;
         Iso9660FileSystem isoFs = new Iso9660FileSystem(isoFile);
         try {
             ReadOnlyFileSystem roFs = new ReadOnlyFileSystem(isoFs);
 
-            // 1. Without OC Internet Card -> VirtIO-Net must NOT be attached or advertised.
+            // 1. Without OC Internet Card -> VirtIO-Net must NOT be attached or advertised (even with Virtual LAN on).
+            OcRiscVConfig.enableInGameVirtualLan = true;
             UefiArchSimEnv envNoCard = new UefiArchSimEnv(roFs);
             RiscVArchitecture archNoCard = envNoCard.createArch(32 * 1024 * 1024);
             assertTrue(archNoCard.initialize());
@@ -737,7 +740,8 @@ public class UefiVmIsoBootTest {
                 screenNoCard.contains("VirtIO-Net:"));
             archNoCard.close();
 
-            // 2. With OC Internet Card installed but TCP & HTTP disabled -> must NOT be attached.
+            // 2a. With OC Internet Card installed, OC TCP & HTTP disabled, and Virtual LAN disabled -> link DOWN.
+            OcRiscVConfig.enableInGameVirtualLan = false;
             UefiArchSimEnv envDisabledCard = new UefiArchSimEnv(roFs, true, false, false);
             RiscVArchitecture archDisabled = envDisabledCard.createArch(32 * 1024 * 1024);
             assertTrue(archDisabled.initialize());
@@ -746,9 +750,28 @@ public class UefiVmIsoBootTest {
                 "Expected clean shutdown with disabled Internet Card, got: " + describe(resDisabled),
                 resDisabled instanceof ExecutionResult.Shutdown);
             assertFalse(
-                "VirtIO-Net must not be attached when OC disables TCP & HTTP",
+                "VirtIO-Net must not be attached when OC disables TCP & HTTP and Virtual LAN is disabled",
                 archDisabled.isVirtioNetAttached());
             archDisabled.close();
+
+            // 2b. With OC Internet Card installed, OC TCP & HTTP disabled, and Virtual LAN enabled -> LAN-only link UP,
+            //     external Internet strictly disabled!
+            OcRiscVConfig.enableInGameVirtualLan = true;
+            UefiArchSimEnv envLanOnly = new UefiArchSimEnv(roFs, true, false, false);
+            RiscVArchitecture archLanOnly = envLanOnly.createArch(32 * 1024 * 1024);
+            assertTrue(archLanOnly.initialize());
+            ExecutionResult resLanOnly = runUntilStop(archLanOnly, 60);
+            assertTrue(
+                "Expected clean shutdown with LAN-only Internet Card, got: " + describe(resLanOnly),
+                resLanOnly instanceof ExecutionResult.Shutdown);
+            assertTrue(
+                "VirtIO-Net link must be up for in-game Virtual LAN when Internet Card is installed",
+                archLanOnly.isVirtioNetAttached());
+            RiscVArchitecture.NetworkDiagnostics lanOnlyDiag = archLanOnly.getNetworkDiagnostics();
+            assertNotNull(lanOnlyDiag);
+            assertFalse("External Internet access must remain strictly blocked when OC disables TCP & HTTP",
+                lanOnlyDiag.isExternalActive());
+            archLanOnly.close();
 
             // 3. With OC Internet Card installed & enabled -> VirtIO-Net attached, in POST banner, closed cleanly.
             UefiArchSimEnv envWithCard = new UefiArchSimEnv(roFs, true, true, true);
@@ -768,15 +791,20 @@ public class UefiVmIsoBootTest {
                 VirtioNetDevice.IRQ_NUM,
                 archWithCard.getVirtioNet()
                     .getIrqNumber());
+            String expectedMac = OcModemBridge.formatMac(UserModeNetStack.deriveVmMac("comp-1"));
+            assertEquals(expectedMac, OcModemBridge.formatMac(archWithCard.getVirtioNet()
+                .getMacAddress()));
             String screenWithCard = archWithCard.getConsoleBridge()
                 .getScreenText()
                 .replace("\n", "");
             assertTrue(
-                "POST banner must advertise VirtIO-Net with OC Internet Card:\n" + screenWithCard,
-                screenWithCard.contains("VirtIO-Net: eth0 (MAC 52:54:00:12:34:56, OC Internet Card)"));
+                "POST banner must advertise VirtIO-Net with deterministic per-VM MAC " + expectedMac + ":\n"
+                    + screenWithCard,
+                screenWithCard.contains("VirtIO-Net: eth0 (MAC " + expectedMac + ", OC Internet Card)"));
             archWithCard.close();
             assertFalse("VirtIO-Net must be cleared on close()", archWithCard.isVirtioNetAttached());
         } finally {
+            OcRiscVConfig.enableInGameVirtualLan = prevLan;
             OcRiscVConfig.enableNativeAccelerator = prevNative;
             isoFs.close();
         }

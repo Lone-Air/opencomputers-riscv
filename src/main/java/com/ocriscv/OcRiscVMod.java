@@ -18,6 +18,15 @@ import net.minecraftforge.event.world.WorldEvent;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import com.ocriscv.audio.AudioLocalBridge;
+import com.ocriscv.audio.AudioServerManager;
+import com.ocriscv.audio.BlockMicrophone;
+import com.ocriscv.audio.BlockSpeaker;
+import com.ocriscv.audio.DriverSoundCard;
+import com.ocriscv.audio.ItemHeadphones;
+import com.ocriscv.audio.ItemSoundCard;
+import com.ocriscv.audio.TileEntityMicrophone;
+import com.ocriscv.audio.TileEntitySpeaker;
 import com.ocriscv.display.BlockScreenT4;
 import com.ocriscv.display.DriverGraphicsAccelerator;
 import com.ocriscv.display.ItemGraphicsAccelerator;
@@ -25,6 +34,10 @@ import com.ocriscv.display.ScreenT4LocalBridge;
 import com.ocriscv.display.ScreenT4Packets;
 import com.ocriscv.display.ScreenT4StreamExecutor;
 import com.ocriscv.display.TileEntityScreenT4;
+import com.ocriscv.net.BlockNetworkConduit;
+import com.ocriscv.net.ItemNetworkCable;
+import com.ocriscv.net.ItemNetworkJack;
+import com.ocriscv.net.TileEntityNetworkConduit;
 import com.ocriscv.oc.DriverOcBridgeCard;
 import com.ocriscv.oc.ItemOcBridgeCard;
 import com.ocriscv.oc.RiscVAnalyzerHandler;
@@ -114,11 +127,19 @@ public class OcRiscVMod {
     public static BlockDataDownloader blockDataDownloader;
     public static BlockDataEraser blockDataEraser;
     public static BlockScreenT4 blockScreenT4;
+    public static BlockNetworkConduit blockNetworkConduit;
+    public static BlockSpeaker blockSpeaker;
+    public static BlockMicrophone blockMicrophone;
     public static ItemOpticalDisc itemOpticalDisc;
     public static ItemLargeHdd itemLargeHdd;
     public static ItemLargeMemory itemLargeMemory;
     public static ItemGraphicsAccelerator itemGraphicsAccelerator;
     public static ItemOcBridgeCard itemOcBridgeCard;
+    public static ItemNetworkCable itemNetworkCable;
+    public static ItemNetworkJack itemNetworkJack;
+    public static ItemSoundCard itemSoundCard;
+    public static ItemHeadphones itemHeadphones;
+    public static ItemHeadphones itemHeadset;
 
     private static boolean dataEraserPacketsRegistered;
 
@@ -226,6 +247,19 @@ public class OcRiscVMod {
         GameRegistry.registerBlock(blockScreenT4, "screen_t4");
         GameRegistry.registerTileEntity(TileEntityScreenT4.class, MODID + ":screen_t4");
 
+        blockNetworkConduit = new BlockNetworkConduit();
+        GameRegistry.registerBlock(blockNetworkConduit, BlockNetworkConduit.REGISTRY_NAME);
+        GameRegistry.registerTileEntity(TileEntityNetworkConduit.class, MODID + ":" + BlockNetworkConduit.REGISTRY_NAME);
+
+        blockSpeaker = new BlockSpeaker();
+        GameRegistry.registerBlock(blockSpeaker, BlockSpeaker.ItemBlockSpeaker.class, BlockSpeaker.REGISTRY_NAME);
+        GameRegistry.registerTileEntity(TileEntitySpeaker.class, MODID + ":" + BlockSpeaker.REGISTRY_NAME);
+
+        blockMicrophone = new BlockMicrophone();
+        GameRegistry
+            .registerBlock(blockMicrophone, BlockMicrophone.ItemBlockMicrophone.class, BlockMicrophone.REGISTRY_NAME);
+        GameRegistry.registerTileEntity(TileEntityMicrophone.class, MODID + ":" + BlockMicrophone.REGISTRY_NAME);
+
         OcRiscVNetwork.init();
         if (!dataEraserPacketsRegistered) {
             dataEraserPacketsRegistered = true;
@@ -256,6 +290,21 @@ public class OcRiscVMod {
 
         itemOcBridgeCard = new ItemOcBridgeCard();
         GameRegistry.registerItem(itemOcBridgeCard, ItemOcBridgeCard.REGISTRY_NAME);
+
+        itemNetworkCable = new ItemNetworkCable();
+        GameRegistry.registerItem(itemNetworkCable, ItemNetworkCable.REGISTRY_NAME);
+
+        itemNetworkJack = new ItemNetworkJack();
+        GameRegistry.registerItem(itemNetworkJack, ItemNetworkJack.REGISTRY_NAME);
+
+        itemSoundCard = new ItemSoundCard();
+        GameRegistry.registerItem(itemSoundCard, ItemSoundCard.REGISTRY_NAME);
+
+        itemHeadphones = new ItemHeadphones(false);
+        GameRegistry.registerItem(itemHeadphones, ItemHeadphones.REGISTRY_NAME_HEADPHONES);
+
+        itemHeadset = new ItemHeadphones(true);
+        GameRegistry.registerItem(itemHeadset, ItemHeadphones.REGISTRY_NAME_HEADSET);
     }
 
     @Mod.EventHandler
@@ -268,7 +317,9 @@ public class OcRiscVMod {
         Driver.add(new DriverLargeMemory(itemLargeMemory));
         Driver.add(new DriverGraphicsAccelerator(itemGraphicsAccelerator));
         Driver.add(new DriverOcBridgeCard(itemOcBridgeCard));
-        LOG.info("Registered OpenComputers Large HDD, Large Memory, Graphics Accelerator, and OC Bridge drivers");
+        Driver.add(new DriverSoundCard(itemSoundCard));
+        LOG.info(
+            "Registered OpenComputers Large HDD, Large Memory, Graphics Accelerator, OC Bridge, and Sound Card drivers");
 
         MinecraftForge.EVENT_BUS.register(new RiscVAnalyzerHandler());
         LOG.info("Registered OpenComputers Analyzer RISC-V diagnostics handler");
@@ -299,6 +350,10 @@ public class OcRiscVMod {
     public void onServerAboutToStart(FMLServerAboutToStartEvent event) {
         serverStopping = false;
         ScreenT4LocalBridge.clearAll();
+        AudioLocalBridge.clearAll();
+        AudioServerManager.clearAll();
+        TileEntityNetworkConduit.clearPendingInits();
+        RiscVArchitecture.clearPendingDetachEndpoints();
         RiscVArchitecture.endAutosaveCooperativeYield();
     }
 
@@ -326,6 +381,10 @@ public class OcRiscVMod {
         ScreenT4LocalBridge.clearAll();
         ScreenT4Packets.clearServerTasks();
         ScreenT4StreamExecutor.shutdown();
+        AudioLocalBridge.clearAll();
+        AudioServerManager.clearAll();
+        TileEntityNetworkConduit.clearPendingInits();
+        RiscVArchitecture.clearPendingDetachEndpoints();
         RiscVArchitecture.endAutosaveCooperativeYield();
         RiscVArchitecture.flushAllUefiNvramOnServerThread(true);
         SparseDiskBlockBackend.flushAllCoalescedSyncs();
@@ -402,6 +461,9 @@ public class OcRiscVMod {
                 }
                 RiscVArchitecture.flushAllPendingConsolesOnServerThread();
                 RiscVArchitecture.drainAllOcBridgesOnServerThread();
+                RiscVArchitecture.drainAllVmNetEndpointsOnServerThread();
+                AudioServerManager.tickServer();
+                TileEntityNetworkConduit.drainPendingInits();
                 RiscVArchitecture.syncAllScsiStorageOnServerThread();
                 RiscVArchitecture.flushAllUefiNvramOnServerThread(false);
             }
@@ -888,6 +950,113 @@ public class OcRiscVMod {
             ram256.copy(),
             'D',
             net.minecraft.init.Items.diamond);
+
+        // Multi-Lane Patch Cable (ocriscv:network_cable x 8) & Component-Isolating Network Jack (ocriscv:network_jack x 4)
+        Object ocCable = ocOrFallback("cable", Blocks.iron_bars);
+        Object jackChip = ocOrFallback("transistor", chip1);
+        GameRegistry.addShapedRecipe(
+            new ItemStack(itemNetworkCable, 8),
+            "ICI",
+            "GRG",
+            "ICI",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'C',
+            ocCable,
+            'G',
+            net.minecraft.init.Items.gold_nugget,
+            'R',
+            net.minecraft.init.Items.redstone);
+
+        GameRegistry.addShapedRecipe(
+            new ItemStack(itemNetworkJack, 4),
+            "IGI",
+            "CTC",
+            "III",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'G',
+            net.minecraft.init.Items.gold_ingot,
+            'C',
+            ocCable,
+            'T',
+            jackChip);
+
+        // Full-Duplex Virtual Audio Subsystem: Sound Card (T2), Speaker, Microphone, Headphones, Headset
+        GameRegistry.addShapedRecipe(
+            new ItemStack(itemSoundCard),
+            "GNG",
+            "ICI",
+            "GRG",
+            'G',
+            net.minecraft.init.Items.gold_ingot,
+            'N',
+            Blocks.noteblock,
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'C',
+            chip2,
+            'R',
+            net.minecraft.init.Items.redstone);
+
+        GameRegistry.addShapedRecipe(
+            new ItemStack(blockSpeaker),
+            "III",
+            "BNB",
+            "ICI",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'B',
+            Blocks.iron_bars,
+            'N',
+            Blocks.noteblock,
+            'C',
+            chip1);
+
+        GameRegistry.addShapedRecipe(
+            new ItemStack(blockMicrophone),
+            "IBI",
+            "IRI",
+            "ICI",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'B',
+            Blocks.iron_bars,
+            'R',
+            net.minecraft.init.Items.redstone,
+            'C',
+            chip1);
+
+        GameRegistry.addShapedRecipe(
+            new ItemStack(itemHeadphones),
+            "III",
+            "W W",
+            "C C",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'W',
+            Blocks.wool,
+            'C',
+            chip1);
+
+        GameRegistry.addShapedRecipe(
+            new ItemStack(itemHeadset),
+            "III",
+            "W W",
+            "CMC",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'W',
+            Blocks.wool,
+            'C',
+            chip1,
+            'M',
+            blockMicrophone);
+
+        GameRegistry.addShapelessRecipe(
+            new ItemStack(itemHeadset),
+            new ItemStack(itemHeadphones),
+            new ItemStack(blockMicrophone));
     }
 
     private static Object ocOrFallback(String ocItemName, Object fallback) {

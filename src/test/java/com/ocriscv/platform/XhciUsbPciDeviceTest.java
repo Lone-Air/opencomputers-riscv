@@ -283,10 +283,23 @@ public class XhciUsbPciDeviceTest {
 
         assertTrue(h.xhci.isRunning());
         assertEquals(0, h.bus.read32(BAR0_ADDR + XhciUsbPciDevice.OP_USBSTS) & XhciUsbPciDevice.USBSTS_HCH);
-        // MFINDEX advances while running
+        // MFINDEX advances monotonically at 125 us per microframe while running
+        final long[] fakeNow = new long[] { 10_000_000L };
+        h.xhci.setNanoClockForTest(new XhciUsbPciDevice.NanoClock() {
+
+            @Override
+            public long nanoTime() {
+                return fakeNow[0];
+            }
+        });
         int mf1 = h.bus.read32(BAR0_ADDR + XhciUsbPciDevice.RT_MFINDEX);
+        fakeNow[0] += XhciUsbPciDevice.MICROFRAME_NANOS;
         int mf2 = h.bus.read32(BAR0_ADDR + XhciUsbPciDevice.RT_MFINDEX);
         assertEquals((mf1 + 1) & 0x3FFF, mf2);
+        fakeNow[0] += 7L * XhciUsbPciDevice.MICROFRAME_NANOS; // +8 microframes total = 1.000 ms
+        int mf3 = h.bus.read32(BAR0_ADDR + XhciUsbPciDevice.RT_MFINDEX);
+        assertEquals((mf1 + 8) & 0x3FFF, mf3);
+        h.xhci.setNanoClockForTest(null);
 
         // Ports 1 & 2 connected with CSC=1, PP=1, Full-Speed; Ports 3 & 4 empty RxDetect
         int p1 = h.bus.read32(BAR0_ADDR + XhciUsbPciDevice.OP_PORTS_BASE);
