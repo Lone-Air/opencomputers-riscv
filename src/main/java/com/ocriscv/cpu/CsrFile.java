@@ -189,6 +189,7 @@ public final class CsrFile {
     private static final AtomicLongFieldUpdater<CsrFile> MIP_UPDATER = AtomicLongFieldUpdater
         .newUpdater(CsrFile.class, "mip");
 
+    private int hartId;
     private long misa = MISA_RV64IMAC;
     private long mstatus = DEFAULT_MSTATUS;
     private long medeleg;
@@ -274,6 +275,14 @@ public final class CsrFile {
 
     public long getTimeValue() {
         return timeValue;
+    }
+
+    public int getHartId() {
+        return hartId;
+    }
+
+    public void setHartId(int hartId) {
+        this.hartId = Math.max(0, hartId);
     }
 
     public long getMisa() {
@@ -692,7 +701,7 @@ public final class CsrFile {
             case CSR_MIMPID:
                 return 0x0001_0000L;
             case CSR_MHARTID:
-                return 0L;
+                return hartId & 0xFFFF_FFFFL;
             case CSR_MCONFIGPTR:
                 return 0L;
             case CSR_MSTATUS:
@@ -971,6 +980,9 @@ public final class CsrFile {
         nbt.setLong("vl", vl);
         nbt.setLong("vtype", vtype);
         nbt.setLong("timeValue", timeValue);
+        if (hartId != 0) {
+            nbt.setInteger("hartId", hartId);
+        }
     }
 
     public void load(NBTTagCompound nbt) {
@@ -1009,5 +1021,8 @@ public final class CsrFile {
         vl = (loadedVl < 0L || loadedVl > (long) VectorUnit.VLEN) ? (long) VectorUnit.VLEN : loadedVl;
         vtype = nbt.hasKey("vtype") ? nbt.getLong("vtype") : VTYPE_VILL;
         timeValue = nbt.getLong("timeValue");
+        if (nbt.hasKey("hartId")) {
+            hartId = Math.max(0, nbt.getInteger("hartId"));
+        }
     }
 }

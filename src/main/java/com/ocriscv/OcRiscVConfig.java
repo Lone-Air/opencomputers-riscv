@@ -35,6 +35,9 @@ public final class OcRiscVConfig {
     public static final int DEFAULT_UEFI_BOOT_TIMEOUT_SECONDS = 3;
     public static final int MIN_UEFI_BOOT_TIMEOUT_SECONDS = 0;
     public static final int MAX_UEFI_BOOT_TIMEOUT_SECONDS = 30;
+    public static final int DEFAULT_SMP_HARTS = 0;
+    public static final int MIN_SMP_HARTS = 0;
+    public static final int MAX_SMP_HARTS = 8;
 
     public static final int DEFAULT_T4_SCREEN_MAX_WIDTH = 8;
     public static final int DEFAULT_T4_SCREEN_MAX_HEIGHT = 6;
@@ -43,6 +46,17 @@ public final class OcRiscVConfig {
     public static final int DEFAULT_T4_PIXELS_PER_BLOCK = 512;
     public static final int MIN_T4_PIXELS_PER_BLOCK = 128;
     public static final int MAX_T4_PIXELS_PER_BLOCK = 1920;
+
+    public static final String SCREEN_T4_CODEC_AUTO = "auto";
+    public static final String SCREEN_T4_CODEC_H264 = "h264";
+    public static final String SCREEN_T4_CODEC_STREAM_V3 = "stream_v3";
+    public static final String DEFAULT_SCREEN_T4_VIDEO_CODEC = SCREEN_T4_CODEC_AUTO;
+    public static final int DEFAULT_SCREEN_T4_H264_QP = 26;
+    public static final int MIN_SCREEN_T4_H264_QP = 10;
+    public static final int MAX_SCREEN_T4_H264_QP = 42;
+    public static final int DEFAULT_SCREEN_T4_H264_KEYFRAME_INTERVAL = 60;
+    public static final int MIN_SCREEN_T4_H264_KEYFRAME_INTERVAL = 1;
+    public static final int MAX_SCREEN_T4_H264_KEYFRAME_INTERVAL = 300;
 
     private static final int DEFAULT_INSTRUCTIONS_PER_TICK_SLICE = 50000;
     private static final int DEFAULT_MIN_RAM_BYTES = 64 * 1024;
@@ -67,6 +81,18 @@ public final class OcRiscVConfig {
     public static boolean enableNativeAccelerator = true;
     public static boolean enableNativeJit = true;
     /**
+     * Number of symmetric RISC-V harts (vCPUs) for MTTCG SMP execution: {@code 0} = automatic
+     * ({@code clamp(availableProcessors / 2, 1, 4)} for T3/T4 CPUs; T1=1, T2=min(2, auto)), or
+     * explicit {@code 1..8} override ({@code 1} preserves the zero-overhead single-hart fast path).
+     */
+    public static int smpHarts = DEFAULT_SMP_HARTS;
+    /**
+     * When {@code true} (default), Linux/EDK II vCPU harts run on dedicated background daemon
+     * threads decoupled from OpenComputers' 20-TPS {@code runThreaded()} loop with sub-millisecond
+     * {@code WFI} wakeup and zero {@code synchronized(machine)} server-thread contention.
+     */
+    public static boolean enableDecoupledVcpuThread = true;
+    /**
      * When {@code true} (default), EDK II UEFI mode exposes HDDs as VirtIO-PCI modern block devices
      * behind a QEMU-{@code virt} generic PCIe host bridge (required by Windows/NT-family guests);
      * when {@code false}, HDDs stay on legacy VirtIO-MMIO.
@@ -75,6 +101,10 @@ public final class OcRiscVConfig {
     public static int t4ScreenMaxWidth = DEFAULT_T4_SCREEN_MAX_WIDTH;
     public static int t4ScreenMaxHeight = DEFAULT_T4_SCREEN_MAX_HEIGHT;
     public static int t4PixelsPerBlock = DEFAULT_T4_PIXELS_PER_BLOCK;
+    public static String screenT4VideoCodec = DEFAULT_SCREEN_T4_VIDEO_CODEC;
+    public static int screenT4H264Qp = DEFAULT_SCREEN_T4_H264_QP;
+    public static int screenT4H264KeyframeInterval = DEFAULT_SCREEN_T4_H264_KEYFRAME_INTERVAL;
+    public static boolean screenT4ForceNetworkCodecInSingleplayer = false;
     public static String defaultUefiEngine = DEFAULT_UEFI_ENGINE;
     public static int uefiBootTimeoutSeconds = DEFAULT_UEFI_BOOT_TIMEOUT_SECONDS;
 
@@ -133,6 +163,48 @@ public final class OcRiscVConfig {
 
     public static int getUefiBootTimeoutMillis() {
         return getUefiBootTimeoutSecondsClamped() * 1000;
+    }
+
+    public static String normalizeScreenT4VideoCodec(String raw) {
+        if (SCREEN_T4_CODEC_H264.equalsIgnoreCase(raw)) {
+            return SCREEN_T4_CODEC_H264;
+        }
+        if (SCREEN_T4_CODEC_STREAM_V3.equalsIgnoreCase(raw)) {
+            return SCREEN_T4_CODEC_STREAM_V3;
+        }
+        return SCREEN_T4_CODEC_AUTO;
+    }
+
+    public static int getScreenT4H264QpClamped() {
+        return Math.max(MIN_SCREEN_T4_H264_QP, Math.min(MAX_SCREEN_T4_H264_QP, screenT4H264Qp));
+    }
+
+    public static int getScreenT4H264KeyframeIntervalClamped() {
+        return Math.max(
+            MIN_SCREEN_T4_H264_KEYFRAME_INTERVAL,
+            Math.min(MAX_SCREEN_T4_H264_KEYFRAME_INTERVAL, screenT4H264KeyframeInterval));
+    }
+
+    /**
+     * Resolves the effective MTTCG SMP hart count ({@code 1..8}) for a computer with OpenComputers
+     * CPU tier {@code cpuTier} ({@code 0} = Tier 1 -> 1 hart, {@code 1} = Tier 2 -> up to 2 harts,
+     * {@code >= 2} or {@code < 0} unknown/test -> full configured count).
+     */
+    public static int resolveSmpHarts(int cpuTier) {
+        int requested = smpHarts;
+        int base;
+        if (requested <= 0) {
+            base = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+        } else {
+            base = Math.max(1, Math.min(MAX_SMP_HARTS, requested));
+        }
+        if (cpuTier == 0) {
+            return 1;
+        }
+        if (cpuTier == 1) {
+            return Math.min(2, base);
+        }
+        return base;
     }
 
     public static void synchronizeConfiguration(File configFile) {
@@ -229,6 +301,20 @@ public final class OcRiscVConfig {
             true,
             "Enable QEMU TCG-style x86_64 dynamic binary translation (JIT) inside the JNI native accelerator (requires enableNativeAccelerator=true).");
 
+        smpHarts = cfg.getInt(
+            "smpHarts",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_SMP_HARTS,
+            MIN_SMP_HARTS,
+            MAX_SMP_HARTS,
+            "Number of symmetric RISC-V MTTCG SMP harts (vCPUs): 0 = auto (clamp(hostCores/2, 1..4) for T3/Creative CPUs; T1=1, T2<=2), or 1..8 explicit override (1 = single-hart fast path).");
+
+        enableDecoupledVcpuThread = cfg.getBoolean(
+            "enableDecoupledVcpuThread",
+            Configuration.CATEGORY_GENERAL,
+            true,
+            "If true, runs Linux/EDK II RISC-V vCPU harts on dedicated background daemon threads with sub-millisecond WFI wakeup, eliminating 20-TPS runThreaded() and Machine monitor latency.");
+
         edk2VirtioPciBlock = cfg.getBoolean(
             "edk2VirtioPciBlock",
             Configuration.CATEGORY_GENERAL,
@@ -258,6 +344,36 @@ public final class OcRiscVConfig {
             MIN_T4_PIXELS_PER_BLOCK,
             MAX_T4_PIXELS_PER_BLOCK,
             "Target base pixels per block for Tier 4 Screen multiblock auto-resolution scaling (clamped to <= 1920x1200, default: 512).");
+
+        String rawScreenT4Codec = cfg.getString(
+            "screenT4VideoCodec",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_SCREEN_T4_VIDEO_CODEC,
+            "Tier 4 Screen network streaming video codec: 'auto' (lossless Stream V3 for small static edits <5% dirty, native H.264 Annex-B for scrolling TTY/motion >=5% dirty with idle lossless settle), 'h264' (always native H.264 when negotiated), or 'stream_v3' (pure Java lossless/RGB565 Stream V3).",
+            new String[] { SCREEN_T4_CODEC_AUTO, SCREEN_T4_CODEC_H264, SCREEN_T4_CODEC_STREAM_V3 });
+        screenT4VideoCodec = normalizeScreenT4VideoCodec(rawScreenT4Codec);
+
+        screenT4H264Qp = cfg.getInt(
+            "screenT4H264Qp",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_SCREEN_T4_H264_QP,
+            MIN_SCREEN_T4_H264_QP,
+            MAX_SCREEN_T4_H264_QP,
+            "Quantization parameter (QP) for Tier 4 Screen native H.264 Constrained Baseline encoder (10=near-lossless..42=lowest bitrate, default: 26).");
+
+        screenT4H264KeyframeInterval = cfg.getInt(
+            "screenT4H264KeyframeInterval",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_SCREEN_T4_H264_KEYFRAME_INTERVAL,
+            MIN_SCREEN_T4_H264_KEYFRAME_INTERVAL,
+            MAX_SCREEN_T4_H264_KEYFRAME_INTERVAL,
+            "Maximum frames between IDR keyframes for Tier 4 Screen native H.264 streaming (1..300, default: 60).");
+
+        screenT4ForceNetworkCodecInSingleplayer = cfg.getBoolean(
+            "screenT4ForceNetworkCodecInSingleplayer",
+            Configuration.CATEGORY_GENERAL,
+            false,
+            "If true, disables the zero-copy same-JVM singleplayer direct swapchain bypass and forces networked Stream V3/H.264 encoding in singleplayer (useful for testing/benchmarking the network codec).");
 
         String rawUefiEngine = cfg.getString(
             "defaultUefiEngine",

@@ -1,8 +1,6 @@
 package com.ocriscv.display;
 
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
-import java.nio.IntBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -131,7 +129,6 @@ public final class ScreenT4Buffer {
     private int resolutionGeneration;
     private int displayMode = MODE_AUTO;
     private boolean drawnContent;
-    private final int[] rowScratch = new int[MAX_WIDTH];
 
     // Telemetry from most recent encoded batch
     private int lastBatchSolidCount;
@@ -1290,13 +1287,266 @@ public final class ScreenT4Buffer {
         }
     }
 
+    /**
+     * Fast single-lock vertical text scroll shifting the rendered 8x16 text region up by
+     * {@code cellRows} character rows ({@code cellRows * 16} pixels) using ONE single
+     * {@link System#arraycopy} instead of re-rasterizing thousands of glyph cells.
+     *
+     * @param cellRows number of character rows to scroll upward
+     * @return {@code true} if pixels were shifted or cleared
+     */
+    public boolean shiftTextPixelsUp(int cellRows) {
+        return shiftTextPixelsUp(cellRows, 0x000000);
+    }
+
+    /**
+     * Fast single-lock vertical text scroll shifting the rendered 8x16 text region up by
+     * {@code cellRows} character rows and filling the vacated bottom rows with {@code bgRgb24}.
+     */
+    public boolean shiftTextPixelsUp(int cellRows, int bgRgb24) {
+        if (cellRows <= 0) {
+            return false;
+        }
+        int bgArgb = 0xFF00_0000 | (bgRgb24 & 0x00FF_FFFF);
+        synchronized (lock) {
+            int maxRows = this.height / BitmapFont8x16.GLYPH_HEIGHT;
+            int usedH = maxRows * BitmapFont8x16.GLYPH_HEIGHT;
+            if (usedH <= 0 || this.width <= 0) {
+                return false;
+            }
+            int shiftPx = cellRows * BitmapFont8x16.GLYPH_HEIGHT;
+            if (shiftPx >= usedH) {
+                Arrays.fill(this.pixels, 0, usedH * this.width, bgArgb);
+            } else {
+                int keepPixels = (usedH - shiftPx) * this.width;
+                System.arraycopy(this.pixels, shiftPx * this.width, this.pixels, 0, keepPixels);
+                Arrays.fill(this.pixels, keepPixels, usedH * this.width, bgArgb);
+            }
+            this.drawnContent = true;
+            markRectDirtyLocked(0, 0, this.width, usedH);
+            return true;
+        }
+    }
+
+    /**
+     * Single-lock batch TrueColor 8x16 text cell renderer (1 lock acquisition per terminal flush
+     * instead of thousands of per-cell {@link #renderTextCell} locks).
+     *
+     * @param rows            character rows ({@code [maxRows][maxCols]})
+     * @param fgColors        24-bit RGB foreground colors per cell
+     * @param bgColors        24-bit RGB background colors per cell
+     * @param dirtyRows       row dirty flags (if {@code null}, renders all rows {@code 0..maxRows-1})
+     * @param maxCols         columns to render
+     * @param maxRows         rows to render
+     * @param drawCursor      whether to invert foreground/background at {@code (cursorX, cursorY)}
+     * @param cursorX         cursor column
+     * @param cursorY         cursor row
+     * @param clearMargins    if {@code true}, clears unused right/bottom margins outside the text grid
+     * @param marginBgRgb24   24-bit RGB color for cleared margins
+     * @param outDirtyMinMax2 optional {@code int[2]} receiving tight inclusive modified scanline band
+     *                        {@code [minY, maxY]} (or {@code [-1, -1]} if no pixel changed)
+     * @return {@code true} if at least one pixel changed
+     */
+    public boolean renderTextCellsBatch(char[][] rows, int[][] fgColors, int[][] bgColors, boolean[] dirtyRows,
+        int maxCols, int maxRows, boolean drawCursor, int cursorX, int cursorY, boolean clearMargins, int marginBgRgb24,
+        int[] outDirtyMinMax2) {
+        if (rows == null || fgColors == null || bgColors == null || maxCols <= 0 || maxRows <= 0) {
+            if (outDirtyMinMax2 != null && outDirtyMinMax2.length >= 2) {
+                outDirtyMinMax2[0] = -1;
+                outDirtyMinMax2[1] = -1;
+            }
+            return false;
+        }
+        synchronized (lock) {
+            int cols = Math.min(maxCols, this.width / BitmapFont8x16.GLYPH_WIDTH);
+            int rowLim = Math.min(Math.min(maxRows, rows.length), this.height / BitmapFont8x16.GLYPH_HEIGHT);
+            int minY = Integer.MAX_VALUE;
+            int maxY = -1;
+            boolean anyChanged = false;
+
+            if (clearMargins) {
+                int usedW = cols * BitmapFont8x16.GLYPH_WIDTH;
+                int usedH = rowLim * BitmapFont8x16.GLYPH_HEIGHT;
+                int marginArgb = 0xFF00_0000 | (marginBgRgb24 & 0x00FF_FFFF);
+                if (usedW < this.width) {
+                    for (int r = 0; r < this.height; r++) {
+                        int base = r * this.width;
+                        boolean rowChg = false;
+                        for (int c = usedW; c < this.width; c++) {
+                            if (this.pixels[base + c] != marginArgb) {
+                                this.pixels[base + c] = marginArgb;
+                                rowChg = true;
+                            }
+                        }
+                        if (rowChg) {
+                            anyChanged = true;
+                            if (r < minY) {
+                                minY = r;
+                            }
+                            if (r > maxY) {
+                                maxY = r;
+                            }
+                        }
+                    }
+                    if (anyChanged) {
+                        markRectDirtyLocked(usedW, 0, this.width, this.height);
+                    }
+                }
+                if (usedH < this.height) {
+                    boolean botChg = false;
+                    for (int r = usedH; r < this.height; r++) {
+                        int base = r * this.width;
+                        for (int c = 0; c < this.width; c++) {
+                            if (this.pixels[base + c] != marginArgb) {
+                                this.pixels[base + c] = marginArgb;
+                                botChg = true;
+                            }
+                        }
+                    }
+                    if (botChg) {
+                        anyChanged = true;
+                        if (usedH < minY) {
+                            minY = usedH;
+                        }
+                        if (this.height - 1 > maxY) {
+                            maxY = this.height - 1;
+                        }
+                        markRectDirtyLocked(0, usedH, this.width, this.height);
+                    }
+                }
+            }
+
+            for (int y = 0; y < rowLim; y++) {
+                if (dirtyRows != null && (y >= dirtyRows.length || !dirtyRows[y])) {
+                    continue;
+                }
+                char[] rowChars = rows[y];
+                int[] rowFg = fgColors[y];
+                int[] rowBg = bgColors[y];
+                if (rowChars == null || rowFg == null || rowBg == null) {
+                    continue;
+                }
+                int rowCols = Math.min(cols, Math.min(rowChars.length, Math.min(rowFg.length, rowBg.length)));
+                int py = y * BitmapFont8x16.GLYPH_HEIGHT;
+                int yEnd = Math.min(this.height, py + BitmapFont8x16.GLYPH_HEIGHT);
+                int rowMinX = Integer.MAX_VALUE;
+                int rowMaxX = -1;
+                for (int x = 0; x < rowCols; x++) {
+                    int fg = rowFg[x];
+                    int bg = rowBg[x];
+                    if (drawCursor && y == cursorY && x == cursorX) {
+                        int tmp = fg;
+                        fg = bg;
+                        bg = tmp;
+                    }
+                    int px = x * BitmapFont8x16.GLYPH_WIDTH;
+                    if (BitmapFont8x16.renderGlyphDiff(
+                        this.pixels,
+                        this.width,
+                        this.width,
+                        this.height,
+                        px,
+                        py,
+                        rowChars[x],
+                        fg,
+                        bg)) {
+                        if (px < rowMinX) {
+                            rowMinX = px;
+                        }
+                        int xEnd = Math.min(this.width, px + BitmapFont8x16.GLYPH_WIDTH);
+                        if (xEnd > rowMaxX) {
+                            rowMaxX = xEnd;
+                        }
+                    }
+                }
+                if (rowMinX < rowMaxX) {
+                    this.drawnContent = true;
+                    anyChanged = true;
+                    markRectDirtyLocked(rowMinX, py, rowMaxX, yEnd);
+                    if (py < minY) {
+                        minY = py;
+                    }
+                    if (yEnd - 1 > maxY) {
+                        maxY = yEnd - 1;
+                    }
+                }
+            }
+
+            if (outDirtyMinMax2 != null && outDirtyMinMax2.length >= 2) {
+                if (anyChanged && minY <= maxY) {
+                    outDirtyMinMax2[0] = minY;
+                    outDirtyMinMax2[1] = maxY;
+                } else {
+                    outDirtyMinMax2[0] = -1;
+                    outDirtyMinMax2[1] = -1;
+                }
+            }
+            return anyChanged;
+        }
+    }
+
+    /**
+     * Convenience overload of {@link #renderTextCellsBatch} without margin clearing.
+     */
+    public boolean renderTextCellsBatch(char[][] rows, int[][] fgColors, int[][] bgColors, boolean[] dirtyRows,
+        int maxCols, int maxRows, boolean drawCursor, int cursorX, int cursorY, int[] outDirtyMinMax2) {
+        return renderTextCellsBatch(
+            rows,
+            fgColors,
+            bgColors,
+            dirtyRows,
+            maxCols,
+            maxRows,
+            drawCursor,
+            cursorX,
+            cursorY,
+            false,
+            0x000000,
+            outDirtyMinMax2);
+    }
+
+    /**
+     * Publishes this buffer's current pixels tear-free straight into {@code swapchain} with the
+     * given inclusive dirty scanline band {@code [dirtyMinY .. dirtyMaxY]} (or full frame if
+     * {@code dirtyMinY < 0 || dirtyMaxY < dirtyMinY}).
+     */
+    public void publishToDirectSwapchain(ScreenT4DirectSwapchain swapchain, int dirtyMinY, int dirtyMaxY) {
+        if (swapchain == null) {
+            return;
+        }
+        synchronized (lock) {
+            swapchain.publishFrame(this.pixels, this.width, this.height, dirtyMinY, dirtyMaxY);
+        }
+    }
+
+    /**
+     * Publishes this buffer's current dirty scanline band (or full frame if the swapchain is not
+     * yet active) into {@code swapchain} under a single lock acquisition.
+     */
+    public boolean publishDirtyBandToDirectSwapchain(ScreenT4DirectSwapchain swapchain, boolean forceFull) {
+        if (swapchain == null) {
+            return false;
+        }
+        synchronized (lock) {
+            if (forceFull || !swapchain.isActive()) {
+                swapchain.publishFrame(this.pixels, this.width, this.height, 0, this.height - 1);
+                return true;
+            }
+            if (this.dirtyMinY <= this.dirtyMaxY && this.dirtyMinY >= 0 && this.dirtyMaxY < this.height) {
+                swapchain.publishFrame(this.pixels, this.width, this.height, this.dirtyMinY, this.dirtyMaxY);
+                return true;
+            }
+            return false;
+        }
+    }
+
     // -------------------------------------------------------------------------
-    // Client OpenGL texture pixel copy helpers (IntBuffer fast packing + rect coalescing)
+    // Client OpenGL texture pixel copy helpers (SSE2 / IntBuffer fast packing + rect coalescing)
     // -------------------------------------------------------------------------
 
     /**
      * Copies a full frame into a direct RGBA byte buffer ({@code R, G, B, A} per pixel) for
-     * {@code glTexImage2D} / {@code glTexSubImage2D} using 32-bit {@link IntBuffer} packing.
+     * {@code glTexImage2D} / {@code glTexSubImage2D} using {@link NativeVideoBridge#packXrgbToRgbaDirect}.
      */
     public void copyFullFrameRgba(ByteBuffer dst) {
         synchronized (lock) {
@@ -1469,7 +1719,8 @@ public final class ScreenT4Buffer {
 
     /**
      * Tightly packs arbitrary rectangle {@code [x, x + w) x [y, y + h)} into a direct RGBA
-     * {@link ByteBuffer} (4-byte aligned, {@code GL_UNPACK_ROW_LENGTH = 0}) via {@link IntBuffer}.
+     * {@link ByteBuffer} (4-byte aligned, {@code GL_UNPACK_ROW_LENGTH = 0}) via SSE2 or fast
+     * 32-bit packing.
      */
     public boolean copyRectRgba(int x, int y, int w, int h, ByteBuffer dst) {
         synchronized (lock) {
@@ -1482,31 +1733,7 @@ public final class ScreenT4Buffer {
     }
 
     private void packRectRgbaLocked(int px, int py, int rw, int rh, ByteBuffer dst) {
-        int totalPixels = rw * rh;
-        dst.clear();
-        IntBuffer ib = dst.asIntBuffer();
-        int[] scratch = this.rowScratch;
-        if (dst.order() == ByteOrder.LITTLE_ENDIAN) {
-            for (int r = 0; r < rh; r++) {
-                int rowBase = (py + r) * width + px;
-                for (int c = 0; c < rw; c++) {
-                    int p = pixels[rowBase + c];
-                    scratch[c] = 0xFF00_0000 | ((p & 0xFF) << 16) | (p & 0x0000_FF00) | ((p >>> 16) & 0xFF);
-                }
-                ib.put(scratch, 0, rw);
-            }
-        } else {
-            for (int r = 0; r < rh; r++) {
-                int rowBase = (py + r) * width + px;
-                for (int c = 0; c < rw; c++) {
-                    int p = pixels[rowBase + c];
-                    scratch[c] = ((p & 0x00FF_FFFF) << 8) | 0xFF;
-                }
-                ib.put(scratch, 0, rw);
-            }
-        }
-        dst.position(0);
-        dst.limit(totalPixels * 4);
+        NativeVideoBridge.packXrgbToRgbaDirect(pixels, py * width + px, rw, rh, width, dst);
     }
 
     /**

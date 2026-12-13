@@ -48,6 +48,7 @@ public final class QemuFwCfgMmioDevice implements MmioDevice {
     public static final int FW_CFG_ID = 0x0001;
     public static final int FW_CFG_NOGRAPHIC = 0x0004;
     public static final int FW_CFG_NB_CPUS = 0x0005;
+    public static final int FW_CFG_MAX_CPUS = 0x000F;
     public static final int FW_CFG_FILE_DIR = 0x0019;
     public static final int FW_CFG_FILE_FIRST = 0x0020;
 
@@ -79,6 +80,7 @@ public final class QemuFwCfgMmioDevice implements MmioDevice {
     private static final String NBT_DMA_ADDR_HI = "fwCfgDmaAddrHi";
     private static final String NBT_BOOT_MENU_WAIT_MS = "fwCfgBootMenuWaitMs";
     private static final String NBT_NOGRAPHIC = "fwCfgNographic";
+    private static final String NBT_NUM_HARTS = "fwCfgNumHarts";
 
     private final RamMemory ram;
     private final Map<Integer, byte[]> entries = new HashMap<Integer, byte[]>();
@@ -86,6 +88,7 @@ public final class QemuFwCfgMmioDevice implements MmioDevice {
 
     private int bootMenuWaitMs;
     private boolean nographic;
+    private int numHarts = 1;
 
     private int selector;
     private long dataOffset;
@@ -115,7 +118,8 @@ public final class QemuFwCfgMmioDevice implements MmioDevice {
         entries.put(Integer.valueOf(FW_CFG_SIGNATURE), "QEMU".getBytes(StandardCharsets.US_ASCII));
         entries.put(Integer.valueOf(FW_CFG_ID), encodeLe32(FW_CFG_VERSION | FW_CFG_VERSION_DMA));
         entries.put(Integer.valueOf(FW_CFG_NOGRAPHIC), encodeLe16(nographic ? 1 : 0));
-        entries.put(Integer.valueOf(FW_CFG_NB_CPUS), encodeLe16(1));
+        entries.put(Integer.valueOf(FW_CFG_NB_CPUS), encodeLe16(numHarts));
+        entries.put(Integer.valueOf(FW_CFG_MAX_CPUS), encodeLe16(numHarts));
 
         // Update etc/boot-menu-wait file payload (2-byte LE ms) without adding bootorder.
         files.put(FILE_BOOT_MENU_WAIT, encodeLe16(bootMenuWaitMs));
@@ -172,6 +176,18 @@ public final class QemuFwCfgMmioDevice implements MmioDevice {
 
     public synchronized boolean isNographic() {
         return nographic;
+    }
+
+    /** Updates {@code FW_CFG_NB_CPUS} and {@code FW_CFG_MAX_CPUS} (clamped to {@code 1..8}). */
+    public synchronized void setNumHarts(int numHarts) {
+        int clamped = Math.max(1, Math.min(8, numHarts));
+        this.numHarts = clamped;
+        entries.put(Integer.valueOf(FW_CFG_NB_CPUS), encodeLe16(clamped));
+        entries.put(Integer.valueOf(FW_CFG_MAX_CPUS), encodeLe16(clamped));
+    }
+
+    public synchronized int getNumHarts() {
+        return numHarts;
     }
 
     /** Adds or replaces a named {@code fw_cfg} file entry visible via {@code FW_CFG_FILE_DIR}. */
@@ -475,6 +491,7 @@ public final class QemuFwCfgMmioDevice implements MmioDevice {
         nbt.setLong(NBT_DMA_ADDR_HI, dmaAddrHigh);
         nbt.setInteger(NBT_BOOT_MENU_WAIT_MS, bootMenuWaitMs);
         nbt.setBoolean(NBT_NOGRAPHIC, nographic);
+        nbt.setInteger(NBT_NUM_HARTS, numHarts);
     }
 
     @Override
@@ -488,6 +505,9 @@ public final class QemuFwCfgMmioDevice implements MmioDevice {
         }
         if (nbt.hasKey(NBT_NOGRAPHIC)) {
             nographic = nbt.getBoolean(NBT_NOGRAPHIC);
+        }
+        if (nbt.hasKey(NBT_NUM_HARTS)) {
+            numHarts = Math.max(1, Math.min(8, nbt.getInteger(NBT_NUM_HARTS)));
         }
         rebuildStandardEntriesLocked();
     }

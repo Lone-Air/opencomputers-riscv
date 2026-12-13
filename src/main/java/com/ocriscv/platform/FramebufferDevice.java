@@ -77,6 +77,7 @@ public final class FramebufferDevice implements MmioDevice {
     private volatile boolean pixelWritten;
     private volatile boolean directPublishDirty;
     private volatile long nativeVramBase = BASE_ADDR;
+    private volatile long nativeVramAliasBase;
     private volatile NativeExecutionSession nativeSession;
     private volatile PresentListener presentListener;
     private final long[] nativeDirtyScratch = new long[64];
@@ -153,14 +154,14 @@ public final class FramebufferDevice implements MmioDevice {
                 if (session != null && session.isOpen()) {
                     drainNativeVramLocked(session);
                     drainOffscreenVramLocked(session);
-                    session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, false);
+                    configureSessionVramLocked(session, false);
                     syncFullVramToNativeLocked(session, false, this.pixelWritten);
                 }
                 return;
             }
             configureInternal(clampedW, clampedH);
             if (session != null && session.isOpen()) {
-                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
+                configureSessionVramLocked(session, true);
                 session.writeVramPixels(null, false, false);
             }
         }
@@ -191,7 +192,7 @@ public final class FramebufferDevice implements MmioDevice {
             }
             this.offscreenVram = nextOffscreen;
             if (session != null && session.isOpen()) {
-                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, false);
+                configureSessionVramLocked(session, false);
                 syncFullVramToNativeLocked(session, false, this.pixelWritten);
             }
         }
@@ -203,15 +204,27 @@ public final class FramebufferDevice implements MmioDevice {
         return Math.max(scanout, this.apertureBytes);
     }
 
+    private void configureSessionVramLocked(NativeExecutionSession session, boolean clearMemory) {
+        session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, clearMemory);
+        long alias = this.nativeVramAliasBase;
+        if (alias == 0L && this.nativeVramBase != BASE_ADDR) {
+            alias = BASE_ADDR;
+        }
+        session.configureVramAlias(alias != this.nativeVramBase ? alias : 0L);
+    }
+
     /**
      * Updates the physical guest address accelerated by the native C VRAM fast path (e.g. a
      * dynamically assigned PCI display BAR0 inside {@code 0x4000_0000..0x4FFF_FFFF}), preserving
-     * current pixels. Pass {@link #BASE_ADDR} to restore the default static MMIO aperture.
+     * current pixels AND keeping {@link #BASE_ADDR} mapped as a secondary native VRAM alias so
+     * DTB {@code simple-framebuffer}/{@code simpledrm} and PCI Bochs BAR0 never fall back to JNI!
+     * Pass {@link #BASE_ADDR} to restore the default single static MMIO aperture.
      */
     public void setNativeVramBase(long baseAddr) {
         long target = (baseAddr != 0L) ? baseAddr : BASE_ADDR;
+        long targetAlias = (target != BASE_ADDR) ? BASE_ADDR : 0L;
         synchronized (resizeLock) {
-            if (this.nativeVramBase == target) {
+            if (this.nativeVramBase == target && this.nativeVramAliasBase == targetAlias) {
                 return;
             }
             NativeExecutionSession session = this.nativeSession;
@@ -220,9 +233,25 @@ public final class FramebufferDevice implements MmioDevice {
                 drainOffscreenVramLocked(session);
             }
             this.nativeVramBase = target;
+            this.nativeVramAliasBase = targetAlias;
             if (session != null && session.isOpen()) {
-                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, false);
+                configureSessionVramLocked(session, false);
                 syncFullVramToNativeLocked(session, false, this.pixelWritten);
+            }
+        }
+    }
+
+    /** Updates an explicit secondary physical VRAM aperture alias (or {@code 0L} to disable). */
+    public void setNativeVramAliasBase(long aliasAddr) {
+        synchronized (resizeLock) {
+            long target = (aliasAddr == this.nativeVramBase) ? 0L : aliasAddr;
+            if (this.nativeVramAliasBase == target) {
+                return;
+            }
+            this.nativeVramAliasBase = target;
+            NativeExecutionSession session = this.nativeSession;
+            if (session != null && session.isOpen()) {
+                session.configureVramAlias(target);
             }
         }
     }
@@ -232,10 +261,15 @@ public final class FramebufferDevice implements MmioDevice {
         return nativeVramBase;
     }
 
+    /** Returns the secondary native VRAM alias address, or {@code 0L} if none is active. */
+    public long getNativeVramAliasBase() {
+        return nativeVramAliasBase;
+    }
+
     /**
      * Attaches a native execution session so guest VRAM loads/stores at {@link #getNativeVramBase()}
-     * execute directly in native C (zero JNI VM-exit) and synchronizes current Java pixels into
-     * native VRAM.
+     * (and any secondary alias) execute directly in native C (zero JNI VM-exit) and synchronizes
+     * current Java pixels into native VRAM.
      */
     public void attachNativeSession(NativeExecutionSession session) {
         synchronized (resizeLock) {
@@ -247,7 +281,7 @@ public final class FramebufferDevice implements MmioDevice {
             }
             this.nativeSession = session;
             if (session != null && session.isOpen()) {
-                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
+                configureSessionVramLocked(session, true);
                 syncFullVramToNativeLocked(session, false, this.pixelWritten);
             }
         }
@@ -305,7 +339,7 @@ public final class FramebufferDevice implements MmioDevice {
         synchronized (resizeLock) {
             NativeExecutionSession cur = this.nativeSession;
             if (cur != null && cur.isOpen()) {
-                cur.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, false);
+                configureSessionVramLocked(cur, false);
                 syncFullVramToNativeLocked(cur, false, this.pixelWritten);
             }
         }
@@ -986,7 +1020,7 @@ public final class FramebufferDevice implements MmioDevice {
             }
             NativeExecutionSession session = this.nativeSession;
             if (session != null && session.isOpen()) {
-                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
+                configureSessionVramLocked(session, true);
                 syncFullVramToNativeLocked(session, false, this.pixelWritten);
             }
         }
@@ -1110,7 +1144,7 @@ public final class FramebufferDevice implements MmioDevice {
             }
             NativeExecutionSession session = this.nativeSession;
             if (session != null && session.isOpen()) {
-                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
+                configureSessionVramLocked(session, true);
                 syncFullVramToNativeLocked(session, false, this.pixelWritten);
             }
         }
@@ -1169,7 +1203,7 @@ public final class FramebufferDevice implements MmioDevice {
                 pixelWritten = false;
                 NativeExecutionSession session = this.nativeSession;
                 if (session != null && session.isOpen()) {
-                    session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
+                    configureSessionVramLocked(session, true);
                     session.writeVramPixels(null, false, false);
                 }
                 return;
@@ -1191,7 +1225,7 @@ public final class FramebufferDevice implements MmioDevice {
             markAllDirty();
             NativeExecutionSession session = this.nativeSession;
             if (session != null && session.isOpen()) {
-                session.configureVram(this.nativeVramBase, this.width, this.height, this.apertureBytes, true);
+                configureSessionVramLocked(session, true);
                 syncFullVramToNativeLocked(session, false, true);
             }
         }

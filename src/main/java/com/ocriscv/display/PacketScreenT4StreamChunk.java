@@ -22,6 +22,7 @@ public class PacketScreenT4StreamChunk implements IMessage {
     public static final byte FLAG_KEYFRAME = 0x01;
     public static final byte FLAG_LOSSY = 0x02;
     public static final byte FLAG_END_OF_FRAME = 0x04;
+    public static final byte FLAG_CODEC_H264 = 0x10;
 
     /** Fixed header byte count: 3*4 (xyz) + 4 (epoch) + 4 (seq) + 4*2 (w,h,idx,cnt) + 1 (flags) + 4 (len). */
     public static final int HEADER_BYTES = 33;
@@ -120,6 +121,10 @@ public class PacketScreenT4StreamChunk implements IMessage {
 
     public boolean isEndOfFrame() {
         return (flags & FLAG_END_OF_FRAME) != 0;
+    }
+
+    public boolean isH264() {
+        return (flags & FLAG_CODEC_H264) != 0;
     }
 
     public byte[] getPayload() {

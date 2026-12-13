@@ -247,6 +247,9 @@ public final class BochsDisplayPciDevice extends PciDevice {
         long bar0 = getBarAddress(BAR_VRAM);
         boolean validBar0 = isMemoryDecodeEnabled() && bar0 >= PciEcamHostBridge.MMIO_BASE
             && (bar0 + VRAM_BAR_SIZE) <= (PciEcamHostBridge.MMIO_BASE + PciEcamHostBridge.MMIO_SIZE);
+        // Set BAR0 as primary native VRAM aperture while automatically preserving
+        // FramebufferDevice.BASE_ADDR (0x5000_0000) as a simultaneous secondary alias so
+        // EDK II GOP, Bochs BAR0, and Linux simpledrm all execute zero-VM-exit in SoftMMU!
         framebuffer.setNativeVramBase(validBar0 ? bar0 : FramebufferDevice.BASE_ADDR);
     }
 

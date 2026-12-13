@@ -13,6 +13,7 @@ import java.util.zip.Inflater;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagList;
 
+import com.ocriscv.cpu.NativeExecutionSession;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.TrapException;
 import com.ocriscv.display.ScreenT4Buffer;
@@ -1527,6 +1528,24 @@ public final class VirtioGpuDevice implements MmioDevice {
 
     private void transferRectFromBacking(Resource2D res, int rx, int ry, int rw, int rh, long srcOffset) {
         long strideBytes = (long) res.width * 4L;
+        long[] addrs = res.backingAddrs;
+        int[] lens = res.backingLens;
+        if (addrs != null && lens != null && addrs.length > 0 && strideBytes <= (long) Integer.MAX_VALUE
+            && NativeExecutionSession.readScatterGatherRect(
+                ram,
+                addrs,
+                lens,
+                addrs.length,
+                srcOffset,
+                (int) strideBytes,
+                rw,
+                rh,
+                res.format,
+                res.pixels,
+                ry * res.width + rx,
+                res.width)) {
+            return;
+        }
         int rowBytesLen = rw * 4;
         if (rowScratch.length < rowBytesLen) {
             rowScratch = new byte[rowBytesLen];

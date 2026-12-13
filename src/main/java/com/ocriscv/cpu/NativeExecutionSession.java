@@ -83,28 +83,56 @@ public final class NativeExecutionSession implements AutoCloseable {
     private final PFlashCfi01Device[] attachedPFlash = new PFlashCfi01Device[NativeCpuBridge.MAX_PFLASH_SLOTS];
     private final PFlashCfi01Device.PFlashMirrorListener[] attachedPFlashListeners = new PFlashCfi01Device.PFlashMirrorListener[NativeCpuBridge.MAX_PFLASH_SLOTS];
     private final HandleGuard handleGuard;
+    private final int numHarts;
 
-    // Reusable per-session scratch arrays to avoid heap allocation in hot execution slices.
-    private final long[] regsBuf = new long[32];
-    private final long[] fregsBuf = new long[32];
-    private final long[] vregsBuf = new long[VectorUnit.VREG_LONGS];
-    private final long[] csrsBuf = new long[NativeCpuBridge.CSR_ARRAY_LEN];
-    private final long[] clintParams = new long[NativeCpuBridge.CLINT_PARAMS_LEN];
-    private final long[] outMeta = new long[NativeCpuBridge.OUT_META_LEN];
+    private static final class HartScratch {
+
+        final long[] regsBuf = new long[32];
+        final long[] fregsBuf = new long[32];
+        final long[] vregsBuf = new long[VectorUnit.VREG_LONGS];
+        final long[] csrsBuf = new long[NativeCpuBridge.CSR_ARRAY_LEN];
+        final long[] clintParams = new long[NativeCpuBridge.CLINT_PARAMS_LEN];
+        final long[] outMeta = new long[NativeCpuBridge.OUT_META_LEN];
+    }
+
+    // Per-hart reusable scratch buffers so concurrent MTTCG hart threads have zero allocation and zero contention.
+    private final HartScratch[] hartScratch;
 
     public NativeExecutionSession(long ramBase, long ramSize) {
+        this(ramBase, ramSize, 1);
+    }
+
+    public NativeExecutionSession(long ramBase, long ramSize, int numHarts) {
         if (!NativeLoader.isAvailable()) {
             throw new IllegalStateException("Native RV64GC JNI library is not available");
         }
         if (ramSize < 0L) {
             throw new IllegalArgumentException("RAM size must be non-negative: " + ramSize);
         }
-        long created = NativeCpuBridge.create(ramBase, ramSize);
+        int clampedHarts = Math.max(1, Math.min(NativeCpuBridge.MAX_HARTS, numHarts));
+        long created = (clampedHarts == 1) ? NativeCpuBridge.create(ramBase, ramSize)
+            : NativeCpuBridge.createMachine(ramBase, ramSize, clampedHarts);
         if (created == 0L) {
-            throw new IllegalStateException("Failed to allocate native RV64GC context (ramSize=" + ramSize + ")");
+            throw new IllegalStateException(
+                "Failed to allocate native RV64GC context (ramSize=" + ramSize + ", harts=" + clampedHarts + ")");
+        }
+        this.numHarts = clampedHarts;
+        this.hartScratch = new HartScratch[clampedHarts];
+        for (int h = 0; h < clampedHarts; h++) {
+            this.hartScratch[h] = new HartScratch();
         }
         this.handleGuard = new HandleGuard(created);
         ACTIVE_GUARDS.put(Long.valueOf(created), this.handleGuard);
+    }
+
+    public int getNumHarts() {
+        return numHarts;
+    }
+
+    private void validateHartId(int hartId) {
+        if (hartId < 0 || hartId >= numHarts) {
+            throw new IllegalArgumentException("hartId out of range [0.." + (numHarts - 1) + "]: " + hartId);
+        }
     }
 
     HandleGuard getHandleGuard() {
@@ -161,10 +189,15 @@ public final class NativeExecutionSession implements AutoCloseable {
     }
 
     public void reset(long entryPc) {
+        resetHart(0, entryPc);
+    }
+
+    public void resetHart(int hartId, long entryPc) {
+        validateHartId(hartId);
         handleGuard.lock.readLock()
             .lock();
         try {
-            NativeCpuBridge.reset(requireOpenHandleLocked(), entryPc);
+            NativeCpuBridge.resetHart(requireOpenHandleLocked(), hartId, entryPc);
         } finally {
             handleGuard.lock.readLock()
                 .unlock();
@@ -172,10 +205,15 @@ public final class NativeExecutionSession implements AutoCloseable {
     }
 
     public void flushTlb() {
+        flushHartTlb(0);
+    }
+
+    public void flushHartTlb(int hartId) {
+        validateHartId(hartId);
         handleGuard.lock.readLock()
             .lock();
         try {
-            NativeCpuBridge.flushTlb(requireOpenHandleLocked());
+            NativeCpuBridge.flushHartTlb(requireOpenHandleLocked(), hartId);
         } finally {
             handleGuard.lock.readLock()
                 .unlock();
@@ -187,10 +225,15 @@ public final class NativeExecutionSession implements AutoCloseable {
      * resetting JIT telemetry counters (used by SBI {@code REMOTE_FENCE_I}).
      */
     public void flushJitCache() {
+        flushHartJitCache(0);
+    }
+
+    public void flushHartJitCache(int hartId) {
+        validateHartId(hartId);
         handleGuard.lock.readLock()
             .lock();
         try {
-            NativeCpuBridge.flushJitCache(requireOpenHandleLocked());
+            NativeCpuBridge.flushHartJitCache(requireOpenHandleLocked(), hartId);
         } finally {
             handleGuard.lock.readLock()
                 .unlock();
@@ -198,10 +241,15 @@ public final class NativeExecutionSession implements AutoCloseable {
     }
 
     public void advancePcAfterEcall() {
+        advanceHartPcAfterEcall(0);
+    }
+
+    public void advanceHartPcAfterEcall(int hartId) {
+        validateHartId(hartId);
         handleGuard.lock.readLock()
             .lock();
         try {
-            NativeCpuBridge.advancePcAfterEcall(requireOpenHandleLocked());
+            NativeCpuBridge.advanceHartPcAfterEcall(requireOpenHandleLocked(), hartId);
         } finally {
             handleGuard.lock.readLock()
                 .unlock();
@@ -209,10 +257,209 @@ public final class NativeExecutionSession implements AutoCloseable {
     }
 
     public void setMip(long mip) {
+        setHartMip(0, mip);
+    }
+
+    public void setHartMip(int hartId, long mip) {
+        validateHartId(hartId);
         handleGuard.lock.readLock()
             .lock();
         try {
-            NativeCpuBridge.setMip(requireOpenHandleLocked(), mip);
+            long h = handleGuard.handle;
+            if (h != 0L) {
+                NativeCpuBridge.setHartMip(h, hartId, mip);
+            }
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public void updateHartMipBits(int hartId, long setBits, long clearBits) {
+        if (hartId < 0 || hartId >= numHarts || (setBits == 0L && clearBits == 0L)) {
+            return;
+        }
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            if (h != 0L) {
+                NativeCpuBridge.updateHartMipBits(h, hartId, setBits, clearBits);
+            }
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public long getHartMip(int hartId) {
+        validateHartId(hartId);
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            return h != 0L ? NativeCpuBridge.getHartMip(h, hartId) : 0L;
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public void setHartState(int hartId, int state) {
+        validateHartId(hartId);
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            if (h != 0L) {
+                NativeCpuBridge.setHartState(h, hartId, state);
+            }
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public int getHartState(int hartId) {
+        if (hartId < 0 || hartId >= numHarts) {
+            return NativeCpuBridge.HART_STATE_STOPPED;
+        }
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            return h != 0L ? NativeCpuBridge.getHartState(h, hartId) : NativeCpuBridge.HART_STATE_STOPPED;
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public void setHartAsyncFlags(int hartId, int flags) {
+        if (hartId < 0 || hartId >= numHarts || flags == 0) {
+            return;
+        }
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            if (h != 0L) {
+                NativeCpuBridge.setHartAsyncFlags(h, hartId, flags);
+            }
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public void clearHartAsyncFlags(int hartId, int flags) {
+        if (hartId < 0 || hartId >= numHarts || flags == 0) {
+            return;
+        }
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            if (h != 0L) {
+                NativeCpuBridge.clearHartAsyncFlags(h, hartId, flags);
+            }
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public int getHartAsyncFlags(int hartId) {
+        if (hartId < 0 || hartId >= numHarts) {
+            return 0;
+        }
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            return h != 0L ? NativeCpuBridge.getHartAsyncFlags(h, hartId) : 0;
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public boolean pollHartAsyncSelf(int hartId) {
+        if (hartId < 0 || hartId >= numHarts) {
+            return false;
+        }
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            return h != 0L && NativeCpuBridge.pollHartAsyncSelf(h, hartId);
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public boolean hasHartPendingWakeupIrq(int hartId) {
+        if (hartId < 0 || hartId >= numHarts) {
+            return false;
+        }
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            return h != 0L && NativeCpuBridge.hasHartPendingWakeupIrq(h, hartId);
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public long enqueueHartRfence(int hartId, int mask, long va, long size) {
+        validateHartId(hartId);
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            return h != 0L ? NativeCpuBridge.enqueueHartRfence(h, hartId, mask, va, size) : 0L;
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public long getHartRfenceAckSeq(int hartId) {
+        validateHartId(hartId);
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            return h != 0L ? NativeCpuBridge.getHartRfenceAckSeq(h, hartId) : 0L;
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public void syncMachineClintAnchor(long anchorMtime, boolean liveWallclock) {
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            if (h != 0L) {
+                NativeCpuBridge.syncMachineClintAnchor(h, anchorMtime, liveWallclock);
+            }
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    public long getMachineLiveMtime() {
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            return h != 0L ? NativeCpuBridge.getMachineLiveMtime(h) : -1L;
         } finally {
             handleGuard.lock.readLock()
                 .unlock();
@@ -321,6 +568,71 @@ public final class NativeExecutionSession implements AutoCloseable {
             }
         } finally {
             handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    /**
+     * Configures an optional second physical VRAM aperture alias (e.g., DTB {@code 0x5000_0000}
+     * alongside Bochs PCI BAR0 {@code 0x4000_0000}) sharing the same native pixel buffer, or passes
+     * {@code 0L} to disable the alias.
+     */
+    public void configureVramAlias(long aliasBase) {
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            synchronized (vramLock) {
+                long h = handleGuard.handle;
+                if (h != 0L) {
+                    NativeCpuBridge.nativeConfigureVramAlias(h, aliasBase);
+                }
+            }
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
+    }
+
+    /**
+     * Reads and pixel-swizzles a 2D scatter-gather rectangle directly out of native guest RAM in
+     * ONE JNI crossing under ONE shared {@code handleGuard} read lock.
+     *
+     * @return {@code true} if the native fast path serviced the read, {@code false} if caller should
+     *         fall back to Java-side {@link RamMemory#readBytes}
+     */
+    public static boolean readScatterGatherRect(RamMemory ram, long[] segAddrs, int[] segLens, int segCount,
+        long srcOffsetBytes, int rowStrideBytes, int widthPx, int heightPx, int format, int[] dstPixels, int dstOffset,
+        int dstStride) {
+        if (ram == null || !ram.isNativeBacked() || srcOffsetBytes < 0L || srcOffsetBytes > (long) Integer.MAX_VALUE) {
+            return false;
+        }
+        long h = ram.getNativeHandle();
+        HandleGuard guard = lookupGuard(h);
+        if (guard == null) {
+            return false;
+        }
+        guard.lock.readLock()
+            .lock();
+        try {
+            long live = guard.handle;
+            if (live == 0L || live != h) {
+                return false;
+            }
+            return NativeCpuBridge.nativeReadScatterGatherRect(
+                live,
+                segAddrs,
+                segLens,
+                segCount,
+                (int) srcOffsetBytes,
+                rowStrideBytes,
+                widthPx,
+                heightPx,
+                format,
+                dstPixels,
+                dstOffset,
+                dstStride);
+        } finally {
+            guard.lock.readLock()
                 .unlock();
         }
     }
@@ -562,7 +874,12 @@ public final class NativeExecutionSession implements AutoCloseable {
         };
     }
 
-    private void packCpuState(RiscVCpu cpu) {
+    private static void packCpuState(RiscVCpu cpu, HartScratch sc) {
+        long[] regsBuf = sc.regsBuf;
+        long[] fregsBuf = sc.fregsBuf;
+        long[] vregsBuf = sc.vregsBuf;
+        long[] csrsBuf = sc.csrsBuf;
+
         regsBuf[0] = 0L;
         for (int i = 1; i < 32; i++) {
             regsBuf[i] = cpu.getReg(i);
@@ -620,19 +937,27 @@ public final class NativeExecutionSession implements AutoCloseable {
      * TLB and the TCG-JIT code cache (use at boot, reset, ExitBootServices, or RAM reloads).
      */
     public void pushCpuStateToNative(RiscVCpu cpu) {
+        pushHartStateToNative(0, cpu);
+    }
+
+    public void pushHartStateToNative(int hartId, RiscVCpu cpu) {
+        validateHartId(hartId);
         if (cpu == null) {
             throw new IllegalArgumentException("cpu must not be null");
         }
-        handleGuard.lock.readLock()
-            .lock();
-        try {
-            long h = requireOpenHandleLocked();
-            packCpuState(cpu);
-            NativeCpuBridge.syncStateToNative(h, regsBuf, fregsBuf, csrsBuf);
-            NativeCpuBridge.syncVectorRegsToNative(h, vregsBuf);
-        } finally {
+        HartScratch sc = hartScratch[hartId];
+        synchronized (sc) {
             handleGuard.lock.readLock()
-                .unlock();
+                .lock();
+            try {
+                long h = requireOpenHandleLocked();
+                packCpuState(cpu, sc);
+                NativeCpuBridge.syncHartStateToNative(h, hartId, sc.regsBuf, sc.fregsBuf, sc.csrsBuf);
+                NativeCpuBridge.syncHartVectorRegsToNative(h, hartId, sc.vregsBuf);
+            } finally {
+                handleGuard.lock.readLock()
+                    .unlock();
+            }
         }
     }
 
@@ -642,19 +967,27 @@ public final class NativeExecutionSession implements AutoCloseable {
      * code cache (only flushes the native TLB if {@code satp} changed).
      */
     public void pushCpuRegsToNative(RiscVCpu cpu) {
+        pushHartCpuRegsToNative(0, cpu);
+    }
+
+    public void pushHartCpuRegsToNative(int hartId, RiscVCpu cpu) {
+        validateHartId(hartId);
         if (cpu == null) {
             throw new IllegalArgumentException("cpu must not be null");
         }
-        handleGuard.lock.readLock()
-            .lock();
-        try {
-            long h = requireOpenHandleLocked();
-            packCpuState(cpu);
-            NativeCpuBridge.syncCpuRegsToNative(h, regsBuf, fregsBuf, csrsBuf);
-            NativeCpuBridge.syncVectorRegsToNative(h, vregsBuf);
-        } finally {
+        HartScratch sc = hartScratch[hartId];
+        synchronized (sc) {
             handleGuard.lock.readLock()
-                .unlock();
+                .lock();
+            try {
+                long h = requireOpenHandleLocked();
+                packCpuState(cpu, sc);
+                NativeCpuBridge.syncHartCpuRegsToNative(h, hartId, sc.regsBuf, sc.fregsBuf, sc.csrsBuf);
+                NativeCpuBridge.syncHartVectorRegsToNative(h, hartId, sc.vregsBuf);
+            } finally {
+                handleGuard.lock.readLock()
+                    .unlock();
+            }
         }
     }
 
@@ -663,75 +996,90 @@ public final class NativeExecutionSession implements AutoCloseable {
      * the native execution context back into the Java {@link RiscVCpu}.
      */
     public void pullCpuStateFromNative(RiscVCpu cpu) {
+        pullHartStateFromNative(0, cpu);
+    }
+
+    public void pullHartStateFromNative(int hartId, RiscVCpu cpu) {
+        validateHartId(hartId);
         if (cpu == null) {
             throw new IllegalArgumentException("cpu must not be null");
         }
-        handleGuard.lock.readLock()
-            .lock();
-        try {
-            long h = requireOpenHandleLocked();
-            NativeCpuBridge.syncStateFromNative(h, regsBuf, fregsBuf, csrsBuf);
-            NativeCpuBridge.syncVectorRegsFromNative(h, vregsBuf);
-        } finally {
+        HartScratch sc = hartScratch[hartId];
+        synchronized (sc) {
             handleGuard.lock.readLock()
-                .unlock();
+                .lock();
+            try {
+                long h = requireOpenHandleLocked();
+                NativeCpuBridge.syncHartStateFromNative(h, hartId, sc.regsBuf, sc.fregsBuf, sc.csrsBuf);
+                NativeCpuBridge.syncHartVectorRegsFromNative(h, hartId, sc.vregsBuf);
+            } finally {
+                handleGuard.lock.readLock()
+                    .unlock();
+            }
+
+            long[] regsBuf = sc.regsBuf;
+            long[] fregsBuf = sc.fregsBuf;
+            long[] vregsBuf = sc.vregsBuf;
+            long[] csrsBuf = sc.csrsBuf;
+
+            for (int i = 1; i < 32; i++) {
+                cpu.setReg(i, regsBuf[i]);
+            }
+
+            FpUnit fp = cpu.getFpUnit();
+            for (int i = 0; i < 32; i++) {
+                fp.setRawReg(i, fregsBuf[i]);
+            }
+
+            VectorUnit vec = cpu.getVectorUnit();
+            for (int i = 0; i < VectorUnit.VREG_LONGS; i++) {
+                vec.setRawLong(i, vregsBuf[i]);
+            }
+
+            cpu.setPc(csrsBuf[NativeCpuBridge.CSR_IDX_PC]);
+
+            int priv = (int) csrsBuf[NativeCpuBridge.CSR_IDX_PRIVILEGE];
+            if (priv == RiscVCpu.PRIV_U || priv == RiscVCpu.PRIV_S || priv == RiscVCpu.PRIV_M) {
+                cpu.setPrivilege(priv);
+            }
+
+            cpu.setHostSbiEnabledRaw(csrsBuf[NativeCpuBridge.CSR_IDX_HOST_SBI_ENABLED] != 0L);
+            cpu.setReservation(
+                csrsBuf[NativeCpuBridge.CSR_IDX_RES_VALID] != 0L,
+                csrsBuf[NativeCpuBridge.CSR_IDX_RES_ADDR]);
+            cpu.setPendingEcallLength((int) csrsBuf[NativeCpuBridge.CSR_IDX_PENDING_ECALL_LEN]);
+
+            CsrFile csrs = cpu.getCsrs();
+            csrs.setMstatus(csrsBuf[NativeCpuBridge.CSR_IDX_MSTATUS]);
+            csrs.setMisa(csrsBuf[NativeCpuBridge.CSR_IDX_MISA]);
+            csrs.setMedeleg(csrsBuf[NativeCpuBridge.CSR_IDX_MEDELEG]);
+            csrs.setMideleg(csrsBuf[NativeCpuBridge.CSR_IDX_MIDELEG]);
+            csrs.setMie(csrsBuf[NativeCpuBridge.CSR_IDX_MIE]);
+            csrs.setMtvec(csrsBuf[NativeCpuBridge.CSR_IDX_MTVEC]);
+            csrs.setMcounteren(csrsBuf[NativeCpuBridge.CSR_IDX_MCOUNTEREN]);
+            csrs.setMscratch(csrsBuf[NativeCpuBridge.CSR_IDX_MSCRATCH]);
+            csrs.setMepc(csrsBuf[NativeCpuBridge.CSR_IDX_MEPC]);
+            csrs.setMcause(csrsBuf[NativeCpuBridge.CSR_IDX_MCAUSE]);
+            csrs.setMtval(csrsBuf[NativeCpuBridge.CSR_IDX_MTVAL]);
+            csrs.setMip(csrsBuf[NativeCpuBridge.CSR_IDX_MIP]);
+            csrs.setMcycle(csrsBuf[NativeCpuBridge.CSR_IDX_MCYCLE]);
+            csrs.setMinstret(csrsBuf[NativeCpuBridge.CSR_IDX_MINSTRET]);
+            csrs.setStvec(csrsBuf[NativeCpuBridge.CSR_IDX_STVEC]);
+            csrs.setScounteren(csrsBuf[NativeCpuBridge.CSR_IDX_SCOUNTEREN]);
+            csrs.setSscratch(csrsBuf[NativeCpuBridge.CSR_IDX_SSCRATCH]);
+            csrs.setSepc(csrsBuf[NativeCpuBridge.CSR_IDX_SEPC]);
+            csrs.setScause(csrsBuf[NativeCpuBridge.CSR_IDX_SCAUSE]);
+            csrs.setStval(csrsBuf[NativeCpuBridge.CSR_IDX_STVAL]);
+            csrs.setSatp(csrsBuf[NativeCpuBridge.CSR_IDX_SATP]);
+            csrs.setFcsrRaw((int) (csrsBuf[NativeCpuBridge.CSR_IDX_FCSR] & 0xFFL));
+            csrs.setTimeValue(csrsBuf[NativeCpuBridge.CSR_IDX_TIME_VALUE]);
+            csrs.setVstartRaw(csrsBuf[NativeCpuBridge.CSR_IDX_VSTART]);
+            csrs.setVcsrRaw((int) (csrsBuf[NativeCpuBridge.CSR_IDX_VCSR] & 0x7L));
+            csrs.setVl(csrsBuf[NativeCpuBridge.CSR_IDX_VL]);
+            csrs.setVtype(csrsBuf[NativeCpuBridge.CSR_IDX_VTYPE]);
+
+            cpu.flushTlb();
         }
-
-        for (int i = 1; i < 32; i++) {
-            cpu.setReg(i, regsBuf[i]);
-        }
-
-        FpUnit fp = cpu.getFpUnit();
-        for (int i = 0; i < 32; i++) {
-            fp.setRawReg(i, fregsBuf[i]);
-        }
-
-        VectorUnit vec = cpu.getVectorUnit();
-        for (int i = 0; i < VectorUnit.VREG_LONGS; i++) {
-            vec.setRawLong(i, vregsBuf[i]);
-        }
-
-        cpu.setPc(csrsBuf[NativeCpuBridge.CSR_IDX_PC]);
-
-        int priv = (int) csrsBuf[NativeCpuBridge.CSR_IDX_PRIVILEGE];
-        if (priv == RiscVCpu.PRIV_U || priv == RiscVCpu.PRIV_S || priv == RiscVCpu.PRIV_M) {
-            cpu.setPrivilege(priv);
-        }
-
-        cpu.setHostSbiEnabledRaw(csrsBuf[NativeCpuBridge.CSR_IDX_HOST_SBI_ENABLED] != 0L);
-        cpu.setReservation(csrsBuf[NativeCpuBridge.CSR_IDX_RES_VALID] != 0L, csrsBuf[NativeCpuBridge.CSR_IDX_RES_ADDR]);
-        cpu.setPendingEcallLength((int) csrsBuf[NativeCpuBridge.CSR_IDX_PENDING_ECALL_LEN]);
-
-        CsrFile csrs = cpu.getCsrs();
-        csrs.setMstatus(csrsBuf[NativeCpuBridge.CSR_IDX_MSTATUS]);
-        csrs.setMisa(csrsBuf[NativeCpuBridge.CSR_IDX_MISA]);
-        csrs.setMedeleg(csrsBuf[NativeCpuBridge.CSR_IDX_MEDELEG]);
-        csrs.setMideleg(csrsBuf[NativeCpuBridge.CSR_IDX_MIDELEG]);
-        csrs.setMie(csrsBuf[NativeCpuBridge.CSR_IDX_MIE]);
-        csrs.setMtvec(csrsBuf[NativeCpuBridge.CSR_IDX_MTVEC]);
-        csrs.setMcounteren(csrsBuf[NativeCpuBridge.CSR_IDX_MCOUNTEREN]);
-        csrs.setMscratch(csrsBuf[NativeCpuBridge.CSR_IDX_MSCRATCH]);
-        csrs.setMepc(csrsBuf[NativeCpuBridge.CSR_IDX_MEPC]);
-        csrs.setMcause(csrsBuf[NativeCpuBridge.CSR_IDX_MCAUSE]);
-        csrs.setMtval(csrsBuf[NativeCpuBridge.CSR_IDX_MTVAL]);
-        csrs.setMip(csrsBuf[NativeCpuBridge.CSR_IDX_MIP]);
-        csrs.setMcycle(csrsBuf[NativeCpuBridge.CSR_IDX_MCYCLE]);
-        csrs.setMinstret(csrsBuf[NativeCpuBridge.CSR_IDX_MINSTRET]);
-        csrs.setStvec(csrsBuf[NativeCpuBridge.CSR_IDX_STVEC]);
-        csrs.setScounteren(csrsBuf[NativeCpuBridge.CSR_IDX_SCOUNTEREN]);
-        csrs.setSscratch(csrsBuf[NativeCpuBridge.CSR_IDX_SSCRATCH]);
-        csrs.setSepc(csrsBuf[NativeCpuBridge.CSR_IDX_SEPC]);
-        csrs.setScause(csrsBuf[NativeCpuBridge.CSR_IDX_SCAUSE]);
-        csrs.setStval(csrsBuf[NativeCpuBridge.CSR_IDX_STVAL]);
-        csrs.setSatp(csrsBuf[NativeCpuBridge.CSR_IDX_SATP]);
-        csrs.setFcsrRaw((int) (csrsBuf[NativeCpuBridge.CSR_IDX_FCSR] & 0xFFL));
-        csrs.setTimeValue(csrsBuf[NativeCpuBridge.CSR_IDX_TIME_VALUE]);
-        csrs.setVstartRaw(csrsBuf[NativeCpuBridge.CSR_IDX_VSTART]);
-        csrs.setVcsrRaw((int) (csrsBuf[NativeCpuBridge.CSR_IDX_VCSR] & 0x7L));
-        csrs.setVl(csrsBuf[NativeCpuBridge.CSR_IDX_VL]);
-        csrs.setVtype(csrsBuf[NativeCpuBridge.CSR_IDX_VTYPE]);
-
-        cpu.flushTlb();
     }
 
     /**
@@ -769,6 +1117,19 @@ public final class NativeExecutionSession implements AutoCloseable {
      */
     public SliceResult runBatch(RiscVCpu cpu, MemoryBus bus, ClintDevice clint, PlicDevice plic, SysconDevice syscon,
         int maxSteps, long ticksPer256Insns, long deadlineNanos, YieldCheck yieldCheck) {
+        return runHartBatch(0, cpu, bus, clint, plic, syscon, maxSteps, ticksPer256Insns, deadlineNanos, yieldCheck, true);
+    }
+
+    /**
+     * Executes up to {@code maxSteps} instructions natively on {@code hartId}, servicing any MMIO
+     * reads/writes against {@code bus}, synchronizing CLINT and PLIC interrupt pending bits
+     * atomically, and pulling CPU registers back into {@code cpu} only when needed (always on
+     * ECALL/SBI/trap, or on budget/WFI when {@code pullOnBudgetExit} is {@code true}).
+     */
+    public SliceResult runHartBatch(int hartId, RiscVCpu cpu, MemoryBus bus, ClintDevice clint, PlicDevice plic,
+        SysconDevice syscon, int maxSteps, long ticksPer256Insns, long deadlineNanos, YieldCheck yieldCheck,
+        boolean pullOnBudgetExit) {
+        validateHartId(hartId);
         if (cpu == null) {
             throw new IllegalArgumentException("cpu must not be null");
         }
@@ -782,14 +1143,28 @@ public final class NativeExecutionSession implements AutoCloseable {
             return new SliceResult(NativeCpuBridge.EXIT_BUDGET, 0, 0L, 0L);
         }
 
-        CsrFile csrs = cpu.getCsrs();
-        if (clint != null) {
-            clint.tick(0L, csrs);
+        final HartScratch sc = hartScratch[hartId];
+        final long[] clintParams = sc.clintParams;
+        final long[] outMeta = sc.outMeta;
+        final CsrFile csrs = cpu.getCsrs();
+        final boolean atomicMipMode = (numHarts > 1) || !pullOnBudgetExit;
+
+        if (atomicMipMode) {
+            // Preserve native atomic SSIP/IPI bits; only reconcile PLIC MEIP/SEIP bits before entry.
+            if (plic != null) {
+                long plicPending = plic.getPendingMipBitsForHart(hartId);
+                long plicClear = (CsrFile.MIP_MEIP | CsrFile.MIP_SEIP) & ~plicPending;
+                updateHartMipBits(hartId, plicPending, plicClear);
+            }
+        } else {
+            if (clint != null) {
+                clint.tickHart(hartId, 0L, csrs);
+            }
+            if (plic != null) {
+                plic.updateHartCsrs(hartId, csrs);
+            }
+            setHartMip(hartId, csrs.getMip());
         }
-        if (plic != null) {
-            plic.updateCsrs(csrs);
-        }
-        setMip(csrs.getMip());
 
         int remaining = maxSteps;
         int totalSteps = 0;
@@ -804,11 +1179,13 @@ public final class NativeExecutionSession implements AutoCloseable {
             long[] activeClintParams = null;
             if (clint != null) {
                 clintParams[NativeCpuBridge.CLINT_IDX_MTIME] = clint.getMtime();
-                clintParams[NativeCpuBridge.CLINT_IDX_MTIMECMP] = clint.getMtimecmp();
-                clintParams[NativeCpuBridge.CLINT_IDX_STIMECMP] = clint.getStimecmp();
-                clintParams[NativeCpuBridge.CLINT_IDX_SBI_TIMER_ARMED] = clint.isSbiTimerArmed() ? 1L : 0L;
-                clintParams[NativeCpuBridge.CLINT_IDX_MSIP] = clint.getMsip() & 1L;
-                clintParams[NativeCpuBridge.CLINT_IDX_TICKS_PER_256_INSNS] = Math.max(0L, ticksPer256Insns);
+                clintParams[NativeCpuBridge.CLINT_IDX_MTIMECMP] = clint.getMtimecmp(hartId);
+                clintParams[NativeCpuBridge.CLINT_IDX_STIMECMP] = clint.getStimecmp(hartId);
+                clintParams[NativeCpuBridge.CLINT_IDX_SBI_TIMER_ARMED] = clint.isSbiTimerArmed(hartId) ? 1L : 0L;
+                clintParams[NativeCpuBridge.CLINT_IDX_MSIP] = clint.getMsip(hartId) & 1L;
+                clintParams[NativeCpuBridge.CLINT_IDX_TICKS_PER_256_INSNS] = (ticksPer256Insns
+                    == NativeCpuBridge.CLINT_TICKS_WALLCLOCK) ? NativeCpuBridge.CLINT_TICKS_WALLCLOCK
+                        : Math.max(0L, ticksPer256Insns);
                 activeClintParams = clintParams;
             }
 
@@ -821,7 +1198,7 @@ public final class NativeExecutionSession implements AutoCloseable {
                     finalExitCode = NativeCpuBridge.EXIT_BUDGET;
                     break;
                 }
-                exitCode = NativeCpuBridge.runSlice(h, remaining, activeClintParams, outMeta);
+                exitCode = NativeCpuBridge.runHartSlice(h, hartId, remaining, activeClintParams, outMeta);
             } finally {
                 handleGuard.lock.readLock()
                     .unlock();
@@ -834,25 +1211,15 @@ public final class NativeExecutionSession implements AutoCloseable {
             remaining -= sliceSteps;
 
             if (exitCode == NativeCpuBridge.EXIT_MMIO_READ || exitCode == NativeCpuBridge.EXIT_MMIO_WRITE) {
-                // Pull native CSR snapshot so software CSR_SIP/CSR_MIP writes made during runSlice are preserved
-                // and trap delegation/vector state is available if the MMIO access faults.
-                handleGuard.lock.readLock()
-                    .lock();
-                try {
-                    long h = handleGuard.handle;
-                    if (h == 0L) {
-                        finalExitCode = NativeCpuBridge.EXIT_BUDGET;
-                        break;
+                if (atomicMipMode) {
+                    if (clint != null) {
+                        clint.syncMtimeFloor(outMeta[NativeCpuBridge.OUT_IDX_NEW_MTIME]);
                     }
-                    NativeCpuBridge.syncStateFromNative(h, regsBuf, fregsBuf, csrsBuf);
-                } finally {
-                    handleGuard.lock.readLock()
-                        .unlock();
-                }
-                csrs.setMip(csrsBuf[NativeCpuBridge.CSR_IDX_MIP]);
-
-                if (clint != null) {
-                    syncClintMtime(clint, outMeta[NativeCpuBridge.OUT_IDX_NEW_MTIME], csrs);
+                } else {
+                    csrs.setMip(outMeta[NativeCpuBridge.OUT_IDX_MIP]);
+                    if (clint != null) {
+                        syncClintMtime(hartId, clint, outMeta[NativeCpuBridge.OUT_IDX_NEW_MTIME], csrs);
+                    }
                 }
 
                 long mmioAddr = outMeta[NativeCpuBridge.OUT_IDX_MMIO_PHYS_ADDR];
@@ -876,32 +1243,61 @@ public final class NativeExecutionSession implements AutoCloseable {
                     faultTval = trap.getTval();
                 }
 
-                if (clint != null) {
-                    clint.tick(0L, csrs);
-                }
-                if (plic != null) {
-                    plic.updateCsrs(csrs);
-                }
-                handleGuard.lock.readLock()
-                    .lock();
-                try {
-                    long h = handleGuard.handle;
-                    if (h == 0L) {
-                        finalExitCode = NativeCpuBridge.EXIT_BUDGET;
-                        break;
+                boolean unhandledFault;
+                if (atomicMipMode) {
+                    if (plic != null) {
+                        long plicPending = plic.getPendingMipBitsForHart(hartId);
+                        long plicClear = (CsrFile.MIP_MEIP | CsrFile.MIP_SEIP) & ~plicPending;
+                        updateHartMipBits(hartId, plicPending, plicClear);
                     }
-                    NativeCpuBridge.setMip(h, csrs.getMip());
-                    NativeCpuBridge.completeMmio(h, readValue, fault, faultCause, faultTval);
-                } finally {
                     handleGuard.lock.readLock()
-                        .unlock();
+                        .lock();
+                    try {
+                        long h = handleGuard.handle;
+                        if (h == 0L) {
+                            finalExitCode = NativeCpuBridge.EXIT_BUDGET;
+                            break;
+                        }
+                        unhandledFault = NativeCpuBridge
+                            .completeHartMmio(h, hartId, readValue, fault, faultCause, faultTval);
+                    } finally {
+                        handleGuard.lock.readLock()
+                            .unlock();
+                    }
+                } else {
+                    if (clint != null) {
+                        clint.tickHart(hartId, 0L, csrs);
+                    }
+                    if (plic != null) {
+                        plic.updateHartCsrs(hartId, csrs);
+                    }
+                    handleGuard.lock.readLock()
+                        .lock();
+                    try {
+                        long h = handleGuard.handle;
+                        if (h == 0L) {
+                            finalExitCode = NativeCpuBridge.EXIT_BUDGET;
+                            break;
+                        }
+                        unhandledFault = NativeCpuBridge.completeHartMmioWithMip(
+                            h,
+                            hartId,
+                            csrs.getMip(),
+                            readValue,
+                            fault,
+                            faultCause,
+                            faultTval);
+                    } finally {
+                        handleGuard.lock.readLock()
+                            .unlock();
+                    }
                 }
 
                 totalSteps++;
                 remaining--;
                 mmioExitCount++;
 
-                if (fault && isUnhandledSyncTrap(csrsBuf, faultCause)) {
+                if (unhandledFault) {
                     finalExitCode = NativeCpuBridge.EXIT_UNHANDLED_TRAP;
                     finalTrapCause = faultCause;
                     finalTrapTval = faultTval;
@@ -909,6 +1305,12 @@ public final class NativeExecutionSession implements AutoCloseable {
                 }
 
                 if (syscon != null && syscon.getRequestedAction() != SysconDevice.ACTION_NONE) {
+                    finalExitCode = NativeCpuBridge.EXIT_BUDGET;
+                    break;
+                }
+
+                if (atomicMipMode && (getHartAsyncFlags(hartId)
+                    & (NativeCpuBridge.EXIT_FLAG_PAUSE | NativeCpuBridge.EXIT_FLAG_STOP)) != 0) {
                     finalExitCode = NativeCpuBridge.EXIT_BUDGET;
                     break;
                 }
@@ -936,33 +1338,37 @@ public final class NativeExecutionSession implements AutoCloseable {
             }
         }
 
-        if (isOpen()) {
-            pullCpuStateFromNative(cpu);
+        boolean mustPull = pullOnBudgetExit || finalExitCode == NativeCpuBridge.EXIT_ECALL
+            || finalExitCode == NativeCpuBridge.EXIT_SBI_ECALL
+            || finalExitCode == NativeCpuBridge.EXIT_UNHANDLED_TRAP;
+
+        if (mustPull && isOpen()) {
+            pullHartStateFromNative(hartId, cpu);
         }
 
         if (finalExitCode == NativeCpuBridge.EXIT_UNHANDLED_TRAP) {
             cpu.setLastUnhandledTrap(
                 new TrapException(finalTrapCause, finalTrapTval, TrapException.causeName(finalTrapCause)));
-        } else {
+        } else if (mustPull) {
             cpu.setLastUnhandledTrap(null);
         }
 
         if (needPostSyncClint && clint != null) {
-            syncClintMtime(clint, postSyncMtime, csrs);
-        }
-        if (plic != null) {
-            plic.updateCsrs(csrs);
-        }
-        handleGuard.lock.readLock()
-            .lock();
-        try {
-            long h = handleGuard.handle;
-            if (h != 0L) {
-                NativeCpuBridge.setMip(h, csrs.getMip());
+            if (atomicMipMode) {
+                clint.syncMtimeFloor(postSyncMtime);
+            } else {
+                syncClintMtime(hartId, clint, postSyncMtime, csrs);
             }
-        } finally {
-            handleGuard.lock.readLock()
-                .unlock();
+        }
+        if (!atomicMipMode) {
+            if (plic != null) {
+                plic.updateHartCsrs(hartId, csrs);
+            }
+            setHartMip(hartId, csrs.getMip());
+        } else if (plic != null) {
+            long plicPending = plic.getPendingMipBitsForHart(hartId);
+            long plicClear = (CsrFile.MIP_MEIP | CsrFile.MIP_SEIP) & ~plicPending;
+            updateHartMipBits(hartId, plicPending, plicClear);
         }
 
         return new SliceResult(finalExitCode, totalSteps, finalTrapCause, finalTrapTval);
@@ -982,13 +1388,13 @@ public final class NativeExecutionSession implements AutoCloseable {
         return null;
     }
 
-    private static void syncClintMtime(ClintDevice clint, long newMtime, CsrFile csrs) {
+    private static void syncClintMtime(int hartId, ClintDevice clint, long newMtime, CsrFile csrs) {
         long delta = newMtime - clint.getMtime();
         if (delta >= 0L) {
-            clint.tick(delta, csrs);
+            clint.tickHart(hartId, delta, csrs);
         } else {
             clint.write64(ClintDevice.MTIME_OFFSET, newMtime);
-            clint.tick(0L, csrs);
+            clint.tickHart(hartId, 0L, csrs);
         }
     }
 
@@ -1030,17 +1436,5 @@ public final class NativeExecutionSession implements AutoCloseable {
                     physAddr,
                     String.format("Unsupported MMIO write width %d at 0x%016x", width, physAddr));
         }
-    }
-
-    private static boolean isUnhandledSyncTrap(long[] csrsSnapshot, long cause) {
-        int priv = (int) csrsSnapshot[NativeCpuBridge.CSR_IDX_PRIVILEGE];
-        boolean delegateToS = false;
-        if (priv <= CsrFile.PRIV_S && cause >= 0L && cause < 64L) {
-            long medeleg = csrsSnapshot[NativeCpuBridge.CSR_IDX_MEDELEG];
-            delegateToS = ((medeleg >>> cause) & 1L) != 0L;
-        }
-        long tvec = delegateToS ? csrsSnapshot[NativeCpuBridge.CSR_IDX_STVEC]
-            : csrsSnapshot[NativeCpuBridge.CSR_IDX_MTVEC];
-        return tvec == 0L;
     }
 }

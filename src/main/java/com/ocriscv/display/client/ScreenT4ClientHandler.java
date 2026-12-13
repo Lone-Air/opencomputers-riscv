@@ -14,6 +14,8 @@ import net.minecraft.world.World;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.world.WorldEvent;
 
+import com.ocriscv.OcRiscVConfig;
+import com.ocriscv.display.NativeVideoBridge;
 import com.ocriscv.display.PacketScreenT4StreamAck;
 import com.ocriscv.display.PacketScreenT4SyncRequest;
 import com.ocriscv.display.ScreenT4DirectSwapchain;
@@ -158,7 +160,7 @@ public final class ScreenT4ClientHandler {
      * when the direct swapchain is inactive (e.g., text mode / powered off).
      */
     public static ScreenT4DirectSwapchain getActiveLocalSwapchain(TileEntityScreenT4 screen) {
-        if (screen == null || screen.isUnloadedOrInvalid()) {
+        if (screen == null || screen.isUnloadedOrInvalid() || OcRiscVConfig.screenT4ForceNetworkCodecInSingleplayer) {
             return null;
         }
         Minecraft mc = Minecraft.getMinecraft();
@@ -178,8 +180,56 @@ public final class ScreenT4ClientHandler {
         return (sc != null && sc.isActive()) ? sc : null;
     }
 
+    private static byte buildClientCodecFlags() {
+        byte flags = PacketScreenT4StreamAck.FLAG_STREAM_V3;
+        if (NativeVideoBridge.isH264Available() && !OcRiscVConfig.SCREEN_T4_CODEC_STREAM_V3
+            .equalsIgnoreCase(OcRiscVConfig.screenT4VideoCodec)) {
+            flags |= PacketScreenT4StreamAck.FLAG_CODEC_H264;
+        }
+        return flags;
+    }
+
     /**
-     * Sends a Stream V3 ACK/opt-in/keyframe-request packet for {@code orig} using its current
+     * Uploads the latest decoded H.264 direct RGBA8 frame straight into {@code tex} if the screen's
+     * active stream reassembler is currently presenting H.264 frames.
+     *
+     * @return {@code true} if {@code tex} now displays the active H.264 frame (caller should skip
+     *         {@code ScreenT4Buffer} texture sync); {@code false} if Stream V3 / {@code ScreenT4Buffer}
+     *         owns the display.
+     */
+    public static boolean syncTextureFromH264IfActive(TileEntityScreenT4 screen, ScreenT4ClientTexture tex,
+        boolean leaveBound) {
+        if (screen == null || tex == null || screen.isUnloadedOrInvalid()) {
+            return false;
+        }
+        TileEntityScreenT4 orig = screen.getOrigin();
+        if (orig == null || orig.isUnloadedOrInvalid()) {
+            return false;
+        }
+        ScreenT4StreamCodec.FrameReassembler reasm = STREAM_REASSEMBLERS.get(orig);
+        if (reasm == null || !reasm.isH264DirectActive()) {
+            return false;
+        }
+        boolean dirty = reasm.consumeH264DirectFrameDirty();
+        if (dirty || !tex.isLastSyncedViaH264() || tex.getGlTexId() == 0) {
+            int w = reasm.getH264DirectWidth();
+            int h = reasm.getH264DirectHeight();
+            if (leaveBound) {
+                return tex.uploadAndBindRgbaDirect(reasm.getH264RgbaDirect(), w, h, 0, h - 1);
+            }
+            return tex.uploadRgbaDirect(reasm.getH264RgbaDirect(), w, h, 0, h - 1);
+        }
+        return tex.keepBoundIfH264Synced(leaveBound);
+    }
+
+    private static void closeReassembler(ScreenT4StreamCodec.FrameReassembler reasm) {
+        if (reasm != null) {
+            reasm.close();
+        }
+    }
+
+    /**
+     * Sends a Stream V3/V4 ACK/opt-in/keyframe-request packet for {@code orig} using its current
      * reassembler epoch &amp; sequence numbers. Suppresses {@code FLAG_WANT_KEYFRAME} loopback
      * traffic while a same-JVM singleplayer {@link ScreenT4DirectSwapchain} is active.
      */
@@ -194,7 +244,7 @@ public final class ScreenT4ClientHandler {
         ScreenT4StreamCodec.FrameReassembler reassembler = STREAM_REASSEMBLERS.get(resolved);
         int epoch = (reassembler != null) ? reassembler.getActiveEpoch() : 0;
         int seq = (reassembler != null) ? reassembler.getLastAppliedSeq() : 0;
-        byte flags = PacketScreenT4StreamAck.FLAG_STREAM_V3;
+        byte flags = buildClientCodecFlags();
         if (guiOpen) {
             flags |= PacketScreenT4StreamAck.FLAG_GUI_OPEN;
         }
@@ -253,6 +303,7 @@ public final class ScreenT4ClientHandler {
             ScreenT4StreamCodec.FrameReassembler reassembler = STREAM_REASSEMBLERS.get(orig);
             if (reassembler == null) {
                 reassembler = new ScreenT4StreamCodec.FrameReassembler();
+                reassembler.setPreferDirectRgbaForH264(true);
                 STREAM_REASSEMBLERS.put(orig, reassembler);
             }
             ScreenT4StreamCodec.ReassemblyOutcome outcome = reassembler.onChunk(
@@ -268,7 +319,7 @@ public final class ScreenT4ClientHandler {
                 nowNanos);
             if (outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_ACK_FRAME) {
                 orig.markClientStreamFrameApplied(outcome.frameSeq);
-                byte ackFlags = PacketScreenT4StreamAck.FLAG_STREAM_V3;
+                byte ackFlags = buildClientCodecFlags();
                 if (isGuiOpenFor(orig)) {
                     ackFlags |= PacketScreenT4StreamAck.FLAG_GUI_OPEN;
                 }
@@ -283,8 +334,7 @@ public final class ScreenT4ClientHandler {
                             ackFlags,
                             0));
             } else if (outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_WANT_KEYFRAME) {
-                byte nackFlags = (byte) (PacketScreenT4StreamAck.FLAG_STREAM_V3
-                    | PacketScreenT4StreamAck.FLAG_WANT_KEYFRAME);
+                byte nackFlags = (byte) (buildClientCodecFlags() | PacketScreenT4StreamAck.FLAG_WANT_KEYFRAME);
                 if (isGuiOpenFor(orig)) {
                     nackFlags |= PacketScreenT4StreamAck.FLAG_GUI_OPEN;
                 }
@@ -315,6 +365,7 @@ public final class ScreenT4ClientHandler {
             Map.Entry<TileEntityScreenT4, ScreenT4StreamCodec.FrameReassembler> entry = it.next();
             TileEntityScreenT4 orig = entry.getKey();
             if (orig == null || orig.isUnloadedOrInvalid() || !orig.isOrigin()) {
+                closeReassembler(entry.getValue());
                 it.remove();
                 continue;
             }
@@ -322,8 +373,9 @@ public final class ScreenT4ClientHandler {
                 double distSq = orig
                     .getDistanceSqToMultiBlock(mc.thePlayer.posX, mc.thePlayer.posY, mc.thePlayer.posZ);
                 if (distSq > PacketScreenT4SyncRequest.MAX_SYNC_DIST_SQ) {
-                    // Out of server sync range (even when TESR is culled): reset sync & reassembler state.
+                    // Out of server sync range (even when TESR is culled): reset sync & release native decoder.
                     orig.resetClientSyncState();
+                    closeReassembler(entry.getValue());
                     it.remove();
                     continue;
                 }
@@ -334,8 +386,7 @@ public final class ScreenT4ClientHandler {
             ScreenT4StreamCodec.ReassemblyOutcome outcome = entry.getValue()
                 .checkIncompleteTimeout(nowNanos);
             if (outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_WANT_KEYFRAME) {
-                byte nackFlags = (byte) (PacketScreenT4StreamAck.FLAG_STREAM_V3
-                    | PacketScreenT4StreamAck.FLAG_WANT_KEYFRAME);
+                byte nackFlags = (byte) (buildClientCodecFlags() | PacketScreenT4StreamAck.FLAG_WANT_KEYFRAME);
                 if (isGuiOpenFor(orig)) {
                     nackFlags |= PacketScreenT4StreamAck.FLAG_GUI_OPEN;
                 }
@@ -415,8 +466,10 @@ public final class ScreenT4ClientHandler {
             if (distSq > PacketScreenT4SyncRequest.MAX_SYNC_DIST_SQ) {
                 // Out of server sync range: clear sync & stream state so walking back in range requests a fresh keyframe.
                 orig.resetClientSyncState();
-                STREAM_REASSEMBLERS.remove(orig);
-            } else if (getActiveLocalSwapchain(orig) == null) {
+                closeReassembler(STREAM_REASSEMBLERS.remove(orig));
+            } else if (getActiveLocalSwapchain(orig) != null) {
+                closeReassembler(STREAM_REASSEMBLERS.remove(orig));
+            } else {
                 long nowMs = System.currentTimeMillis();
                 if (orig.shouldRequestClientSync(nowMs)) {
                     orig.markClientSyncRequested(nowMs);
@@ -435,7 +488,7 @@ public final class ScreenT4ClientHandler {
         if (screen == null) {
             return;
         }
-        STREAM_REASSEMBLERS.remove(screen);
+        closeReassembler(STREAM_REASSEMBLERS.remove(screen));
         if (activeGuiOrigin == screen) {
             activeGuiOrigin = null;
         }
@@ -458,6 +511,9 @@ public final class ScreenT4ClientHandler {
             PENDING_STREAM_CHUNK_COUNT.decrementAndGet();
         }
         PENDING_STREAM_CHUNK_COUNT.set(0);
+        for (ScreenT4StreamCodec.FrameReassembler reasm : STREAM_REASSEMBLERS.values()) {
+            closeReassembler(reasm);
+        }
         STREAM_REASSEMBLERS.clear();
         activeGuiOrigin = null;
         if (unloadedWorld == null) {
@@ -523,7 +579,7 @@ public final class ScreenT4ClientHandler {
                 || !te.isOrigin()
                 || (activeWorld != null && te.getWorldObj() != activeWorld)) {
                 ScreenT4ClientTexture tex = entry.getValue();
-                STREAM_REASSEMBLERS.remove(te);
+                closeReassembler(STREAM_REASSEMBLERS.remove(te));
                 if (activeGuiOrigin == te) {
                     activeGuiOrigin = null;
                 }
@@ -564,7 +620,9 @@ public final class ScreenT4ClientHandler {
                 drainPendingDisposals();
                 Minecraft mc = Minecraft.getMinecraft();
                 if (mc == null || mc.theWorld == null) {
-                    if (!TEXTURES.isEmpty()) {
+                    if (!TEXTURES.isEmpty() || !STREAM_REASSEMBLERS.isEmpty()
+                        || !PENDING_STREAM_CHUNKS.isEmpty()
+                        || !PENDING_TILE_PACKETS.isEmpty()) {
                         onClientWorldUnload(null);
                     }
                 } else {

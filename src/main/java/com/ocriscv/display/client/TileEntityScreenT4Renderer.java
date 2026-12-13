@@ -102,7 +102,9 @@ public class TileEntityScreenT4Renderer extends TileEntitySpecialRenderer {
         try {
             // Upload dirty tiles BEFORE issuing any draw calls so Vulkan keeps geometry in one
             // contiguous render pass.
-            if (directSwap == null || !tex.syncAndBindFromDirectSwapchain(directSwap, buffer)) {
+            if (directSwap != null && tex.syncAndBindFromDirectSwapchain(directSwap, buffer)) {
+                // Synced from same-JVM singleplayer direct swapchain.
+            } else if (!ScreenT4ClientHandler.syncTextureFromH264IfActive(screen, tex, true)) {
                 tex.syncAndBind(buffer);
             }
 

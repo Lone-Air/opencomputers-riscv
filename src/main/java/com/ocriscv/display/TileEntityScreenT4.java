@@ -230,6 +230,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
     // Optional singleplayer same-JVM direct triple-buffered swapchain (null on dedicated servers or slaves)
     private volatile ScreenT4DirectSwapchain directSwapchain;
+    private volatile boolean directNeedsBufferSync;
+    private volatile boolean remoteNetworkViewersPresent;
 
     // Optional host attachments (used by RiscVArchitecture)
     private volatile InputListener inputListener;
@@ -1669,6 +1671,13 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         if (worldObj == null || worldObj.isRemote || isUnloadedOrInvalid() || !isIntegratedServerSingleplayer()) {
             return null;
         }
+        if (OcRiscVConfig.screenT4ForceNetworkCodecInSingleplayer) {
+            ScreenT4DirectSwapchain existing = this.directSwapchain;
+            if (existing != null && existing.isActive()) {
+                existing.deactivate();
+            }
+            return null;
+        }
         ScreenT4DirectSwapchain sc = this.directSwapchain;
         if (sc != null) {
             return sc;
@@ -1677,6 +1686,28 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         sc = ScreenT4LocalBridge.getOrCreate(dimId, xCoord, yCoord, zCoord);
         this.directSwapchain = sc;
         return sc;
+    }
+
+    public boolean isDirectSwapchainActive() {
+        TileEntityScreenT4 orig = getOrigin();
+        ScreenT4DirectSwapchain sc = orig.directSwapchain;
+        return sc != null && sc.isActive() && !OcRiscVConfig.screenT4ForceNetworkCodecInSingleplayer;
+    }
+
+    /**
+     * Returns whether at least one remote networked player (not bypassed via the same-JVM
+     * singleplayer direct swapchain) is currently within live view range of this screen.
+     */
+    public boolean hasRemoteNetworkViewers() {
+        return getOrigin().remoteNetworkViewersPresent;
+    }
+
+    private void markDirectBufferSyncIfActive() {
+        TileEntityScreenT4 orig = getOrigin();
+        ScreenT4DirectSwapchain sc = orig.directSwapchain;
+        if (sc != null && sc.isActive()) {
+            orig.directNeedsBufferSync = true;
+        }
     }
 
     /**
@@ -1751,6 +1782,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
         List<EntityPlayerMP> recipients = collectNearbyRecipients();
         if (recipients.isEmpty()) {
+            this.remoteNetworkViewersPresent = false;
             // Nobody watching: record departed viewers so re-entry auto-resyncs, prune stale sync
             // cursors, free per-client Stream V3 reference buffers, and avoid burning CPU on Deflate.
             synchronized (syncStateLock) {
@@ -1780,10 +1812,25 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
         // Automatically enqueue a fresh progressive full sync for any previously-known legacy viewer
         // who left >64 blocks (or saw a resolution change) and just re-entered live view range, and
-        // evict Stream V3 state for viewers who left range (freeing refPixels immediately).
+        // evict Stream V3/V4 state for viewers who left range (freeing refPixels & native handles immediately).
         ScreenT4DirectSwapchain localSwap = this.directSwapchain;
-        boolean directActive = (localSwap != null && localSwap.isActive());
+        boolean directAllowed = isIntegratedServerSingleplayer()
+            && !OcRiscVConfig.screenT4ForceNetworkCodecInSingleplayer;
+        if (!directAllowed && localSwap != null && localSwap.isActive()) {
+            localSwap.deactivate();
+            bumpClientStreamsEpoch();
+        }
+        if (directAllowed && this.directNeedsBufferSync) {
+            this.directNeedsBufferSync = false;
+            ScreenT4DirectSwapchain targetSwap = getDirectSwapchain();
+            if (targetSwap != null) {
+                ensureBufferAllocated().publishDirtyBandToDirectSwapchain(targetSwap, false);
+                localSwap = targetSwap;
+            }
+        }
+        boolean directActive = directAllowed && (localSwap != null && localSwap.isActive());
         boolean anyLocalDirectBypassed = false;
+        boolean anyRemoteNetworkViewer = false;
         boolean anyLegacyGraceWaiting = false;
         long nowTick = worldObj.getTotalWorldTime();
 
@@ -1805,6 +1852,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                     anyLocalDirectBypassed = true;
                     continue;
                 }
+                anyRemoteNetworkViewer = true;
                 ScreenT4ClientStream st = clientStreams.get(id);
                 if (st != null && !st.isClosed()) {
                     viewerFirstSeenTick.remove(id);
@@ -1893,6 +1941,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 }
             }
         }
+        this.remoteNetworkViewersPresent = anyRemoteNetworkViewer;
         if (evictedStreams != null) {
             for (int i = 0; i < evictedStreams.size(); i++) {
                 evictedStreams.get(i)
@@ -1925,15 +1974,23 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 }
                 double distSq = getDistanceSqToMultiBlock(player.posX, player.posY, player.posZ);
                 int maxChunks = stream.getMaxChunksPerTick(turbo, distSq);
+                // Schedule encode BEFORE polling ready chunks so fast encodes begin sending on
+                // the same tick instead of incurring an extra 50 ms tick delay.
+                stream.checkStaleAckTimeout(nowNanos);
+                boolean scheduled = stream
+                    .tryScheduleEncode(buf, xCoord, yCoord, zCoord, nowTick, nowNanos, distSq, turbo);
+                int sentChunks = 0;
                 for (int c = 0; c < maxChunks; c++) {
                     PacketScreenT4StreamChunk chunk = stream.pollReadyChunk(nowNanos);
                     if (chunk == null) {
                         break;
                     }
                     sendStreamChunkToPlayer(chunk, player);
+                    sentChunks++;
                 }
-                stream.checkStaleAckTimeout(nowNanos);
-                stream.tryScheduleEncode(buf, xCoord, yCoord, zCoord, nowTick, nowNanos, distSq, turbo);
+                if (!scheduled && sentChunks > 0) {
+                    stream.tryScheduleEncode(buf, xCoord, yCoord, zCoord, nowTick, nowNanos, distSq, turbo);
+                }
                 int streamEp = stream.getStreamEpoch();
                 if (streamEp > maxObservedEpoch) {
                     maxObservedEpoch = streamEp;
@@ -2230,9 +2287,6 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             if (arg0 == ScreenT4Buffer.MODE_AUTO || arg0 == ScreenT4Buffer.MODE_TEXT
                 || arg0 == ScreenT4Buffer.MODE_PIXEL) {
                 buf.setDisplayMode(arg0);
-                if (arg0 == ScreenT4Buffer.MODE_TEXT) {
-                    deactivateDirectSwapchain();
-                }
                 markDirty();
                 notifyMultiBlockUpdate();
             }
@@ -3205,9 +3259,6 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         TileEntityScreenT4 orig = getOrigin();
         orig.ensureBufferAllocated()
             .setDisplayMode(parsed);
-        if (parsed == ScreenT4Buffer.MODE_TEXT) {
-            orig.deactivateDirectSwapchain();
-        }
         orig.markDirty();
         orig.notifyMultiBlockUpdate();
         return new Object[] { Boolean.TRUE };
@@ -3222,8 +3273,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int y = args.checkInteger(1);
         int rgb24 = args.checkInteger(2);
         recordWriter(context);
-        deactivateDirectSwapchain();
         getBuffer().setPixel(x, y, rgb24);
+        markDirectBufferSyncIfActive();
         return new Object[] { Boolean.TRUE };
     }
 
@@ -3248,8 +3299,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int h = args.checkInteger(3);
         int rgb24 = args.checkInteger(4);
         recordWriter(context);
-        deactivateDirectSwapchain();
         getBuffer().fillRect(x, y, w, h, rgb24);
+        markDirectBufferSyncIfActive();
         return new Object[] { Boolean.TRUE };
     }
 
@@ -3271,8 +3322,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             return new Object[] { Boolean.FALSE, "rgb24 data shorter than w*h*3 bytes" };
         }
         recordWriter(context);
-        deactivateDirectSwapchain();
         getBuffer().blitRgb24(x, y, w, h, data);
+        markDirectBufferSyncIfActive();
         return new Object[] { Boolean.TRUE };
     }
 
@@ -3288,8 +3339,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int dx = args.checkInteger(4);
         int dy = args.checkInteger(5);
         recordWriter(context);
-        deactivateDirectSwapchain();
         getBuffer().copyRect(sx, sy, w, h, dx, dy);
+        markDirectBufferSyncIfActive();
         return new Object[] { Boolean.TRUE };
     }
 
@@ -3300,8 +3351,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     public Object[] clear(Context context, Arguments args) {
         int rgb24 = args.optInteger(0, 0x000000);
         recordWriter(context);
-        deactivateDirectSwapchain();
         getBuffer().clear(rgb24);
+        markDirectBufferSyncIfActive();
         return new Object[] { Boolean.TRUE };
     }
 
@@ -3316,8 +3367,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         int fg = args.optInteger(3, 0xFFFFFF);
         int bg = args.optInteger(4, 0x000000);
         recordWriter(context);
-        deactivateDirectSwapchain();
         getBuffer().renderTextString(col, row, text, fg, bg);
+        markDirectBufferSyncIfActive();
         return new Object[] { Boolean.TRUE };
     }
 

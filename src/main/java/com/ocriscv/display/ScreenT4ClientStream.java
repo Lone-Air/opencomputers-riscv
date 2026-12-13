@@ -7,6 +7,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
 
 /**
@@ -54,6 +55,10 @@ public final class ScreenT4ClientStream {
     public static final int TURBO_LOSSY_DIRTY_THRESHOLD = 256;
     /** Raw frame stream byte threshold above which Turbo RGB565_FAST activates. */
     public static final int TURBO_LOSSY_RAW_BUDGET_BYTES = 256 * 1024;
+    /** Dirty tile percentage threshold (&gt;= 5%) switching "auto" codec from lossless Stream V3 to H.264. */
+    public static final int H264_AUTO_DIRTY_THRESHOLD_PCT = 5;
+    /** Stillness duration (~150 ms) after H.264 motion before sending a lossless Stream V3 settle frame. */
+    public static final long H264_SETTLE_STILLNESS_NANOS = 150_000_000L;
 
     private static final class InFlightFrame {
 
@@ -91,7 +96,14 @@ public final class ScreenT4ClientStream {
     private long wantKeyframeCooldownNanos = WANT_KEYFRAME_COOLDOWN_NANOS;
     private float rttMs;
     private int clientRecvWindowBytes;
+    private boolean clientSupportsH264;
     private boolean refinementPending;
+    private boolean h264ActiveOnClient;
+    private boolean h264SettlePending;
+    private boolean h264NeedsIdr = true;
+    private long lastH264FrameNanos;
+    private long h264SettleStillnessNanos = H264_SETTLE_STILLNESS_NANOS;
+    private int h264EncodedFrameCount;
     private volatile boolean closed;
 
     // Dirty bitset accumulated on the server thread while encoding/in-flight (latest-frame-wins)
@@ -107,8 +119,13 @@ public final class ScreenT4ClientStream {
     private long[] refTileHashes;
     private boolean[] refTileValid;
     private long[] lossyTileBits;
+    private long[] h264DirtyUnionBits;
     private int refWidth;
     private int refHeight;
+    private long h264EncHandle;
+    private int h264EncWidth;
+    private int h264EncHeight;
+    private int h264FramesSinceIdr;
 
     // Reusable snapshot buffer owned by this stream (used only when !encodingInFlight)
     private int[] snapshotScratch;
@@ -142,6 +159,43 @@ public final class ScreenT4ClientStream {
     void setWantKeyframeCooldownNanosForTest(long cooldownNanos) {
         synchronized (stateLock) {
             this.wantKeyframeCooldownNanos = Math.max(0L, cooldownNanos);
+        }
+    }
+
+    /** Package-private stillness settle override for deterministic unit tests. */
+    void setH264SettleStillnessNanosForTest(long stillnessNanos) {
+        synchronized (stateLock) {
+            this.h264SettleStillnessNanos = Math.max(0L, stillnessNanos);
+        }
+    }
+
+    public boolean isClientSupportsH264() {
+        synchronized (stateLock) {
+            return clientSupportsH264;
+        }
+    }
+
+    public void setClientSupportsH264(boolean supportsH264) {
+        synchronized (stateLock) {
+            this.clientSupportsH264 = supportsH264;
+        }
+    }
+
+    public boolean isH264ActiveOnClient() {
+        synchronized (stateLock) {
+            return h264ActiveOnClient;
+        }
+    }
+
+    public int getH264EncodedFrameCount() {
+        synchronized (stateLock) {
+            return h264EncodedFrameCount;
+        }
+    }
+
+    public boolean hasNativeH264Encoder() {
+        synchronized (refLock) {
+            return h264EncHandle != 0L;
         }
     }
 
@@ -358,6 +412,8 @@ public final class ScreenT4ClientStream {
             this.inFlightQueue.clear();
             this.keyframeRequired = true;
             this.refinementPending = false;
+            this.h264NeedsIdr = true;
+            this.h264SettlePending = false;
             if (width > 0 && height > 0) {
                 this.syncedResGen = resGen;
                 this.syncedWidth = width;
@@ -387,6 +443,9 @@ public final class ScreenT4ClientStream {
         }
         synchronized (stateLock) {
             this.hasGuiOpen = (flags & PacketScreenT4StreamAck.FLAG_GUI_OPEN) != 0;
+            if ((flags & PacketScreenT4StreamAck.FLAG_CODEC_H264) != 0) {
+                this.clientSupportsH264 = true;
+            }
             if (recvWindowBytes > 0) {
                 this.clientRecvWindowBytes = recvWindowBytes;
             }
@@ -420,6 +479,8 @@ public final class ScreenT4ClientStream {
                 this.inFlightQueue.clear();
                 this.keyframeRequired = true;
                 this.refinementPending = false;
+                this.h264NeedsIdr = true;
+                this.h264SettlePending = false;
                 this.readyChunks.clear();
                 this.hasHonoredWant = true;
                 this.lastHonoredWantNanos = nowNanos;
@@ -489,6 +550,7 @@ public final class ScreenT4ClientStream {
                 inFlightBytes = 0;
                 inFlightQueue.clear();
                 keyframeRequired = true;
+                h264NeedsIdr = true;
                 lastActivityNanos = nowNanos;
                 return true;
             }
@@ -524,6 +586,10 @@ public final class ScreenT4ClientStream {
         final int encodeSeq;
         final boolean encodeKeyframe;
         final boolean encodeRefinement;
+        final boolean encodeH264Settle;
+        final boolean clientH264;
+        final boolean wasH264Active;
+        final boolean wantH264Idr;
         final long[] capturedDirtyBits;
 
         synchronized (stateLock) {
@@ -546,6 +612,9 @@ public final class ScreenT4ClientStream {
                 syncedHeight = curHeight;
                 keyframeRequired = true;
                 refinementPending = false;
+                h264NeedsIdr = true;
+                h264ActiveOnClient = false;
+                h264SettlePending = false;
             }
 
             // Flow-control window check (always allow starting a frame when inFlightFrames == 0)
@@ -571,7 +640,12 @@ public final class ScreenT4ClientStream {
             }
 
             boolean hasDirty = hasAnyBitSet(pendingDirtyBits);
-            if (!keyframeRequired && !hasDirty && !refinementPending) {
+            String codecMode = OcRiscVConfig.normalizeScreenT4VideoCodec(OcRiscVConfig.screenT4VideoCodec);
+            boolean autoCodec = OcRiscVConfig.SCREEN_T4_CODEC_AUTO.equals(codecMode);
+            boolean settleReady = autoCodec && h264SettlePending
+                && !hasDirty
+                && (nowNanos - lastH264FrameNanos) >= h264SettleStillnessNanos;
+            if (!keyframeRequired && !hasDirty && !refinementPending && !settleReady) {
                 return false;
             }
 
@@ -580,9 +654,13 @@ public final class ScreenT4ClientStream {
             }
 
             encodeKeyframe = keyframeRequired;
-            encodeRefinement = !encodeKeyframe && !hasDirty && refinementPending;
+            encodeH264Settle = !encodeKeyframe && !hasDirty && settleReady;
+            encodeRefinement = !encodeKeyframe && !hasDirty && !encodeH264Settle && refinementPending;
             encodeEpoch = streamEpoch;
             encodeSeq = nextFrameSeq;
+            clientH264 = this.clientSupportsH264;
+            wasH264Active = this.h264ActiveOnClient;
+            wantH264Idr = this.h264NeedsIdr;
             if (encodeKeyframe) {
                 capturedDirtyBits = null;
                 if (pendingDirtyBits != null) {
@@ -598,12 +676,24 @@ public final class ScreenT4ClientStream {
         }
 
         // Fast raw pixel snapshot under brief ScreenT4Buffer.lock (< 0.15 ms)
-        int[] meta3 = new int[3];
-        final int[] snapshotPixels = buffer.snapshotPixelsForStream(snapshotScratch, meta3);
-        snapshotScratch = snapshotPixels;
-        final int snapW = meta3[0];
-        final int snapH = meta3[1];
-        final int snapResGen = meta3[2];
+        final int[] snapshotPixels;
+        final int snapW;
+        final int snapH;
+        final int snapResGen;
+        try {
+            int[] meta3 = new int[3];
+            snapshotPixels = buffer.snapshotPixelsForStream(snapshotScratch, meta3);
+            snapshotScratch = snapshotPixels;
+            snapW = meta3[0];
+            snapH = meta3[1];
+            snapResGen = meta3[2];
+        } catch (RuntimeException e) {
+            encodingInFlight.set(false);
+            if (closed) {
+                releaseReferenceBuffers();
+            }
+            throw e;
+        }
 
         Runnable encodeTask = new Runnable() {
 
@@ -621,6 +711,10 @@ public final class ScreenT4ClientStream {
                     encodeSeq,
                     encodeKeyframe,
                     encodeRefinement,
+                    encodeH264Settle,
+                    clientH264,
+                    wasH264Active,
+                    wantH264Idr,
                     capturedDirtyBits,
                     turbo,
                     nowNanos);
@@ -644,14 +738,18 @@ public final class ScreenT4ClientStream {
                 }
             }
             encodingInFlight.set(false);
+            if (closed) {
+                releaseReferenceBuffers();
+            }
             return false;
         }
         return true;
     }
 
     private void runEncodeTask(int x, int y, int z, int[] snapshotPixels, int snapW, int snapH, int snapResGen,
-        int encodeEpoch, int encodeSeq, boolean encodeKeyframe, boolean encodeRefinement, long[] dirtyBits,
-        boolean turbo, long submitNanos) {
+        int encodeEpoch, int encodeSeq, boolean encodeKeyframe, boolean encodeRefinement, boolean encodeH264Settle,
+        boolean clientH264, boolean wasH264Active, boolean wantH264Idr, long[] dirtyBits, boolean turbo,
+        long submitNanos) {
         try {
             if (closed) {
                 return;
@@ -666,6 +764,7 @@ public final class ScreenT4ClientStream {
             long[] localRefHashes;
             boolean[] localRefValid;
             long[] localLossyBits;
+            long[] localH264DirtyUnion;
             boolean effectiveKeyframe = encodeKeyframe;
 
             synchronized (refLock) {
@@ -677,50 +776,192 @@ public final class ScreenT4ClientStream {
                     refTileHashes = new long[totalTiles];
                     refTileValid = new boolean[totalTiles];
                     lossyTileBits = new long[bitWords];
+                    h264DirtyUnionBits = new long[bitWords];
                     refWidth = snapW;
                     refHeight = snapH;
                     effectiveKeyframe = true;
+                } else if (h264DirtyUnionBits == null || h264DirtyUnionBits.length != bitWords) {
+                    h264DirtyUnionBits = new long[bitWords];
                 }
                 localRefPixels = refPixels;
                 localRefHashes = refTileHashes;
                 localRefValid = refTileValid;
                 localLossyBits = lossyTileBits;
+                localH264DirtyUnion = h264DirtyUnionBits;
             }
 
-            long[] encodeDirty = dirtyBits;
-            if (encodeRefinement && !effectiveKeyframe) {
-                encodeDirty = Arrays.copyOf(localLossyBits, localLossyBits.length);
-                if (!hasAnyBitSet(encodeDirty)) {
+            String codecMode = OcRiscVConfig.normalizeScreenT4VideoCodec(OcRiscVConfig.screenT4VideoCodec);
+            boolean h264Ready = clientH264 && NativeVideoBridge.isH264Available();
+            boolean forceH264 = h264Ready && OcRiscVConfig.SCREEN_T4_CODEC_H264.equals(codecMode);
+            boolean autoH264 = h264Ready && OcRiscVConfig.SCREEN_T4_CODEC_AUTO.equals(codecMode);
+
+            int dirtyCount = countSetBits(dirtyBits, totalTiles, effectiveKeyframe);
+            boolean aboveAutoH264Threshold = (dirtyCount * 100 >= totalTiles * H264_AUTO_DIRTY_THRESHOLD_PCT);
+
+            boolean useH264 = false;
+            if (!encodeH264Settle && !encodeRefinement) {
+                if (forceH264) {
+                    useH264 = true;
+                } else if (autoH264) {
+                    if (effectiveKeyframe) {
+                        useH264 = wasH264Active;
+                    } else {
+                        useH264 = aboveAutoH264Threshold || wasH264Active;
+                    }
+                }
+            }
+
+            ScreenT4StreamCodec.EncodedFrame encoded = null;
+            boolean encodedAsH264 = false;
+            boolean h264IdrEmitted = false;
+
+            if (useH264) {
+                int qp = OcRiscVConfig.getScreenT4H264QpClamped();
+                int kfInterval = OcRiscVConfig.getScreenT4H264KeyframeIntervalClamped();
+                long encHandle;
+                boolean forceIdr;
+                synchronized (refLock) {
+                    if (closed) {
+                        return;
+                    }
+                    if (h264EncHandle == 0L || h264EncWidth != snapW || h264EncHeight != snapH) {
+                        if (h264EncHandle != 0L) {
+                            NativeVideoBridge.destroyH264Encoder(h264EncHandle);
+                            h264EncHandle = 0L;
+                        }
+                        h264EncHandle = NativeVideoBridge.createH264Encoder(snapW, snapH, qp);
+                        h264EncWidth = (h264EncHandle != 0L) ? snapW : 0;
+                        h264EncHeight = (h264EncHandle != 0L) ? snapH : 0;
+                        h264FramesSinceIdr = 0;
+                        wantH264Idr = true;
+                    }
+                    encHandle = h264EncHandle;
+                    forceIdr = effectiveKeyframe || wantH264Idr || !wasH264Active || (h264FramesSinceIdr >= kfInterval);
+                }
+                if (encHandle != 0L) {
+                    byte[] annexB = NativeVideoBridge
+                        .encodeH264Frame(encHandle, snapshotPixels, snapW, snapH, forceIdr, qp);
+                    if (annexB != null && annexB.length > 0) {
+                        encoded = ScreenT4StreamCodec.EncodedFrame.h264Frame(snapW, snapH, forceIdr, annexB);
+                        encodedAsH264 = true;
+                        h264IdrEmitted = forceIdr;
+                        synchronized (refLock) {
+                            h264FramesSinceIdr = forceIdr ? 1 : (h264FramesSinceIdr + 1);
+                            if (dirtyBits == null || forceIdr) {
+                                fillAllBits(localH264DirtyUnion, totalTiles);
+                            } else {
+                                int copyW = Math.min(localH264DirtyUnion.length, dirtyBits.length);
+                                for (int i = 0; i < copyW; i++) {
+                                    localH264DirtyUnion[i] |= dirtyBits[i];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!encodedAsH264) {
+                if (!h264Ready || OcRiscVConfig.SCREEN_T4_CODEC_STREAM_V3.equals(codecMode)) {
+                    long staleEncHandle = 0L;
+                    synchronized (refLock) {
+                        if (h264EncHandle != 0L) {
+                            staleEncHandle = h264EncHandle;
+                            h264EncHandle = 0L;
+                            h264EncWidth = 0;
+                            h264EncHeight = 0;
+                            h264FramesSinceIdr = 0;
+                        }
+                    }
+                    if (staleEncHandle != 0L) {
+                        NativeVideoBridge.destroyH264Encoder(staleEncHandle);
+                    }
+                }
+                long[] encodeDirty = dirtyBits;
+                if (encodeH264Settle && !effectiveKeyframe) {
+                    boolean allRefValid = areAllTilesValid(localRefValid, totalTiles);
+                    if (!allRefValid) {
+                        effectiveKeyframe = true;
+                        encodeDirty = null;
+                    } else {
+                        encodeDirty = Arrays.copyOf(localH264DirtyUnion, localH264DirtyUnion.length);
+                        if (!hasAnyBitSet(encodeDirty)) {
+                            encodeDirty[0] |= 1L;
+                        }
+                    }
+                } else if (wasH264Active && !effectiveKeyframe) {
+                    boolean allRefValid = areAllTilesValid(localRefValid, totalTiles);
+                    if (!allRefValid) {
+                        effectiveKeyframe = true;
+                        encodeDirty = null;
+                    } else {
+                        encodeDirty = Arrays.copyOf(localH264DirtyUnion, localH264DirtyUnion.length);
+                        if (dirtyBits != null) {
+                            int copyW = Math.min(encodeDirty.length, dirtyBits.length);
+                            for (int i = 0; i < copyW; i++) {
+                                encodeDirty[i] |= dirtyBits[i];
+                            }
+                        }
+                    }
+                } else if (encodeRefinement && !effectiveKeyframe) {
+                    encodeDirty = Arrays.copyOf(localLossyBits, localLossyBits.length);
+                    if (!hasAnyBitSet(encodeDirty)) {
+                        synchronized (stateLock) {
+                            refinementPending = false;
+                        }
+                        return;
+                    }
+                }
+
+                boolean allowLossy = turbo && !encodeRefinement
+                    && !encodeH264Settle
+                    && countSetBits(encodeDirty, totalTiles, effectiveKeyframe) > TURBO_LOSSY_DIRTY_THRESHOLD;
+
+                encoded = ScreenT4StreamCodec.encodeFrame(
+                    snapshotPixels,
+                    snapW,
+                    snapH,
+                    encodeDirty,
+                    localRefPixels,
+                    localRefHashes,
+                    localRefValid,
+                    effectiveKeyframe,
+                    allowLossy,
+                    TURBO_LOSSY_RAW_BUDGET_BYTES,
+                    localLossyBits);
+
+                if (encoded == null && (encodeH264Settle || wasH264Active)) {
+                    // Screen pixels reverted to match Stream V3 reference exactly; emit 1-tile
+                    // lossless refresh so client transitions cleanly off the H.264 RGBA texture.
+                    localRefValid[0] = false;
+                    long[] tile0 = new long[bitWords];
+                    tile0[0] = 1L;
+                    encoded = ScreenT4StreamCodec.encodeFrame(
+                        snapshotPixels,
+                        snapW,
+                        snapH,
+                        tile0,
+                        localRefPixels,
+                        localRefHashes,
+                        localRefValid,
+                        false,
+                        false,
+                        Integer.MAX_VALUE,
+                        localLossyBits);
+                }
+
+                if (encoded == null) {
                     synchronized (stateLock) {
-                        refinementPending = false;
+                        if (streamEpoch == encodeEpoch && encodeRefinement) {
+                            refinementPending = false;
+                        }
+                        if (streamEpoch == encodeEpoch && encodeH264Settle) {
+                            h264SettlePending = false;
+                            h264ActiveOnClient = false;
+                        }
                     }
                     return;
                 }
-            }
-
-            boolean allowLossy = turbo && !encodeRefinement && countSetBits(encodeDirty, totalTiles, effectiveKeyframe)
-                > TURBO_LOSSY_DIRTY_THRESHOLD;
-
-            ScreenT4StreamCodec.EncodedFrame encoded = ScreenT4StreamCodec.encodeFrame(
-                snapshotPixels,
-                snapW,
-                snapH,
-                encodeDirty,
-                localRefPixels,
-                localRefHashes,
-                localRefValid,
-                effectiveKeyframe,
-                allowLossy,
-                TURBO_LOSSY_RAW_BUDGET_BYTES,
-                localLossyBits);
-
-            if (encoded == null) {
-                synchronized (stateLock) {
-                    if (streamEpoch == encodeEpoch && encodeRefinement) {
-                        refinementPending = false;
-                    }
-                }
-                return;
+                Arrays.fill(localH264DirtyUnion, 0L);
             }
 
             List<PacketScreenT4StreamChunk> chunks = ScreenT4StreamCodec
@@ -729,7 +970,7 @@ public final class ScreenT4ClientStream {
                 return;
             }
 
-            boolean hasMoreLossy = hasAnyBitSet(localLossyBits);
+            boolean hasMoreLossy = !encodedAsH264 && hasAnyBitSet(localLossyBits);
             long doneNanos = System.nanoTime();
             long sentNanos = Math.max(submitNanos, doneNanos);
 
@@ -741,10 +982,22 @@ public final class ScreenT4ClientStream {
                 this.syncedWidth = snapW;
                 this.syncedHeight = snapH;
                 this.syncedResGen = snapResGen;
-                if (effectiveKeyframe) {
+                if (effectiveKeyframe || h264IdrEmitted) {
                     this.keyframeRequired = false;
                 }
-                this.refinementPending = hasMoreLossy;
+                if (encodedAsH264) {
+                    this.h264ActiveOnClient = true;
+                    this.h264NeedsIdr = false;
+                    this.h264SettlePending = autoH264;
+                    this.lastH264FrameNanos = submitNanos;
+                    this.h264EncodedFrameCount++;
+                    this.refinementPending = false;
+                } else {
+                    this.h264ActiveOnClient = false;
+                    this.h264SettlePending = false;
+                    this.h264NeedsIdr = true;
+                    this.refinementPending = hasMoreLossy;
+                }
                 this.inFlightFrames++;
                 this.inFlightBytes += encoded.compressedPayload.length;
                 this.inFlightQueue.addLast(new InFlightFrame(encodeSeq, encoded.compressedPayload.length, sentNanos));
@@ -756,9 +1009,10 @@ public final class ScreenT4ClientStream {
         } catch (Throwable t) {
             synchronized (stateLock) {
                 this.keyframeRequired = true;
+                this.h264NeedsIdr = true;
             }
             OcRiscVMod.LOG.warn(
-                "Stream V3 encode failed for player {} at ({}, {}, {}); forcing keyframe recovery",
+                "Stream V3/V4 encode failed for player {} at ({}, {}, {}); forcing keyframe recovery",
                 playerId,
                 Integer.valueOf(x),
                 Integer.valueOf(y),
@@ -773,8 +1027,9 @@ public final class ScreenT4ClientStream {
     }
 
     /**
-     * Closes this stream and frees all reference pixel buffers (invoked when the viewer leaves
-     * range, disconnects, or the {@link TileEntityScreenT4} unloads/splits).
+     * Closes this stream and frees all reference pixel buffers and native H.264 encoder handles
+     * (invoked when the viewer leaves range, disconnects, or the {@link TileEntityScreenT4}
+     * unloads/splits).
      */
     public void closeAndRelease() {
         closed = true;
@@ -792,13 +1047,49 @@ public final class ScreenT4ClientStream {
     }
 
     private void releaseReferenceBuffers() {
+        long handleToDestroy;
         synchronized (refLock) {
             refPixels = null;
             refTileHashes = null;
             refTileValid = null;
             lossyTileBits = null;
+            h264DirtyUnionBits = null;
             refWidth = 0;
             refHeight = 0;
+            handleToDestroy = h264EncHandle;
+            h264EncHandle = 0L;
+            h264EncWidth = 0;
+            h264EncHeight = 0;
+            h264FramesSinceIdr = 0;
+        }
+        if (handleToDestroy != 0L) {
+            NativeVideoBridge.destroyH264Encoder(handleToDestroy);
+        }
+    }
+
+    private static boolean areAllTilesValid(boolean[] valid, int totalTiles) {
+        if (valid == null || valid.length < totalTiles) {
+            return false;
+        }
+        for (int i = 0; i < totalTiles; i++) {
+            if (!valid[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static void fillAllBits(long[] bits, int totalBits) {
+        if (bits == null) {
+            return;
+        }
+        int fullWords = totalBits >>> 6;
+        for (int i = 0; i < fullWords && i < bits.length; i++) {
+            bits[i] = -1L;
+        }
+        int rem = totalBits & 63;
+        if (rem > 0 && fullWords < bits.length) {
+            bits[fullWords] = (1L << rem) - 1L;
         }
     }
 

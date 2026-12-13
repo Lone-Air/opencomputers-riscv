@@ -6,6 +6,8 @@ import java.util.Arrays;
 import net.minecraft.nbt.NBTTagCompound;
 
 import com.ocriscv.display.ScreenT4Buffer;
+import com.ocriscv.display.ScreenT4DirectSwapchain;
+import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.platform.Uart16550Device;
 
 import li.cil.oc.api.machine.LimitReachedException;
@@ -278,10 +280,13 @@ public final class OcConsoleBridge {
     private ScreenT4Buffer t4LastTarget;
     private int t4LastWidth = -1;
     private int t4LastHeight = -1;
+    private int t4LastBufResGen = -1;
     private long t4LastGridGen = -1L;
     private int t4PrevCursorX = -1;
     private int t4PrevCursorY = -1;
     private boolean t4PrevCursorVisible;
+    private final int[] t4DirtyBandScratch = new int[2];
+    private final int[] t4BatchBandScratch = new int[2];
 
     public OcConsoleBridge() {
         this(DEFAULT_WIDTH, DEFAULT_HEIGHT);
@@ -2436,8 +2441,49 @@ public final class OcConsoleBridge {
     }
 
     /**
+     * Renders dirty terminal rows directly into a {@link TileEntityScreenT4}'s buffer using
+     * {@link ScreenT4Buffer#shiftTextPixelsUp(int, int)} + single-lock
+     * {@link ScreenT4Buffer#renderTextCellsBatch}, and when running in singleplayer with a
+     * {@link ScreenT4DirectSwapchain} available, immediately publishes the updated dirty scanline
+     * band straight into the direct swapchain for zero-latency, tear-free text rendering.
+     */
+    public boolean flushToScreenT4(TileEntityScreenT4 screenT4, boolean forceFull, boolean consumeDirty) {
+        if (screenT4 == null || screenT4.isUnloadedOrInvalid()) {
+            return false;
+        }
+        TileEntityScreenT4 orig = screenT4.getOrigin();
+        if (orig == null || orig.isUnloadedOrInvalid()) {
+            return false;
+        }
+        ScreenT4Buffer target = orig.getBuffer();
+        if (target == null) {
+            return false;
+        }
+        synchronized (flushLock) {
+            boolean rendered = flushToScreenT4Locked(target, forceFull, consumeDirty, t4DirtyBandScratch);
+            ScreenT4DirectSwapchain direct = orig.getDirectSwapchain();
+            if (direct != null) {
+                if (rendered) {
+                    int minY = t4DirtyBandScratch[0];
+                    int maxY = t4DirtyBandScratch[1];
+                    if (minY < 0 || maxY < minY) {
+                        minY = 0;
+                        maxY = target.getHeight() - 1;
+                    }
+                    target.publishToDirectSwapchain(direct, minY, maxY);
+                } else if (!direct.isActive()) {
+                    target.publishToDirectSwapchain(direct, 0, target.getHeight() - 1);
+                }
+            }
+            return rendered;
+        }
+    }
+
+    /**
      * Renders dirty terminal rows directly into a {@link ScreenT4Buffer} using {@code BitmapFont8x16}
-     * with full 24-bit TrueColor {@code fgColors}/{@code bgColors} fidelity (zero OC GPU calls).
+     * with full 24-bit TrueColor {@code fgColors}/{@code bgColors} fidelity (zero OC GPU calls),
+     * utilizing single-lock {@link ScreenT4Buffer#shiftTextPixelsUp(int, int)} on full-screen
+     * scrolls and single-lock {@link ScreenT4Buffer#renderTextCellsBatch} for dirty cells.
      *
      * @param target       destination Tier 4 pixel framebuffer
      * @param forceFull    forces a complete repaint (e.g. when returning from pixel mode)
@@ -2450,100 +2496,140 @@ public final class OcConsoleBridge {
             return false;
         }
         synchronized (flushLock) {
-            final int w;
-            final int h;
-            final long snapGen;
-            final int curX;
-            final int curY;
-            final boolean drawCur;
-            boolean anyRowToPaint = false;
+            return flushToScreenT4Locked(target, forceFull, consumeDirty, t4DirtyBandScratch);
+        }
+    }
 
-            synchronized (gridLock) {
-                w = this.width;
-                h = this.height;
-                snapGen = this.gridGeneration;
-                curX = this.cursorX;
-                curY = this.cursorY;
-                drawCur = this.renderCursor && this.cursorVisible;
+    private boolean flushToScreenT4Locked(ScreenT4Buffer target, boolean forceFull, boolean consumeDirty,
+        int[] outDirtyBand2) {
+        final int w;
+        final int h;
+        final long snapGen;
+        final int curX;
+        final int curY;
+        final boolean drawCur;
+        final int snapScroll;
+        final boolean canFastScroll;
+        final boolean needClearMargins;
+        final int bufResGen = target.getResolutionGeneration();
+        boolean anyRowToPaint = false;
 
-                boolean needFull = forceFull || (t4LastTarget != target)
-                    || (t4LastWidth != w)
-                    || (t4LastHeight != h)
-                    || (t4LastGridGen != snapGen)
-                    || (this.pendingFullScrollUp > 0);
+        synchronized (gridLock) {
+            w = this.width;
+            h = this.height;
+            snapGen = this.gridGeneration;
+            curX = this.cursorX;
+            curY = this.cursorY;
+            drawCur = this.renderCursor && this.cursorVisible;
+            snapScroll = this.pendingFullScrollUp;
 
-                boolean cursorMoved = (drawCur != t4PrevCursorVisible)
-                    || (drawCur && (curX != t4PrevCursorX || curY != t4PrevCursorY));
+            boolean sameGeometry = !forceFull && (t4LastTarget == target)
+                && (t4LastWidth == w)
+                && (t4LastHeight == h)
+                && (t4LastBufResGen == bufResGen)
+                && (t4LastGridGen == snapGen);
 
-                ensureSnapshotCapacity(w, h);
-                for (int y = 0; y < h; y++) {
-                    boolean paintRow = needFull || dirtyRows[y] || (cursorMoved && (y == curY || y == t4PrevCursorY));
-                    snapDirtyRows[y] = paintRow;
-                    if (paintRow) {
-                        System.arraycopy(cells[y], 0, snapCells[y], 0, w);
-                        System.arraycopy(fgColors[y], 0, snapFgColors[y], 0, w);
-                        System.arraycopy(bgColors[y], 0, snapBgColors[y], 0, w);
-                        anyRowToPaint = true;
-                    }
-                    if (consumeDirty) {
-                        dirtyRows[y] = false;
-                    }
+            // Fast-scroll only when the entire screen fits cleanly in the target text rows and
+            // scroll delta is strictly inside (0, min(h, target.getTextRows())).
+            int effectiveRows = Math.min(h, target.getTextRows());
+            canFastScroll = sameGeometry && snapScroll > 0 && snapScroll < effectiveRows && h <= target.getTextRows();
+            boolean needFull = !sameGeometry || (snapScroll > 0 && !canFastScroll);
+            needClearMargins = !sameGeometry;
+
+            boolean cursorMoved = (drawCur != t4PrevCursorVisible)
+                || (drawCur && (curX != t4PrevCursorX || curY != t4PrevCursorY));
+
+            int shiftedPrevCurY = (canFastScroll && t4PrevCursorVisible) ? (t4PrevCursorY - snapScroll) : -1;
+
+            ensureSnapshotCapacity(w, h);
+            for (int y = 0; y < h; y++) {
+                boolean scrolledInRow = canFastScroll && (y >= effectiveRows - snapScroll);
+                boolean cursorRow = (cursorMoved && (y == curY || y == t4PrevCursorY))
+                    || (canFastScroll && (y == curY || y == shiftedPrevCurY));
+                boolean paintRow = needFull || scrolledInRow || dirtyRows[y] || cursorRow;
+                snapDirtyRows[y] = paintRow;
+                if (paintRow) {
+                    System.arraycopy(cells[y], 0, snapCells[y], 0, w);
+                    System.arraycopy(fgColors[y], 0, snapFgColors[y], 0, w);
+                    System.arraycopy(bgColors[y], 0, snapBgColors[y], 0, w);
+                    anyRowToPaint = true;
                 }
                 if (consumeDirty) {
-                    this.pendingFullScrollUp = 0;
-                    prevRenderedCursorX = curX;
-                    prevRenderedCursorY = curY;
-                    prevRenderedCursorVisible = drawCur;
+                    dirtyRows[y] = false;
                 }
             }
-
-            if (!anyRowToPaint) {
-                return false;
+            if (consumeDirty) {
+                this.pendingFullScrollUp = 0;
+                prevRenderedCursorX = curX;
+                prevRenderedCursorY = curY;
+                prevRenderedCursorVisible = drawCur;
             }
-
-            int maxCols = Math.min(w, target.getTextColumns());
-            int maxRows = Math.min(h, target.getTextRows());
-            if (forceFull || (t4LastTarget != target) || (t4LastWidth != w) || (t4LastHeight != h)) {
-                int usedW = maxCols * 8;
-                int usedH = maxRows * 16;
-                int bufW = target.getWidth();
-                int bufH = target.getHeight();
-                if (usedW < bufW) {
-                    target.fillRect(usedW, 0, bufW - usedW, bufH, DEFAULT_BG);
-                }
-                if (usedH < bufH) {
-                    target.fillRect(0, usedH, bufW, bufH - usedH, DEFAULT_BG);
-                }
-            }
-            for (int y = 0; y < maxRows; y++) {
-                if (!snapDirtyRows[y]) {
-                    continue;
-                }
-                char[] rowChars = snapCells[y];
-                int[] rowFg = snapFgColors[y];
-                int[] rowBg = snapBgColors[y];
-                for (int x = 0; x < maxCols; x++) {
-                    int fg = rowFg[x];
-                    int bg = rowBg[x];
-                    if (drawCur && y == curY && x == curX) {
-                        int tmp = fg;
-                        fg = bg;
-                        bg = tmp;
-                    }
-                    target.renderTextCell(x, y, rowChars[x], fg, bg);
-                }
-                snapDirtyRows[y] = false;
-            }
-
-            t4LastTarget = target;
-            t4LastWidth = w;
-            t4LastHeight = h;
-            t4LastGridGen = snapGen;
-            t4PrevCursorX = curX;
-            t4PrevCursorY = curY;
-            t4PrevCursorVisible = drawCur;
-            return true;
         }
+
+        if (!anyRowToPaint && !canFastScroll) {
+            if (outDirtyBand2 != null && outDirtyBand2.length >= 2) {
+                outDirtyBand2[0] = -1;
+                outDirtyBand2[1] = -1;
+            }
+            return false;
+        }
+
+        int effCols = Math.min(w, target.getTextColumns());
+        int effRows = Math.min(h, target.getTextRows());
+        int minDirtyY = Integer.MAX_VALUE;
+        int maxDirtyY = -1;
+
+        if (canFastScroll) {
+            if (target.shiftTextPixelsUp(snapScroll, DEFAULT_BG)) {
+                minDirtyY = 0;
+                maxDirtyY = Math.max(0, effRows * 16 - 1);
+            }
+        }
+
+        target.renderTextCellsBatch(
+            snapCells,
+            snapFgColors,
+            snapBgColors,
+            snapDirtyRows,
+            effCols,
+            effRows,
+            drawCur,
+            curX,
+            curY,
+            needClearMargins,
+            DEFAULT_BG,
+            t4BatchBandScratch);
+        if (t4BatchBandScratch[0] >= 0 && t4BatchBandScratch[1] >= t4BatchBandScratch[0]) {
+            if (t4BatchBandScratch[0] < minDirtyY) {
+                minDirtyY = t4BatchBandScratch[0];
+            }
+            if (t4BatchBandScratch[1] > maxDirtyY) {
+                maxDirtyY = t4BatchBandScratch[1];
+            }
+        }
+        for (int y = 0; y < effRows; y++) {
+            snapDirtyRows[y] = false;
+        }
+
+        if (outDirtyBand2 != null && outDirtyBand2.length >= 2) {
+            if (minDirtyY <= maxDirtyY) {
+                outDirtyBand2[0] = minDirtyY;
+                outDirtyBand2[1] = maxDirtyY;
+            } else {
+                outDirtyBand2[0] = -1;
+                outDirtyBand2[1] = -1;
+            }
+        }
+
+        t4LastTarget = target;
+        t4LastWidth = w;
+        t4LastHeight = h;
+        t4LastBufResGen = bufResGen;
+        t4LastGridGen = snapGen;
+        t4PrevCursorX = curX;
+        t4PrevCursorY = curY;
+        t4PrevCursorVisible = drawCur;
+        return true;
     }
 
     /**

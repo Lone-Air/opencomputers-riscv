@@ -40,11 +40,11 @@ public final class SysconDevice implements MmioDevice {
         return requestedAction;
     }
 
-    public void clearRequestedAction() {
+    public synchronized void clearRequestedAction() {
         requestedAction = ACTION_NONE;
     }
 
-    private void handleCommand(int value) {
+    private synchronized void handleCommand(int value) {
         int code = value & 0xFFFF;
         if (code == FINISHER_PASS || code == FINISHER_FAIL) {
             requestedAction = ACTION_SHUTDOWN;
@@ -100,17 +100,17 @@ public final class SysconDevice implements MmioDevice {
     }
 
     @Override
-    public void reset() {
+    public synchronized void reset() {
         requestedAction = ACTION_NONE;
     }
 
     @Override
-    public void save(NBTTagCompound nbt) {
+    public synchronized void save(NBTTagCompound nbt) {
         nbt.setInteger(NBT_ACTION, requestedAction);
     }
 
     @Override
-    public void load(NBTTagCompound nbt) {
+    public synchronized void load(NBTTagCompound nbt) {
         requestedAction = nbt.getInteger(NBT_ACTION);
     }
 }

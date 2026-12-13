@@ -110,6 +110,15 @@ public final class VmSnapshotStore {
     public static final String NBT_BOCHS_DISPLAY = "bochsDisplay";
     /** Optional EDK II PCI USB xHCI host controller + virtual HID state ({@code 1b36:000d CC_0C0330}). */
     public static final String NBT_XHCI_USB = "xhciUsb";
+    /** Multi-hart MTTCG SMP snapshot v3 metadata keys (backward-compatible with v2 single-hart snapshots). */
+    public static final String NBT_SNAPSHOT_FORMAT_VERSION = "snapshotFormatVersion";
+    public static final int SNAPSHOT_META_VERSION_V2 = 2;
+    public static final int SNAPSHOT_META_VERSION_V3 = 3;
+    public static final String NBT_NUM_HARTS = "numHarts";
+    public static final String NBT_HARTS_LIST = "harts";
+    public static final String NBT_HART_ID = "hartId";
+    public static final String NBT_HART_STATE = "hartState";
+    public static final String NBT_HART_CPU = "cpu";
 
     private static volatile File snapshotDirOverride;
 

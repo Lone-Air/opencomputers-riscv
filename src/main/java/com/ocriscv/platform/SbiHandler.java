@@ -11,15 +11,17 @@ import com.ocriscv.cpu.RiscVCpu;
 import com.ocriscv.cpu.TrapException;
 
 /**
- * Host Supervisor Binary Interface (SBI v1.0 + Legacy v0.1 + DBCN) handler for direct S-mode
- * RISC-V Linux execution without requiring a separate M-mode OpenSBI binary.
+ * Host Supervisor Binary Interface (SBI v2.0 + Legacy v0.1 + DBCN + Multi-Hart SMP HSM/sPI/RFNC)
+ * handler for direct S-mode RISC-V Linux and EDK II UEFI execution without requiring a separate
+ * M-mode OpenSBI binary.
  */
 public final class SbiHandler {
 
     public enum Action {
         CONTINUE,
         SHUTDOWN,
-        REBOOT
+        REBOOT,
+        HART_STOP
     }
 
     /** Kind of remote fence requested by the most recent {@link #handle} invocation. */
@@ -27,6 +29,33 @@ public final class SbiHandler {
         NONE,
         FENCE_I,
         SFENCE_VMA
+    }
+
+    /**
+     * Multi-hart SMP coordinator callback interface implemented by {@code RiscVArchitecture}
+     * (and SMP unit tests) to execute cross-hart SBI HSM, sPI, and RFNC operations.
+     */
+    public interface SmpHost {
+
+        int getNumHarts();
+
+        long hartStart(int callingHart, long targetHartId, long startAddr, long opaque);
+
+        long hartStop(int callingHart);
+
+        /**
+         * Returns non-negative HSM state ({@link #HSM_STATE_STARTED}, {@link #HSM_STATE_STOPPED},
+         * etc.) or a negative SBI error code ({@link #SBI_ERR_INVALID_PARAM}).
+         */
+        long hartGetStatus(long targetHartId);
+
+        long hartSuspend(int callingHart, int suspendType, long resumeAddr, long opaque);
+
+        long sendIpi(int callingHart, long hartMask, long hartMaskBase);
+
+        long remoteFenceI(int callingHart, long hartMask, long hartMaskBase);
+
+        long remoteSfenceVma(int callingHart, long hartMask, long hartMaskBase, long startAddr, long size);
     }
 
     /** Maximum chunk buffer allocated on JVM heap for a single SBI DBCN transfer. */
@@ -78,16 +107,31 @@ public final class SbiHandler {
     public static final long SRST_TYPE_COLD_REBOOT = 1L;
     public static final long SRST_TYPE_WARM_REBOOT = 2L;
 
-    // HSM hart states
+    // HSM hart states (SBI v2.0 spec Table 38)
     public static final long HSM_STATE_STARTED = 0L;
+    public static final long HSM_STATE_STOPPED = 1L;
+    public static final long HSM_STATE_START_PENDING = 2L;
+    public static final long HSM_STATE_STOP_PENDING = 3L;
+    public static final long HSM_STATE_SUSPENDED = 4L;
+    public static final long HSM_STATE_SUSPEND_PENDING = 5L;
+    public static final long HSM_STATE_RESUME_PENDING = 6L;
 
     private final ClintDevice clint;
     private final Uart16550Device uart;
-    private FenceKind lastFenceKind = FenceKind.NONE;
+    private volatile SmpHost smpHost;
+    private volatile FenceKind lastFenceKind = FenceKind.NONE;
 
     public SbiHandler(ClintDevice clint, Uart16550Device uart) {
         this.clint = clint;
         this.uart = uart;
+    }
+
+    public void setSmpHost(SmpHost smpHost) {
+        this.smpHost = smpHost;
+    }
+
+    public SmpHost getSmpHost() {
+        return smpHost;
     }
 
     public FenceKind getLastFenceKind() {
@@ -118,7 +162,7 @@ public final class SbiHandler {
      * attached native backend, and returns the resulting host action.
      */
     public Action handle(RiscVCpu cpu) {
-        return handle(cpu, null);
+        return handle(cpu.getCsrs().getHartId(), cpu, null);
     }
 
     /**
@@ -127,18 +171,27 @@ public final class SbiHandler {
      * attached native context when {@code nativeSession == null}).
      */
     public Action handle(RiscVCpu cpu, NativeExecutionSession nativeSession) {
+        return handle(cpu.getCsrs().getHartId(), cpu, nativeSession);
+    }
+
+    /**
+     * Handles an S-mode SBI {@code ECALL} on {@code callingHart} in a single-hart or multi-hart
+     * MTTCG SMP machine.
+     */
+    public Action handle(int callingHart, RiscVCpu cpu, NativeExecutionSession nativeSession) {
         long eid = cpu.getReg(RiscVCpu.REG_A7);
         long fid = cpu.getReg(RiscVCpu.REG_A6);
         long a0 = cpu.getReg(RiscVCpu.REG_A0);
         long a1 = cpu.getReg(RiscVCpu.REG_A1);
         long a2 = cpu.getReg(RiscVCpu.REG_A2);
+        long a3 = cpu.getReg(RiscVCpu.REG_A3);
 
         this.lastFenceKind = FenceKind.NONE;
         Action action = Action.CONTINUE;
 
         if (eid == EID_LEGACY_SET_TIMER) {
             if (clint != null) {
-                clint.setSbiTimer(a0, cpu.getCsrs());
+                clint.setSbiTimer(callingHart, a0, cpu.getCsrs());
             }
             cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
         } else if (eid == EID_LEGACY_CONSOLE_PUTCHAR) {
@@ -151,21 +204,17 @@ public final class SbiHandler {
             cpu.setReg(RiscVCpu.REG_A0, ch);
         } else if (eid == EID_LEGACY_CLEAR_IPI) {
             if (clint != null) {
-                clint.setSbiIpi(false, cpu.getCsrs());
+                clint.setSbiIpi(callingHart, false, cpu.getCsrs());
             }
             cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
         } else if (eid == EID_LEGACY_SEND_IPI) {
-            handleLegacySendIpi(cpu, a0);
+            handleLegacySendIpi(callingHart, cpu, a0);
             cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
         } else if (eid == EID_LEGACY_REMOTE_FENCE_I) {
-            cpu.flushTlb();
-            this.lastFenceKind = FenceKind.FENCE_I;
-            applyNativeFence(cpu, nativeSession, FenceKind.FENCE_I);
+            handleLegacyRemoteFence(callingHart, cpu, nativeSession, FenceKind.FENCE_I, a0, 0L, 0L);
             cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
         } else if (eid == EID_LEGACY_REMOTE_SFENCE_VMA || eid == EID_LEGACY_REMOTE_SFENCE_VMA_ASID) {
-            cpu.flushTlb();
-            this.lastFenceKind = FenceKind.SFENCE_VMA;
-            applyNativeFence(cpu, nativeSession, FenceKind.SFENCE_VMA);
+            handleLegacyRemoteFence(callingHart, cpu, nativeSession, FenceKind.SFENCE_VMA, a0, a1, a2);
             cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
         } else if (eid == EID_LEGACY_SHUTDOWN) {
             cpu.setReg(RiscVCpu.REG_A0, SBI_SUCCESS);
@@ -173,13 +222,13 @@ public final class SbiHandler {
         } else if (eid == EID_BASE) {
             handleBase(cpu, fid, a0);
         } else if (eid == EID_TIME) {
-            handleTime(cpu, fid, a0);
+            handleTime(callingHart, cpu, fid, a0);
         } else if (eid == EID_SPI) {
-            handleSpi(cpu, fid, a0, a1);
+            handleSpi(callingHart, cpu, fid, a0, a1);
         } else if (eid == EID_RFNC) {
-            handleRfnc(cpu, fid, nativeSession);
+            handleRfnc(callingHart, cpu, fid, a0, a1, a2, a3, nativeSession);
         } else if (eid == EID_HSM) {
-            action = handleHsm(cpu, fid, a0);
+            action = handleHsm(callingHart, cpu, fid, a0, a1, a2);
         } else if (eid == EID_SRST) {
             action = handleSrst(cpu, fid, a0);
         } else if (eid == EID_DBCN) {
@@ -192,16 +241,17 @@ public final class SbiHandler {
         return action;
     }
 
-    private static void applyNativeFence(RiscVCpu cpu, NativeExecutionSession nativeSession, FenceKind fence) {
+    private static void applyNativeFence(int hartId, RiscVCpu cpu, NativeExecutionSession nativeSession,
+        FenceKind fence) {
         if (fence == FenceKind.NONE) {
             return;
         }
         if (nativeSession != null && nativeSession.isOpen()) {
             if (fence == FenceKind.FENCE_I) {
-                nativeSession.flushJitCache();
-                nativeSession.flushTlb();
+                nativeSession.flushHartJitCache(hartId);
+                nativeSession.flushHartTlb(hartId);
             } else {
-                nativeSession.flushTlb();
+                nativeSession.flushHartTlb(hartId);
             }
             return;
         }
@@ -216,21 +266,51 @@ public final class SbiHandler {
         }
     }
 
-    private void handleLegacySendIpi(RiscVCpu cpu, long hartMaskPtr) {
-        if (clint == null || hartMaskPtr == 0L) {
-            return;
+    private long readLegacyHartMask(RiscVCpu cpu, long hartMaskPtr) {
+        if (hartMaskPtr == 0L) {
+            return -1L;
         }
         try {
             long pa = cpu.getMmu()
                 .translate(hartMaskPtr, Mmu.AccessType.LOAD, CsrFile.PRIV_S, cpu.getCsrs(), cpu.getBus());
-            long mask = cpu.getBus()
+            return cpu.getBus()
                 .read64(pa);
-            if ((mask & 1L) != 0L) {
-                clint.setSbiIpi(true, cpu.getCsrs());
-            }
         } catch (TrapException ignored) {
-            // Invalid hart mask pointer; ignore cleanly.
+            return 0L;
         }
+    }
+
+    private void handleLegacySendIpi(int callingHart, RiscVCpu cpu, long hartMaskPtr) {
+        if (hartMaskPtr == 0L) {
+            return;
+        }
+        long mask = readLegacyHartMask(cpu, hartMaskPtr);
+        SmpHost host = this.smpHost;
+        if (host != null && host.getNumHarts() > 1) {
+            host.sendIpi(callingHart, mask, 0L);
+            return;
+        }
+        if (clint != null && (mask & 1L) != 0L) {
+            clint.setSbiIpi(0, true, cpu.getCsrs());
+        }
+    }
+
+    private void handleLegacyRemoteFence(int callingHart, RiscVCpu cpu, NativeExecutionSession nativeSession,
+        FenceKind kind, long hartMaskPtr, long startAddr, long size) {
+        this.lastFenceKind = kind;
+        SmpHost host = this.smpHost;
+        if (host != null && host.getNumHarts() > 1) {
+            long mask = (hartMaskPtr == 0L) ? -1L : readLegacyHartMask(cpu, hartMaskPtr);
+            long base = (hartMaskPtr == 0L) ? -1L : 0L;
+            if (kind == FenceKind.FENCE_I) {
+                host.remoteFenceI(callingHart, mask, base);
+            } else {
+                host.remoteSfenceVma(callingHart, mask, base, startAddr, size);
+            }
+            return;
+        }
+        cpu.flushTlb();
+        applyNativeFence(callingHart, cpu, nativeSession, kind);
     }
 
     private void handleBase(RiscVCpu cpu, long fid, long a0) {
@@ -253,10 +333,10 @@ public final class SbiHandler {
         }
     }
 
-    private void handleTime(RiscVCpu cpu, long fid, long stimeValue) {
+    private void handleTime(int callingHart, RiscVCpu cpu, long fid, long stimeValue) {
         if (fid == 0L) {
             if (clint != null) {
-                clint.setSbiTimer(stimeValue, cpu.getCsrs());
+                clint.setSbiTimer(callingHart, stimeValue, cpu.getCsrs());
             }
             setReturn(cpu, SBI_SUCCESS, 0L);
         } else {
@@ -264,10 +344,16 @@ public final class SbiHandler {
         }
     }
 
-    private void handleSpi(RiscVCpu cpu, long fid, long hartMask, long hartMaskBase) {
+    private void handleSpi(int callingHart, RiscVCpu cpu, long fid, long hartMask, long hartMaskBase) {
         if (fid == 0L) {
+            SmpHost host = this.smpHost;
+            if (host != null && host.getNumHarts() > 1) {
+                long err = host.sendIpi(callingHart, hartMask, hartMaskBase);
+                setReturn(cpu, err, 0L);
+                return;
+            }
             if (clint != null && (hartMaskBase == -1L || (hartMaskBase == 0L && (hartMask & 1L) != 0L))) {
-                clint.setSbiIpi(true, cpu.getCsrs());
+                clint.setSbiIpi(0, true, cpu.getCsrs());
             }
             setReturn(cpu, SBI_SUCCESS, 0L);
         } else {
@@ -275,26 +361,44 @@ public final class SbiHandler {
         }
     }
 
-    private void handleRfnc(RiscVCpu cpu, long fid, NativeExecutionSession nativeSession) {
+    private void handleRfnc(int callingHart, RiscVCpu cpu, long fid, long hartMask, long hartMaskBase, long startAddr,
+        long size, NativeExecutionSession nativeSession) {
+        SmpHost host = this.smpHost;
         if (fid == 0L) {
-            cpu.flushTlb();
             this.lastFenceKind = FenceKind.FENCE_I;
-            applyNativeFence(cpu, nativeSession, FenceKind.FENCE_I);
+            if (host != null && host.getNumHarts() > 1) {
+                long err = host.remoteFenceI(callingHart, hartMask, hartMaskBase);
+                setReturn(cpu, err, 0L);
+                return;
+            }
+            cpu.flushTlb();
+            applyNativeFence(callingHart, cpu, nativeSession, FenceKind.FENCE_I);
             setReturn(cpu, SBI_SUCCESS, 0L);
         } else if (fid >= 1L && fid <= 6L) {
-            cpu.flushTlb();
             this.lastFenceKind = FenceKind.SFENCE_VMA;
-            applyNativeFence(cpu, nativeSession, FenceKind.SFENCE_VMA);
+            if (host != null && host.getNumHarts() > 1) {
+                long err = host.remoteSfenceVma(callingHart, hartMask, hartMaskBase, startAddr, size);
+                setReturn(cpu, err, 0L);
+                return;
+            }
+            cpu.flushTlb();
+            applyNativeFence(callingHart, cpu, nativeSession, FenceKind.SFENCE_VMA);
             setReturn(cpu, SBI_SUCCESS, 0L);
         } else {
             setReturn(cpu, SBI_ERR_NOT_SUPPORTED, 0L);
         }
     }
 
-    private Action handleHsm(RiscVCpu cpu, long fid, long hartId) {
+    private Action handleHsm(int callingHart, RiscVCpu cpu, long fid, long a0, long a1, long a2) {
+        SmpHost host = this.smpHost;
         if (fid == 0L) {
-            // sbi_hart_start
-            if (hartId == 0L) {
+            // sbi_hart_start(hartid, start_addr, opaque)
+            if (host != null) {
+                long err = host.hartStart(callingHart, a0, a1, a2);
+                setReturn(cpu, err, 0L);
+                return Action.CONTINUE;
+            }
+            if (a0 == 0L) {
                 setReturn(cpu, SBI_ERR_ALREADY_AVAILABLE, 0L);
             } else {
                 setReturn(cpu, SBI_ERR_INVALID_PARAM, 0L);
@@ -302,13 +406,27 @@ public final class SbiHandler {
             return Action.CONTINUE;
         }
         if (fid == 1L) {
-            // sbi_hart_stop
+            // sbi_hart_stop()
+            if (host != null && host.getNumHarts() > 1) {
+                long err = host.hartStop(callingHart);
+                setReturn(cpu, err, 0L);
+                return err == SBI_SUCCESS ? Action.HART_STOP : Action.CONTINUE;
+            }
             setReturn(cpu, SBI_SUCCESS, 0L);
             return Action.SHUTDOWN;
         }
         if (fid == 2L) {
-            // sbi_hart_get_status
-            if (hartId == 0L) {
+            // sbi_hart_get_status(hartid)
+            if (host != null) {
+                long res = host.hartGetStatus(a0);
+                if (res < 0L) {
+                    setReturn(cpu, res, 0L);
+                } else {
+                    setReturn(cpu, SBI_SUCCESS, res);
+                }
+                return Action.CONTINUE;
+            }
+            if (a0 == 0L) {
                 setReturn(cpu, SBI_SUCCESS, HSM_STATE_STARTED);
             } else {
                 setReturn(cpu, SBI_ERR_INVALID_PARAM, 0L);
@@ -316,7 +434,12 @@ public final class SbiHandler {
             return Action.CONTINUE;
         }
         if (fid == 3L) {
-            // sbi_hart_suspend (non-retentive/retentive no-op wake)
+            // sbi_hart_suspend(suspend_type, resume_addr, opaque)
+            if (host != null) {
+                long err = host.hartSuspend(callingHart, (int) a0, a1, a2);
+                setReturn(cpu, err, 0L);
+                return Action.CONTINUE;
+            }
             setReturn(cpu, SBI_SUCCESS, 0L);
             return Action.CONTINUE;
         }

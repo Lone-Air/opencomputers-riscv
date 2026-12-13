@@ -704,7 +704,7 @@ public class GuiScreenT4 extends GuiScreen {
             if (!clientTexture.syncOnlyFromDirectSwapchain(directSwap, buf) && buf != null) {
                 clientTexture.syncOnly(buf);
             }
-        } else if (buf != null) {
+        } else if (!ScreenT4ClientHandler.syncTextureFromH264IfActive(orig, clientTexture, false) && buf != null) {
             clientTexture.syncOnly(buf);
         }
         recomputeViewport();

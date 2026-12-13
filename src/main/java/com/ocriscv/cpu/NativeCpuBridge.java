@@ -63,8 +63,11 @@ public final class NativeCpuBridge {
     public static final int CLINT_IDX_MSIP = 4;
     public static final int CLINT_IDX_TICKS_PER_256_INSNS = 5;
 
-    // Fixed length and element indices for outMeta[8] populated by runSlice().
-    public static final int OUT_META_LEN = 8;
+    // Sentinel for clintParams[CLINT_IDX_TICKS_PER_256_INSNS]: live 10 MHz monotonic host wall-clock mtime in C.
+    public static final long CLINT_TICKS_WALLCLOCK = -1L;
+
+    // Fixed length and element indices for outMeta[9] populated by runSlice().
+    public static final int OUT_META_LEN = 9;
     public static final int OUT_IDX_EXIT_CODE = 0;
     public static final int OUT_IDX_STEPS_EXECUTED = 1;
     public static final int OUT_IDX_TRAP_CAUSE = 2;
@@ -73,18 +76,44 @@ public final class NativeCpuBridge {
     public static final int OUT_IDX_MMIO_WIDTH = 5;
     public static final int OUT_IDX_MMIO_WRITE_VAL = 6;
     public static final int OUT_IDX_NEW_MTIME = 7;
+    public static final int OUT_IDX_MIP = 8;
 
     // Maximum number of sparse 64 KiB PFlash read-array mirror slots (PFlash0 = 0, PFlash1 = 1).
     public static final int MAX_PFLASH_SLOTS = 2;
+
+    // Multi-core MTTCG SMP constants (exact match with ocriscv_native.h).
+    public static final int MAX_HARTS = 8;
+    public static final int HART_STATE_STOPPED = 0;
+    public static final int HART_STATE_START_PENDING = 1;
+    public static final int HART_STATE_STARTED = 2;
+    public static final int HART_STATE_SUSPENDED = 3;
+
+    public static final int EXIT_FLAG_IRQ = 1 << 0;
+    public static final int EXIT_FLAG_SMC = 1 << 1;
+    public static final int EXIT_FLAG_RFENCE = 1 << 2;
+    public static final int EXIT_FLAG_PAUSE = 1 << 3;
+    public static final int EXIT_FLAG_STOP = 1 << 4;
+    public static final int EXIT_FLAG_VRAM_FLUSH = 1 << 5;
+
+    public static final int RFENCE_FENCE_I = 1 << 0;
+    public static final int RFENCE_SFENCE_VMA_ALL = 1 << 1;
+    public static final int RFENCE_SFENCE_VMA_VA = 1 << 2;
+    public static final int RFENCE_SFENCE_VMA = RFENCE_SFENCE_VMA_ALL;
 
     private NativeCpuBridge() {}
 
     // Lifecycle & memory management
     public static native long create(long ramBase, long ramSize);
 
+    public static native long createMachine(long ramBase, long ramSize, int numHarts);
+
+    public static native int getNumHarts(long handle);
+
     public static native void destroy(long handle);
 
     public static native void reset(long handle, long entryPc);
+
+    public static native void resetHart(long handle, int hartId, long entryPc);
 
     public static native void clearRam(long handle);
 
@@ -94,7 +123,11 @@ public final class NativeCpuBridge {
 
     public static native void flushTlb(long handle);
 
+    public static native void flushHartTlb(long handle, int hartId);
+
     public static native void flushJitCache(long handle);
+
+    public static native void flushHartJitCache(long handle, int hartId);
 
     // Direct physical RAM access
     public static native int readRamByte(long handle, long physAddr);
@@ -122,13 +155,23 @@ public final class NativeCpuBridge {
     // CPU register / CSR state synchronization
     public static native void syncStateToNative(long handle, long[] regs, long[] fregs, long[] csrs);
 
+    public static native void syncHartStateToNative(long handle, int hartId, long[] regs, long[] fregs, long[] csrs);
+
     public static native void syncCpuRegsToNative(long handle, long[] regs, long[] fregs, long[] csrs);
+
+    public static native void syncHartCpuRegsToNative(long handle, int hartId, long[] regs, long[] fregs, long[] csrs);
 
     public static native void syncStateFromNative(long handle, long[] regs, long[] fregs, long[] csrs);
 
+    public static native void syncHartStateFromNative(long handle, int hartId, long[] regs, long[] fregs, long[] csrs);
+
     public static native void syncVectorRegsToNative(long handle, long[] vregs);
 
+    public static native void syncHartVectorRegsToNative(long handle, int hartId, long[] vregs);
+
     public static native void syncVectorRegsFromNative(long handle, long[] vregs);
+
+    public static native void syncHartVectorRegsFromNative(long handle, int hartId, long[] vregs);
 
     // Sparse RAM snapshot export / import
     public static native byte[] exportRamSparse(long handle);
@@ -138,14 +181,58 @@ public final class NativeCpuBridge {
     // Batch execution & MMIO / interrupt handoff
     public static native int runSlice(long handle, int maxSteps, long[] clintParams, long[] outMeta);
 
+    public static native int runHartSlice(long handle, int hartId, int maxSteps, long[] clintParams, long[] outMeta);
+
     public static native void completeMmio(long handle, long readValue, boolean fault, long faultCause, long faultTval);
+
+    public static native boolean completeHartMmio(long handle, int hartId, long readValue, boolean fault,
+        long faultCause, long faultTval);
+
+    public static native boolean completeMmioWithMip(long handle, long mip, long readValue, boolean fault,
+        long faultCause, long faultTval);
+
+    public static native boolean completeHartMmioWithMip(long handle, int hartId, long mip, long readValue,
+        boolean fault, long faultCause, long faultTval);
 
     public static native void advancePcAfterEcall(long handle);
 
+    public static native void advanceHartPcAfterEcall(long handle, int hartId);
+
     public static native void setMip(long handle, long mip);
+
+    public static native void setHartMip(long handle, int hartId, long mip);
+
+    public static native void updateHartMipBits(long handle, int hartId, long setBits, long clearBits);
+
+    public static native long getHartMip(long handle, int hartId);
+
+    // Multi-hart SMP control, async exit mailbox, RFENCE barrier, and shared wallclock CLINT
+    public static native void setHartState(long handle, int hartId, int state);
+
+    public static native int getHartState(long handle, int hartId);
+
+    public static native void setHartAsyncFlags(long handle, int hartId, int flags);
+
+    public static native void clearHartAsyncFlags(long handle, int hartId, int flags);
+
+    public static native int getHartAsyncFlags(long handle, int hartId);
+
+    public static native boolean pollHartAsyncSelf(long handle, int hartId);
+
+    public static native boolean hasHartPendingWakeupIrq(long handle, int hartId);
+
+    public static native long enqueueHartRfence(long handle, int hartId, int mask, long va, long size);
+
+    public static native long getHartRfenceAckSeq(long handle, int hartId);
+
+    public static native void syncMachineClintAnchor(long handle, long anchorMtime, boolean liveWallclock);
+
+    public static native long getMachineLiveMtime(long handle);
 
     // Dynamic binary translation (JIT) control & telemetry
     public static native void setJitEnabled(long handle, boolean enabled);
+
+    public static native void setHartJitEnabled(long handle, int hartId, boolean enabled);
 
     public static native boolean isJitActive(long handle);
 
@@ -159,15 +246,22 @@ public final class NativeCpuBridge {
 
     public static native long getJitVmExitSteps(long handle);
 
-    // Native linear 32bpp VRAM aperture (zero JNI VM-exit framebuffer fast path)
+    // Native linear 32bpp VRAM aperture (zero JNI VM-exit framebuffer fast path + dual aperture)
     public static native void nativeConfigureVram(long handle, long base, int width, int height, int apertureBytes,
         boolean clearMemory);
+
+    public static native void nativeConfigureVramAlias(long handle, long aliasBase);
 
     public static native void nativeWriteVramPixels(long handle, int[] srcPixels, boolean markDirty, boolean hasWrites);
 
     public static native int nativeReadVramWords(long handle, int wordOffset, int[] dst, int count);
 
     public static native boolean nativeDrainVramDirtyTiles(long handle, int[] dstPixels, long[] outDirtyBits);
+
+    // Single-JNI VirtIO-GPU 2D scatter-gather rectangle read + XRGB8888 pixel format swizzle
+    public static native boolean nativeReadScatterGatherRect(long nativeHandle, long[] segAddrs, int[] segLens,
+        int segCount, int srcOffsetBytes, int rowStrideBytes, int widthPx, int heightPx, int format, int[] dstPixels,
+        int dstOffset, int dstStride);
 
     // Native sparse 64 KiB PFlash0/PFlash1 read-array mirror (zero VM-exit read & XIP)
     public static native void nativeConfigurePFlash(long handle, int slot, long base, long size,

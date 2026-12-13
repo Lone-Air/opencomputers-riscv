@@ -22,6 +22,7 @@ public class PacketScreenT4StreamAck implements IMessage {
     public static final byte FLAG_GUI_OPEN = 0x01;
     public static final byte FLAG_WANT_KEYFRAME = 0x02;
     public static final byte FLAG_STREAM_V3 = 0x04;
+    public static final byte FLAG_CODEC_H264 = 0x10;
 
     /** Fixed wire size: 3*4 (xyz) + 4 (epoch) + 4 (lastAppliedSeq) + 1 (flags) + 4 (recvWindow). */
     public static final int WIRE_BYTES = 25;
@@ -83,6 +84,10 @@ public class PacketScreenT4StreamAck implements IMessage {
 
     public byte getFlags() {
         return flags;
+    }
+
+    public boolean supportsH264() {
+        return (flags & FLAG_CODEC_H264) != 0;
     }
 
     public int getRecvWindowBytes() {

@@ -33,6 +33,7 @@ public final class DeviceTreeBuilder {
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_OC_BRIDGE = new ThreadLocal<Boolean>();
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_VIRTIO_SCSI = new ThreadLocal<Boolean>();
     private static final ThreadLocal<DisplayConfig> THREAD_DEFAULT_DISPLAY = new ThreadLocal<DisplayConfig>();
+    private static final ThreadLocal<Integer> THREAD_DEFAULT_NUM_HARTS = new ThreadLocal<Integer>();
 
     /**
      * Thread-scoped optional display / input configuration for legacy {@link #build} overloads.
@@ -99,6 +100,8 @@ public final class DeviceTreeBuilder {
          * IRQs {@code 32..35}) backed by {@link PciEcamHostBridge}.
          */
         public boolean pciEcamEnabled;
+        /** Number of symmetric RV64GCV harts ({@code 1..8}) advertised in {@code /cpus}, CLINT, and PLIC. */
+        public int numHarts = 1;
 
         public Config(long ramBase, long ramSize) {
             this.ramBase = ramBase;
@@ -187,6 +190,11 @@ public final class DeviceTreeBuilder {
             this.pciEcamEnabled = enabled;
             return this;
         }
+
+        public Config setNumHarts(int numHarts) {
+            this.numHarts = Math.max(1, Math.min(8, numHarts));
+            return this;
+        }
     }
 
     public static final String ISA_LEGACY = "rv64imafdcv_zicsr_zifencei_zba_zbb_zbs";
@@ -195,6 +203,16 @@ public final class DeviceTreeBuilder {
     private static final int PHANDLE_CPU_INTC = 1;
     private static final int PHANDLE_PLIC = 2;
     private static final int PHANDLE_SYSCON = 3;
+    private static final int PHANDLE_CPU_INTC_SECONDARY_BASE = 10;
+    private static final int PHANDLE_CPU_NODE_BASE = 20;
+
+    private static int cpuIntcPhandle(int hart) {
+        return hart == 0 ? PHANDLE_CPU_INTC : (PHANDLE_CPU_INTC_SECONDARY_BASE + hart);
+    }
+
+    private static int cpuNodePhandle(int hart) {
+        return PHANDLE_CPU_NODE_BASE + hart;
+    }
 
     private static final int UART_CLOCK_HZ = 3_686_400;
 
@@ -294,6 +312,19 @@ public final class DeviceTreeBuilder {
 
     public static void clearThreadDefaultDisplay() {
         THREAD_DEFAULT_DISPLAY.remove();
+    }
+
+    public static void setThreadDefaultNumHarts(int numHarts) {
+        if (numHarts > 1) {
+            THREAD_DEFAULT_NUM_HARTS.set(Integer.valueOf(Math.min(8, numHarts)));
+        } else {
+            THREAD_DEFAULT_NUM_HARTS.remove();
+        }
+    }
+
+    public static int getThreadDefaultNumHarts() {
+        Integer v = THREAD_DEFAULT_NUM_HARTS.get();
+        return v != null ? Math.max(1, Math.min(8, v.intValue())) : 1;
     }
 
     /**
@@ -484,6 +515,7 @@ public final class DeviceTreeBuilder {
         config.gfxAccelEnabled = gfxAccelEnabled;
         config.ocBridgeEnabled = ocBridgeEnabled;
         config.virtioScsiEnabled = virtioScsiEnabled;
+        config.numHarts = getThreadDefaultNumHarts();
         return build(config);
     }
 
@@ -522,6 +554,7 @@ public final class DeviceTreeBuilder {
         final boolean emitPflash = edk2Mode || config.pflashEnabled;
         final boolean emitFwCfg = edk2Mode || config.fwCfgEnabled;
         final boolean emitGoldfishRtc = edk2Mode || config.goldfishRtcEnabled;
+        final int numHarts = Math.max(1, Math.min(8, config.numHarts));
 
         FdtWriter w = new FdtWriter();
 
@@ -602,22 +635,39 @@ public final class DeviceTreeBuilder {
         w.propU32("#size-cells", 0);
         w.propU32("timebase-frequency", (int) ClintDevice.TIMEBASE_HZ);
 
-        w.beginNode("cpu@0");
-        w.propString("device_type", "cpu");
-        w.propU32("reg", 0);
-        w.propString("status", "okay");
-        w.propString("compatible", "riscv");
-        w.propString("riscv,isa", edk2Mode ? ISA_EDK2 : ISA_LEGACY);
-        w.propString("mmu-type", "riscv,sv39");
+        for (int h = 0; h < numHarts; h++) {
+            w.beginNode("cpu@" + h);
+            if (numHarts > 1) {
+                w.propU32("phandle", cpuNodePhandle(h));
+            }
+            w.propString("device_type", "cpu");
+            w.propU32("reg", h);
+            w.propString("status", "okay");
+            w.propString("compatible", "riscv");
+            w.propString("riscv,isa", edk2Mode ? ISA_EDK2 : ISA_LEGACY);
+            w.propString("mmu-type", "riscv,sv39");
 
-        w.beginNode("interrupt-controller");
-        w.propU32("#interrupt-cells", 1);
-        w.propEmpty("interrupt-controller");
-        w.propString("compatible", "riscv,cpu-intc");
-        w.propU32("phandle", PHANDLE_CPU_INTC);
-        w.endNode(); // interrupt-controller
+            w.beginNode("interrupt-controller");
+            w.propU32("#interrupt-cells", 1);
+            w.propEmpty("interrupt-controller");
+            w.propString("compatible", "riscv,cpu-intc");
+            w.propU32("phandle", cpuIntcPhandle(h));
+            w.endNode(); // interrupt-controller
 
-        w.endNode(); // cpu@0
+            w.endNode(); // cpu@h
+        }
+
+        if (numHarts > 1) {
+            w.beginNode("cpu-map");
+            w.beginNode("cluster0");
+            for (int h = 0; h < numHarts; h++) {
+                w.beginNode("core" + h);
+                w.propU32("cpu", cpuNodePhandle(h));
+                w.endNode();
+            }
+            w.endNode(); // cluster0
+            w.endNode(); // cpu-map
+        }
         w.endNode(); // cpus
 
         // /soc
@@ -628,20 +678,36 @@ public final class DeviceTreeBuilder {
         w.propEmpty("ranges");
 
         // /soc/clint@2000000
+        int[] clintIrqs = new int[numHarts * 4];
+        for (int h = 0; h < numHarts; h++) {
+            int intc = cpuIntcPhandle(h);
+            clintIrqs[h * 4] = intc;
+            clintIrqs[h * 4 + 1] = 3;
+            clintIrqs[h * 4 + 2] = intc;
+            clintIrqs[h * 4 + 3] = 7;
+        }
         w.beginNode("clint@" + Long.toHexString(ClintDevice.BASE_ADDR));
         w.propStringList("compatible", "sifive,clint0", "riscv,clint0");
         w.propU64Array("reg", ClintDevice.BASE_ADDR, ClintDevice.SIZE);
-        w.propU32Array("interrupts-extended", PHANDLE_CPU_INTC, 3, PHANDLE_CPU_INTC, 7);
+        w.propU32Array("interrupts-extended", clintIrqs);
         w.endNode();
 
         // /soc/plic@c000000
+        int[] plicIrqs = new int[numHarts * 4];
+        for (int h = 0; h < numHarts; h++) {
+            int intc = cpuIntcPhandle(h);
+            plicIrqs[h * 4] = intc;
+            plicIrqs[h * 4 + 1] = 11;
+            plicIrqs[h * 4 + 2] = intc;
+            plicIrqs[h * 4 + 3] = 9;
+        }
         w.beginNode("plic@" + Long.toHexString(PlicDevice.BASE_ADDR));
         w.propStringList("compatible", "sifive,plic-1.0.0", "riscv,plic0");
         w.propU64Array("reg", PlicDevice.BASE_ADDR, PlicDevice.SIZE);
         w.propU32("#address-cells", 0);
         w.propU32("#interrupt-cells", 1);
         w.propEmpty("interrupt-controller");
-        w.propU32Array("interrupts-extended", PHANDLE_CPU_INTC, 11, PHANDLE_CPU_INTC, 9);
+        w.propU32Array("interrupts-extended", plicIrqs);
         w.propU32("riscv,ndev", PlicDevice.NUM_SOURCES - 1);
         w.propU32("phandle", PHANDLE_PLIC);
         w.endNode();

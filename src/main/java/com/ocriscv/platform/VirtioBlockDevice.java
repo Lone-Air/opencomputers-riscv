@@ -385,11 +385,11 @@ public final class VirtioBlockDevice implements MmioDevice {
         return BASE_IRQ + slotIndex;
     }
 
-    public BlockBackend getBackend() {
+    public synchronized BlockBackend getBackend() {
         return backend;
     }
 
-    public void setBackend(BlockBackend backend) {
+    public synchronized void setBackend(BlockBackend backend) {
         this.backend = backend;
         this.configGeneration++;
     }
@@ -409,7 +409,7 @@ public final class VirtioBlockDevice implements MmioDevice {
      * Routes this device's interrupt output to {@code sink} (or back to its dedicated PLIC source
      * when {@code null}) and immediately re-drives the current level.
      */
-    public void setInterruptSink(InterruptSink sink) {
+    public synchronized void setInterruptSink(InterruptSink sink) {
         this.interruptSink = sink;
         updateIrq();
     }
@@ -502,7 +502,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     }
 
     @Override
-    public int read8(long offset) {
+    public synchronized int read8(long offset) {
         if (offset >= REG_CONFIG_BASE) {
             return readConfigByte((int) (offset - REG_CONFIG_BASE));
         }
@@ -512,7 +512,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     }
 
     @Override
-    public int read16(long offset) {
+    public synchronized int read16(long offset) {
         if (offset >= REG_CONFIG_BASE) {
             int base = (int) (offset - REG_CONFIG_BASE);
             return readConfigByte(base) | (readConfigByte(base + 1) << 8);
@@ -523,7 +523,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     }
 
     @Override
-    public int read32(long offset) {
+    public synchronized int read32(long offset) {
         if (offset >= REG_CONFIG_BASE) {
             int base = (int) (offset - REG_CONFIG_BASE);
             return readConfigByte(base) | (readConfigByte(base + 1) << 8)
@@ -589,24 +589,24 @@ public final class VirtioBlockDevice implements MmioDevice {
     }
 
     @Override
-    public long read64(long offset) {
+    public synchronized long read64(long offset) {
         long lo = read32(offset) & 0xFFFF_FFFFL;
         long hi = read32(offset + 4L) & 0xFFFF_FFFFL;
         return lo | (hi << 32);
     }
 
     @Override
-    public void write8(long offset, int value) {
+    public synchronized void write8(long offset, int value) {
         // VirtIO-MMIO control registers are 32-bit; config space is read-only.
     }
 
     @Override
-    public void write16(long offset, int value) {
+    public synchronized void write16(long offset, int value) {
         // VirtIO-MMIO control registers are 32-bit.
     }
 
     @Override
-    public void write32(long offset, int value) {
+    public synchronized void write32(long offset, int value) {
         if (offset == REG_DEVICE_FEATURES_SEL) {
             deviceFeaturesSel = value;
         } else if (offset == REG_DRIVER_FEATURES) {
@@ -672,7 +672,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     }
 
     @Override
-    public void write64(long offset, long value) {
+    public synchronized void write64(long offset, long value) {
         write32(offset, (int) value);
         write32(offset + 4L, (int) (value >>> 32));
     }
@@ -885,7 +885,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     }
 
     @Override
-    public void reset() {
+    public synchronized void reset() {
         status = 0;
         deviceFeaturesSel = 0;
         driverFeatures = 0L;
@@ -903,7 +903,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     }
 
     @Override
-    public void save(NBTTagCompound nbt) {
+    public synchronized void save(NBTTagCompound nbt) {
         nbt.setInteger(NBT_STATUS, status);
         nbt.setInteger(NBT_DEV_FEAT_SEL, deviceFeaturesSel);
         nbt.setLong(NBT_DRV_FEAT, driverFeatures);
@@ -921,7 +921,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     }
 
     @Override
-    public void load(NBTTagCompound nbt) {
+    public synchronized void load(NBTTagCompound nbt) {
         status = nbt.getInteger(NBT_STATUS) & 0xFF;
         deviceFeaturesSel = nbt.getInteger(NBT_DEV_FEAT_SEL);
         driverFeatures = nbt.getLong(NBT_DRV_FEAT);

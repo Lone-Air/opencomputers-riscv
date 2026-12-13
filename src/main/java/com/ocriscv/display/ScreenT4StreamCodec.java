@@ -1,5 +1,7 @@
 package com.ocriscv.display;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -127,7 +129,7 @@ public final class ScreenT4StreamCodec {
     private ScreenT4StreamCodec() {}
 
     /**
-     * Immutable result of encoding a single Stream V3 frame.
+     * Immutable result of encoding a single Stream V3 or Stream V4 (H.264) frame.
      */
     public static final class EncodedFrame {
 
@@ -135,6 +137,7 @@ public final class ScreenT4StreamCodec {
         public final int height;
         public final boolean keyframe;
         public final boolean lossy;
+        public final boolean h264;
         public final int opCount;
         public final int rawPayloadBytes;
         public final byte[] compressedPayload;
@@ -150,10 +153,33 @@ public final class ScreenT4StreamCodec {
         public EncodedFrame(int width, int height, boolean keyframe, boolean lossy, int opCount, int rawPayloadBytes,
             byte[] compressedPayload, int copyRectCount, int solidTileCount, int palette4TileCount,
             int palette8TileCount, int xorTileCount, int rawTileCount, int rgb565TileCount, int hashSkippedCount) {
+            this(
+                width,
+                height,
+                keyframe,
+                lossy,
+                false,
+                opCount,
+                rawPayloadBytes,
+                compressedPayload,
+                copyRectCount,
+                solidTileCount,
+                palette4TileCount,
+                palette8TileCount,
+                xorTileCount,
+                rawTileCount,
+                rgb565TileCount,
+                hashSkippedCount);
+        }
+
+        public EncodedFrame(int width, int height, boolean keyframe, boolean lossy, boolean h264, int opCount,
+            int rawPayloadBytes, byte[] compressedPayload, int copyRectCount, int solidTileCount, int palette4TileCount,
+            int palette8TileCount, int xorTileCount, int rawTileCount, int rgb565TileCount, int hashSkippedCount) {
             this.width = width;
             this.height = height;
             this.keyframe = keyframe;
             this.lossy = lossy;
+            this.h264 = h264;
             this.opCount = opCount;
             this.rawPayloadBytes = rawPayloadBytes;
             this.compressedPayload = compressedPayload;
@@ -166,15 +192,34 @@ public final class ScreenT4StreamCodec {
             this.rgb565TileCount = rgb565TileCount;
             this.hashSkippedCount = hashSkippedCount;
         }
+
+        public static EncodedFrame h264Frame(int width, int height, boolean keyframe, byte[] annexBPayload) {
+            return new EncodedFrame(
+                width,
+                height,
+                keyframe,
+                true,
+                true,
+                1,
+                width * height * 3,
+                annexBPayload,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0);
+        }
     }
 
     /**
-     * Result of validating, inflating, and atomically applying a Stream V3 frame into a
-     * {@link ScreenT4Buffer}.
+     * Result of validating, inflating/decoding, and atomically applying a Stream V3 or H.264 frame.
      */
     public static final class DecodeResult {
 
-        public static final DecodeResult INVALID = new DecodeResult(false, 0, -1, -1, false, false);
+        public static final DecodeResult INVALID = new DecodeResult(false, 0, -1, -1, false, false, false);
 
         public final boolean valid;
         public final int opCount;
@@ -182,14 +227,21 @@ public final class ScreenT4StreamCodec {
         public final int dirtyMaxY;
         public final boolean keyframe;
         public final boolean lossy;
+        public final boolean h264;
 
         public DecodeResult(boolean valid, int opCount, int dirtyMinY, int dirtyMaxY, boolean keyframe, boolean lossy) {
+            this(valid, opCount, dirtyMinY, dirtyMaxY, keyframe, lossy, false);
+        }
+
+        public DecodeResult(boolean valid, int opCount, int dirtyMinY, int dirtyMaxY, boolean keyframe, boolean lossy,
+            boolean h264) {
             this.valid = valid;
             this.opCount = opCount;
             this.dirtyMinY = dirtyMinY;
             this.dirtyMaxY = dirtyMaxY;
             this.keyframe = keyframe;
             this.lossy = lossy;
+            this.h264 = h264;
         }
 
         public boolean hasDirtyBand() {
@@ -634,6 +686,9 @@ public final class ScreenT4StreamCodec {
         }
         if (frame.lossy) {
             baseFlags |= PacketScreenT4StreamChunk.FLAG_LOSSY;
+        }
+        if (frame.h264) {
+            baseFlags |= PacketScreenT4StreamChunk.FLAG_CODEC_H264;
         }
         for (int i = 0; i < chunkCount; i++) {
             int off = i * MAX_CHUNK_PAYLOAD_BYTES;
@@ -1189,6 +1244,7 @@ public final class ScreenT4StreamCodec {
         private int pendingSeq = -1;
         private int pendingWidth;
         private int pendingHeight;
+        private byte pendingCodecFlags;
         private int pendingChunkCount;
         private byte[][] pendingChunks;
         private int receivedChunks;
@@ -1196,6 +1252,17 @@ public final class ScreenT4StreamCodec {
         private long pendingStartNanos;
         private long pendingLastChunkNanos;
         private long lastKeyframeReqNanos;
+
+        // Native H.264 decoder handle & zero-copy direct RGBA8 output buffer (freed in close())
+        private long h264DecoderHandle;
+        private boolean preferDirectRgbaForH264;
+        private ByteBuffer h264RgbaDirect;
+        private int[] h264XrgbScratch;
+        private final int[] h264DimsScratch = new int[2];
+        private boolean h264DirectActive;
+        private boolean h264DirectDirty;
+        private int h264DirectWidth;
+        private int h264DirectHeight;
 
         public int getActiveEpoch() {
             return activeEpoch;
@@ -1213,12 +1280,65 @@ public final class ScreenT4StreamCodec {
             return pendingSeq >= 0;
         }
 
+        /**
+         * Enables zero-copy native H.264 YUV420p -&gt; direct RGBA8 decoding (used by the live
+         * client renderer to upload straight to OpenGL/Vulkan via {@code uploadRgbaDirect}).
+         */
+        public void setPreferDirectRgbaForH264(boolean preferDirect) {
+            this.preferDirectRgbaForH264 = preferDirect;
+        }
+
+        public boolean isH264DirectActive() {
+            return h264DirectActive && h264RgbaDirect != null && h264DirectWidth > 0 && h264DirectHeight > 0;
+        }
+
+        public boolean consumeH264DirectFrameDirty() {
+            boolean was = h264DirectDirty;
+            h264DirectDirty = false;
+            return was;
+        }
+
+        public ByteBuffer getH264RgbaDirect() {
+            return h264RgbaDirect;
+        }
+
+        public int getH264DirectWidth() {
+            return h264DirectWidth;
+        }
+
+        public int getH264DirectHeight() {
+            return h264DirectHeight;
+        }
+
+        public boolean hasNativeH264Decoder() {
+            return h264DecoderHandle != 0L;
+        }
+
         public void reset() {
             activeEpoch = 0;
             lastAppliedSeq = 0;
             hasAppliedFrame = false;
+            h264DirectActive = false;
+            h264DirectDirty = false;
+            h264DirectWidth = 0;
+            h264DirectHeight = 0;
             clearPending();
             lastKeyframeReqNanos = 0L;
+        }
+
+        /**
+         * Destroys any lazily allocated native H.264 decoder handle and releases scratch buffers.
+         * Safe to invoke multiple times.
+         */
+        public void close() {
+            reset();
+            long h = h264DecoderHandle;
+            h264DecoderHandle = 0L;
+            if (h != 0L) {
+                NativeVideoBridge.destroyH264Decoder(h);
+            }
+            h264RgbaDirect = null;
+            h264XrgbScratch = null;
         }
 
         private void clearPending() {
@@ -1226,6 +1346,7 @@ public final class ScreenT4StreamCodec {
             pendingSeq = -1;
             pendingWidth = 0;
             pendingHeight = 0;
+            pendingCodecFlags = 0;
             pendingChunkCount = 0;
             pendingChunks = null;
             receivedChunks = 0;
@@ -1347,21 +1468,25 @@ public final class ScreenT4StreamCodec {
                 }
             }
 
+            byte frameCodecFlags = (byte) (flags & ~PacketScreenT4StreamChunk.FLAG_END_OF_FRAME);
             if (pendingSeq < 0) {
                 pendingEpoch = streamEpoch;
                 pendingSeq = frameSeq;
                 pendingWidth = width;
                 pendingHeight = height;
+                pendingCodecFlags = frameCodecFlags;
                 pendingChunkCount = chunkCount;
                 pendingChunks = new byte[chunkCount][];
                 receivedChunks = 0;
                 pendingTotalBytes = 0;
                 pendingStartNanos = nowNanos;
                 pendingLastChunkNanos = nowNanos;
-            } else if (pendingWidth != width || pendingHeight != height || pendingChunkCount != chunkCount) {
-                clearPending();
-                return maybeRequestKeyframe(streamEpoch, nowNanos);
-            }
+            } else if (pendingWidth != width || pendingHeight != height
+                || pendingChunkCount != chunkCount
+                || pendingCodecFlags != frameCodecFlags) {
+                    clearPending();
+                    return maybeRequestKeyframe(streamEpoch, nowNanos);
+                }
 
             if (pendingChunks[chunkIdx] == null) {
                 if (pendingTotalBytes + payload.length > MAX_COMPRESSED_FRAME_BYTES) {
@@ -1394,9 +1519,34 @@ public final class ScreenT4StreamCodec {
 
             int commitW = pendingWidth;
             int commitH = pendingHeight;
+            byte commitFlags = pendingCodecFlags;
             clearPending();
 
-            DecodeResult result = decodeAndApply(targetBuffer, commitW, commitH, assembled);
+            boolean isH264Frame = (commitFlags & PacketScreenT4StreamChunk.FLAG_CODEC_H264) != 0;
+            DecodeResult result;
+            if (isH264Frame) {
+                result = decodeAndApplyH264(
+                    targetBuffer,
+                    commitW,
+                    commitH,
+                    (commitFlags & PacketScreenT4StreamChunk.FLAG_KEYFRAME) != 0,
+                    assembled);
+            } else {
+                result = decodeAndApply(targetBuffer, commitW, commitH, assembled);
+                if (result.valid) {
+                    h264DirectActive = false;
+                    h264DirectDirty = false;
+                    if (h264DecoderHandle != 0L
+                        && com.ocriscv.OcRiscVConfig.SCREEN_T4_CODEC_STREAM_V3
+                            .equalsIgnoreCase(com.ocriscv.OcRiscVConfig.screenT4VideoCodec)) {
+                        long h = h264DecoderHandle;
+                        h264DecoderHandle = 0L;
+                        NativeVideoBridge.destroyH264Decoder(h);
+                        h264RgbaDirect = null;
+                        h264XrgbScratch = null;
+                    }
+                }
+            }
             if (!result.valid) {
                 return maybeRequestKeyframe(streamEpoch, nowNanos);
             }
@@ -1406,6 +1556,73 @@ public final class ScreenT4StreamCodec {
             hasAppliedFrame = true;
             lastKeyframeReqNanos = 0L;
             return new ReassemblyOutcome(ReassemblyOutcome.ACTION_ACK_FRAME, streamEpoch, frameSeq, result);
+        }
+
+        private DecodeResult decodeAndApplyH264(ScreenT4Buffer targetBuffer, int frameW, int frameH, boolean keyframe,
+            byte[] annexB) {
+            if (!NativeVideoBridge.isH264Available() || annexB == null || annexB.length < 5) {
+                return DecodeResult.INVALID;
+            }
+            if (h264DecoderHandle == 0L) {
+                h264DecoderHandle = NativeVideoBridge.createH264Decoder();
+                if (h264DecoderHandle == 0L) {
+                    return DecodeResult.INVALID;
+                }
+            }
+            int expectedDecW = (frameW + 1) & ~1;
+            int expectedDecH = (frameH + 1) & ~1;
+            if (preferDirectRgbaForH264) {
+                int neededBytes = expectedDecW * expectedDecH * 4;
+                if (h264RgbaDirect == null || h264RgbaDirect.capacity() < neededBytes) {
+                    h264RgbaDirect = ByteBuffer.allocateDirect(neededBytes)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+                }
+                h264DimsScratch[0] = 0;
+                h264DimsScratch[1] = 0;
+                int rc = NativeVideoBridge.decodeH264ToRgbaDirect(
+                    h264DecoderHandle,
+                    annexB,
+                    0,
+                    annexB.length,
+                    h264RgbaDirect,
+                    h264DimsScratch);
+                if (rc != 1 || h264DimsScratch[0] != expectedDecW || h264DimsScratch[1] != expectedDecH) {
+                    return DecodeResult.INVALID;
+                }
+                targetBuffer.ensurePixelDimensions(frameW, frameH);
+                h264DirectActive = true;
+                h264DirectDirty = true;
+                h264DirectWidth = expectedDecW;
+                h264DirectHeight = expectedDecH;
+                return new DecodeResult(true, 1, 0, expectedDecH - 1, keyframe, true, true);
+            }
+
+            int neededPixels = expectedDecW * expectedDecH;
+            if (h264XrgbScratch == null || h264XrgbScratch.length < neededPixels) {
+                h264XrgbScratch = new int[neededPixels];
+            }
+            h264DimsScratch[0] = 0;
+            h264DimsScratch[1] = 0;
+            int rc = NativeVideoBridge.decodeH264ToXrgb(
+                h264DecoderHandle,
+                annexB,
+                0,
+                annexB.length,
+                h264XrgbScratch,
+                h264DimsScratch);
+            if (rc != 1 || h264DimsScratch[0] != expectedDecW || h264DimsScratch[1] != expectedDecH) {
+                return DecodeResult.INVALID;
+            }
+            if (expectedDecW != frameW) {
+                for (int row = 1; row < frameH; row++) {
+                    System.arraycopy(h264XrgbScratch, row * expectedDecW, h264XrgbScratch, row * frameW, frameW);
+                }
+            }
+            targetBuffer.ensurePixelDimensions(frameW, frameH);
+            targetBuffer.blitXrgb32(0, 0, frameW, frameH, h264XrgbScratch);
+            h264DirectActive = false;
+            h264DirectDirty = false;
+            return new DecodeResult(true, 1, 0, frameH - 1, keyframe, true, true);
         }
     }
 }

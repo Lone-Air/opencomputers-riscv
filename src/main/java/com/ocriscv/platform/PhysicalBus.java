@@ -1,6 +1,7 @@
 package com.ocriscv.platform;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -16,6 +17,7 @@ public final class PhysicalBus implements MemoryBus {
 
     private final RamMemory ram;
     private final List<MmioDevice> devices = new ArrayList<MmioDevice>();
+    private volatile MmioDevice[] deviceArray = new MmioDevice[0];
 
     public PhysicalBus(RamMemory ram) {
         if (ram == null) {
@@ -24,19 +26,21 @@ public final class PhysicalBus implements MemoryBus {
         this.ram = ram;
     }
 
-    public void registerDevice(MmioDevice dev) {
+    public synchronized void registerDevice(MmioDevice dev) {
         if (dev == null) {
             throw new IllegalArgumentException("device must not be null");
         }
         devices.add(dev);
+        deviceArray = devices.toArray(new MmioDevice[devices.size()]);
     }
 
-    public void clearDevices() {
+    public synchronized void clearDevices() {
         devices.clear();
+        deviceArray = new MmioDevice[0];
     }
 
     public List<MmioDevice> getDevices() {
-        return Collections.unmodifiableList(devices);
+        return Collections.unmodifiableList(Arrays.asList(deviceArray));
     }
 
     @Override
@@ -50,9 +54,9 @@ public final class PhysicalBus implements MemoryBus {
     }
 
     private MmioDevice findDevice(long physAddr, int width) {
-        int count = devices.size();
-        for (int i = 0; i < count; i++) {
-            MmioDevice dev = devices.get(i);
+        MmioDevice[] arr = this.deviceArray;
+        for (int i = 0; i < arr.length; i++) {
+            MmioDevice dev = arr[i];
             long off = physAddr - dev.getBaseAddress();
             if (off >= 0L && off <= dev.getSize() - width) {
                 return dev;
