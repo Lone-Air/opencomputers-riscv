@@ -26,6 +26,7 @@ public class PacketScreenT4Input implements IMessage {
     public static final byte TYPE_MOUSE_SCROLL = 6;
     public static final byte TYPE_GUI_OPEN = 7;
     public static final byte TYPE_GUI_CLOSE = 8;
+    public static final byte TYPE_RELEASE_ALL = 9;
 
     public static final int MOD_SHIFT = 1 << 0;
     public static final int MOD_CTRL = 1 << 1;
@@ -114,6 +115,42 @@ public class PacketScreenT4Input implements IMessage {
         return new PacketScreenT4Input(x, y, z, open ? TYPE_GUI_OPEN : TYPE_GUI_CLOSE, 0, 0, '\0', 0);
     }
 
+    public static PacketScreenT4Input releaseAll(int x, int y, int z) {
+        return new PacketScreenT4Input(x, y, z, TYPE_RELEASE_ALL, 0, 0, '\0', 0);
+    }
+
+    public int getX() {
+        return this.x;
+    }
+
+    public int getY() {
+        return this.y;
+    }
+
+    public int getZ() {
+        return this.z;
+    }
+
+    public byte getEventType() {
+        return this.eventType;
+    }
+
+    public int getArg0() {
+        return this.arg0;
+    }
+
+    public int getArg1() {
+        return this.arg1;
+    }
+
+    public char getTypedChar() {
+        return this.typedChar;
+    }
+
+    public byte getModifiers() {
+        return this.modifiers;
+    }
+
     @Override
     public void fromBytes(ByteBuf buf) {
         this.x = buf.readInt();
@@ -183,9 +220,9 @@ public class PacketScreenT4Input implements IMessage {
             if (origin == null || origin.isUnloadedOrInvalid()) {
                 return;
             }
-            // Always allow GUI_CLOSE even if player teleported away; enforce 16-block reach against full multiblock
-            // AABB.
-            if (eventType != TYPE_GUI_CLOSE
+            // Always allow GUI_CLOSE and RELEASE_ALL even if player teleported/knocked back away;
+            // enforce 16-block reach against full multiblock AABB for all other events.
+            if (eventType != TYPE_GUI_CLOSE && eventType != TYPE_RELEASE_ALL
                 && origin.getDistanceSqToMultiBlock(player.posX, player.posY, player.posZ) > MAX_INPUT_DIST_SQ) {
                 return;
             }

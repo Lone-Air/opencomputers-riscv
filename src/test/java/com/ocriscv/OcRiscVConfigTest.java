@@ -46,6 +46,9 @@ public class OcRiscVConfigTest {
     private int savedT4MaxWidth;
     private int savedT4MaxHeight;
     private int savedT4PixelsPerBlock;
+    private String savedVmInputReleaseKey;
+    private boolean savedVmInputAutoCaptureOnClick;
+    private double savedVmInputMouseSensitivity;
 
     @Before
     public void setUp() throws Exception {
@@ -71,6 +74,9 @@ public class OcRiscVConfigTest {
         savedT4MaxWidth = OcRiscVConfig.t4ScreenMaxWidth;
         savedT4MaxHeight = OcRiscVConfig.t4ScreenMaxHeight;
         savedT4PixelsPerBlock = OcRiscVConfig.t4PixelsPerBlock;
+        savedVmInputReleaseKey = OcRiscVConfig.vmInputReleaseKey;
+        savedVmInputAutoCaptureOnClick = OcRiscVConfig.vmInputAutoCaptureOnClick;
+        savedVmInputMouseSensitivity = OcRiscVConfig.vmInputMouseSensitivity;
     }
 
     @After
@@ -91,6 +97,9 @@ public class OcRiscVConfigTest {
         OcRiscVConfig.t4ScreenMaxWidth = savedT4MaxWidth;
         OcRiscVConfig.t4ScreenMaxHeight = savedT4MaxHeight;
         OcRiscVConfig.t4PixelsPerBlock = savedT4PixelsPerBlock;
+        OcRiscVConfig.vmInputReleaseKey = savedVmInputReleaseKey;
+        OcRiscVConfig.vmInputAutoCaptureOnClick = savedVmInputAutoCaptureOnClick;
+        OcRiscVConfig.vmInputMouseSensitivity = savedVmInputMouseSensitivity;
         Field homeField = FMLInjectionData.class.getDeclaredField("minecraftHome");
         homeField.setAccessible(true);
         homeField.set(null, savedMinecraftHome);
@@ -277,6 +286,11 @@ public class OcRiscVConfigTest {
         assertEquals(8, OcRiscVConfig.t4ScreenMaxWidth);
         assertEquals(6, OcRiscVConfig.t4ScreenMaxHeight);
         assertEquals(512, OcRiscVConfig.t4PixelsPerBlock);
+        assertEquals(OcRiscVConfig.VM_INPUT_RELEASE_BOTH, OcRiscVConfig.vmInputReleaseKey);
+        assertTrue(OcRiscVConfig.vmInputAutoCaptureOnClick);
+        assertEquals(1.0D, OcRiscVConfig.vmInputMouseSensitivity, 1e-9D);
+        assertTrue(saved.contains("S:vmInputReleaseKey=BOTH"));
+        assertTrue(saved.contains("B:vmInputAutoCaptureOnClick=true"));
 
         // Verify > 2 GiB (2048 MiB and 4096 MiB) 64-bit long config values with zero 32-bit int overflow!
         File cfg2g = new File(tempDir, "ram_2g.cfg");
@@ -305,6 +319,48 @@ public class OcRiscVConfigTest {
         OcRiscVConfig.synchronizeConfiguration(cfg4g);
         assertEquals(4096, OcRiscVConfig.maxRamMiB);
         assertEquals(4096L * 1024L * 1024L, OcRiscVConfig.getMaxRamBytes());
+    }
+
+    @Test
+    public void testVmInputCaptureConfigNormalizationAndClampingPreservesV6() throws Exception {
+        assertEquals(OcRiscVConfig.VM_INPUT_RELEASE_BOTH, OcRiscVConfig.normalizeVmInputReleaseKey(null));
+        assertEquals(OcRiscVConfig.VM_INPUT_RELEASE_BOTH, OcRiscVConfig.normalizeVmInputReleaseKey("unknown"));
+        assertEquals(OcRiscVConfig.VM_INPUT_RELEASE_RCTRL, OcRiscVConfig.normalizeVmInputReleaseKey(" rctrl "));
+        assertEquals(OcRiscVConfig.VM_INPUT_RELEASE_CTRL_ALT, OcRiscVConfig.normalizeVmInputReleaseKey("ctrl_alt"));
+        assertEquals(OcRiscVConfig.VM_INPUT_RELEASE_RALT, OcRiscVConfig.normalizeVmInputReleaseKey("RALT"));
+        assertEquals(OcRiscVConfig.VM_INPUT_RELEASE_SCROLL, OcRiscVConfig.normalizeVmInputReleaseKey("scroll"));
+
+        assertEquals(0.1D, OcRiscVConfig.clampVmInputMouseSensitivity(-5.0D), 1e-9D);
+        assertEquals(4.0D, OcRiscVConfig.clampVmInputMouseSensitivity(99.0D), 1e-9D);
+        assertEquals(1.0D, OcRiscVConfig.clampVmInputMouseSensitivity(Double.NaN), 1e-9D);
+        assertEquals(1.0D, OcRiscVConfig.clampVmInputMouseSensitivity(Double.POSITIVE_INFINITY), 1e-9D);
+        assertEquals(1.75D, OcRiscVConfig.clampVmInputMouseSensitivity(1.75D), 1e-9D);
+
+        File customCfg = new File(tempDir, "vm_input_custom.cfg");
+        writeText(
+            customCfg,
+            "# Configuration file\n\ngeneral {\n" + "    I:configVersion=6\n"
+                + "    S:vmInputReleaseKey=rctrl\n"
+                + "    B:vmInputAutoCaptureOnClick=false\n"
+                + "    D:vmInputMouseSensitivity=2.25\n"
+                + "}\n");
+        OcRiscVConfig.synchronizeConfiguration(customCfg);
+        assertEquals(6, OcRiscVConfig.configVersion);
+        assertEquals(OcRiscVConfig.VM_INPUT_RELEASE_RCTRL, OcRiscVConfig.vmInputReleaseKey);
+        assertFalse(OcRiscVConfig.vmInputAutoCaptureOnClick);
+        assertEquals(2.25D, OcRiscVConfig.vmInputMouseSensitivity, 1e-9D);
+
+        File clampedCfg = new File(tempDir, "vm_input_clamped.cfg");
+        writeText(
+            clampedCfg,
+            "# Configuration file\n\ngeneral {\n" + "    I:configVersion=6\n"
+                + "    S:vmInputReleaseKey=BOGUS\n"
+                + "    D:vmInputMouseSensitivity=10.5\n"
+                + "}\n");
+        OcRiscVConfig.synchronizeConfiguration(clampedCfg);
+        assertEquals(6, OcRiscVConfig.configVersion);
+        assertEquals(OcRiscVConfig.VM_INPUT_RELEASE_BOTH, OcRiscVConfig.vmInputReleaseKey);
+        assertEquals(4.0D, OcRiscVConfig.getVmInputMouseSensitivityClamped(), 1e-9D);
     }
 
     @Test

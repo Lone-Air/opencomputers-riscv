@@ -740,6 +740,12 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
     }
 
     @Override
+    protected void onPortRemoved() {
+        // Card physically removed: cancel pending calls/waits, clear buffered signals, and dispose all Value handles.
+        resetClientSession(true, true);
+    }
+
+    @Override
     protected void onDeviceResetLocked() {
         sessionGeneration.incrementAndGet();
         deferredReplies.clear();

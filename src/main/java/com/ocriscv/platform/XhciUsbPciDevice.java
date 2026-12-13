@@ -12,14 +12,17 @@ import com.ocriscv.cpu.TrapException;
 
 /**
  * QEMU-compatible PCI USB 3.0 xHCI Host Controller ({@code PCI\VEN_1B36&DEV_000D&CC_0C0330})
- * with two built-in virtual USB HID root-hub devices:
+ * with built-in virtual USB HID devices and dynamic hot-plug USB root-hub ports:
  * <ul>
  * <li><b>Port 1</b> (USB 2.0 Full-Speed): Virtual USB HID Boot Keyboard ({@code VID=0x0627},
  * {@code PID=0x0001}, 8-byte boot keyboard report on EP1 IN).</li>
  * <li><b>Port 2</b> (USB 2.0 Full-Speed): Virtual USB HID Absolute Tablet Mouse
  * ({@code VID=0x0627}, {@code PID=0x0002}, 6-byte QEMU-style absolute {@code 0..32767} + wheel
  * report on EP1 IN).</li>
- * <li><b>Ports 3..4</b> (USB 3.0 SuperSpeed): Empty root-hub ports (completing the standard dual
+ * <li><b>Port 3</b> (USB 2.0 Full-Speed): Reserved empty placeholder for v0.22.0 UAC 1.0 Audio.</li>
+ * <li><b>Ports 4..11</b> (USB 2.0 High-Speed): 8 dynamic hot-plug USB Mass Storage Bulk-Only
+ * Transport ({@link UsbMassStorageDevice}) ports.</li>
+ * <li><b>Ports 12..13</b> (USB 3.0 SuperSpeed): Empty root-hub ports (completing the standard dual
  * USB 2.0 / USB 3.0 Supported Protocol Extended Capability topology expected by Windows/LiberNT
  * {@code usbxhci.sys}, Linux {@code xhci_pci}, and TianoCore EDK II {@code XhciDxe}).</li>
  * </ul>
@@ -105,13 +108,32 @@ public final class XhciUsbPciDevice extends PciDevice {
 
     public static final int MAX_SLOTS = 16;
     public static final int MAX_INTRS = 1;
-    public static final int MAX_PORTS = 4;
+    public static final int USB2_PORT_OFFSET = 1;
+    public static final int USB2_PORT_COUNT = 11;
+    public static final int USB3_PORT_OFFSET = 12;
+    public static final int USB3_PORT_COUNT = 2;
+    public static final int MAX_PORTS = USB2_PORT_COUNT + USB3_PORT_COUNT; // 13
     public static final int MAX_DCI = 31;
 
     /** Root hub port 1 (1-based): Virtual USB HID Boot Keyboard. */
     public static final int PORT_KEYBOARD = 1;
     /** Root hub port 2 (1-based): Virtual USB HID Absolute Tablet Mouse. */
     public static final int PORT_TABLET = 2;
+    /** Root hub port 3 (1-based): Reserved empty USB 2.0 port for v0.22.0 UAC 1.0 Audio. */
+    public static final int PORT_AUDIO_RESERVED = 3;
+    /** Root hub ports 4..11 (1-based): 8 hot-plug USB Mass Storage BOT ports. */
+    public static final int STORAGE_PORT_START = 4;
+    public static final int STORAGE_PORT_END = 11;
+    public static final int MAX_STORAGE_PORTS = STORAGE_PORT_END - STORAGE_PORT_START + 1;
+
+    // xHCI Endpoint Context EP Type encodings (xHCI 1.0 Table 57)
+    public static final int EP_TYPE_ISOCH_OUT = 1;
+    public static final int EP_TYPE_BULK_OUT = 2;
+    public static final int EP_TYPE_INTR_OUT = 3;
+    public static final int EP_TYPE_CONTROL = 4;
+    public static final int EP_TYPE_ISOCH_IN = 5;
+    public static final int EP_TYPE_BULK_IN = 6;
+    public static final int EP_TYPE_INTR_IN = 7;
 
     // USBCMD bits
     public static final int USBCMD_RS = 1 << 0;
@@ -260,6 +282,8 @@ public final class XhciUsbPciDevice extends PciDevice {
 
     private static final int MAX_PENDING_REPORTS = 64;
     private static final int MAX_RING_STEPS = 256;
+    private static final int MAX_BULK_TD_SEGS = 256;
+    private static final int MAX_BULK_TRANSFER_BYTES = 16 * 1024 * 1024;
     private static final int MAX_LINK_HOPS = 32;
     private static final int MAX_ERST_SEGMENTS = 128;
     private static final byte[] EMPTY_BYTES = new byte[0];
@@ -320,15 +344,15 @@ public final class XhciUsbPciDevice extends PciDevice {
         (byte) 0xA1, 0x00, //   Collection (Physical)
         0x05, 0x09, //     Usage Page (Button)
         0x19, 0x01, //     Usage Minimum (Button 1 = Left)
-        0x29, 0x03, //     Usage Maximum (Button 3 = Middle)
+        0x29, 0x05, //     Usage Maximum (Button 5 = Extra/Forward)
         0x15, 0x00, //     Logical Minimum (0)
         0x25, 0x01, //     Logical Maximum (1)
-        (byte) 0x95, 0x03, //     Report Count (3)
+        (byte) 0x95, 0x05, //     Report Count (5)
         0x75, 0x01, //     Report Size (1)
-        (byte) 0x81, 0x02, //     Input (Data, Variable, Absolute) - Buttons 1..3
+        (byte) 0x81, 0x02, //     Input (Data, Variable, Absolute) - Buttons 1..5
         (byte) 0x95, 0x01, //     Report Count (1)
-        0x75, 0x05, //     Report Size (5)
-        (byte) 0x81, 0x01, //     Input (Constant) - 5-bit padding
+        0x75, 0x03, //     Report Size (3)
+        (byte) 0x81, 0x01, //     Input (Constant) - 3-bit padding
         0x05, 0x01, //     Usage Page (Generic Desktop)
         0x09, 0x30, //     Usage (X)
         0x09, 0x31, //     Usage (Y)
@@ -362,7 +386,7 @@ public final class XhciUsbPciDevice extends PciDevice {
     // Internal state structs
     // -------------------------------------------------------------------------
 
-    private static final class HidDeviceState {
+    private static final class HidDeviceState implements UsbDevice {
 
         final boolean tablet;
         int usbAddress;
@@ -390,7 +414,23 @@ public final class XhciUsbPciDevice extends PciDevice {
             this.tablet = tablet;
         }
 
-        void resetUsb(boolean clearHostLiveState) {
+        @Override
+        public int getPortSpeed() {
+            return SPEED_FULL;
+        }
+
+        @Override
+        public void setUsbAddress(int usbAddress) {
+            this.usbAddress = usbAddress & 0x7F;
+        }
+
+        @Override
+        public int getUsbAddress() {
+            return usbAddress;
+        }
+
+        @Override
+        public void resetUsb(boolean clearHostLiveState) {
             usbAddress = 0;
             configuration = 0;
             hidProtocol = 1;
@@ -409,7 +449,7 @@ public final class XhciUsbPciDevice extends PciDevice {
         byte[] buildCurrentReport(int wheelDelta) {
             if (tablet) {
                 byte[] r = new byte[TABLET_REPORT_SIZE];
-                r[0] = (byte) (buttons & 0x07);
+                r[0] = (byte) (buttons & 0x1F);
                 r[1] = (byte) (absX & 0xFF);
                 r[2] = (byte) ((absX >>> 8) & 0xFF);
                 r[3] = (byte) (absY & 0xFF);
@@ -531,12 +571,30 @@ public final class XhciUsbPciDevice extends PciDevice {
             return count;
         }
 
+        @Override
+        public boolean hasPendingInterruptIn(int dci) {
+            return dci == HID_EP1_IN_DCI && hasPendingReport();
+        }
+
+        @Override
+        public byte[] pollInterruptIn(int dci) {
+            return (dci == HID_EP1_IN_DCI) ? pollReport() : null;
+        }
+
+        @Override
+        public void onInterruptInCompleted(int dci) {
+            if (dci == HID_EP1_IN_DCI) {
+                completedReports++;
+            }
+        }
+
         /**
          * Processes a USB Chapter 9 or HID class control transfer on EP0.
          *
          * @return response byte array (empty for zero-length OUT/status transfers), or {@code null} to STALL
          */
-        byte[] handleControlRequest(int bmRequestType, int bRequest, int wValue, int wIndex, int wLength,
+        @Override
+        public byte[] handleControlRequest(int bmRequestType, int bRequest, int wValue, int wIndex, int wLength,
             byte[] outData) {
             controlTransfers++;
             int type = (bmRequestType >>> 5) & 0x03;
@@ -733,7 +791,8 @@ public final class XhciUsbPciDevice extends PciDevice {
             return null;
         }
 
-        void save(NBTTagCompound tag) {
+        @Override
+        public void save(NBTTagCompound tag) {
             tag.setInteger("addr", usbAddress);
             tag.setInteger("cfg", configuration);
             tag.setInteger("proto", hidProtocol);
@@ -759,14 +818,15 @@ public final class XhciUsbPciDevice extends PciDevice {
             }
         }
 
-        void load(NBTTagCompound tag) {
+        @Override
+        public void load(NBTTagCompound tag) {
             usbAddress = tag.getInteger("addr") & 0x7F;
             configuration = tag.getInteger("cfg") & 0xFF;
             hidProtocol = tag.hasKey("proto") ? (tag.getInteger("proto") & 0xFF) : 1;
             hidIdle = tag.getInteger("idle") & 0xFF;
             kbdLeds = tag.getInteger("leds") & 0xFF;
             remoteWakeup = tag.getBoolean("rwu");
-            buttons = tag.getInteger("btns") & 0x07;
+            buttons = tag.getInteger("btns") & 0x1F;
             absX = clamp(tag.getInteger("x"), ABS_MIN, ABS_MAX);
             absY = clamp(tag.getInteger("y"), ABS_MIN, ABS_MAX);
             modifierMask = 0;
@@ -792,9 +852,9 @@ public final class XhciUsbPciDevice extends PciDevice {
 
     private static final class PortState {
 
-        final int portId; // 1..4
+        final int portId; // 1..MAX_PORTS
         final boolean usb3;
-        final HidDeviceState device; // non-null on ports 1 & 2
+        UsbDevice device;
 
         boolean enabled;
         int pls;
@@ -805,7 +865,7 @@ public final class XhciUsbPciDevice extends PciDevice {
         int hlpmc;
         boolean pscEventSent;
 
-        PortState(int portId, boolean usb3, HidDeviceState device) {
+        PortState(int portId, boolean usb3, UsbDevice device) {
             this.portId = portId;
             this.usb3 = usb3;
             this.device = device;
@@ -820,7 +880,7 @@ public final class XhciUsbPciDevice extends PciDevice {
             hlpmc = 0;
             pscEventSent = false;
             if (device != null) {
-                pls = PLS_POLLING;
+                pls = usb3 ? PLS_U0 : PLS_POLLING;
                 changeBits = PORTSC_CSC;
                 device.resetUsb(clearHostLiveState);
             } else {
@@ -833,7 +893,7 @@ public final class XhciUsbPciDevice extends PciDevice {
             int v = PORTSC_PP; // HCCPARAMS1.PPC=0 -> Port Power always on
             if (device != null) {
                 v |= PORTSC_CCS;
-                v |= (SPEED_FULL << PORTSC_SPEED_SHIFT);
+                v |= ((device.getPortSpeed() & 0xF) << PORTSC_SPEED_SHIFT);
             }
             if (enabled) {
                 v |= PORTSC_PED;
@@ -974,10 +1034,15 @@ public final class XhciUsbPciDevice extends PciDevice {
         setConfigByte(PCI_REG_FLADJ, 0x20); // 60000 bit-times
         freezeResetImage();
 
-        ports[0] = new PortState(1, false, kbdDevice);
-        ports[1] = new PortState(2, false, tabletDevice);
-        ports[2] = new PortState(3, true, null);
-        ports[3] = new PortState(4, true, null);
+        ports[0] = new PortState(PORT_KEYBOARD, false, kbdDevice);
+        ports[1] = new PortState(PORT_TABLET, false, tabletDevice);
+        ports[2] = new PortState(PORT_AUDIO_RESERVED, false, null);
+        for (int p = STORAGE_PORT_START; p <= STORAGE_PORT_END; p++) {
+            ports[p - 1] = new PortState(p, false, null);
+        }
+        for (int p = USB3_PORT_OFFSET; p < USB3_PORT_OFFSET + USB3_PORT_COUNT; p++) {
+            ports[p - 1] = new PortState(p, true, null);
+        }
         for (int i = 1; i <= MAX_SLOTS; i++) {
             slots[i] = new SlotState();
         }
@@ -994,6 +1059,130 @@ public final class XhciUsbPciDevice extends PciDevice {
         synchronized (stateLock) {
             return (usbcmd & USBCMD_RS) != 0;
         }
+    }
+
+    /** Alias of {@link #isRunning()} matching host hot-plug controller checks. */
+    public boolean isControllerRunning() {
+        return isRunning();
+    }
+
+    /**
+     * Dynamically hot-attaches a {@link UsbDevice} (e.g. {@link UsbMassStorageDevice} on ports
+     * {@code 4..11}, or future UAC 1.0 audio on port {@code 3}), setting {@code PORTSC_CCS | CSC}
+     * and optionally posting a Port Status Change Event TRB immediately.
+     *
+     * <p>
+     * Call with {@code emitEventNow = false} from the Minecraft server thread (letting
+     * {@link #poll()} on the VM worker thread safely DMA the Event Ring TRB and assert INTx).
+     */
+    public boolean attachPortDevice(int portId, UsbDevice device, boolean emitEventNow) {
+        if (device == null || portId < PORT_AUDIO_RESERVED || portId > MAX_PORTS) {
+            return false;
+        }
+        boolean wantIntx = false;
+        synchronized (stateLock) {
+            PortState p = ports[portId - 1];
+            p.device = device;
+            device.resetUsb(false);
+            p.enabled = false;
+            p.pls = p.usb3 ? PLS_U0 : PLS_POLLING;
+            p.changeBits |= PORTSC_CSC;
+            p.pscEventSent = false;
+            usbsts |= USBSTS_PCD;
+            if (emitEventNow && (usbcmd & USBCMD_RS) != 0) {
+                emitPortStatusChangeEventLocked(p);
+                wantIntx = computeIntxAssertedLocked();
+            }
+        }
+        if (emitEventNow) {
+            setIntxAsserted(wantIntx);
+        }
+        return true;
+    }
+
+    /**
+     * Dynamically hot-detaches any {@link UsbDevice} on {@code portId} ({@code 3..MAX_PORTS}),
+     * clearing {@code PORTSC_CCS}/{@code PED}, transitioning {@code PLS -> RxDetect}, asserting
+     * {@code PORTSC_CSC}, and optionally posting a Port Status Change Event TRB immediately.
+     *
+     * @return the detached device, or {@code null} if the port was already empty
+     */
+    public UsbDevice detachPortDevice(int portId, boolean emitEventNow) {
+        if (portId < PORT_AUDIO_RESERVED || portId > MAX_PORTS) {
+            return null;
+        }
+        UsbDevice prev;
+        boolean wantIntx = false;
+        synchronized (stateLock) {
+            PortState p = ports[portId - 1];
+            prev = p.device;
+            if (prev == null) {
+                return null;
+            }
+            p.device = null;
+            p.enabled = false;
+            p.pls = PLS_RXDETECT;
+            p.changeBits |= PORTSC_CSC;
+            p.pscEventSent = false;
+            usbsts |= USBSTS_PCD;
+            if (emitEventNow && (usbcmd & USBCMD_RS) != 0) {
+                emitPortStatusChangeEventLocked(p);
+                wantIntx = computeIntxAssertedLocked();
+            }
+        }
+        if (emitEventNow) {
+            setIntxAsserted(wantIntx);
+        }
+        return prev;
+    }
+
+    public UsbDevice getPortDevice(int portId) {
+        if (portId < 1 || portId > MAX_PORTS) {
+            return null;
+        }
+        synchronized (stateLock) {
+            return ports[portId - 1].device;
+        }
+    }
+
+    public int findFreeStoragePort() {
+        synchronized (stateLock) {
+            for (int p = STORAGE_PORT_START; p <= STORAGE_PORT_END; p++) {
+                if (ports[p - 1].device == null) {
+                    return p;
+                }
+            }
+            return -1;
+        }
+    }
+
+    public boolean detachAllStorageDevices(boolean emitEventNow) {
+        boolean detachedAny = false;
+        boolean wantIntx = false;
+        synchronized (stateLock) {
+            for (int p = STORAGE_PORT_START; p <= STORAGE_PORT_END; p++) {
+                PortState ps = ports[p - 1];
+                if (ps.device != null) {
+                    ps.device = null;
+                    ps.enabled = false;
+                    ps.pls = PLS_RXDETECT;
+                    ps.changeBits |= PORTSC_CSC;
+                    ps.pscEventSent = false;
+                    usbsts |= USBSTS_PCD;
+                    if (emitEventNow && (usbcmd & USBCMD_RS) != 0) {
+                        emitPortStatusChangeEventLocked(ps);
+                    }
+                    detachedAny = true;
+                }
+            }
+            if (emitEventNow) {
+                wantIntx = computeIntxAssertedLocked();
+            }
+        }
+        if (emitEventNow && detachedAny) {
+            setIntxAsserted(wantIntx);
+        }
+        return detachedAny;
     }
 
     /** Returns {@code true} when the guest OS has configured Port 1 (USB HID Keyboard) EP1 IN. */
@@ -1191,9 +1380,12 @@ public final class XhciUsbPciDevice extends PciDevice {
         pushMouseMove(normX, normY);
     }
 
-    /** Enqueues a mouse button state change ({@code button}: {@code 0=left, 1=right, 2=middle}). */
+    /**
+     * Enqueues a mouse button state change ({@code button}: {@code 0=left, 1=right, 2=middle,
+     * 3=side/back, 4=extra/forward}).
+     */
     public void pushMouseButton(int button, boolean pressed) {
-        if (button < 0 || button > 2) {
+        if (button < 0 || button > 4) {
             return;
         }
         int bit = 1 << button;
@@ -1204,6 +1396,20 @@ public final class XhciUsbPciDevice extends PciDevice {
                 tabletDevice.buttons &= ~bit;
             }
             tabletDevice.enqueueReport(tabletDevice.buildCurrentReport(0), false);
+        }
+    }
+
+    /** Releases every currently held tablet mouse button, emitting an all-up report if needed. */
+    public int releaseAllMouseButtons() {
+        synchronized (stateLock) {
+            int held = tabletDevice.buttons & 0x1F;
+            if (held == 0) {
+                return 0;
+            }
+            int count = Integer.bitCount(held);
+            tabletDevice.buttons = 0;
+            tabletDevice.enqueueReport(tabletDevice.buildCurrentReport(0), false);
+            return count;
         }
     }
 
@@ -1228,6 +1434,14 @@ public final class XhciUsbPciDevice extends PciDevice {
         boolean wantIntx;
         synchronized (stateLock) {
             if ((usbcmd & USBCMD_RS) != 0) {
+                // Deliver any deferred Port Status Change Events queued from server-thread hot-plug/unplug.
+                for (int i = 0; i < MAX_PORTS; i++) {
+                    PortState p = ports[i];
+                    if ((p.changeBits & PORTSC_CHANGE_MASK) != 0 && !p.pscEventSent) {
+                        emitPortStatusChangeEventLocked(p);
+                        deliveredAny = true;
+                    }
+                }
                 if (kbdDevice.hasPendingReport()) {
                     int kbdSlot = findReadySlotForPortLocked(PORT_KEYBOARD);
                     if (kbdSlot > 0 && processInterruptInLocked(kbdSlot, HID_EP1_IN_DCI)) {
@@ -1378,26 +1592,26 @@ public final class XhciUsbPciDevice extends PciDevice {
                     return RT_BASE;
                 case CAP_HCCPARAMS2:
                     return 0x0000_0000;
-                // Extended Capability #1 at 0x0020: Supported Protocol USB 2.0 (Ports 1..2)
+                // Extended Capability #1 at 0x0020: Supported Protocol USB 2.0 (Ports 1..11)
                 case EXT_CAP_OFFSET:
                     // CapID=2, Next=4 dwords (+0x10 -> 0x0030), Minor=0x00, Major=0x02
                     return 0x0200_0402;
                 case EXT_CAP_OFFSET + 0x04:
                     return 0x2042_5355; // "USB "
                 case EXT_CAP_OFFSET + 0x08:
-                    // Compatible Port Offset=1, Count=2, ProtocolDefined=0 (LS/FS/HS), PSIC=0
-                    return 0x0000_0201;
+                    // Compatible Port Offset=1, Count=11, ProtocolDefined=0 (LS/FS/HS), PSIC=0
+                    return (USB2_PORT_COUNT << 8) | USB2_PORT_OFFSET;
                 case EXT_CAP_OFFSET + 0x0C:
                     return 0x0000_0000;
-                // Extended Capability #2 at 0x0030: Supported Protocol USB 3.0 (Ports 3..4)
+                // Extended Capability #2 at 0x0030: Supported Protocol USB 3.0 (Ports 12..13)
                 case EXT_CAP_OFFSET + 0x10:
                     // CapID=2, Next=0 (end), Minor=0x00, Major=0x03
                     return 0x0300_0002;
                 case EXT_CAP_OFFSET + 0x14:
                     return 0x2042_5355; // "USB "
                 case EXT_CAP_OFFSET + 0x18:
-                    // Compatible Port Offset=3, Count=2, ProtocolDefined=0, PSIC=0
-                    return 0x0000_0203;
+                    // Compatible Port Offset=12, Count=2, ProtocolDefined=0, PSIC=0
+                    return (USB3_PORT_COUNT << 8) | USB3_PORT_OFFSET;
                 case EXT_CAP_OFFSET + 0x1C:
                     return 0x0000_0000;
                 default:
@@ -1988,7 +2202,7 @@ public final class XhciUsbPciDevice extends PciDevice {
                 postCommandCompletionLocked(trbAddr, COMP_USB_TRANSACTION_ERROR, slotId);
                 return;
             }
-            HidDeviceState dev = ports[rootPort - 1].device;
+            UsbDevice dev = ports[rootPort - 1].device;
             SlotState slot = slots[slotId];
             slot.portId = rootPort;
             slot.outputCtxAddr = outCtx;
@@ -2001,7 +2215,7 @@ public final class XhciUsbPciDevice extends PciDevice {
             } else {
                 newSlotState = SLOT_ADDRESSED;
                 usbAddr = slotId;
-                dev.usbAddress = usbAddr;
+                dev.setUsbAddress(usbAddr);
             }
             slot.state = newSlotState;
             slot.usbAddress = usbAddr;
@@ -2152,6 +2366,10 @@ public final class XhciUsbPciDevice extends PciDevice {
             return;
         }
         ep.state = EP_STOPPED;
+        UsbDevice dev = getDeviceForSlotLocked(slotId);
+        if (dev != null) {
+            dev.onEndpointReset(dci);
+        }
         long outCtx = resolveOutputCtxAddrLocked(slotId);
         if (outCtx != 0L) {
             writeEpStateToOutputLocked(outCtx, dci, EP_STOPPED, ep.dequeueAddr, ep.cycle);
@@ -2171,6 +2389,10 @@ public final class XhciUsbPciDevice extends PciDevice {
             return;
         }
         ep.state = EP_STOPPED;
+        UsbDevice dev = getDeviceForSlotLocked(slotId);
+        if (dev != null) {
+            dev.onEndpointReset(dci);
+        }
         long outCtx = resolveOutputCtxAddrLocked(slotId);
         if (outCtx != 0L) {
             writeEpStateToOutputLocked(outCtx, dci, EP_STOPPED, ep.dequeueAddr, ep.cycle);
@@ -2213,7 +2435,7 @@ public final class XhciUsbPciDevice extends PciDevice {
         }
         slot.state = SLOT_DEFAULT;
         slot.usbAddress = 0;
-        HidDeviceState dev = getDeviceForSlotLocked(slotId);
+        UsbDevice dev = getDeviceForSlotLocked(slotId);
         if (dev != null) {
             dev.resetUsb(false);
         }
@@ -2261,7 +2483,7 @@ public final class XhciUsbPciDevice extends PciDevice {
         } catch (TrapException ignored) {}
     }
 
-    private HidDeviceState getDeviceForSlotLocked(int slotId) {
+    private UsbDevice getDeviceForSlotLocked(int slotId) {
         if (!isValidEnabledSlotLocked(slotId)) {
             return null;
         }
@@ -2308,10 +2530,14 @@ public final class XhciUsbPciDevice extends PciDevice {
                 writeEpStateToOutputLocked(outCtx, dci, EP_RUNNING, ep.dequeueAddr, ep.cycle);
             }
         }
-        if (dci == 1) {
+        if (dci == 1 || ep.epType == EP_TYPE_CONTROL) {
             processControlRingLocked(slotId, ep);
-        } else if (dci == HID_EP1_IN_DCI) {
+        } else if (ep.epType == EP_TYPE_INTR_IN || (ep.epType == 0 && dci == HID_EP1_IN_DCI)) {
             processInterruptInLocked(slotId, dci);
+        } else if (ep.epType == EP_TYPE_BULK_OUT) {
+            processBulkOutLocked(slotId, dci);
+        } else if (ep.epType == EP_TYPE_BULK_IN) {
+            processBulkInLocked(slotId, dci);
         }
     }
 
@@ -2352,7 +2578,7 @@ public final class XhciUsbPciDevice extends PciDevice {
     }
 
     private void processControlRingLocked(int slotId, EndpointState ep) {
-        HidDeviceState dev = getDeviceForSlotLocked(slotId);
+        UsbDevice dev = getDeviceForSlotLocked(slotId);
         int steps = 0;
         while (steps < MAX_RING_STEPS && ep.state == EP_RUNNING && advancePastLinksLocked(ep)) {
             steps++;
@@ -2524,10 +2750,24 @@ public final class XhciUsbPciDevice extends PciDevice {
                 }
             }
 
-            // Dispatch USB control request to virtual HID device
-            byte[] response = (dev != null)
-                ? dev.handleControlRequest(bmRequestType, bRequest, wValue, wIndex, wLength, outData)
-                : null;
+            // Dispatch USB control request to attached virtual USB device
+            if (dev == null) {
+                ep.state = EP_HALTED;
+                long outCtx = resolveOutputCtxAddrLocked(slotId);
+                if (outCtx != 0L) {
+                    writeEpStateToOutputLocked(outCtx, 1, EP_HALTED, ep.dequeueAddr, ep.cycle);
+                }
+                long errTrb = hasData ? dataTrbAddrs[0] : (hasStatus ? statusTrbAddr : setupAddr);
+                postTransferEventLocked(
+                    slotId,
+                    1,
+                    errTrb,
+                    COMP_USB_TRANSACTION_ERROR,
+                    hasData ? totalDataLen : 0,
+                    false);
+                break;
+            }
+            byte[] response = dev.handleControlRequest(bmRequestType, bRequest, wValue, wIndex, wLength, outData);
 
             if (response == null) {
                 // Device STALL: transition EP0 to HALTED and report COMP_STALL_ERROR per xHCI §4.10.2.1.
@@ -2620,7 +2860,7 @@ public final class XhciUsbPciDevice extends PciDevice {
     private boolean processInterruptInLocked(int slotId, int dci) {
         SlotState slot = slots[slotId];
         EndpointState ep = slot.eps[dci];
-        HidDeviceState dev = getDeviceForSlotLocked(slotId);
+        UsbDevice dev = getDeviceForSlotLocked(slotId);
         if (dev == null || ep.state != EP_RUNNING) {
             return false;
         }
@@ -2650,12 +2890,12 @@ public final class XhciUsbPciDevice extends PciDevice {
                 continue;
             }
 
-            // No queued HID report yet -> leave Normal TRB parked on the ring (NAK/idle)!
-            if (!dev.hasPendingReport()) {
+            // No queued Interrupt IN report yet -> leave Normal TRB parked on the ring (NAK/idle)!
+            if (!dev.hasPendingInterruptIn(dci)) {
                 break;
             }
 
-            byte[] report = dev.pollReport();
+            byte[] report = dev.pollInterruptIn(dci);
             if (report == null) {
                 break;
             }
@@ -2742,7 +2982,7 @@ public final class XhciUsbPciDevice extends PciDevice {
                 break;
             }
 
-            dev.completedReports++;
+            dev.onInterruptInCompleted(dci);
             deliveredAny = true;
             int totalResidual = totalRequested - totalWritten;
             boolean shortPkt = totalResidual > 0;
@@ -2756,6 +2996,365 @@ public final class XhciUsbPciDevice extends PciDevice {
             steps++;
         }
         return deliveredAny;
+    }
+
+    /**
+     * Executes Bulk OUT Transfer Descriptors on {@code (slotId, dci)} (e.g. USB Mass Storage BOT
+     * CBWs and write data payloads), supporting multi-TRB scatter/gather and Event Data TRBs.
+     */
+    private void processBulkOutLocked(int slotId, int dci) {
+        SlotState slot = slots[slotId];
+        EndpointState ep = slot.eps[dci];
+        UsbDevice dev = getDeviceForSlotLocked(slotId);
+        int steps = 0;
+        while (steps < MAX_RING_STEPS && ep.state == EP_RUNNING && advancePastLinksLocked(ep)) {
+            long firstAddr = ep.dequeueAddr;
+            int firstCtrl;
+            try {
+                firstCtrl = ram.read32(firstAddr + 12L);
+            } catch (TrapException ignored) {
+                break;
+            }
+            int firstType = (firstCtrl >>> 10) & 0x3F;
+            if (firstType == TRB_NOOP) {
+                ep.dequeueAddr = firstAddr + 16L;
+                if ((firstCtrl & TRB_IOC) != 0) {
+                    postTransferEventLocked(slotId, dci, firstAddr, COMP_SUCCESS, 0, false);
+                }
+                steps++;
+                continue;
+            }
+            if (firstType != TRB_NORMAL) {
+                ep.dequeueAddr = firstAddr + 16L;
+                postTransferEventLocked(slotId, dci, firstAddr, COMP_TRB_ERROR, 0, false);
+                steps++;
+                continue;
+            }
+
+            long[] segAddrs = new long[MAX_BULK_TD_SEGS];
+            long[] segBufs = new long[MAX_BULK_TD_SEGS];
+            int[] segLens = new int[MAX_BULK_TD_SEGS];
+            int[] segCtrls = new int[MAX_BULK_TD_SEGS];
+            int segCount = 0;
+            int totalLen = 0;
+            boolean hasEventData = false;
+            long eventDataParam = 0L;
+            int eventDataCtrl = 0;
+            boolean dmaError = false;
+            long errTrbAddr = firstAddr;
+
+            boolean inTd = true;
+            int tdSegs = 0;
+            while (inTd && tdSegs < MAX_BULK_TD_SEGS && advancePastLinksLocked(ep)) {
+                tdSegs++;
+                long trbAddr = ep.dequeueAddr;
+                long param;
+                int st;
+                int ctrl;
+                try {
+                    param = ram.read64(trbAddr);
+                    st = ram.read32(trbAddr + 8L);
+                    ctrl = ram.read32(trbAddr + 12L);
+                } catch (TrapException ignored) {
+                    errTrbAddr = trbAddr;
+                    dmaError = true;
+                    break;
+                }
+                int segType = (ctrl >>> 10) & 0x3F;
+                ep.dequeueAddr = trbAddr + 16L;
+                if (segType == TRB_EVENT_DATA) {
+                    hasEventData = true;
+                    eventDataParam = param;
+                    eventDataCtrl = ctrl;
+                    inTd = (ctrl & TRB_CHAIN) != 0;
+                    continue;
+                }
+                if (segType == TRB_NOOP) {
+                    inTd = (ctrl & TRB_CHAIN) != 0;
+                    continue;
+                }
+                if (segType != TRB_NORMAL) {
+                    errTrbAddr = trbAddr;
+                    dmaError = true;
+                    break;
+                }
+                int len = st & 0x1FFFF;
+                if (segCount < MAX_BULK_TD_SEGS && totalLen + len <= MAX_BULK_TRANSFER_BYTES) {
+                    segAddrs[segCount] = trbAddr;
+                    segBufs[segCount] = param;
+                    segLens[segCount] = len;
+                    segCtrls[segCount] = ctrl;
+                    totalLen += len;
+                    segCount++;
+                } else {
+                    errTrbAddr = trbAddr;
+                    dmaError = true;
+                    break;
+                }
+                inTd = (ctrl & TRB_CHAIN) != 0;
+            }
+
+            if (inTd && !dmaError) {
+                // Over-length (> MAX_BULK_TD_SEGS) or truncated chained TD: never execute a partial TD.
+                errTrbAddr = (segCount > 0) ? segAddrs[segCount - 1] : firstAddr;
+                dmaError = true;
+            }
+
+            if (dmaError || segCount == 0) {
+                postTransferEventLocked(slotId, dci, errTrbAddr, COMP_TRB_ERROR, totalLen, false);
+                break;
+            }
+            if (dev == null) {
+                ep.state = EP_HALTED;
+                long outCtx = resolveOutputCtxAddrLocked(slotId);
+                if (outCtx != 0L) {
+                    writeEpStateToOutputLocked(outCtx, dci, EP_HALTED, ep.dequeueAddr, ep.cycle);
+                }
+                postTransferEventLocked(slotId, dci, segAddrs[segCount - 1], COMP_USB_TRANSACTION_ERROR, totalLen,
+                    false);
+                break;
+            }
+
+            byte[] outBuf = (totalLen > 0) ? new byte[totalLen] : EMPTY_BYTES;
+            int off = 0;
+            for (int i = 0; i < segCount; i++) {
+                int len = segLens[i];
+                if (len <= 0) {
+                    continue;
+                }
+                if ((segCtrls[i] & TRB_IDT) != 0) {
+                    byte[] imm = new byte[8];
+                    putLe64(imm, 0, segBufs[i]);
+                    System.arraycopy(imm, 0, outBuf, off, Math.min(len, 8));
+                } else {
+                    try {
+                        ram.readBytes(segBufs[i], outBuf, off, len);
+                    } catch (TrapException ignored) {
+                        errTrbAddr = segAddrs[i];
+                        dmaError = true;
+                        break;
+                    }
+                }
+                off += len;
+            }
+            if (dmaError) {
+                postTransferEventLocked(slotId, dci, errTrbAddr, COMP_TRB_ERROR, totalLen - off, false);
+                break;
+            }
+
+            boolean ok = dev.handleBulkOut(dci, outBuf, 0, totalLen);
+            if (!ok) {
+                ep.state = EP_HALTED;
+                long outCtx = resolveOutputCtxAddrLocked(slotId);
+                if (outCtx != 0L) {
+                    writeEpStateToOutputLocked(outCtx, dci, EP_HALTED, ep.dequeueAddr, ep.cycle);
+                }
+                postTransferEventLocked(slotId, dci, segAddrs[segCount - 1], COMP_STALL_ERROR, totalLen, false);
+                break;
+            }
+
+            long lastTrbAddr = segAddrs[segCount - 1];
+            int lastCtrl = segCtrls[segCount - 1];
+            if ((lastCtrl & TRB_IOC) != 0) {
+                postTransferEventLocked(slotId, dci, lastTrbAddr, COMP_SUCCESS, 0, false);
+            }
+            if (hasEventData && (eventDataCtrl & TRB_IOC) != 0) {
+                postTransferEventLocked(slotId, dci, eventDataParam, COMP_SUCCESS, totalLen, true);
+            }
+            // If the host pipelined a parked Bulk IN TD on this slot (e.g. BOT Data-In or CSW),
+            // kick it immediately now that Bulk OUT transitioned device phase.
+            for (int epDci = 2; epDci <= MAX_DCI; epDci++) {
+                EndpointState peer = slot.eps[epDci];
+                if (peer.state == EP_RUNNING && peer.epType == EP_TYPE_BULK_IN && dev.isBulkInReady(epDci)) {
+                    processBulkInLocked(slotId, epDci);
+                }
+            }
+            steps++;
+        }
+    }
+
+    /**
+     * Executes Bulk IN Transfer Descriptors on {@code (slotId, dci)} (e.g. USB Mass Storage BOT
+     * read data payloads and CSWs), supporting multi-TRB scatter/gather, Short Packets, and Event
+     * Data TRBs.
+     */
+    private void processBulkInLocked(int slotId, int dci) {
+        SlotState slot = slots[slotId];
+        EndpointState ep = slot.eps[dci];
+        UsbDevice dev = getDeviceForSlotLocked(slotId);
+        int steps = 0;
+        while (steps < MAX_RING_STEPS && ep.state == EP_RUNNING && advancePastLinksLocked(ep)) {
+            long firstAddr = ep.dequeueAddr;
+            int firstCtrl;
+            try {
+                firstCtrl = ram.read32(firstAddr + 12L);
+            } catch (TrapException ignored) {
+                break;
+            }
+            int firstType = (firstCtrl >>> 10) & 0x3F;
+            if (firstType == TRB_NOOP) {
+                ep.dequeueAddr = firstAddr + 16L;
+                if ((firstCtrl & TRB_IOC) != 0) {
+                    postTransferEventLocked(slotId, dci, firstAddr, COMP_SUCCESS, 0, false);
+                }
+                steps++;
+                continue;
+            }
+            if (firstType != TRB_NORMAL) {
+                ep.dequeueAddr = firstAddr + 16L;
+                postTransferEventLocked(slotId, dci, firstAddr, COMP_TRB_ERROR, 0, false);
+                steps++;
+                continue;
+            }
+            if (dev != null && !dev.isBulkInReady(dci)) {
+                break;
+            }
+
+            long[] segAddrs = new long[MAX_BULK_TD_SEGS];
+            long[] segBufs = new long[MAX_BULK_TD_SEGS];
+            int[] segLens = new int[MAX_BULK_TD_SEGS];
+            int[] segCtrls = new int[MAX_BULK_TD_SEGS];
+            int segCount = 0;
+            int totalRequested = 0;
+            boolean hasEventData = false;
+            long eventDataParam = 0L;
+            int eventDataCtrl = 0;
+            boolean dmaError = false;
+            long errTrbAddr = firstAddr;
+
+            boolean inTd = true;
+            int tdSegs = 0;
+            while (inTd && tdSegs < MAX_BULK_TD_SEGS && advancePastLinksLocked(ep)) {
+                tdSegs++;
+                long trbAddr = ep.dequeueAddr;
+                long param;
+                int st;
+                int ctrl;
+                try {
+                    param = ram.read64(trbAddr);
+                    st = ram.read32(trbAddr + 8L);
+                    ctrl = ram.read32(trbAddr + 12L);
+                } catch (TrapException ignored) {
+                    errTrbAddr = trbAddr;
+                    dmaError = true;
+                    break;
+                }
+                int segType = (ctrl >>> 10) & 0x3F;
+                ep.dequeueAddr = trbAddr + 16L;
+                if (segType == TRB_EVENT_DATA) {
+                    hasEventData = true;
+                    eventDataParam = param;
+                    eventDataCtrl = ctrl;
+                    inTd = (ctrl & TRB_CHAIN) != 0;
+                    continue;
+                }
+                if (segType == TRB_NOOP) {
+                    inTd = (ctrl & TRB_CHAIN) != 0;
+                    continue;
+                }
+                if (segType != TRB_NORMAL) {
+                    errTrbAddr = trbAddr;
+                    dmaError = true;
+                    break;
+                }
+                int len = st & 0x1FFFF;
+                if (segCount < MAX_BULK_TD_SEGS && totalRequested + len <= MAX_BULK_TRANSFER_BYTES) {
+                    segAddrs[segCount] = trbAddr;
+                    segBufs[segCount] = param;
+                    segLens[segCount] = len;
+                    segCtrls[segCount] = ctrl;
+                    totalRequested += len;
+                    segCount++;
+                } else {
+                    errTrbAddr = trbAddr;
+                    dmaError = true;
+                    break;
+                }
+                inTd = (ctrl & TRB_CHAIN) != 0;
+            }
+
+            if (inTd && !dmaError) {
+                // Over-length (> MAX_BULK_TD_SEGS) or truncated chained TD: never execute a partial TD.
+                errTrbAddr = (segCount > 0) ? segAddrs[segCount - 1] : firstAddr;
+                dmaError = true;
+            }
+
+            if (dmaError || segCount == 0) {
+                postTransferEventLocked(slotId, dci, errTrbAddr, COMP_TRB_ERROR, totalRequested, false);
+                break;
+            }
+            if (dev == null) {
+                ep.state = EP_HALTED;
+                long outCtx = resolveOutputCtxAddrLocked(slotId);
+                if (outCtx != 0L) {
+                    writeEpStateToOutputLocked(outCtx, dci, EP_HALTED, ep.dequeueAddr, ep.cycle);
+                }
+                postTransferEventLocked(slotId, dci, segAddrs[0], COMP_USB_TRANSACTION_ERROR, totalRequested, false);
+                break;
+            }
+
+            byte[] payload = dev.handleBulkIn(dci, totalRequested);
+            if (payload == null) {
+                ep.state = EP_HALTED;
+                long outCtx = resolveOutputCtxAddrLocked(slotId);
+                if (outCtx != 0L) {
+                    writeEpStateToOutputLocked(outCtx, dci, EP_HALTED, ep.dequeueAddr, ep.cycle);
+                }
+                postTransferEventLocked(slotId, dci, segAddrs[0], COMP_STALL_ERROR, totalRequested, false);
+                break;
+            }
+
+            int payloadOff = 0;
+            int totalWritten = 0;
+            long eventTrbAddr = segAddrs[segCount - 1];
+            int eventTrbCtrl = segCtrls[segCount - 1];
+            int eventResidual = 0;
+            boolean firstShortRecorded = false;
+            for (int i = 0; i < segCount; i++) {
+                int reqLen = segLens[i];
+                int avail = payload.length - payloadOff;
+                int copy = Math.min(reqLen, avail);
+                if (copy > 0) {
+                    try {
+                        ram.writeBytes(segBufs[i], payload, payloadOff, copy);
+                    } catch (TrapException ignored) {
+                        errTrbAddr = segAddrs[i];
+                        dmaError = true;
+                        break;
+                    }
+                    payloadOff += copy;
+                    totalWritten += copy;
+                }
+                int segRes = reqLen - copy;
+                if (!firstShortRecorded) {
+                    eventTrbAddr = segAddrs[i];
+                    eventTrbCtrl = segCtrls[i];
+                    eventResidual = segRes;
+                    if (segRes > 0) {
+                        firstShortRecorded = true;
+                    }
+                }
+            }
+            if (dmaError) {
+                postTransferEventLocked(slotId, dci, errTrbAddr, COMP_TRB_ERROR, totalRequested - totalWritten, false);
+                break;
+            }
+
+            int totalResidual = totalRequested - totalWritten;
+            boolean shortPkt = totalResidual > 0;
+            int code = shortPkt ? COMP_SHORT_PACKET : COMP_SUCCESS;
+            if ((eventTrbCtrl & TRB_IOC) != 0 || (shortPkt && (eventTrbCtrl & TRB_ISP) != 0)) {
+                postTransferEventLocked(slotId, dci, eventTrbAddr, code, eventResidual, false);
+            } else if (shortPkt && !hasEventData && (segCtrls[segCount - 1] & TRB_IOC) != 0) {
+                // Per xHCI §4.10.1.1: if the short TRB had ISP=0 & IOC=0 but a later TRB in the TD
+                // has IOC=1 (without Event Data), emit the short-packet completion on the IOC TRB.
+                postTransferEventLocked(slotId, dci, segAddrs[segCount - 1], code, segLens[segCount - 1], false);
+            }
+            if (hasEventData && (eventDataCtrl & TRB_IOC) != 0) {
+                postTransferEventLocked(slotId, dci, eventDataParam, code, totalWritten, true);
+            }
+            steps++;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2891,6 +3490,9 @@ public final class XhciUsbPciDevice extends PciDevice {
                     int n = Math.min(portList.tagCount(), MAX_PORTS);
                     for (int i = 0; i < n; i++) {
                         ports[i].load(portList.getCompoundTagAt(i));
+                        if (ports[i].device == null) {
+                            ports[i].reset(false);
+                        }
                     }
                 }
                 if (nbt.hasKey("xhciSlots")) {
@@ -3066,6 +3668,10 @@ public final class XhciUsbPciDevice extends PciDevice {
         map[183] = 0x68; // KEY_F13
         map[184] = 0x69; // KEY_F14
         map[185] = 0x6A; // KEY_F15
+        map[186] = 0x6B; // KEY_F16
+        map[187] = 0x6C; // KEY_F17
+        map[188] = 0x6D; // KEY_F18
+        map[189] = 0x6E; // KEY_F19
         return map;
     }
 

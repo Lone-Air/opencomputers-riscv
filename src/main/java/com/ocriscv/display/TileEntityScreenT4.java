@@ -74,6 +74,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private static final String NBT_MB_WIDTH = "t4MbW";
     private static final String NBT_MB_HEIGHT = "t4MbH";
     private static final String NBT_IS_ORIGIN = "t4IsOrigin";
+    private static final String NBT_VM_ACTIVE = "t4VmActive";
+    private static final String NBT_PIXEL_ACTIVE = "t4PixelActive";
 
     /**
      * In-world live view radius squared (64 blocks, aligned with {@link PacketScreenT4SyncRequest#MAX_SYNC_DIST_SQ}).
@@ -138,6 +140,16 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     public interface GuiLifecycleInputListener extends InputListener {
 
         void onGuiClosed(UUID playerId);
+    }
+
+    /**
+     * Optional extended {@link InputListener} receiving explicit release-all notifications (e.g.,
+     * exiting VM input capture or window focus loss) so host input backends release all held keys
+     * and mouse buttons cleanly.
+     */
+    public interface InputReleaseListener extends InputListener {
+
+        void onReleaseAllInputs(UUID playerId);
     }
 
     /**
@@ -239,6 +251,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private volatile Uart16550Device attachedUart;
     private volatile boolean turboStreamingEnabled;
     private volatile String lastWriterNodeAddress;
+    private final boolean[] serverHeldKeys = new boolean[256];
+
+    // Synced client-visible VM display state (plain primitives; zero client-only class fields!)
+    private volatile boolean clientVmActive;
+    private volatile boolean clientPixelModeActive;
 
     // Client-side tracking (plain primitives; zero client-only class fields!)
     private volatile int clientLastSeq;
@@ -464,11 +481,41 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         orig.inputListener = listener;
         if (listener != null) {
             orig.lastWriterNodeAddress = null;
+            if (!orig.clientVmActive) {
+                orig.setClientDisplayState(true, orig.clientPixelModeActive);
+            }
+        } else {
+            Arrays.fill(orig.serverHeldKeys, false);
+            orig.setClientDisplayState(false, false);
         }
     }
 
     public InputListener getInputListener() {
         return getOrigin().inputListener;
+    }
+
+    public boolean isClientVmActive() {
+        return getOrigin().clientVmActive;
+    }
+
+    public boolean isClientPixelModeActive() {
+        return getOrigin().clientPixelModeActive;
+    }
+
+    /**
+     * Updates the client-synced VM-active and pixel-mode-active flags on the multiblock origin,
+     * triggering a multiblock description update ONLY when either flag actually transitions.
+     */
+    public void setClientDisplayState(boolean vmActive, boolean pixelModeActive) {
+        TileEntityScreenT4 orig = getOrigin();
+        if (orig.clientVmActive == vmActive && orig.clientPixelModeActive == pixelModeActive) {
+            return;
+        }
+        orig.clientVmActive = vmActive;
+        orig.clientPixelModeActive = pixelModeActive;
+        if (orig.worldObj != null && !orig.worldObj.isRemote) {
+            orig.notifyMultiBlockUpdate();
+        }
     }
 
     public void attachVirtioInput(VirtioInputDevice virtioInput) {
@@ -1133,6 +1180,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         Uart16550Device savedUart = oldOrig.attachedUart;
         boolean savedTurbo = oldOrig.turboStreamingEnabled;
         String savedLastWriter = oldOrig.lastWriterNodeAddress;
+        boolean savedVmActive = oldOrig.clientVmActive;
+        boolean savedPixelActive = oldOrig.clientPixelModeActive;
         boolean savedAutoRes = oldOrig.autoResolution;
         int savedMode = (oldOrig.buffer != null) ? oldOrig.buffer.getDisplayMode() : ScreenT4Buffer.MODE_AUTO;
         int savedW = (oldOrig.buffer != null) ? oldOrig.buffer.getWidth() : ScreenT4Buffer.DEFAULT_WIDTH;
@@ -1168,6 +1217,9 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         excluded.attachedUart = null;
         excluded.turboStreamingEnabled = false;
         excluded.lastWriterNodeAddress = null;
+        excluded.clientVmActive = false;
+        excluded.clientPixelModeActive = false;
+        Arrays.fill(excluded.serverHeldKeys, false);
         synchronized (excluded.syncStateLock) {
             excluded.guiOpenPlayers.clear();
             excluded.activeViewers.clear();
@@ -1199,6 +1251,9 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             s.attachedUart = null;
             s.turboStreamingEnabled = false;
             s.lastWriterNodeAddress = null;
+            s.clientVmActive = false;
+            s.clientPixelModeActive = false;
+            Arrays.fill(s.serverHeldKeys, false);
             synchronized (s.syncStateLock) {
                 s.guiOpenPlayers.clear();
                 s.activeViewers.clear();
@@ -1266,6 +1321,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             primarySurvivor.attachedUart = savedUart;
             primarySurvivor.turboStreamingEnabled = savedTurbo;
             primarySurvivor.lastWriterNodeAddress = savedLastWriter;
+            primarySurvivor.clientVmActive = savedVmActive;
+            primarySurvivor.clientPixelModeActive = savedPixelActive;
             if (!savedGuiPlayers.isEmpty()) {
                 synchronized (primarySurvivor.syncStateLock) {
                     primarySurvivor.guiOpenPlayers.addAll(savedGuiPlayers);
@@ -1302,6 +1359,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 excluded.attachedUart = savedUart;
                 excluded.turboStreamingEnabled = savedTurbo;
                 excluded.lastWriterNodeAddress = savedLastWriter;
+                excluded.clientVmActive = savedVmActive;
+                excluded.clientPixelModeActive = savedPixelActive;
                 if (!savedGuiPlayers.isEmpty()) {
                     synchronized (excluded.syncStateLock) {
                         excluded.guiOpenPlayers.addAll(savedGuiPlayers);
@@ -1363,7 +1422,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         for (int i = 0; i < members.size(); i++) {
             TileEntityScreenT4 member = members.get(i);
             if (member != null && !member.isUnloadedOrInvalid()) {
-                worldObj.markBlockForUpdate(member.xCoord, member.yCoord, member.zCoord);
+                try {
+                    worldObj.markBlockForUpdate(member.xCoord, member.yCoord, member.zCoord);
+                } catch (NullPointerException ignored) {
+                    // Unit-test mock worlds allocated without worldAccesses list.
+                }
             }
         }
     }
@@ -2217,6 +2280,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     }
 
     private void notifyGuiClosedToInputBackends(UUID playerId) {
+        Arrays.fill(this.serverHeldKeys, false);
         InputListener listener = this.inputListener;
         if (listener instanceof GuiLifecycleInputListener) {
             ((GuiLifecycleInputListener) listener).onGuiClosed(playerId);
@@ -2224,6 +2288,22 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         VirtioInputDevice virtio = this.attachedVirtioInput;
         if (virtio != null) {
             virtio.releaseAllPressedKeys();
+            virtio.releaseAllPressedButtons();
+        }
+    }
+
+    private void notifyReleaseAllToInputBackends(UUID playerId) {
+        Arrays.fill(this.serverHeldKeys, false);
+        InputListener listener = this.inputListener;
+        if (listener instanceof InputReleaseListener) {
+            ((InputReleaseListener) listener).onReleaseAllInputs(playerId);
+        } else if (listener instanceof GuiLifecycleInputListener) {
+            ((GuiLifecycleInputListener) listener).onGuiClosed(playerId);
+        }
+        VirtioInputDevice virtio = this.attachedVirtioInput;
+        if (virtio != null) {
+            virtio.releaseAllPressedKeys();
+            virtio.releaseAllPressedButtons();
         }
     }
 
@@ -2361,21 +2441,49 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             notifyGuiClosedToInputBackends(playerId);
             return;
         }
+        if (eventType == PacketScreenT4Input.TYPE_RELEASE_ALL) {
+            // Always honor RELEASE_ALL even when no OC Keyboard is attached so breaking a keyboard
+            // mid-press or exiting capture never leaves keys or buttons stuck in the VM.
+            notifyReleaseAllToInputBackends(playerId);
+            return;
+        }
 
         InputListener listener = this.inputListener;
         VirtioInputDevice virtio = this.attachedVirtioInput;
         Uart16550Device uart = this.attachedUart;
 
         if (eventType == PacketScreenT4Input.TYPE_KEY_DOWN || eventType == PacketScreenT4Input.TYPE_KEY_UP) {
-            // Authoritative server gate matching native OC screens: keyboard input requires an
-            // attached OC Keyboard block adjacent to any block of this T4 multiblock screen.
-            if (!hasKeyboard()) {
-                return;
-            }
             boolean pressed = (eventType == PacketScreenT4Input.TYPE_KEY_DOWN);
             int lwjglKey = arg0 & 0xFF;
             int linuxKey = VirtioInputDevice.lwjglToLinuxKey(lwjglKey);
             int mods = modifiers & 0xFF;
+            // Authoritative server gate matching native OC screens: keyboard input requires an
+            // attached OC Keyboard block adjacent to any block of this T4 multiblock screen.
+            // Allow key-up releases for keys that were already pressed if the keyboard was removed
+            // mid-hold so VM input backends never get stuck.
+            if (!hasKeyboard()) {
+                if (pressed || (listener == null && virtio == null)) {
+                    return;
+                }
+                boolean wasHeld = (lwjglKey > 0 && lwjglKey < serverHeldKeys.length && serverHeldKeys[lwjglKey])
+                    || (virtio != null && linuxKey > 0 && virtio.isKeyPressed(linuxKey));
+                if (!wasHeld) {
+                    return;
+                }
+                if (lwjglKey > 0 && lwjglKey < serverHeldKeys.length) {
+                    serverHeldKeys[lwjglKey] = false;
+                }
+                if (listener != null) {
+                    listener.onKeyEvent(lwjglKey, linuxKey, typedChar, false, mods);
+                }
+                if (virtio != null && linuxKey > 0) {
+                    virtio.pushKey(linuxKey, false);
+                }
+                return;
+            }
+            if (lwjglKey > 0 && lwjglKey < serverHeldKeys.length) {
+                serverHeldKeys[lwjglKey] = pressed;
+            }
 
             if (listener != null) {
                 listener.onKeyEvent(lwjglKey, linuxKey, typedChar, pressed, mods);
@@ -2406,7 +2514,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
         if (eventType == PacketScreenT4Input.TYPE_MOUSE_MOVE) {
             int heldBtnPlusOne = modifiers & 0x0F;
-            int heldButton = (heldBtnPlusOne >= 1 && heldBtnPlusOne <= 3) ? (heldBtnPlusOne - 1) : -1;
+            int heldButton = (heldBtnPlusOne >= 1 && heldBtnPlusOne <= 5) ? (heldBtnPlusOne - 1) : -1;
             int keyMods = (modifiers >>> PacketScreenT4Input.MOUSE_KEY_MODS_SHIFT)
                 & PacketScreenT4Input.MOUSE_KEY_MODS_MASK;
             if (listener != null) {
@@ -2430,7 +2538,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             int button = modifiers & 0x0F;
             int keyMods = (modifiers >>> PacketScreenT4Input.MOUSE_KEY_MODS_SHIFT)
                 & PacketScreenT4Input.MOUSE_KEY_MODS_MASK;
-            if (button > 2) {
+            if (button > 4) {
                 return;
             }
             if (listener != null) {
@@ -2601,99 +2709,97 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     }
 
     /**
-     * Translates an LWJGL 2 key press into ANSI/VT100 serial bytes for {@link Uart16550Device},
-     * honoring VT100 {@code DECCKM} application cursor key mode when {@code appCursorKeys} is set.
+     * Translates an LWJGL 2 key press into ANSI/VT100/xterm serial bytes for
+     * {@link Uart16550Device}, honoring VT100 {@code DECCKM} application cursor key mode when
+     * {@code appCursorKeys} is set.
      */
     public static void forwardKeyToUart(Uart16550Device uart, int lwjglKey, char typedChar, int modifiers,
         boolean appCursorKeys) {
         if (uart == null) {
             return;
         }
+        byte[] seq = encodeConsoleKeyBytes(lwjglKey, typedChar, modifiers, appCursorKeys);
+        if (seq != null && seq.length > 0) {
+            for (int i = 0; i < seq.length; i++) {
+                uart.pushRxByte(seq[i] & 0xFF);
+            }
+        }
+    }
+
+    /**
+     * Encodes an LWJGL 2 key press into ANSI/VT100/xterm byte sequence for Text-Mode consoles
+     * (shared by {@link #forwardKeyToUart} and {@code RiscVArchitecture.encodeKeyForConsole}).
+     *
+     * <p>
+     * Supports {@code Shift+Tab} ({@code ESC[Z}), xterm modified arrows/Home/End/Ins/Del/PgUp/PgDn
+     * and {@code F1..F12} ({@code mod = 1 + (S?1:0) + (A?2:0) + (C?4:0)}), {@code Alt+Enter}/
+     * {@code Alt+Tab}/{@code Alt+ESC}/{@code Alt+digit/symbol/Shift+letter}, and NumLock-OFF
+     * Numpad navigation when {@code typedChar == '\0'}. Dedicated-server safe (zero LWJGL imports).
+     */
+    public static byte[] encodeConsoleKeyBytes(int lwjglKey, char typedChar, int modifiers, boolean appCursorKeys) {
+        boolean shift = (modifiers & PacketScreenT4Input.MOD_SHIFT) != 0;
         boolean ctrl = (modifiers & PacketScreenT4Input.MOD_CTRL) != 0;
         boolean alt = (modifiers & PacketScreenT4Input.MOD_ALT) != 0;
-        switch (lwjglKey) {
+        int xtermMod = 1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0);
+
+        int effectiveKey = (typedChar == '\0') ? remapNumLockOffKey(lwjglKey) : lwjglKey;
+        switch (effectiveKey) {
             case 1: // ESC
-                uart.pushRxByte(0x1B);
-                return;
+                return alt ? new byte[] { 0x1B, 0x1B } : new byte[] { 0x1B };
             case 14: // BACKSPACE
-                if (alt) {
-                    uart.pushRxByte(0x1B);
-                }
-                uart.pushRxByte(0x7F);
-                return;
+                return alt ? new byte[] { 0x1B, 0x7F } : new byte[] { 0x7F };
             case 15: // TAB
-                uart.pushRxByte('\t');
-                return;
+                if (shift) {
+                    return (alt ? "\u001B\u001B[Z" : "\u001B[Z").getBytes(StandardCharsets.US_ASCII);
+                }
+                return alt ? new byte[] { 0x1B, '\t' } : new byte[] { '\t' };
             case 28: // RETURN
             case 156: // NUMPADENTER
-                uart.pushRxByte('\r');
-                return;
+                return alt ? new byte[] { 0x1B, '\r' } : new byte[] { '\r' };
             case 199: // HOME
-                pushSeq(uart, appCursorKeys ? "\u001BOH" : "\u001B[H");
-                return;
+                return encodeXtermCursorKey('H', xtermMod, appCursorKeys);
             case 200: // UP
-                pushSeq(uart, appCursorKeys ? "\u001BOA" : "\u001B[A");
-                return;
+                return encodeXtermCursorKey('A', xtermMod, appCursorKeys);
             case 201: // PGUP
-                pushSeq(uart, "\u001B[5~");
-                return;
+                return encodeXtermTildeKey(5, xtermMod);
             case 203: // LEFT
-                pushSeq(uart, appCursorKeys ? "\u001BOD" : "\u001B[D");
-                return;
+                return encodeXtermCursorKey('D', xtermMod, appCursorKeys);
             case 205: // RIGHT
-                pushSeq(uart, appCursorKeys ? "\u001BOC" : "\u001B[C");
-                return;
+                return encodeXtermCursorKey('C', xtermMod, appCursorKeys);
             case 207: // END
-                pushSeq(uart, appCursorKeys ? "\u001BOF" : "\u001B[F");
-                return;
+                return encodeXtermCursorKey('F', xtermMod, appCursorKeys);
             case 208: // DOWN
-                pushSeq(uart, appCursorKeys ? "\u001BOB" : "\u001B[B");
-                return;
+                return encodeXtermCursorKey('B', xtermMod, appCursorKeys);
             case 209: // PGDN
-                pushSeq(uart, "\u001B[6~");
-                return;
+                return encodeXtermTildeKey(6, xtermMod);
             case 210: // INSERT
-                pushSeq(uart, "\u001B[2~");
-                return;
+                return encodeXtermTildeKey(2, xtermMod);
             case 211: // DELETE
-                pushSeq(uart, "\u001B[3~");
-                return;
+                return encodeXtermTildeKey(3, xtermMod);
             case 59: // F1
-                pushSeq(uart, "\u001BOP");
-                return;
+                return encodeXtermSs3FuncKey('P', xtermMod);
             case 60: // F2
-                pushSeq(uart, "\u001BOQ");
-                return;
+                return encodeXtermSs3FuncKey('Q', xtermMod);
             case 61: // F3
-                pushSeq(uart, "\u001BOR");
-                return;
+                return encodeXtermSs3FuncKey('R', xtermMod);
             case 62: // F4
-                pushSeq(uart, "\u001BOS");
-                return;
+                return encodeXtermSs3FuncKey('S', xtermMod);
             case 63: // F5
-                pushSeq(uart, "\u001B[15~");
-                return;
+                return encodeXtermTildeKey(15, xtermMod);
             case 64: // F6
-                pushSeq(uart, "\u001B[17~");
-                return;
+                return encodeXtermTildeKey(17, xtermMod);
             case 65: // F7
-                pushSeq(uart, "\u001B[18~");
-                return;
+                return encodeXtermTildeKey(18, xtermMod);
             case 66: // F8
-                pushSeq(uart, "\u001B[19~");
-                return;
+                return encodeXtermTildeKey(19, xtermMod);
             case 67: // F9
-                pushSeq(uart, "\u001B[20~");
-                return;
+                return encodeXtermTildeKey(20, xtermMod);
             case 68: // F10
-                pushSeq(uart, "\u001B[21~");
-                return;
+                return encodeXtermTildeKey(21, xtermMod);
             case 87: // F11
-                pushSeq(uart, "\u001B[23~");
-                return;
+                return encodeXtermTildeKey(23, xtermMod);
             case 88: // F12
-                pushSeq(uart, "\u001B[24~");
-                return;
+                return encodeXtermTildeKey(24, xtermMod);
             default:
                 break;
         }
@@ -2701,23 +2807,129 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             int ctrlByte = resolveCtrlByte(lwjglKey, typedChar);
             if (ctrlByte >= 0) {
                 if (alt) {
-                    uart.pushRxByte(0x1B);
+                    return new byte[] { 0x1B, (byte) ctrlByte };
                 }
-                uart.pushRxByte(ctrlByte & 0xFF);
-                return;
+                return new byte[] { (byte) ctrlByte };
             }
         }
         if (typedChar >= 0x20 && typedChar <= 0x7E) {
             if (alt) {
-                uart.pushRxByte(0x1B);
+                return new byte[] { 0x1B, (byte) typedChar };
             }
-            uart.pushRxByte(typedChar & 0xFF);
-        } else if (alt && !ctrl) {
-            int altAscii = lwjglKeyToLowerAsciiLetter(lwjglKey);
+            return new byte[] { (byte) typedChar };
+        }
+        if (alt && !ctrl) {
+            int altAscii = lwjglKeyToAltFallbackAscii(lwjglKey, shift);
             if (altAscii > 0) {
-                uart.pushRxByte(0x1B);
-                uart.pushRxByte(altAscii);
+                return new byte[] { 0x1B, (byte) altAscii };
             }
+        }
+        if (typedChar >= 0x80) {
+            return String.valueOf(typedChar)
+                .getBytes(StandardCharsets.UTF_8);
+        }
+        return null;
+    }
+
+    private static int remapNumLockOffKey(int lwjglKey) {
+        switch (lwjglKey) {
+            case 71: // KEY_NUMPAD7 -> HOME
+                return 199;
+            case 72: // KEY_NUMPAD8 -> UP
+                return 200;
+            case 73: // KEY_NUMPAD9 -> PGUP
+                return 201;
+            case 75: // KEY_NUMPAD4 -> LEFT
+                return 203;
+            case 77: // KEY_NUMPAD6 -> RIGHT
+                return 205;
+            case 79: // KEY_NUMPAD1 -> END
+                return 207;
+            case 80: // KEY_NUMPAD2 -> DOWN
+                return 208;
+            case 81: // KEY_NUMPAD3 -> PGDN
+                return 209;
+            case 82: // KEY_NUMPAD0 -> INSERT
+                return 210;
+            case 83: // KEY_DECIMAL -> DELETE
+                return 211;
+            default:
+                return lwjglKey;
+        }
+    }
+
+    private static byte[] encodeXtermCursorKey(char finalChar, int xtermMod, boolean appCursorKeys) {
+        String seq;
+        if (xtermMod <= 1) {
+            seq = (appCursorKeys ? "\u001BO" : "\u001B[") + finalChar;
+        } else {
+            seq = "\u001B[1;" + xtermMod + finalChar;
+        }
+        return seq.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static byte[] encodeXtermSs3FuncKey(char finalChar, int xtermMod) {
+        String seq = (xtermMod <= 1) ? ("\u001BO" + finalChar) : ("\u001B[1;" + xtermMod + finalChar);
+        return seq.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static byte[] encodeXtermTildeKey(int num, int xtermMod) {
+        String seq = (xtermMod <= 1) ? ("\u001B[" + num + "~") : ("\u001B[" + num + ";" + xtermMod + "~");
+        return seq.getBytes(StandardCharsets.US_ASCII);
+    }
+
+    private static int lwjglKeyToAltFallbackAscii(int lwjglKey, boolean shift) {
+        int letter = lwjglKeyToLowerAsciiLetter(lwjglKey);
+        if (letter > 0) {
+            return shift ? (letter - ('a' - 'A')) : letter;
+        }
+        switch (lwjglKey) {
+            case 2:
+                return shift ? '!' : '1';
+            case 3:
+                return shift ? '@' : '2';
+            case 4:
+                return shift ? '#' : '3';
+            case 5:
+                return shift ? '$' : '4';
+            case 6:
+                return shift ? '%' : '5';
+            case 7:
+                return shift ? '^' : '6';
+            case 8:
+                return shift ? '&' : '7';
+            case 9:
+                return shift ? '*' : '8';
+            case 10:
+                return shift ? '(' : '9';
+            case 11:
+                return shift ? ')' : '0';
+            case 12:
+                return shift ? '_' : '-';
+            case 13:
+                return shift ? '+' : '=';
+            case 26:
+                return shift ? '{' : '[';
+            case 27:
+                return shift ? '}' : ']';
+            case 39:
+                return shift ? ':' : ';';
+            case 40:
+                return shift ? '"' : '\'';
+            case 41:
+                return shift ? '~' : '`';
+            case 43:
+                return shift ? '|' : '\\';
+            case 51:
+                return shift ? '<' : ',';
+            case 52:
+                return shift ? '>' : '.';
+            case 53:
+                return shift ? '?' : '/';
+            case 57:
+                return ' ';
+            default:
+                return -1;
         }
     }
 
@@ -2838,12 +3050,6 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 return 'z';
             default:
                 return -1;
-        }
-    }
-
-    private static void pushSeq(Uart16550Device uart, String seq) {
-        for (int i = 0; i < seq.length(); i++) {
-            uart.pushRxByte(seq.charAt(i) & 0xFF);
         }
     }
 
@@ -3080,6 +3286,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             tag.setBoolean(NBT_AUTO_RES, this.autoResolution);
             tag.setInteger(NBT_MB_WIDTH, this.mbWidth);
             tag.setInteger(NBT_MB_HEIGHT, this.mbHeight);
+            tag.setBoolean(NBT_VM_ACTIVE, this.clientVmActive || this.inputListener != null);
+            tag.setBoolean(NBT_PIXEL_ACTIVE, this.clientPixelModeActive);
         }
         return new S35PacketUpdateTileEntity(xCoord, yCoord, zCoord, 1, tag);
     }
@@ -3134,6 +3342,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
                 }
             }
             buf.setDisplayMode(tag.getInteger(NBT_MODE));
+            this.clientVmActive = tag.hasKey(NBT_VM_ACTIVE) && tag.getBoolean(NBT_VM_ACTIVE);
+            this.clientPixelModeActive = tag.hasKey(NBT_PIXEL_ACTIVE) && tag.getBoolean(NBT_PIXEL_ACTIVE);
         }
         this.shouldCheckMultiBlock = true;
         if (worldObj != null && worldObj.isRemote) {

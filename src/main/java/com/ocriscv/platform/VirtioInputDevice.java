@@ -113,6 +113,8 @@ public final class VirtioInputDevice implements MmioDevice {
     public static final int BTN_LEFT = 0x110;
     public static final int BTN_RIGHT = 0x111;
     public static final int BTN_MIDDLE = 0x112;
+    public static final int BTN_SIDE = 0x113;
+    public static final int BTN_EXTRA = 0x114;
 
     public static final int KEY_TAB = 15;
     public static final int KEY_ENTER = 28;
@@ -263,13 +265,18 @@ public final class VirtioInputDevice implements MmioDevice {
         for (int i = 1; i <= 83; i++) {
             map[i] = i;
         }
-        // F11, F12
+        // ISO extra key + F11, F12
+        map[86] = 86; // KEY_102ND
         map[87] = 87; // KEY_F11
         map[88] = 88; // KEY_F12
-        // F13..F15
+        // F13..F19
         map[100] = 183; // KEY_F13
         map[101] = 184; // KEY_F14
         map[102] = 185; // KEY_F15
+        map[103] = 186; // KEY_F16
+        map[104] = 187; // KEY_F17
+        map[105] = 188; // KEY_F18
+        map[113] = 189; // KEY_F19
         // Extended keys (LWJGL 2 constants)
         map[141] = 117; // KEY_NUMPADEQUALS -> KEY_KPEQUAL
         map[156] = 96; // KEY_NUMPADENTER -> KEY_KPENTER
@@ -384,6 +391,7 @@ public final class VirtioInputDevice implements MmioDevice {
     private final Deque<InputEvent> pendingEvents = new ArrayDeque<InputEvent>(64);
     private final boolean[] pressedKeys = new boolean[249];
     private int pressedKeyCount;
+    private int pressedButtonsMask;
 
     private int status;
     private int deviceFeaturesSel;
@@ -463,6 +471,14 @@ public final class VirtioInputDevice implements MmioDevice {
         return pressedKeyCount;
     }
 
+    public synchronized boolean isMouseButtonPressed(int button) {
+        return button >= 0 && button <= 4 && (pressedButtonsMask & (1 << button)) != 0;
+    }
+
+    public synchronized int getPressedButtonsMask() {
+        return pressedButtonsMask;
+    }
+
     /**
      * Releases every currently-pressed Linux key code by emitting atomic
      * {@code (EV_KEY, code, 0) + (EV_SYN, SYN_REPORT, 0)} frames (preventing stuck keys / infinite
@@ -484,6 +500,50 @@ public final class VirtioInputDevice implements MmioDevice {
         }
         pressedKeyCount = 0;
         return released;
+    }
+
+    /**
+     * Releases every currently-pressed mouse button ({@code 0..4}) by emitting atomic
+     * {@code (EV_KEY, BTN_*, 0) + (EV_SYN, SYN_REPORT, 0)} frames so exiting capture or closing
+     * the screen GUI never leaves a mouse button stuck down in the guest.
+     *
+     * @return number of pressed mouse buttons released
+     */
+    public synchronized int releaseAllPressedButtons() {
+        if (pressedButtonsMask == 0) {
+            return 0;
+        }
+        int released = 0;
+        for (int btn = 0; btn <= 4; btn++) {
+            int bit = 1 << btn;
+            if ((pressedButtonsMask & bit) != 0) {
+                pressedButtonsMask &= ~bit;
+                int code = mouseButtonToEvdevCode(btn);
+                if (code >= 0) {
+                    pushSynFrame2Locked(EV_KEY, code, 0);
+                }
+                released++;
+            }
+        }
+        pressedButtonsMask = 0;
+        return released;
+    }
+
+    private static int mouseButtonToEvdevCode(int button) {
+        switch (button) {
+            case 0:
+                return BTN_LEFT;
+            case 1:
+                return BTN_RIGHT;
+            case 2:
+                return BTN_MIDDLE;
+            case 3:
+                return BTN_SIDE;
+            case 4:
+                return BTN_EXTRA;
+            default:
+                return -1;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -586,18 +646,19 @@ public final class VirtioInputDevice implements MmioDevice {
     }
 
     /**
-     * Pushes a mouse button press/release ({@code button}: {@code 0=left, 1=right, 2=middle}).
+     * Pushes a mouse button press/release ({@code button}: {@code 0=left, 1=right, 2=middle,
+     * 3=side/back, 4=extra/forward}).
      */
     public synchronized void pushMouseButton(int button, boolean pressed) {
-        int code;
-        if (button == 0) {
-            code = BTN_LEFT;
-        } else if (button == 1) {
-            code = BTN_RIGHT;
-        } else if (button == 2) {
-            code = BTN_MIDDLE;
-        } else {
+        int code = mouseButtonToEvdevCode(button);
+        if (code < 0) {
             return;
+        }
+        int bit = 1 << button;
+        if (pressed) {
+            pressedButtonsMask |= bit;
+        } else {
+            pressedButtonsMask &= ~bit;
         }
         pushSynFrame2Locked(EV_KEY, code, pressed ? 1 : 0);
     }
@@ -624,17 +685,21 @@ public final class VirtioInputDevice implements MmioDevice {
 
     /**
      * Pushes a Linux {@code KEY_*} press or release followed atomically by
-     * {@code EV_SYN / SYN_REPORT}.
+     * {@code EV_SYN / SYN_REPORT}. Duplicate key-down repeats while already held are ignored so
+     * guest {@code EV_REP} kernel autorepeat runs cleanly without overflowing {@code pendingEvents}.
      */
     public synchronized void pushKey(int linuxKeyCode, boolean pressed) {
         if (linuxKeyCode <= 0 || linuxKeyCode > 248) {
             return;
         }
         boolean wasPressed = pressedKeys[linuxKeyCode];
-        if (pressed && !wasPressed) {
+        if (pressed) {
+            if (wasPressed) {
+                return;
+            }
             pressedKeys[linuxKeyCode] = true;
             pressedKeyCount++;
-        } else if (!pressed && wasPressed) {
+        } else if (wasPressed) {
             pressedKeys[linuxKeyCode] = false;
             if (pressedKeyCount > 0) {
                 pressedKeyCount--;
@@ -750,7 +815,9 @@ public final class VirtioInputDevice implements MmioDevice {
                         setBit(cfgUnion, BTN_LEFT);
                         setBit(cfgUnion, BTN_RIGHT);
                         setBit(cfgUnion, BTN_MIDDLE);
-                        cfgSize = (BTN_MIDDLE >>> 3) + 1; // 35 bytes (mouse buttons only, zero keyboard keys)
+                        setBit(cfgUnion, BTN_SIDE);
+                        setBit(cfgUnion, BTN_EXTRA);
+                        cfgSize = (BTN_EXTRA >>> 3) + 1; // 35 bytes (mouse buttons 0..4 only, zero keyboard keys)
                     } else if (cfgSubsel == EV_REL) {
                         setBit(cfgUnion, REL_HWHEEL);
                         setBit(cfgUnion, REL_WHEEL);
@@ -1199,6 +1266,7 @@ public final class VirtioInputDevice implements MmioDevice {
         pendingEvents.clear();
         Arrays.fill(pressedKeys, false);
         pressedKeyCount = 0;
+        pressedButtonsMask = 0;
         interruptStatus = 0;
         cfgSelect = VIRTIO_INPUT_CFG_UNSET;
         cfgSubsel = 0;
@@ -1239,6 +1307,7 @@ public final class VirtioInputDevice implements MmioDevice {
         pendingEvents.clear();
         Arrays.fill(pressedKeys, false);
         pressedKeyCount = 0;
+        pressedButtonsMask = 0;
         updateIrq();
     }
 }

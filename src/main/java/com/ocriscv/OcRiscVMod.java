@@ -43,15 +43,19 @@ import com.ocriscv.optical.gui.OcRiscVGuiHandler;
 import com.ocriscv.optical.net.OcRiscVNetwork;
 import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.storage.BlockDataDownloader;
+import com.ocriscv.storage.BlockDataEraser;
 import com.ocriscv.storage.DriverLargeHdd;
 import com.ocriscv.storage.DriverLargeMemory;
 import com.ocriscv.storage.HddTier;
 import com.ocriscv.storage.ItemBlockDataDownloader;
 import com.ocriscv.storage.ItemLargeHdd;
 import com.ocriscv.storage.ItemLargeMemory;
+import com.ocriscv.storage.PacketDataEraserAction;
+import com.ocriscv.storage.PacketDataEraserState;
 import com.ocriscv.storage.RamTier;
 import com.ocriscv.storage.ServerDiskRegistry;
 import com.ocriscv.storage.TileEntityDataDownloader;
+import com.ocriscv.storage.TileEntityDataEraser;
 
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Mod;
@@ -67,6 +71,7 @@ import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import cpw.mods.fml.common.network.NetworkRegistry;
 import cpw.mods.fml.common.registry.GameRegistry;
+import cpw.mods.fml.relauncher.Side;
 import li.cil.oc.api.Driver;
 import li.cil.oc.api.FileSystem;
 import li.cil.oc.api.Items;
@@ -107,12 +112,15 @@ public class OcRiscVMod {
     public static BlockOpticalBurner blockOpticalBurner;
     public static BlockOpticalDiscMaker blockOpticalDiscMaker;
     public static BlockDataDownloader blockDataDownloader;
+    public static BlockDataEraser blockDataEraser;
     public static BlockScreenT4 blockScreenT4;
     public static ItemOpticalDisc itemOpticalDisc;
     public static ItemLargeHdd itemLargeHdd;
     public static ItemLargeMemory itemLargeMemory;
     public static ItemGraphicsAccelerator itemGraphicsAccelerator;
     public static ItemOcBridgeCard itemOcBridgeCard;
+
+    private static boolean dataEraserPacketsRegistered;
 
     private static volatile boolean serverStopping;
     private static volatile Boolean minecraftServerTerminatingOverrideForTest;
@@ -210,11 +218,28 @@ public class OcRiscVMod {
         GameRegistry.registerBlock(blockDataDownloader, ItemBlockDataDownloader.class, "data_downloader");
         GameRegistry.registerTileEntity(TileEntityDataDownloader.class, MODID + ":data_downloader");
 
+        blockDataEraser = new BlockDataEraser();
+        GameRegistry.registerBlock(blockDataEraser, BlockDataEraser.ItemBlockDataEraser.class, "data_eraser");
+        GameRegistry.registerTileEntity(TileEntityDataEraser.class, MODID + ":data_eraser");
+
         blockScreenT4 = new BlockScreenT4();
         GameRegistry.registerBlock(blockScreenT4, "screen_t4");
         GameRegistry.registerTileEntity(TileEntityScreenT4.class, MODID + ":screen_t4");
 
         OcRiscVNetwork.init();
+        if (!dataEraserPacketsRegistered) {
+            dataEraserPacketsRegistered = true;
+            OcRiscVNetwork.INSTANCE.registerMessage(
+                PacketDataEraserAction.Handler.class,
+                PacketDataEraserAction.class,
+                PacketDataEraserAction.PACKET_ID,
+                Side.SERVER);
+            OcRiscVNetwork.INSTANCE.registerMessage(
+                PacketDataEraserState.Handler.class,
+                PacketDataEraserState.class,
+                PacketDataEraserState.PACKET_ID,
+                Side.CLIENT);
+        }
 
         itemOpticalDisc = new ItemOpticalDisc();
         GameRegistry.registerItem(itemOpticalDisc, "optical_disc");
@@ -612,6 +637,23 @@ public class OcRiscVMod {
             Blocks.hopper,
             'P',
             baseHdd,
+            'K',
+            capacitor);
+
+        // Hard Drive Data Eraser (powered magnetic degausser & world-save disk/RAID eraser)
+        GameRegistry.addShapedRecipe(
+            new ItemStack(blockDataEraser),
+            "IRI",
+            "BCB",
+            "IKI",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'R',
+            Blocks.redstone_block,
+            'B',
+            Blocks.iron_bars,
+            'C',
+            chip1,
             'K',
             capacitor);
 

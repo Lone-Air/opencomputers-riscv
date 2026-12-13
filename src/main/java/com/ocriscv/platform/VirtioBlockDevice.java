@@ -106,6 +106,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     private static final String NBT_LAST_USED = "vblkLastUsed";
     private static final String NBT_IRQ_STATUS = "vblkIrqStatus";
     private static final String NBT_CFG_GEN = "vblkCfgGen";
+    private static final String NBT_DETACHED = "vblkDetached";
 
     /**
      * Storage backend interface for {@link VirtioBlockDevice}.
@@ -329,6 +330,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     private final RamMemory ram;
     private final PlicDevice plic;
     private BlockBackend backend;
+    private volatile boolean detached;
     private volatile InterruptSink interruptSink;
 
     // Reusable per-device scratch buffers to eliminate per-descriptor heap allocations and JNI calls.
@@ -389,9 +391,58 @@ public final class VirtioBlockDevice implements MmioDevice {
         return backend;
     }
 
+    public boolean isDetached() {
+        return detached;
+    }
+
     public synchronized void setBackend(BlockBackend backend) {
         this.backend = backend;
+        this.detached = (backend == null);
         this.configGeneration++;
+    }
+
+    /**
+     * Dynamically detaches the active storage backend (e.g. physical boot HDD/RAID hot-removed
+     * from a running VM), immediately draining any queued avail-ring requests with
+     * {@link #VIRTIO_BLK_S_IOERR} + IRQ, reporting {@code capacity = 0}, bumping
+     * {@code config_generation}, and raising a VirtIO configuration-change interrupt
+     * ({@code INT_CONFIG = 2}).
+     *
+     * @return the previously attached backend (caller should flush and close it)
+     */
+    public synchronized BlockBackend detachBackend() {
+        return detachBackend(true);
+    }
+
+    /**
+     * Dynamically detaches the active storage backend, optionally deferring avail-ring guest-RAM
+     * draining ({@code drainQueueNow = false} from the Minecraft server thread when native RAM is
+     * active; the VM worker thread then calls {@link #pollDetachedQueue()} to drain pending entries
+     * safely with {@link #VIRTIO_BLK_S_IOERR} + IRQ).
+     *
+     * @return the previously attached backend (caller should flush and close it)
+     */
+    public synchronized BlockBackend detachBackend(boolean drainQueueNow) {
+        BlockBackend prev = this.backend;
+        this.backend = null;
+        this.detached = true;
+        this.configGeneration++;
+        this.interruptStatus |= 2; // VIRTIO_MMIO_INT_CONFIG
+        if (drainQueueNow) {
+            processQueue();
+        }
+        updateIrq();
+        return prev;
+    }
+
+    /**
+     * Drains any pending avail-ring requests on a detached device with {@link #VIRTIO_BLK_S_IOERR}
+     * and raises {@code INT_USED | INT_CONFIG} on the VM worker thread.
+     */
+    public synchronized void pollDetachedQueue() {
+        if (detached) {
+            processQueue();
+        }
     }
 
     private long getDeviceFeatures() {
@@ -485,7 +536,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     }
 
     private int readConfigByte(int cfgOff) {
-        long capacitySectors = backend != null ? (backend.getSizeBytes() / SECTOR_SIZE) : 0L;
+        long capacitySectors = (!detached && backend != null) ? (backend.getSizeBytes() / SECTOR_SIZE) : 0L;
         if (cfgOff >= 0 && cfgOff < 8) {
             return (int) ((capacitySectors >>> (cfgOff * 8)) & 0xFFL);
         }
@@ -537,7 +588,7 @@ public final class VirtioBlockDevice implements MmioDevice {
             return VERSION_MODERN;
         }
         if (offset == REG_DEVICE_ID) {
-            return backend != null ? DEVICE_ID_BLOCK : 0;
+            return (backend != null || detached) ? DEVICE_ID_BLOCK : 0;
         }
         if (offset == REG_VENDOR_ID) {
             return VENDOR_ID_QEMU;
@@ -678,7 +729,7 @@ public final class VirtioBlockDevice implements MmioDevice {
     }
 
     private void processQueue() {
-        if (!queueReady || queueNum <= 0 || backend == null) {
+        if (!queueReady || queueNum <= 0) {
             return;
         }
         boolean processedAny = false;
@@ -788,6 +839,11 @@ public final class VirtioBlockDevice implements MmioDevice {
 
         int reqStatus = VIRTIO_BLK_S_OK;
         int writtenBytes = 0;
+
+        if (detached || backend == null) {
+            ram.write8(statusDesc.addr, VIRTIO_BLK_S_IOERR);
+            return 1;
+        }
 
         try {
             if (reqType == VIRTIO_BLK_T_IN) {
@@ -918,6 +974,9 @@ public final class VirtioBlockDevice implements MmioDevice {
         nbt.setInteger(NBT_LAST_USED, lastUsedIdx);
         nbt.setInteger(NBT_IRQ_STATUS, interruptStatus);
         nbt.setInteger(NBT_CFG_GEN, configGeneration);
+        if (detached) {
+            nbt.setBoolean(NBT_DETACHED, true);
+        }
     }
 
     @Override
@@ -936,6 +995,7 @@ public final class VirtioBlockDevice implements MmioDevice {
         lastUsedIdx = nbt.getInteger(NBT_LAST_USED) & 0xFFFF;
         interruptStatus = nbt.getInteger(NBT_IRQ_STATUS);
         configGeneration = nbt.getInteger(NBT_CFG_GEN);
+        detached = nbt.hasKey(NBT_DETACHED) && nbt.getBoolean(NBT_DETACHED);
         updateIrq();
     }
 }

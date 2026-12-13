@@ -460,7 +460,7 @@ public final class RamMemory {
         }
         NativeExecutionSession.HandleGuard guard = this.nativeGuard;
         if (guard != null) {
-            guard.lock.readLock()
+            guard.lock.writeLock()
                 .lock();
             try {
                 long h = guard.handle;
@@ -471,7 +471,7 @@ public final class RamMemory {
                     return;
                 }
             } finally {
-                guard.lock.readLock()
+                guard.lock.writeLock()
                     .unlock();
             }
         }

@@ -58,6 +58,17 @@ public final class OcRiscVConfig {
     public static final int MIN_SCREEN_T4_H264_KEYFRAME_INTERVAL = 1;
     public static final int MAX_SCREEN_T4_H264_KEYFRAME_INTERVAL = 300;
 
+    public static final String VM_INPUT_RELEASE_BOTH = "BOTH";
+    public static final String VM_INPUT_RELEASE_RCTRL = "RCTRL";
+    public static final String VM_INPUT_RELEASE_CTRL_ALT = "CTRL_ALT";
+    public static final String VM_INPUT_RELEASE_RALT = "RALT";
+    public static final String VM_INPUT_RELEASE_SCROLL = "SCROLL";
+    public static final String DEFAULT_VM_INPUT_RELEASE_KEY = VM_INPUT_RELEASE_BOTH;
+    public static final boolean DEFAULT_VM_INPUT_AUTO_CAPTURE_ON_CLICK = true;
+    public static final double DEFAULT_VM_INPUT_MOUSE_SENSITIVITY = 1.0D;
+    public static final double MIN_VM_INPUT_MOUSE_SENSITIVITY = 0.1D;
+    public static final double MAX_VM_INPUT_MOUSE_SENSITIVITY = 4.0D;
+
     private static final int DEFAULT_INSTRUCTIONS_PER_TICK_SLICE = 50000;
     private static final int DEFAULT_MIN_RAM_BYTES = 64 * 1024;
     private static final int DEFAULT_MAX_VALUE_HANDLES = 256;
@@ -107,6 +118,9 @@ public final class OcRiscVConfig {
     public static boolean screenT4ForceNetworkCodecInSingleplayer = false;
     public static String defaultUefiEngine = DEFAULT_UEFI_ENGINE;
     public static int uefiBootTimeoutSeconds = DEFAULT_UEFI_BOOT_TIMEOUT_SECONDS;
+    public static String vmInputReleaseKey = DEFAULT_VM_INPUT_RELEASE_KEY;
+    public static boolean vmInputAutoCaptureOnClick = DEFAULT_VM_INPUT_AUTO_CAPTURE_ON_CLICK;
+    public static double vmInputMouseSensitivity = DEFAULT_VM_INPUT_MOUSE_SENSITIVITY;
 
     private OcRiscVConfig() {}
 
@@ -183,6 +197,37 @@ public final class OcRiscVConfig {
         return Math.max(
             MIN_SCREEN_T4_H264_KEYFRAME_INTERVAL,
             Math.min(MAX_SCREEN_T4_H264_KEYFRAME_INTERVAL, screenT4H264KeyframeInterval));
+    }
+
+    public static String normalizeVmInputReleaseKey(String raw) {
+        if (raw == null) {
+            return DEFAULT_VM_INPUT_RELEASE_KEY;
+        }
+        String trimmed = raw.trim();
+        if (VM_INPUT_RELEASE_RCTRL.equalsIgnoreCase(trimmed)) {
+            return VM_INPUT_RELEASE_RCTRL;
+        }
+        if (VM_INPUT_RELEASE_CTRL_ALT.equalsIgnoreCase(trimmed)) {
+            return VM_INPUT_RELEASE_CTRL_ALT;
+        }
+        if (VM_INPUT_RELEASE_RALT.equalsIgnoreCase(trimmed)) {
+            return VM_INPUT_RELEASE_RALT;
+        }
+        if (VM_INPUT_RELEASE_SCROLL.equalsIgnoreCase(trimmed)) {
+            return VM_INPUT_RELEASE_SCROLL;
+        }
+        return VM_INPUT_RELEASE_BOTH;
+    }
+
+    public static double clampVmInputMouseSensitivity(double raw) {
+        if (Double.isNaN(raw) || Double.isInfinite(raw)) {
+            return DEFAULT_VM_INPUT_MOUSE_SENSITIVITY;
+        }
+        return Math.max(MIN_VM_INPUT_MOUSE_SENSITIVITY, Math.min(MAX_VM_INPUT_MOUSE_SENSITIVITY, raw));
+    }
+
+    public static double getVmInputMouseSensitivityClamped() {
+        return clampVmInputMouseSensitivity(vmInputMouseSensitivity);
     }
 
     /**
@@ -390,6 +435,30 @@ public final class OcRiscVConfig {
             MIN_UEFI_BOOT_TIMEOUT_SECONDS,
             MAX_UEFI_BOOT_TIMEOUT_SECONDS,
             "Boot menu wait timeout in seconds exposed to TianoCore EDK II UEFI via fw_cfg etc/boot-menu-wait (0..30, default: 3).");
+
+        String rawReleaseKey = cfg.getString(
+            "vmInputReleaseKey",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_VM_INPUT_RELEASE_KEY,
+            "Hotkey that releases Tier 4 Screen VM input capture back to Minecraft: BOTH (Right Ctrl or Left Ctrl+Left Alt, default), RCTRL (Right Ctrl only), CTRL_ALT (Left Ctrl+Left Alt only), RALT (Right Alt only), or SCROLL (Scroll Lock only).",
+            new String[] { VM_INPUT_RELEASE_BOTH, VM_INPUT_RELEASE_RCTRL, VM_INPUT_RELEASE_CTRL_ALT,
+                VM_INPUT_RELEASE_RALT, VM_INPUT_RELEASE_SCROLL });
+        vmInputReleaseKey = normalizeVmInputReleaseKey(rawReleaseKey);
+
+        vmInputAutoCaptureOnClick = cfg.getBoolean(
+            "vmInputAutoCaptureOnClick",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_VM_INPUT_AUTO_CAPTURE_ON_CLICK,
+            "If true, left-clicking inside the Tier 4 Screen viewport automatically enters VM input capture (like VMware/VirtualBox/QEMU). If false, capture is entered manually via the Capture button or Right Ctrl+G.");
+
+        Property sensProp = cfg.get(
+            Configuration.CATEGORY_GENERAL,
+            "vmInputMouseSensitivity",
+            DEFAULT_VM_INPUT_MOUSE_SENSITIVITY,
+            "Grabbed mouse pointer sensitivity multiplier inside Tier 4 Screen VM input capture (0.1..4.0, default: 1.0).",
+            MIN_VM_INPUT_MOUSE_SENSITIVITY,
+            MAX_VM_INPUT_MOUSE_SENSITIVITY);
+        vmInputMouseSensitivity = clampVmInputMouseSensitivity(sensProp.getDouble(DEFAULT_VM_INPUT_MOUSE_SENSITIVITY));
 
         boolean migrated = false;
         if (readConfigVersion < CURRENT_CONFIG_VERSION) {

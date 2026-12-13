@@ -499,10 +499,22 @@ public final class ScreenT4ClientHandler {
     }
 
     /**
+     * Releases any active {@link GuiScreenT4} mouse grab cleanly when disconnecting or unloading a
+     * client world so the host cursor can never stay trapped.
+     */
+    public static void forceReleaseActiveGuiCapture() {
+        Minecraft mc = Minecraft.getMinecraft();
+        if (mc != null && mc.currentScreen instanceof GuiScreenT4) {
+            ((GuiScreenT4) mc.currentScreen).forceReleaseCapture();
+        }
+    }
+
+    /**
      * Releases all cached GPU textures belonging to {@code unloadedWorld} (or all worlds if
      * {@code unloadedWorld == null}) to prevent {@code WorldClient} and VRAM leaks.
      */
     public static void onClientWorldUnload(World unloadedWorld) {
+        forceReleaseActiveGuiCapture();
         while (PENDING_TILE_PACKETS.poll() != null) {
             PENDING_TILE_PACKET_COUNT.decrementAndGet();
         }
@@ -620,6 +632,7 @@ public final class ScreenT4ClientHandler {
                 drainPendingDisposals();
                 Minecraft mc = Minecraft.getMinecraft();
                 if (mc == null || mc.theWorld == null) {
+                    forceReleaseActiveGuiCapture();
                     if (!TEXTURES.isEmpty() || !STREAM_REASSEMBLERS.isEmpty()
                         || !PENDING_STREAM_CHUNKS.isEmpty()
                         || !PENDING_TILE_PACKETS.isEmpty()) {

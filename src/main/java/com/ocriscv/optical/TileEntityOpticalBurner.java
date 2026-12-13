@@ -201,6 +201,25 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
     }
 
     /**
+     * Flushes any pending SCSI energy drain and deferred disc commits from {@code opt} and
+     * immediately clears {@link #scsiBurnActive} when the burner is hot-disconnected from a VM
+     * mid-burn (e.g. cable cut or block broken).
+     */
+    public void finishScsiDisconnect(OpticalScsiMediaBackend opt) {
+        if (opt != null) {
+            double drain = opt.claimPendingEnergyDrain();
+            if (drain > 0.0D) {
+                consumePowerForScsi(drain);
+            }
+            List<OpticalScsiMediaBackend.PendingOpticalCommit> commits = opt.drainPendingCommits();
+            for (int i = 0; i < commits.size(); i++) {
+                applyScsiCommitOnServerThread(commits.get(i));
+            }
+        }
+        setScsiBurnActive(false);
+    }
+
+    /**
      * Applies a deferred {@link OpticalScsiMediaBackend.PendingOpticalCommit} on the Minecraft server
      * thread: updates disc NBT, cleans up erased {@code .iso} files, remounts {@code discEnv}, and
      * syncs block state without bumping {@link #externalChangeGen}.

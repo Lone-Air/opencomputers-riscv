@@ -28,6 +28,7 @@ public final class DeviceTreeBuilder {
     public static final int RNG_SEED_BYTES = 64;
 
     private static final SecureRandom RNG = new SecureRandom();
+    private static final ThreadLocal<Boolean> THREAD_DEFAULT_VIRTIO_NET = new ThreadLocal<Boolean>();
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_VIRTIO_CONSOLE = new ThreadLocal<Boolean>();
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_GFX_ACCEL = new ThreadLocal<Boolean>();
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_OC_BRIDGE = new ThreadLocal<Boolean>();
@@ -275,6 +276,24 @@ public final class DeviceTreeBuilder {
     }
 
     /**
+     * Enables or disables automatic {@link VirtioNetDevice} ({@code 0x1000_9000}, IRQ 9) DTB
+     * emission on the calling thread for legacy {@link #build} overloads (used by built-in UEFI
+     * hot-plug boots so the FDT advertises VirtIO-Net even when booted without an Internet Card
+     * without changing the UEFI POST banner). Always reset in a {@code finally} block.
+     */
+    public static void setThreadDefaultVirtioNet(boolean enabled) {
+        if (enabled) {
+            THREAD_DEFAULT_VIRTIO_NET.set(Boolean.TRUE);
+        } else {
+            THREAD_DEFAULT_VIRTIO_NET.remove();
+        }
+    }
+
+    public static boolean isThreadDefaultVirtioNet() {
+        return Boolean.TRUE.equals(THREAD_DEFAULT_VIRTIO_NET.get());
+    }
+
+    /**
      * Enables or disables automatic {@link VirtioScsiDevice} ({@code 0x1001_0000}, IRQ 17) DTB
      * emission on the calling thread for legacy {@link #build} overloads. Always reset in a
      * {@code finally} block.
@@ -505,7 +524,7 @@ public final class DeviceTreeBuilder {
         config.initrdEnd = initrdEnd;
         config.bootargs = bootargs;
         config.virtioBlkCount = virtioBlkCount;
-        config.virtioNetEnabled = virtioNetEnabled;
+        config.virtioNetEnabled = virtioNetEnabled || isThreadDefaultVirtioNet();
         config.virtioConsoleEnabled = virtioConsoleEnabled;
         config.framebufferBase = framebufferBase;
         config.framebufferWidth = framebufferWidth;

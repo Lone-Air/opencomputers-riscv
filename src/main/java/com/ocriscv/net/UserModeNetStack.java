@@ -597,7 +597,7 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
     private final ExecutorService dnsExecutor;
     private final ExecutorService icmpExecutor;
     private long lastCleanupMs = System.currentTimeMillis();
-    private boolean externalAccessActive = true;
+    private volatile boolean externalAccessActive = true;
     private volatile boolean closed;
 
     public UserModeNetStack(NetAccessPolicy policy) {
@@ -668,6 +668,22 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
             });
         icmpExec.allowCoreThreadTimeOut(true);
         this.icmpExecutor = icmpExec;
+    }
+
+    public NetAccessPolicy getPolicy() {
+        return policy;
+    }
+
+    public boolean isExternalAccessActive() {
+        return externalAccessActive;
+    }
+
+    public void setExternalAccessActive(boolean active) {
+        if (!active) {
+            revokeExternalAccess();
+        } else {
+            externalAccessActive = true;
+        }
     }
 
     public int getActiveTcpCount() {
@@ -2188,6 +2204,11 @@ public final class UserModeNetStack implements VirtioNetDevice.NetBackend {
     public void revokeExternalAccess() {
         externalAccessActive = false;
         teardownExternalConnections(true);
+    }
+
+    @Override
+    public void enableExternalAccess() {
+        externalAccessActive = true;
     }
 
     private void teardownExternalConnections(boolean sendTcpResets) {

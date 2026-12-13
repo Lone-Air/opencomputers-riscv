@@ -243,7 +243,7 @@ public class XhciUsbPciDeviceTest {
         int hcsparams1 = h.bus.read32(BAR0_ADDR + XhciUsbPciDevice.CAP_HCSPARAMS1);
         assertEquals(16, hcsparams1 & 0xFF);
         assertEquals(1, (hcsparams1 >>> 8) & 0x7FF);
-        assertEquals(4, (hcsparams1 >>> 24) & 0xFF);
+        assertEquals(XhciUsbPciDevice.MAX_PORTS, (hcsparams1 >>> 24) & 0xFF);
 
         int hccparams1 = h.bus.read32(BAR0_ADDR + XhciUsbPciDevice.CAP_HCCPARAMS1);
         assertEquals(1, hccparams1 & 1); // AC64 = 1
@@ -251,16 +251,16 @@ public class XhciUsbPciDeviceTest {
         int xecpBytes = ((hccparams1 >>> 16) & 0xFFFF) * 4;
         assertEquals(XhciUsbPciDevice.EXT_CAP_OFFSET, xecpBytes);
 
-        // Extended Capability #1: USB 2.0 (Ports 1..2)
+        // Extended Capability #1: USB 2.0 (Ports 1..11: Kbd, Tablet, Audio reserved, Storage 4..11)
         int cap1Dw0 = h.bus.read32(BAR0_ADDR + xecpBytes);
         assertEquals(2, cap1Dw0 & 0xFF); // Supported Protocol Cap ID = 2
         assertEquals(2, (cap1Dw0 >>> 24) & 0xFF); // Major = 2
         assertEquals(0x2042_5355, h.bus.read32(BAR0_ADDR + xecpBytes + 4)); // "USB "
         int cap1Dw2 = h.bus.read32(BAR0_ADDR + xecpBytes + 8);
-        assertEquals(1, cap1Dw2 & 0xFF); // Port Offset = 1
-        assertEquals(2, (cap1Dw2 >>> 8) & 0xFF); // Port Count = 2
+        assertEquals(XhciUsbPciDevice.USB2_PORT_OFFSET, cap1Dw2 & 0xFF); // Port Offset = 1
+        assertEquals(XhciUsbPciDevice.USB2_PORT_COUNT, (cap1Dw2 >>> 8) & 0xFF); // Port Count = 11
 
-        // Extended Capability #2: USB 3.0 (Ports 3..4)
+        // Extended Capability #2: USB 3.0 (Ports 12..13)
         int nextOff = xecpBytes + (((cap1Dw0 >>> 8) & 0xFF) * 4);
         int cap2Dw0 = h.bus.read32(BAR0_ADDR + nextOff);
         assertEquals(2, cap2Dw0 & 0xFF);
@@ -268,8 +268,8 @@ public class XhciUsbPciDeviceTest {
         assertEquals(3, (cap2Dw0 >>> 24) & 0xFF); // Major = 3
         assertEquals(0x2042_5355, h.bus.read32(BAR0_ADDR + nextOff + 4));
         int cap2Dw2 = h.bus.read32(BAR0_ADDR + nextOff + 8);
-        assertEquals(3, cap2Dw2 & 0xFF); // Port Offset = 3
-        assertEquals(2, (cap2Dw2 >>> 8) & 0xFF); // Port Count = 2
+        assertEquals(XhciUsbPciDevice.USB3_PORT_OFFSET, cap2Dw2 & 0xFF); // Port Offset = 12
+        assertEquals(XhciUsbPciDevice.USB3_PORT_COUNT, (cap2Dw2 >>> 8) & 0xFF); // Port Count = 2
 
         assertEquals(XhciUsbPciDevice.DB_BASE, h.bus.read32(BAR0_ADDR + XhciUsbPciDevice.CAP_DBOFF));
         assertEquals(XhciUsbPciDevice.RT_BASE, h.bus.read32(BAR0_ADDR + XhciUsbPciDevice.CAP_RTSOFF));

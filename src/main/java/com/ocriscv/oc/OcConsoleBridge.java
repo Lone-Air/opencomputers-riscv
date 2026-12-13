@@ -2,6 +2,7 @@ package com.ocriscv.oc;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Map;
 
 import net.minecraft.nbt.NBTTagCompound;
 
@@ -2260,16 +2261,33 @@ public final class OcConsoleBridge {
      * (relying on {@code screen_resized} signals thereafter instead of polling
      * {@code getResolution}/{@code getViewport} on every flush).
      */
+    /**
+     * Clears any cached classic OpenComputers GPU/Screen binding (e.g. when the GPU or classic
+     * screen is hot-removed), forcing a fresh bind when a screen is later connected and stopping
+     * stale keyboard filtering against a disconnected screen.
+     */
+    public void unbindDisplay() {
+        synchronized (flushLock) {
+            this.gpuBound = false;
+            this.boundGpuAddr = null;
+            this.boundScreenAddr = null;
+            this.lastGpuFg = -1;
+            this.lastGpuBg = -1;
+        }
+    }
+
     public void flushToGpu(Machine machine, String gpuAddr, String screenAddr) {
         if (machine == null || gpuAddr == null || gpuAddr.isEmpty()) {
+            unbindDisplay();
             return;
         }
 
         synchronized (flushLock) {
+            String normScreen = (screenAddr != null && !screenAddr.isEmpty()) ? screenAddr : null;
             boolean needsBind = !gpuBound || !gpuAddr.equals(boundGpuAddr)
-                || (boundScreenAddr == null && screenAddr != null && !screenAddr.isEmpty());
+                || (normScreen != null && !normScreen.equals(boundScreenAddr));
             if (needsBind) {
-                if (!bindAndQueryResolutionLocked(machine, gpuAddr, screenAddr)) {
+                if (!bindAndQueryResolutionLocked(machine, gpuAddr, normScreen)) {
                     return;
                 }
             }
@@ -2686,6 +2704,20 @@ public final class OcConsoleBridge {
                     }
                 }
             } catch (Exception ignored) {}
+
+            // If a specific replacement screen was requested (e.g. classic Screen A -> Screen B hot-swap)
+            // or the GPU's previously bound screen is no longer connected while screenAddr IS connected,
+            // force binding to screenAddr.
+            if (activeScreen != null && screenAddr != null && !screenAddr.isEmpty()
+                && !activeScreen.equals(screenAddr)) {
+                Map<String, String> comps = machine.components();
+                boolean disconnected = (comps != null && !comps.isEmpty() && comps.containsKey(screenAddr)
+                    && !comps.containsKey(activeScreen));
+                boolean swappedFromBound = (boundScreenAddr != null && activeScreen.equals(boundScreenAddr));
+                if (disconnected || swappedFromBound) {
+                    activeScreen = null;
+                }
+            }
 
             String targetScreen = activeScreen;
             boolean resized = false;

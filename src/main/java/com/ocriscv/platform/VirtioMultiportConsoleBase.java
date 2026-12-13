@@ -114,6 +114,8 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
     private static final String NBT_PORT_READY = "vmpPortReady";
     private static final String NBT_HOST_OPEN = "vmpHostOpen";
     private static final String NBT_GUEST_OPEN = "vmpGuestOpen";
+    private static final String NBT_PORT_AVAIL = "vmpPortAvail";
+    private static final String NBT_PORT_ADDED = "vmpPortAdded";
     private static final String NBT_CTRL_RX = "vmpCtrlRx";
     private static final String NBT_PORT_RX = "vmpPortRx";
 
@@ -215,6 +217,8 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
     private boolean portReady;
     private boolean hostPortOpen;
     private boolean guestPortOpen;
+    private boolean portAvailable = true;
+    private boolean portAddedToGuest;
 
     protected VirtioMultiportConsoleBase(long baseAddr, int irqNum, String portName, RamMemory ram, PlicDevice plic,
         int maxTxChunkBytes, int maxRxQueueBytes) {
@@ -248,6 +252,14 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
 
     /** Invoked when guest userspace closes {@code /dev/vportXp0} ({@code PORT_OPEN=0}). */
     protected void onGuestPortClose() {}
+
+    /**
+     * Invoked outside the transport lock when the host dynamically hot-removes port 0 via
+     * {@link #setPortAvailable(boolean)} ({@code true -> false}). Defaults to {@link #onGuestPortClose()}.
+     */
+    protected void onPortRemoved() {
+        onGuestPortClose();
+    }
 
     /**
      * Invoked while holding the transport monitor ({@code synchronized (this)}) at the exact instant
@@ -316,6 +328,80 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
 
     public synchronized boolean isGuestPortOpen() {
         return guestPortOpen;
+    }
+
+    public synchronized boolean isPortAvailable() {
+        return portAvailable;
+    }
+
+    /**
+     * Sets initial port availability before the guest boots (no controlq messages queued yet;
+     * when {@code false}, {@code CTRL_DEVICE_READY} will withhold {@code CTRL_DEVICE_ADD} until
+     * {@link #setPortAvailable(boolean)} transitions {@code false -> true}).
+     */
+    public synchronized void setInitialPortAvailable(boolean available) {
+        this.portAvailable = available;
+        if (!available) {
+            this.portAddedToGuest = false;
+            this.portReady = false;
+            this.hostPortOpen = false;
+            this.guestPortOpen = false;
+        }
+    }
+
+    /** Dynamically hot-plugs or hot-unplugs port 0, flushing controlq immediately. */
+    public void setPortAvailable(boolean available) {
+        setPortAvailable(available, true);
+    }
+
+    /**
+     * Dynamically hot-plugs ({@code false -> true}: {@code CTRL_DEVICE_ADD}) or hot-unplugs
+     * ({@code true -> false}: {@code CTRL_PORT_OPEN(0)} + {@code CTRL_DEVICE_REMOVE}) port 0.
+     * Pass {@code flushNow = false} from off-thread callers (such as the Minecraft server thread
+     * when native RAM is active) and let {@link #poll()} flush controlq on the VM worker thread.
+     */
+    public void setPortAvailable(boolean available, boolean flushNow) {
+        boolean notifyRemoved = false;
+        synchronized (this) {
+            if (this.portAvailable == available) {
+                return;
+            }
+            this.portAvailable = available;
+            if (available) {
+                if (deviceReady && !portAddedToGuest) {
+                    portAddedToGuest = true;
+                    portReady = false;
+                    hostPortOpen = false;
+                    guestPortOpen = false;
+                    enqueueCtrlRxLocked(buildCtrlMsg(0, CTRL_DEVICE_ADD, 0, null));
+                    if (flushNow) {
+                        flushCtrlRxLocked();
+                    }
+                }
+            } else {
+                boolean wasOpen = guestPortOpen || hostPortOpen;
+                guestPortOpen = false;
+                hostPortOpen = false;
+                portReady = false;
+                portRxQueue.clear();
+                portRxQueuedBytes = 0;
+                onGuestPortCloseLocked();
+                if (deviceReady && portAddedToGuest) {
+                    portAddedToGuest = false;
+                    if (wasOpen) {
+                        enqueueCtrlRxLocked(buildCtrlMsg(0, CTRL_PORT_OPEN, 0, null));
+                    }
+                    enqueueCtrlRxLocked(buildCtrlMsg(0, CTRL_DEVICE_REMOVE, 0, null));
+                    if (flushNow) {
+                        flushCtrlRxLocked();
+                    }
+                }
+                notifyRemoved = true;
+            }
+        }
+        if (notifyRemoved) {
+            onPortRemoved();
+        }
     }
 
     public synchronized int getInterruptStatus() {
@@ -780,12 +866,15 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
         if (event == CTRL_DEVICE_READY) {
             if (val != 0) {
                 deviceReady = true;
-                enqueueCtrlRxLocked(buildCtrlMsg(0, CTRL_DEVICE_ADD, 0, null));
+                if (portAvailable && !portAddedToGuest) {
+                    portAddedToGuest = true;
+                    enqueueCtrlRxLocked(buildCtrlMsg(0, CTRL_DEVICE_ADD, 0, null));
+                }
             }
             return null;
         }
         if (event == CTRL_PORT_READY) {
-            if (portId == 0 && val != 0) {
+            if (portId == 0 && val != 0 && portAvailable && portAddedToGuest) {
                 portReady = true;
                 byte[] nameAscii = portName.getBytes(StandardCharsets.UTF_8);
                 byte[] nameNul = new byte[nameAscii.length + 1];
@@ -797,7 +886,7 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
             return null;
         }
         if (event == CTRL_PORT_OPEN && portId == 0) {
-            if (val != 0) {
+            if (val != 0 && portAvailable && portAddedToGuest) {
                 guestPortOpen = true;
                 return Integer.valueOf(1);
             } else {
@@ -1021,6 +1110,7 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
         portReady = false;
         hostPortOpen = false;
         guestPortOpen = false;
+        portAddedToGuest = false;
         ctrlRxQueue.clear();
         portRxQueue.clear();
         portRxQueuedBytes = 0;
@@ -1055,6 +1145,8 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
         nbt.setBoolean(NBT_PORT_READY, portReady);
         nbt.setBoolean(NBT_HOST_OPEN, hostPortOpen);
         nbt.setBoolean(NBT_GUEST_OPEN, guestPortOpen);
+        nbt.setBoolean(NBT_PORT_AVAIL, portAvailable);
+        nbt.setBoolean(NBT_PORT_ADDED, portAddedToGuest);
         for (int i = 0; i < NUM_QUEUES; i++) {
             queues[i].save(nbt, i);
         }
@@ -1108,6 +1200,8 @@ public abstract class VirtioMultiportConsoleBase implements MmioDevice {
         portReady = nbt.getBoolean(NBT_PORT_READY);
         hostPortOpen = nbt.getBoolean(NBT_HOST_OPEN);
         guestPortOpen = nbt.getBoolean(NBT_GUEST_OPEN);
+        portAvailable = !nbt.hasKey(NBT_PORT_AVAIL) || nbt.getBoolean(NBT_PORT_AVAIL);
+        portAddedToGuest = nbt.hasKey(NBT_PORT_ADDED) ? nbt.getBoolean(NBT_PORT_ADDED) : (deviceReady && portAvailable);
         for (int i = 0; i < NUM_QUEUES; i++) {
             queues[i].load(nbt, i);
         }

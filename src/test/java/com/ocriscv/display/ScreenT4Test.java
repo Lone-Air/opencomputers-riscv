@@ -423,7 +423,7 @@ public class ScreenT4Test {
             0,
             tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L + (30 >>> 3)));
         int btnByte = tablet.read8(VirtioInputDevice.REG_CONFIG_BASE + 8L + (VirtioInputDevice.BTN_LEFT >>> 3));
-        assertEquals("BTN_LEFT/RIGHT/MIDDLE bits must be set", 0x07, btnByte);
+        assertEquals("BTN_LEFT/RIGHT/MIDDLE/SIDE/EXTRA bits must be set", 0x1F, btnByte);
 
         // 3. Verify VIRTIO_CONFIG_S_DRIVER_OK gating + independent IRQ 11 & IRQ 18 delivery
         long base = ram.getBaseAddress();

@@ -90,6 +90,7 @@ public final class VirtioNetDevice implements MmioDevice, Closeable {
     private static final String NBT_IRQ_STATUS = "vnetIrqStatus";
     private static final String NBT_CFG_GEN = "vnetCfgGen";
     private static final String NBT_MAC = "vnetMac";
+    private static final String NBT_LINK_UP = "vnetLinkUp";
 
     /**
      * Network backend interface connecting {@link VirtioNetDevice} Ethernet frames to a
@@ -114,6 +115,9 @@ public final class VirtioNetDevice implements MmioDevice, Closeable {
 
         /** Tears down active external sockets when host network access is revoked (e.g. Internet Card removed). */
         default void revokeExternalAccess() {}
+
+        /** Re-enables external socket access when an Internet Card is hot-inserted. */
+        default void enableExternalAccess() {}
 
         @Override
         void close();
@@ -235,6 +239,14 @@ public final class VirtioNetDevice implements MmioDevice, Closeable {
         return backend;
     }
 
+    /**
+     * Sets initial link state at VM boot before guest drivers probe the NIC (does not raise a
+     * spurious configuration-change interrupt).
+     */
+    public synchronized void initLinkUp(boolean up) {
+        this.linkUp = up;
+    }
+
     public synchronized void setLinkUp(boolean up) {
         if (this.linkUp != up) {
             this.linkUp = up;
@@ -250,10 +262,25 @@ public final class VirtioNetDevice implements MmioDevice, Closeable {
      * any resulting TCP RST frames to the guest RX ring.
      */
     public synchronized void setExternalAccessEnabled(boolean enabled) {
+        setExternalAccessEnabled(enabled, true);
+    }
+
+    /**
+     * Updates link state and backend external access policy, optionally deferring guest-RAM RX
+     * ring DMA (passing {@code flushRxNow = false} from the Minecraft server thread when native
+     * RAM is active so the VM worker thread's {@link #poll()} flushes queued RST frames safely).
+     */
+    public synchronized void setExternalAccessEnabled(boolean enabled, boolean flushRxNow) {
         setLinkUp(enabled);
-        if (!enabled && backend != null && !closed) {
-            backend.revokeExternalAccess();
-            flushPendingRx();
+        if (backend != null && !closed) {
+            if (!enabled) {
+                backend.revokeExternalAccess();
+                if (flushRxNow) {
+                    flushPendingRx();
+                }
+            } else {
+                backend.enableExternalAccess();
+            }
         }
     }
 
@@ -685,6 +712,7 @@ public final class VirtioNetDevice implements MmioDevice, Closeable {
         nbt.setInteger(NBT_IRQ_STATUS, interruptStatus);
         nbt.setInteger(NBT_CFG_GEN, configGeneration);
         nbt.setByteArray(NBT_MAC, Arrays.copyOf(mac, 6));
+        nbt.setBoolean(NBT_LINK_UP, linkUp);
         for (int i = 0; i < NUM_QUEUES; i++) {
             queues[i].save(nbt, i);
         }
@@ -703,6 +731,7 @@ public final class VirtioNetDevice implements MmioDevice, Closeable {
         if (savedMac != null && savedMac.length == 6) {
             System.arraycopy(savedMac, 0, mac, 0, 6);
         }
+        linkUp = !nbt.hasKey(NBT_LINK_UP) || nbt.getBoolean(NBT_LINK_UP);
         for (int i = 0; i < NUM_QUEUES; i++) {
             queues[i].load(nbt, i);
         }

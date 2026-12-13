@@ -133,6 +133,7 @@ public final class GfxAccelDevice implements MmioDevice {
     private static final String NBT_FRAME_COUNT = "gfxFrames";
     private static final String NBT_HAS_PRESENTED = "gfxPresented";
     private static final String NBT_TURBO = "gfxTurbo";
+    private static final String NBT_HW_ENABLED = "gfxHwEn";
     private static final String NBT_IRQ_ENABLE = "gfxIrqEn";
     private static final String NBT_IRQ_STATUS = "gfxIrqSt";
     private static final String NBT_LAST_ERR = "gfxLastErr";
@@ -188,6 +189,7 @@ public final class GfxAccelDevice implements MmioDevice {
     private int lastPresentSkippedTiles;
     private boolean hasPresentedFrame;
     private volatile boolean turboMode = true;
+    private volatile boolean hardwareEnabled = true;
 
     // Hardware cursor overlay state
     private boolean cursorVisible;
@@ -347,6 +349,27 @@ public final class GfxAccelDevice implements MmioDevice {
 
     public void setTurboMode(boolean turbo) {
         this.turboMode = turbo;
+    }
+
+    /** Returns {@code true} when a physical {@code riscv_gpu} card is installed and enabling this accelerator. */
+    public boolean isHardwareEnabled() {
+        return hardwareEnabled;
+    }
+
+    /**
+     * Dynamically enables or disables hardware MMIO/presentation access when a Tier 3 Graphics
+     * Accelerator Card ({@code riscv_gpu}) is hot-inserted or hot-removed.
+     */
+    public synchronized void setHardwareEnabled(boolean enabled) {
+        if (this.hardwareEnabled == enabled) {
+            return;
+        }
+        this.hardwareEnabled = enabled;
+        if (!enabled) {
+            deactivatePresentation();
+            irqStatus = 0;
+            updateIrqLocked();
+        }
     }
 
     public synchronized boolean isCursorVisible() {
@@ -928,6 +951,9 @@ public final class GfxAccelDevice implements MmioDevice {
      * when enabled.
      */
     public synchronized PresentResult present(boolean vsync) {
+        if (!hardwareEnabled) {
+            return new PresentResult(frameCount, 0, 0);
+        }
         int flipped = 0;
         int skipped = 0;
         int txCount = this.tilesX;
@@ -1273,6 +1299,9 @@ public final class GfxAccelDevice implements MmioDevice {
 
     @Override
     public synchronized int read32(long offset) {
+        if (!hardwareEnabled) {
+            return 0;
+        }
         if (offset == REG_MAGIC) {
             return MAGIC_OCG1;
         }
@@ -1348,6 +1377,10 @@ public final class GfxAccelDevice implements MmioDevice {
 
     @Override
     public synchronized void write32(long offset, int value) {
+        if (!hardwareEnabled) {
+            lastError = ERR_INVALID_OP;
+            return;
+        }
         if (offset == REG_IRQ_ENABLE) {
             irqEnable = value & IRQ_PRESENT_DONE;
             return;
@@ -1428,6 +1461,7 @@ public final class GfxAccelDevice implements MmioDevice {
         nbt.setLong(NBT_FRAME_COUNT, frameCount);
         nbt.setBoolean(NBT_HAS_PRESENTED, hasPresentedFrame);
         nbt.setBoolean(NBT_TURBO, turboMode);
+        nbt.setBoolean(NBT_HW_ENABLED, hardwareEnabled);
         nbt.setInteger(NBT_IRQ_ENABLE, irqEnable);
         nbt.setInteger(NBT_IRQ_STATUS, irqStatus);
         nbt.setInteger(NBT_LAST_ERR, lastError);
@@ -1633,6 +1667,7 @@ public final class GfxAccelDevice implements MmioDevice {
         if (nbt.hasKey(NBT_TURBO)) {
             turboMode = nbt.getBoolean(NBT_TURBO);
         }
+        hardwareEnabled = !nbt.hasKey(NBT_HW_ENABLED) || nbt.getBoolean(NBT_HW_ENABLED);
         irqEnable = nbt.getInteger(NBT_IRQ_ENABLE) & IRQ_PRESENT_DONE;
         irqStatus = nbt.getInteger(NBT_IRQ_STATUS) & IRQ_PRESENT_DONE;
         lastError = nbt.getInteger(NBT_LAST_ERR);
