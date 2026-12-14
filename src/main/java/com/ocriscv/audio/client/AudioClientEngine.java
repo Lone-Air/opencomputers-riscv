@@ -42,6 +42,7 @@ import com.ocriscv.audio.AudioLocalBridge;
 import com.ocriscv.audio.AudioPackets;
 import com.ocriscv.audio.ImaAdpcmCodec;
 import com.ocriscv.audio.ItemHeadphones;
+import com.ocriscv.audio.ItemPortableSpeaker;
 import com.ocriscv.audio.NativeAudioBridge;
 import com.ocriscv.audio.PacketAudioStream;
 
@@ -371,13 +372,15 @@ public final class AudioClientEngine {
         }
         UUID hostUuid = pkt.getAudioNodeUuid();
         boolean isHeadphones = (pkt.mode == AudioPackets.MODE_HEADPHONES);
-        String key = buildStreamKey(hostUuid, pkt.mode, pkt.spkX, pkt.spkY, pkt.spkZ);
+        boolean isPortableSelf = (pkt.mode == AudioPackets.MODE_PORTABLE_SPEAKER)
+            && ((pkt.flags & AudioPackets.STREAM_FLAG_PORTABLE_SELF) != 0);
+        String key = buildStreamKey(hostUuid, pkt.mode, pkt.flags, pkt.spkX, pkt.spkY, pkt.spkZ);
 
         boolean isHardStop = (pkt.flags & AudioPackets.STREAM_FLAG_HARD_STOP) != 0;
         boolean isSilenceEnd = (pkt.flags & AudioPackets.STREAM_FLAG_SILENCE_END) != 0;
 
         if (isHardStop || (isSilenceEnd && pkt.maxRange <= 0.0f)) {
-            // Immediate hard stop: departed listener, unheld/unpowered headphones, or removed host (<= 8 ms mute)
+            // Immediate hard stop: departed listener, unheld/unpowered headphones/portable speaker, or removed host (<= 8 ms mute)
             if (isHeadphones) {
                 removeStreamsMatching(hostUuid, true);
             } else if (pkt.maxRange <= 0.0f) {
@@ -408,7 +411,7 @@ public final class AudioClientEngine {
 
         ClientStream stream = STREAMS.get(key);
         if (stream == null) {
-            stream = new ClientStream(key, hostUuid, isHeadphones, pkt.spkX, pkt.spkY, pkt.spkZ);
+            stream = new ClientStream(key, hostUuid, isHeadphones, isPortableSelf, pkt.spkX, pkt.spkY, pkt.spkZ);
             ClientStream race = STREAMS.putIfAbsent(key, stream);
             if (race != null) {
                 stream = race;
@@ -417,7 +420,14 @@ public final class AudioClientEngine {
         if (!stream.updateFromPacket(pkt)) {
             // Pump thread just closed this stream on drain/timeout; atomically replace with a fresh stream.
             STREAMS.remove(key, stream);
-            ClientStream fresh = new ClientStream(key, hostUuid, isHeadphones, pkt.spkX, pkt.spkY, pkt.spkZ);
+            ClientStream fresh = new ClientStream(
+                key,
+                hostUuid,
+                isHeadphones,
+                isPortableSelf,
+                pkt.spkX,
+                pkt.spkY,
+                pkt.spkZ);
             ClientStream race = STREAMS.putIfAbsent(key, fresh);
             ClientStream target = (race != null) ? race : fresh;
             target.updateFromPacket(pkt);
@@ -476,10 +486,15 @@ public final class AudioClientEngine {
 
     /** Test helper: returns whether the identified client stream is currently in graceful draining state. */
     public static boolean isStreamDrainingForTest(UUID hostUuid, byte mode, int spkX, int spkY, int spkZ) {
+        return isStreamDrainingForTest(hostUuid, mode, (byte) 0, spkX, spkY, spkZ);
+    }
+
+    /** Test helper: returns whether the identified client stream (with flags) is currently draining. */
+    public static boolean isStreamDrainingForTest(UUID hostUuid, byte mode, byte flags, int spkX, int spkY, int spkZ) {
         if (hostUuid == null) {
             return false;
         }
-        ClientStream s = STREAMS.get(buildStreamKey(hostUuid, mode, spkX, spkY, spkZ));
+        ClientStream s = STREAMS.get(buildStreamKey(hostUuid, mode, flags, spkX, spkY, spkZ));
         return s != null && s.draining;
     }
 
@@ -513,9 +528,15 @@ public final class AudioClientEngine {
         }
     }
 
-    private static String buildStreamKey(UUID hostUuid, byte mode, int x, int y, int z) {
+    private static String buildStreamKey(UUID hostUuid, byte mode, byte flags, int x, int y, int z) {
         if (mode == AudioPackets.MODE_HEADPHONES) {
             return "hp:" + hostUuid.toString();
+        }
+        if (mode == AudioPackets.MODE_PORTABLE_SPEAKER) {
+            if ((flags & AudioPackets.STREAM_FLAG_PORTABLE_SELF) != 0) {
+                return "pspk_self:" + hostUuid.toString();
+            }
+            return "pspk:" + hostUuid.toString();
         }
         return "spk:" + hostUuid.toString() + ":" + x + "," + y + "," + z;
     }
@@ -537,33 +558,35 @@ public final class AudioClientEngine {
             return;
         }
 
-        // Strict local client check: if player stopped holding an active paired Headphones/Headset,
-        // or walked outside the configured wireless distance / into another dimension, halt
-        // headphone playback immediately (<= 8 ms).
+        // Strict local client check: if player stopped holding/wearing an active paired
+        // Headphones/Headset (hand, Helmet slot, or Baubles), or walked outside the configured
+        // wireless distance / into another dimension, halt headphone playback immediately (<= 8 ms).
+        double maxHpRange = OcRiscVConfig.getAudioHeadphoneRangeClamped();
         UUID heldActiveHost = null;
-        ItemStack held = player.getHeldItem();
-        if (ItemHeadphones.isActivePlaybackEligible(held)
+        ItemStack activeHp = ItemHeadphones.findActiveHeadphones(player);
+        if (ItemHeadphones.isActivePlaybackEligible(activeHp)
             && ItemHeadphones.isWithinWirelessRange(
-                held,
+                activeHp,
                 player.dimension,
                 player.posX,
                 player.posY,
                 player.posZ,
-                OcRiscVConfig.getAudioHeadphoneRangeClamped())) {
-            heldActiveHost = ItemHeadphones.getBoundNodeUuid(held);
+                maxHpRange)) {
+            heldActiveHost = ItemHeadphones.getBoundNodeUuid(activeHp);
         }
 
         Object threadSync = getPaulscodeThreadSync();
         if (threadSync != null) {
             synchronized (threadSync) {
-                pumpAllStreamsUnderAlLocks(mc, player, heldActiveHost);
+                pumpAllStreamsUnderAlLocks(mc, player, heldActiveHost, maxHpRange);
             }
         } else {
-            pumpAllStreamsUnderAlLocks(mc, player, heldActiveHost);
+            pumpAllStreamsUnderAlLocks(mc, player, heldActiveHost, maxHpRange);
         }
     }
 
-    private static void pumpAllStreamsUnderAlLocks(Minecraft mc, EntityPlayer player, UUID heldActiveHost) {
+    private static void pumpAllStreamsUnderAlLocks(Minecraft mc, EntityPlayer player, UUID heldActiveHost,
+        double maxHpRange) {
         long curCtxHandle = probeCurrentOpenAlContextHandleLocked();
         boolean alOk = (curCtxHandle != 0L);
         int reloadEpoch = CONTEXT_RELOAD_EPOCH.get();
@@ -600,6 +623,10 @@ public final class AudioClientEngine {
             if (!expired && s.headphoneMode && (heldActiveHost == null || !heldActiveHost.equals(s.hostUuid))) {
                 expired = true;
             }
+            if (!expired && s.portableSelf
+                && !ItemPortableSpeaker.hasActivePortableSpeakerForHostInRange(player, s.hostUuid, maxHpRange)) {
+                expired = true;
+            }
             if (expired) {
                 it.remove();
                 s.dispose(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, s));
@@ -618,10 +645,14 @@ public final class AudioClientEngine {
                     s.dropStaleOpenAlIdsAndStop(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, s));
                     continue;
                 }
-                double dx = px - (s.spkX + 0.5D);
-                double dy = py - (s.spkY + 0.5D);
-                double dz = pz - (s.spkZ + 0.5D);
-                s.lastDistSq = dx * dx + dy * dy + dz * dz;
+                if (s.portableSelf) {
+                    s.lastDistSq = 0.0D;
+                } else {
+                    double dx = px - (s.spkX + 0.5D);
+                    double dy = py - (s.spkY + 0.5D);
+                    double dz = pz - (s.spkZ + 0.5D);
+                    s.lastDistSq = dx * dx + dy * dy + dz * dz;
+                }
                 activeSpeakers.add(s);
             }
         }
@@ -665,8 +696,7 @@ public final class AudioClientEngine {
         }
         for (int i = 0; i < activeSpeakers.size(); i++) {
             ClientStream spk = activeSpeakers.get(i);
-            float dist = (float) Math.sqrt(spk.lastDistSq);
-            float att = computeSpeakerAttenuation(dist, spk.maxRange);
+            float att = spk.portableSelf ? 1.0f : computeSpeakerAttenuation((float) Math.sqrt(spk.lastDistSq), spk.maxRange);
             float gain = (masterVol <= 0.0f) ? 0.0f : clamp01(blockVol * spk.volume * att);
             boolean drainDone = spk.pumpOpenAl(curCtxHandle, reloadEpoch, gain, spk.spkX + 0.5f, spk.spkY + 0.5f,
                 spk.spkZ + 0.5f);
@@ -773,10 +803,11 @@ public final class AudioClientEngine {
         final String key;
         final UUID hostUuid;
         final boolean headphoneMode;
-        final int spkX;
-        final int spkY;
-        final int spkZ;
-        final int outChannels; // 2 for Headphones, 1 for 3D Speaker
+        final boolean portableSelf;
+        volatile int spkX;
+        volatile int spkY;
+        volatile int spkZ;
+        final int outChannels; // 2 for Headphones, 1 for 3D Speaker / Portable Speaker
 
         volatile float maxRange = 24.0f;
         volatile float volume = 1.0f;
@@ -808,10 +839,12 @@ public final class AudioClientEngine {
         private final ByteBuffer uploadBuf;
         private final IntBuffer singleIntBuf = allocateDirectIntBuffer(1);
 
-        ClientStream(String key, UUID hostUuid, boolean headphoneMode, int spkX, int spkY, int spkZ) {
+        ClientStream(String key, UUID hostUuid, boolean headphoneMode, boolean portableSelf, int spkX, int spkY,
+            int spkZ) {
             this.key = key;
             this.hostUuid = hostUuid;
             this.headphoneMode = headphoneMode;
+            this.portableSelf = portableSelf;
             this.spkX = spkX;
             this.spkY = spkY;
             this.spkZ = spkZ;
@@ -860,6 +893,9 @@ public final class AudioClientEngine {
                 this.draining = false;
                 this.drainStartNanos = 0L;
                 this.lastActivityNanos = System.nanoTime();
+                this.spkX = pkt.spkX;
+                this.spkY = pkt.spkY;
+                this.spkZ = pkt.spkZ;
                 this.maxRange = (pkt.maxRange > 0.0f) ? pkt.maxRange : 24.0f;
                 this.volume = Math.max(0.0f, Math.min(2.0f, pkt.volume));
                 boolean isLocal = (pkt.flags & AudioPackets.STREAM_FLAG_LOCAL_DIRECT) != 0
@@ -1067,15 +1103,16 @@ public final class AudioClientEngine {
                 boundReloadEpoch = reloadEpoch;
                 startedPlaying = false;
 
+                boolean relativeToListener = headphoneMode || portableSelf;
                 AL10.alSourcef(alSource, AL10.AL_PITCH, 1.0f);
                 AL10.alSourcef(alSource, AL10.AL_ROLLOFF_FACTOR, 0.0f);
                 AL10.alSourcei(alSource, AL10.AL_LOOPING, AL10.AL_FALSE);
-                AL10.alSourcei(alSource, AL10.AL_SOURCE_RELATIVE, headphoneMode ? AL10.AL_TRUE : AL10.AL_FALSE);
+                AL10.alSourcei(alSource, AL10.AL_SOURCE_RELATIVE, relativeToListener ? AL10.AL_TRUE : AL10.AL_FALSE);
             }
 
             // 4. Update gain & spatial coordinates
             AL10.alSourcef(alSource, AL10.AL_GAIN, gain);
-            if (headphoneMode) {
+            if (headphoneMode || portableSelf) {
                 AL10.alSource3f(alSource, AL10.AL_POSITION, 0.0f, 0.0f, 0.0f);
             } else {
                 AL10.alSource3f(alSource, AL10.AL_POSITION, x, y, z);

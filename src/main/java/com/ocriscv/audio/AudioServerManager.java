@@ -2,6 +2,7 @@ package com.ocriscv.audio;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -13,11 +14,13 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.item.ItemStack;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.EnumChatFormatting;
+import net.minecraft.util.MathHelper;
 
 import com.ocriscv.OcRiscVConfig;
 
@@ -74,6 +77,7 @@ public final class AudioServerManager {
         public volatile UUID authorizedHeadsetHostUuid;
         public volatile boolean localDirect;
         public volatile boolean outOfRangeNotified;
+        public volatile boolean portableOutOfRangeNotified;
 
         // Per-player rate limiter (<= 60 pkt/s)
         private long rateWindowStartNanos;
@@ -200,8 +204,10 @@ public final class AudioServerManager {
         boolean localDownlinkAttached;
         final Set<UUID> activeRemoteHeadphoneListeners = new HashSet<UUID>();
         final Set<SpeakerListenKey> activeRemoteSpeakerListeners = new HashSet<SpeakerListenKey>();
+        final Set<PortableListenKey> activeRemotePortableListeners = new HashSet<PortableListenKey>();
         final Set<UUID> activeLocalHeadphoneListeners = new HashSet<UUID>();
         final Set<SpeakerListenKey> activeLocalSpeakerListeners = new HashSet<SpeakerListenKey>();
+        final Set<PortableListenKey> activeLocalPortableListeners = new HashSet<PortableListenKey>();
 
         // Reusable per-tick buffers (server thread only)
         final short[][] drainedStereo = new short[MAX_DRAIN_FRAMES_PER_TICK][FRAME_SAMPLES * 2];
@@ -443,6 +449,222 @@ public final class AudioServerManager {
         return null;
     }
 
+    /** Active in-range carrier of a hands-free Portable Speaker for a specific VM audio host. */
+    public static final class PortableSpeakerCarrier {
+
+        public final UUID carrierUuid;
+        public final int dimId;
+        public final double posX;
+        public final double posY;
+        public final double posZ;
+        public final int blockX;
+        public final int blockY;
+        public final int blockZ;
+
+        public PortableSpeakerCarrier(UUID carrierUuid, int dimId, double posX, double posY, double posZ) {
+            this.carrierUuid = carrierUuid;
+            this.dimId = dimId;
+            this.posX = posX;
+            this.posY = posY;
+            this.posZ = posZ;
+            this.blockX = MathHelper.floor_double(posX);
+            this.blockY = MathHelper.floor_double(posY + 1.0D);
+            this.blockZ = MathHelper.floor_double(posZ);
+        }
+    }
+
+    /** Resolved Portable Speaker playback target for a single listener on a given tick. */
+    public static final class PortableBroadcastRecipient {
+
+        public final int x;
+        public final int y;
+        public final int z;
+        public final float maxRange;
+        public final float volume;
+        public final boolean selfCarrier;
+
+        public PortableBroadcastRecipient(int x, int y, int z, float maxRange, float volume, boolean selfCarrier) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.maxRange = maxRange;
+            this.volume = volume;
+            this.selfCarrier = selfCarrier;
+        }
+    }
+
+    /**
+     * Evaluates whether a carrier with an active paired Portable Speaker is within the configured
+     * wireless range and same dimension as their paired host (preferring live registered host
+     * coordinates and falling back to ItemStack NBT coordinates if unregistered).
+     */
+    public static boolean isPlayerWithinPortableSpeakerRange(ItemStack speakerStack, int playerDim, double px,
+        double py, double pz, RegisteredAudioHost registeredHost, double maxRange) {
+        if (!ItemPortableSpeaker.isActivePlaybackEligible(speakerStack) || Double.isNaN(maxRange)
+            || maxRange <= 0.0D) {
+            return false;
+        }
+        if (registeredHost != null) {
+            if (playerDim != registeredHost.dimId) {
+                return false;
+            }
+            double dx = px - registeredHost.hostX;
+            double dy = py - registeredHost.hostY;
+            double dz = pz - registeredHost.hostZ;
+            return (dx * dx + dy * dy + dz * dz) <= (maxRange * maxRange);
+        }
+        return ItemPortableSpeaker.isWithinWirelessRange(speakerStack, playerDim, px, py, pz, maxRange);
+    }
+
+    /**
+     * Evaluates Portable Speaker wireless range for one player across all active carried/Baubles
+     * Portable Speakers, managing debounced out-of-range warnings and immediate
+     * {@code STREAM_FLAG_SILENCE_END | STREAM_FLAG_HARD_STOP} cutoff on range/dimension exit.
+     *
+     * @return list of active in-range registered host UUIDs carried by this player
+     */
+    static List<UUID> evaluatePlayerPortableSpeakerRanges(UUID pid, EntityPlayerMP player, PlayerAudioSession session,
+        List<ItemStack> activeSpeakers, int playerDim, double px, double py, double pz, double maxRange) {
+        if (activeSpeakers == null || activeSpeakers.isEmpty()) {
+            if (session != null) {
+                session.portableOutOfRangeNotified = false;
+            }
+            return Collections.emptyList();
+        }
+        List<UUID> inRangeRegisteredHosts = null;
+        List<UUID> outOfRangeHosts = null;
+        for (int i = 0; i < activeSpeakers.size(); i++) {
+            ItemStack stack = activeSpeakers.get(i);
+            if (!ItemPortableSpeaker.isActivePlaybackEligible(stack)) {
+                continue;
+            }
+            UUID bound = ItemPortableSpeaker.getBoundNodeUuid(stack);
+            if (bound == null) {
+                continue;
+            }
+            RegisteredAudioHost host = HOSTS.get(bound);
+            if (isPlayerWithinPortableSpeakerRange(stack, playerDim, px, py, pz, host, maxRange)) {
+                if (host != null) {
+                    if (inRangeRegisteredHosts == null) {
+                        inRangeRegisteredHosts = new ArrayList<UUID>(2);
+                    }
+                    inRangeRegisteredHosts.add(bound);
+                }
+            } else {
+                if (outOfRangeHosts == null) {
+                    outOfRangeHosts = new ArrayList<UUID>(2);
+                }
+                outOfRangeHosts.add(bound);
+            }
+        }
+        if (outOfRangeHosts == null || outOfRangeHosts.isEmpty()) {
+            if (session != null) {
+                session.portableOutOfRangeNotified = false;
+            }
+        } else if (session != null && !session.portableOutOfRangeNotified) {
+            session.portableOutOfRangeNotified = true;
+            ChatComponentTranslation warn = new ChatComponentTranslation(
+                "chat.ocriscv.portable_speaker.out_of_range",
+                Integer.valueOf((int) Math.round(maxRange)));
+            warn.getChatStyle()
+                .setColor(EnumChatFormatting.GOLD);
+            TestChatSink chatSink = testChatSink;
+            if (chatSink != null) {
+                chatSink.onChat(pid, warn);
+            } else if (player != null) {
+                player.addChatMessage(warn);
+            }
+            if (player != null || testPacketSink != null) {
+                byte hardStopFlags = (byte) (AudioPackets.STREAM_FLAG_SILENCE_END | AudioPackets.STREAM_FLAG_HARD_STOP
+                    | AudioPackets.STREAM_FLAG_PORTABLE_SELF);
+                for (int i = 0; i < outOfRangeHosts.size(); i++) {
+                    UUID bound = outOfRangeHosts.get(i);
+                    RegisteredAudioHost host = HOSTS.get(bound);
+                    int epoch = (host != null) ? host.streamEpoch.get() : 0;
+                    int seq = (host != null) ? host.playbackSeq.get() : 0;
+                    sendPacketToPlayer(
+                        pid,
+                        player,
+                        new PacketAudioStream(
+                            bound,
+                            AudioPackets.MODE_PORTABLE_SPEAKER,
+                            0,
+                            0,
+                            0,
+                            1.0f,
+                            0.0f,
+                            epoch,
+                            seq,
+                            AudioPackets.CODEC_PCM,
+                            (byte) 1,
+                            AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                            hardStopFlags,
+                            null));
+                }
+            }
+        }
+        return (inRangeRegisteredHosts != null) ? inRangeRegisteredHosts : Collections.<UUID>emptyList();
+    }
+
+    /**
+     * Resolves whether {@code listenerUuid} should hear a Portable Speaker broadcasting
+     * {@code hostUuid} from any carrier in {@code carriers}, enforcing Anti-Double-Echo against
+     * active Headphones for the same host and 3D {@code PORTABLE_SPEAKER_HEAR_RANGE + 4} culling.
+     */
+    public static PortableBroadcastRecipient resolvePortableSpeakerRecipientForListener(UUID hostUuid,
+        UUID listenerUuid, UUID listenerActiveHpHost, int listenerDim, double lx, double ly, double lz,
+        List<PortableSpeakerCarrier> carriers) {
+        if (hostUuid == null || listenerUuid == null || carriers == null || carriers.isEmpty()) {
+            return null;
+        }
+        if (shouldSuppressSpeakerForPlayer(hostUuid, listenerActiveHpHost)) {
+            return null;
+        }
+        // 1. If the listener themselves is carrying an active in-range Portable Speaker for this host,
+        //    play smoothly as self-carrier (zero jitter, no double echo from other carriers).
+        for (int i = 0; i < carriers.size(); i++) {
+            PortableSpeakerCarrier c = carriers.get(i);
+            if (c != null && listenerUuid.equals(c.carrierUuid)) {
+                return new PortableBroadcastRecipient(
+                    c.blockX,
+                    c.blockY,
+                    c.blockZ,
+                    ItemPortableSpeaker.PORTABLE_SPEAKER_HEAR_RANGE,
+                    1.0f,
+                    true);
+            }
+        }
+        // 2. Otherwise pick the nearest active carrier in the same dimension within 16 + 4 blocks.
+        double maxHear = ItemPortableSpeaker.PORTABLE_SPEAKER_HEAR_RANGE + 4.0D;
+        double maxHearSq = maxHear * maxHear;
+        PortableSpeakerCarrier nearest = null;
+        double nearestDistSq = Double.MAX_VALUE;
+        for (int i = 0; i < carriers.size(); i++) {
+            PortableSpeakerCarrier c = carriers.get(i);
+            if (c == null || c.dimId != listenerDim) {
+                continue;
+            }
+            double dx = lx - c.posX;
+            double dy = ly - (c.posY + 1.0D);
+            double dz = lz - c.posZ;
+            double distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq <= maxHearSq && distSq < nearestDistSq) {
+                nearestDistSq = distSq;
+                nearest = c;
+            }
+        }
+        if (nearest == null) {
+            return null;
+        }
+        return new PortableBroadcastRecipient(
+            nearest.blockX,
+            nearest.blockY,
+            nearest.blockZ,
+            ItemPortableSpeaker.PORTABLE_SPEAKER_HEAR_RANGE,
+            1.0f,
+            false);
+    }
+
     /**
      * Smooth soft-knee limiter mapping normalized audio {@code x} (where {@code 1.0f} = full scale
      * 32767) linearly for {@code |x| <= 0.85f} and softly compressing via {@code tanh} above
@@ -539,24 +761,40 @@ public final class AudioServerManager {
         session.localDirect = isLocalDirectPlayer(player);
 
         if ((flags & AudioPackets.CLIENT_FLAG_TOGGLE_HEADSET_MIC) != 0) {
-            ItemStack held = player.getHeldItem();
-            if (!ItemHeadphones.isAnyHeadphones(held)) {
-                return;
-            }
-            if (!ItemHeadphones.hasBoomMic(held)) {
-                ItemHeadphones.setMicOn(held, false);
-                player.addChatMessage(new ChatComponentTranslation("chat.ocriscv.audio.no_mic"));
-                return;
-            }
-            if (!ItemHeadphones.isPowerOn(held)) {
-                player.addChatMessage(new ChatComponentTranslation("chat.ocriscv.audio.power_required"));
-                return;
-            }
-            boolean next = !ItemHeadphones.isMicOn(held);
-            ItemHeadphones.setMicOn(held, next);
-            player.addChatMessage(
-                new ChatComponentTranslation(next ? "chat.ocriscv.audio.mic_on" : "chat.ocriscv.audio.mic_off"));
+            handleToggleHeadsetMicAction(player);
         }
+    }
+
+    /**
+     * Authoritatively toggles Headset boom microphone for a player whose Headset is held in hand,
+     * worn in the Helmet armor slot, or equipped in a Baubles / Baubles-Expanded slot, and syncs
+     * the updated NBT back cleanly.
+     */
+    static boolean handleToggleHeadsetMicAction(EntityPlayer player) {
+        if (player == null) {
+            return false;
+        }
+        ItemHeadphones.LocatedHeadphones located = ItemHeadphones.locatePrimaryToggleableHeadphones(player);
+        if (located == null || !ItemHeadphones.isAnyHeadphones(located.stack)) {
+            return false;
+        }
+        ItemStack target = located.stack;
+        if (!ItemHeadphones.hasBoomMic(target)) {
+            ItemHeadphones.setMicOn(target, false);
+            located.syncIfNeeded(player);
+            player.addChatMessage(new ChatComponentTranslation("chat.ocriscv.audio.no_mic"));
+            return false;
+        }
+        if (!ItemHeadphones.isPowerOn(target)) {
+            player.addChatMessage(new ChatComponentTranslation("chat.ocriscv.audio.power_required"));
+            return false;
+        }
+        boolean next = !ItemHeadphones.isMicOn(target);
+        ItemHeadphones.setMicOn(target, next);
+        located.syncIfNeeded(player);
+        player.addChatMessage(
+            new ChatComponentTranslation(next ? "chat.ocriscv.audio.mic_on" : "chat.ocriscv.audio.mic_off"));
+        return true;
     }
 
     /**
@@ -669,13 +907,24 @@ public final class AudioServerManager {
                     continue;
                 }
                 UUID pid = p.getUniqueID();
-                ItemStack held = p.getHeldItem();
+                ItemStack activeHp = ItemHeadphones.findActiveHeadphones(p);
+                List<ItemStack> activePortable = ItemPortableSpeaker.findActivePortableSpeakers(p);
                 PlayerAudioSession s = SESSIONS.get(pid);
-                if (s == null && ItemHeadphones.isActivePlaybackEligible(held)) {
+                if (s == null && (ItemHeadphones.isActivePlaybackEligible(activeHp) || !activePortable.isEmpty())) {
                     s = getOrCreateSession(pid);
                 }
                 if (s != null) {
-                    evaluatePlayerHeadphoneRange(pid, p, s, held, p.dimension, p.posX, p.posY, p.posZ, maxHpRange);
+                    evaluatePlayerHeadphoneRange(pid, p, s, activeHp, p.dimension, p.posX, p.posY, p.posZ, maxHpRange);
+                    evaluatePlayerPortableSpeakerRanges(
+                        pid,
+                        p,
+                        s,
+                        activePortable,
+                        p.dimension,
+                        p.posX,
+                        p.posY,
+                        p.posZ,
+                        maxHpRange);
                     s.authorizedHeadsetMic = false;
                     s.authorizedRoomMic = false;
                     s.authorizedHeadsetHostUuid = null;
@@ -685,10 +934,11 @@ public final class AudioServerManager {
             return;
         }
 
-        // 2. Evaluate strict hand-active headphone & headset boom-mic eligibility for every online player
+        // 2. Evaluate active headphone/headset (held, Helmet slot, or Baubles) & hands-free Portable Speaker eligibility
         Map<UUID, UUID> playerActiveHpHost = new HashMap<UUID, UUID>();
         Map<UUID, Boolean> playerActiveHeadsetMic = new HashMap<UUID, Boolean>();
         Map<UUID, EntityPlayerMP> playerById = new HashMap<UUID, EntityPlayerMP>();
+        Map<UUID, List<PortableSpeakerCarrier>> portableCarriersByHost = new HashMap<UUID, List<PortableSpeakerCarrier>>();
         for (RegisteredAudioHost host : HOSTS.values()) {
             host.pairedHeadphoneCount.set(0);
         }
@@ -703,12 +953,12 @@ public final class AudioServerManager {
             PlayerAudioSession session = getOrCreateSession(pid);
             session.localDirect = isLocalDirectPlayer(p);
 
-            ItemStack held = p.getHeldItem();
+            ItemStack activeHp = ItemHeadphones.findActiveHeadphones(p);
             UUID activeHostId = evaluatePlayerHeadphoneRange(
                 pid,
                 p,
                 session,
-                held,
+                activeHp,
                 p.dimension,
                 p.posX,
                 p.posY,
@@ -720,7 +970,7 @@ public final class AudioServerManager {
                 if (host != null) {
                     host.pairedHeadphoneCount.incrementAndGet();
                 }
-                if (ItemHeadphones.isActiveMicCaptureEligible(held)) {
+                if (ItemHeadphones.isActiveMicCaptureEligible(activeHp)) {
                     headsetMic = true;
                 }
             }
@@ -733,6 +983,30 @@ public final class AudioServerManager {
             session.authorizedHeadsetHostUuid = activeHostId;
             session.authorizedHeadsetMic = false;
             session.authorizedRoomMic = false;
+
+            List<ItemStack> activePortable = ItemPortableSpeaker.findActivePortableSpeakers(p);
+            List<UUID> inRangePortableHosts = evaluatePlayerPortableSpeakerRanges(
+                pid,
+                p,
+                session,
+                activePortable,
+                p.dimension,
+                p.posX,
+                p.posY,
+                p.posZ,
+                maxHpRange);
+            if (!inRangePortableHosts.isEmpty()) {
+                PortableSpeakerCarrier carrier = new PortableSpeakerCarrier(pid, p.dimension, p.posX, p.posY, p.posZ);
+                for (int k = 0; k < inRangePortableHosts.size(); k++) {
+                    UUID hostId = inRangePortableHosts.get(k);
+                    List<PortableSpeakerCarrier> list = portableCarriersByHost.get(hostId);
+                    if (list == null) {
+                        list = new ArrayList<PortableSpeakerCarrier>(2);
+                        portableCarriersByHost.put(hostId, list);
+                    }
+                    list.add(carrier);
+                }
+            }
         }
 
         // 3. Process Downlink Playback for each registered host (Direct SP + Encode-Once MP Fan-Out + DTX)
@@ -740,7 +1014,12 @@ public final class AudioServerManager {
             if (host == null || host.channel.isClosed()) {
                 continue;
             }
-            tickHostPlayback(host, players, playerActiveHpHost, playerById);
+            tickHostPlayback(
+                host,
+                players,
+                playerActiveHpHost,
+                portableCarriersByHost.get(host.audioNodeUuid),
+                playerById);
         }
 
         // 4. Determine capture authorization & send lightweight PacketAudioMicControl beacons
@@ -898,7 +1177,8 @@ public final class AudioServerManager {
     }
 
     private static void tickHostPlayback(RegisteredAudioHost host, List<EntityPlayerMP> players,
-        Map<UUID, UUID> playerActiveHpHost, Map<UUID, EntityPlayerMP> playerById) {
+        Map<UUID, UUID> playerActiveHpHost, List<PortableSpeakerCarrier> portableCarriers,
+        Map<UUID, EntityPlayerMP> playerById) {
         AudioHostChannel ch = host.channel;
         boolean playingNow = (ch.isPlaybackActive() && !ch.isPlaybackDtxIdle())
             || (ch.availablePlaybackFrames() > 0 && !ch.isPlaybackDtxIdle());
@@ -912,7 +1192,7 @@ public final class AudioServerManager {
             }
         }
 
-        // Classify current listeners: local direct vs remote stereo (Headphones) vs remote mono (Speakers)
+        // Classify current listeners: local direct vs remote stereo (Headphones) vs remote mono (Speakers & Portable Speakers)
         List<EntityPlayerMP> remoteHpOpus = null;
         List<EntityPlayerMP> remoteHpAdpcm = null;
         List<SpeakerListenerTarget> remoteSpkOpus = null;
@@ -921,8 +1201,10 @@ public final class AudioServerManager {
 
         Set<UUID> currentRemoteHpIds = new HashSet<UUID>();
         Set<SpeakerListenKey> currentRemoteSpkKeys = new HashSet<SpeakerListenKey>();
+        Set<PortableListenKey> currentRemotePortableKeys = new HashSet<PortableListenKey>();
         Set<UUID> currentLocalHpIds = new HashSet<UUID>();
         Set<SpeakerListenKey> currentLocalSpkKeys = new HashSet<SpeakerListenKey>();
+        Set<PortableListenKey> currentLocalPortableKeys = new HashSet<PortableListenKey>();
 
         for (int i = 0; i < players.size(); i++) {
             EntityPlayerMP p = players.get(i);
@@ -940,7 +1222,7 @@ public final class AudioServerManager {
                         localTargets = new ArrayList<LocalDirectTarget>();
                     }
                     localTargets
-                        .add(new LocalDirectTarget(pid, p, AudioPackets.MODE_HEADPHONES, 0, 0, 0, 64.0f, 1.0f));
+                        .add(new LocalDirectTarget(pid, p, AudioPackets.MODE_HEADPHONES, 0, 0, 0, 64.0f, 1.0f, (byte) 0));
                 } else {
                     currentRemoteHpIds.add(pid);
                     if (s.opusCapable && NativeAudioBridge.isOpusAvailable()) {
@@ -955,7 +1237,7 @@ public final class AudioServerManager {
                         remoteHpAdpcm.add(p);
                     }
                 }
-                continue; // Anti-Double-Echo: NEVER also send Speaker playback from this same host!
+                continue; // Anti-Double-Echo: NEVER also send Speaker or Portable Speaker playback from this same host!
             }
 
             // Not listening via Headphones to this host -> check connected unmuted Speakers
@@ -988,10 +1270,77 @@ public final class AudioServerManager {
                                 spk.yCoord,
                                 spk.zCoord,
                                 spk.getMaxRange(),
-                                spk.getVolume()));
+                                spk.getVolume(),
+                                (byte) 0));
                     } else {
                         currentRemoteSpkKeys.add(spkKey);
-                        SpeakerListenerTarget target = new SpeakerListenerTarget(p, spk);
+                        SpeakerListenerTarget target = new SpeakerListenerTarget(
+                            pid,
+                            p,
+                            AudioPackets.MODE_SPEAKER,
+                            spk.xCoord,
+                            spk.yCoord,
+                            spk.zCoord,
+                            spk.getMaxRange(),
+                            spk.getVolume(),
+                            (byte) 0);
+                        if (s.opusCapable && NativeAudioBridge.isOpusAvailable()) {
+                            if (remoteSpkOpus == null) {
+                                remoteSpkOpus = new ArrayList<SpeakerListenerTarget>();
+                            }
+                            remoteSpkOpus.add(target);
+                        } else {
+                            if (remoteSpkAdpcm == null) {
+                                remoteSpkAdpcm = new ArrayList<SpeakerListenerTarget>();
+                            }
+                            remoteSpkAdpcm.add(target);
+                        }
+                    }
+                }
+            }
+
+            // Check hands-free Portable Speakers carried by this player or nearby players within 16 + 4 blocks
+            if (portableCarriers != null && !portableCarriers.isEmpty()) {
+                PortableBroadcastRecipient portable = resolvePortableSpeakerRecipientForListener(
+                    host.audioNodeUuid,
+                    pid,
+                    activeHpHost,
+                    p.dimension,
+                    p.posX,
+                    p.posY,
+                    p.posZ,
+                    portableCarriers);
+                if (portable != null) {
+                    byte extraFlags = portable.selfCarrier ? AudioPackets.STREAM_FLAG_PORTABLE_SELF : (byte) 0;
+                    PortableListenKey pKey = new PortableListenKey(pid, portable.selfCarrier);
+                    if (s.localDirect) {
+                        currentLocalPortableKeys.add(pKey);
+                        if (localTargets == null) {
+                            localTargets = new ArrayList<LocalDirectTarget>();
+                        }
+                        localTargets.add(
+                            new LocalDirectTarget(
+                                pid,
+                                p,
+                                AudioPackets.MODE_PORTABLE_SPEAKER,
+                                portable.x,
+                                portable.y,
+                                portable.z,
+                                portable.maxRange,
+                                portable.volume,
+                                extraFlags));
+                    } else {
+                        currentRemotePortableKeys.add(pKey);
+                        SpeakerListenerTarget target = new SpeakerListenerTarget(
+                            pid,
+                            p,
+                            AudioPackets.MODE_PORTABLE_SPEAKER,
+                            portable.x,
+                            portable.y,
+                            portable.z,
+                            portable.maxRange,
+                            portable.volume,
+                            extraFlags);
                         if (s.opusCapable && NativeAudioBridge.isOpusAvailable()) {
                             if (remoteSpkOpus == null) {
                                 remoteSpkOpus = new ArrayList<SpeakerListenerTarget>();
@@ -1018,8 +1367,10 @@ public final class AudioServerManager {
             remoteSpkAdpcm,
             currentRemoteHpIds,
             currentRemoteSpkKeys,
+            currentRemotePortableKeys,
             currentLocalHpIds,
             currentLocalSpkKeys,
+            currentLocalPortableKeys,
             playerById);
     }
 
@@ -1030,17 +1381,37 @@ public final class AudioServerManager {
      */
     static void tickHostPlaybackLocalForTest(RegisteredAudioHost host, UUID localPlayerUuid, byte mode, int x, int y,
         int z, float maxRange, float volume, boolean listenerPresent) {
+        tickHostPlaybackLocalForTest(
+            host,
+            localPlayerUuid,
+            mode,
+            (byte) 0,
+            x,
+            y,
+            z,
+            maxRange,
+            volume,
+            listenerPresent);
+    }
+
+    static void tickHostPlaybackLocalForTest(RegisteredAudioHost host, UUID localPlayerUuid, byte mode, byte extraFlags,
+        int x, int y, int z, float maxRange, float volume, boolean listenerPresent) {
         AudioHostChannel ch = host.channel;
         boolean playingNow = (ch.isPlaybackActive() && !ch.isPlaybackDtxIdle())
             || (ch.availablePlaybackFrames() > 0 && !ch.isPlaybackDtxIdle());
         List<LocalDirectTarget> localTargets = null;
         Set<UUID> currentLocalHpIds = new HashSet<UUID>();
         Set<SpeakerListenKey> currentLocalSpkKeys = new HashSet<SpeakerListenKey>();
+        Set<PortableListenKey> currentLocalPortableKeys = new HashSet<PortableListenKey>();
         if (listenerPresent && localPlayerUuid != null) {
             localTargets = new ArrayList<LocalDirectTarget>(1);
-            localTargets.add(new LocalDirectTarget(localPlayerUuid, null, mode, x, y, z, maxRange, volume));
+            localTargets
+                .add(new LocalDirectTarget(localPlayerUuid, null, mode, x, y, z, maxRange, volume, extraFlags));
             if (mode == AudioPackets.MODE_HEADPHONES) {
                 currentLocalHpIds.add(localPlayerUuid);
+            } else if (mode == AudioPackets.MODE_PORTABLE_SPEAKER) {
+                boolean self = (extraFlags & AudioPackets.STREAM_FLAG_PORTABLE_SELF) != 0;
+                currentLocalPortableKeys.add(new PortableListenKey(localPlayerUuid, self));
             } else {
                 currentLocalSpkKeys.add(new SpeakerListenKey(localPlayerUuid, x, y, z));
             }
@@ -1055,23 +1426,29 @@ public final class AudioServerManager {
             null,
             new HashSet<UUID>(),
             new HashSet<SpeakerListenKey>(),
+            new HashSet<PortableListenKey>(),
             currentLocalHpIds,
             currentLocalSpkKeys,
+            currentLocalPortableKeys,
             new HashMap<UUID, EntityPlayerMP>());
     }
 
     private static void dispatchHostPlayback(RegisteredAudioHost host, boolean playingNow,
         List<LocalDirectTarget> localTargets, List<EntityPlayerMP> remoteHpOpus, List<EntityPlayerMP> remoteHpAdpcm,
         List<SpeakerListenerTarget> remoteSpkOpus, List<SpeakerListenerTarget> remoteSpkAdpcm,
-        Set<UUID> currentRemoteHpIds, Set<SpeakerListenKey> currentRemoteSpkKeys, Set<UUID> currentLocalHpIds,
-        Set<SpeakerListenKey> currentLocalSpkKeys, Map<UUID, EntityPlayerMP> playerById) {
+        Set<UUID> currentRemoteHpIds, Set<SpeakerListenKey> currentRemoteSpkKeys,
+        Set<PortableListenKey> currentRemotePortableKeys, Set<UUID> currentLocalHpIds,
+        Set<SpeakerListenKey> currentLocalSpkKeys, Set<PortableListenKey> currentLocalPortableKeys,
+        Map<UUID, EntityPlayerMP> playerById) {
         AudioHostChannel ch = host.channel;
 
         // Notify any listener who just left range / unequipped / powered off to hard-stop immediately (<= 50 ms)
         sendSilenceToDepartedHeadphones(host, host.activeRemoteHeadphoneListeners, currentRemoteHpIds, playerById);
         sendSilenceToDepartedSpeakers(host, host.activeRemoteSpeakerListeners, currentRemoteSpkKeys, playerById);
+        sendSilenceToDepartedPortables(host, host.activeRemotePortableListeners, currentRemotePortableKeys, playerById);
         sendSilenceToDepartedHeadphones(host, host.activeLocalHeadphoneListeners, currentLocalHpIds, playerById);
         sendSilenceToDepartedSpeakers(host, host.activeLocalSpeakerListeners, currentLocalSpkKeys, playerById);
+        sendSilenceToDepartedPortables(host, host.activeLocalPortableListeners, currentLocalPortableKeys, playerById);
 
         boolean needRemoteHpOpus = (remoteHpOpus != null && !remoteHpOpus.isEmpty());
         boolean needRemoteHpAdpcm = (remoteHpAdpcm != null && !remoteHpAdpcm.isEmpty());
@@ -1163,7 +1540,7 @@ public final class AudioServerManager {
                         AudioPackets.CODEC_PCM,
                         (byte) (lt.mode == AudioPackets.MODE_HEADPHONES ? 2 : 1),
                         AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                        AudioPackets.STREAM_FLAG_LOCAL_DIRECT,
+                        (byte) (AudioPackets.STREAM_FLAG_LOCAL_DIRECT | lt.extraFlags),
                         null));
             }
             host.wasStreamingAudio = true;
@@ -1208,7 +1585,8 @@ public final class AudioServerManager {
                                 AudioPackets.CODEC_PCM,
                                 (byte) (lt.mode == AudioPackets.MODE_HEADPHONES ? 2 : 1),
                                 AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                                (byte) (AudioPackets.STREAM_FLAG_LOCAL_DIRECT | AudioPackets.STREAM_FLAG_SILENCE_END),
+                                (byte) (AudioPackets.STREAM_FLAG_LOCAL_DIRECT | AudioPackets.STREAM_FLAG_SILENCE_END
+                                    | lt.extraFlags),
                                 null));
                     }
                 }
@@ -1341,47 +1719,47 @@ public final class AudioServerManager {
             if (needRemoteSpkOpus) {
                 for (int i = 0; i < remoteSpkOpus.size(); i++) {
                     SpeakerListenerTarget t = remoteSpkOpus.get(i);
-                    AudioPackets.getChannel()
-                        .sendTo(
-                            new PacketAudioStream(
-                                host.audioNodeUuid,
-                                AudioPackets.MODE_SPEAKER,
-                                t.speaker.xCoord,
-                                t.speaker.yCoord,
-                                t.speaker.zCoord,
-                                t.speaker.getMaxRange(),
-                                t.speaker.getVolume(),
-                                epoch,
-                                seq,
-                                mnOpusCodec,
-                                (byte) 1,
-                                AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                                (byte) 0,
-                                mnOpusBatch),
-                            t.player);
+                    sendPacketToPlayer(
+                        t.playerUuid,
+                        t.player,
+                        new PacketAudioStream(
+                            host.audioNodeUuid,
+                            t.mode,
+                            t.x,
+                            t.y,
+                            t.z,
+                            t.maxRange,
+                            t.volume,
+                            epoch,
+                            seq,
+                            mnOpusCodec,
+                            (byte) 1,
+                            AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                            t.extraFlags,
+                            mnOpusBatch));
                 }
             }
             if (needRemoteSpkAdpcm) {
                 for (int i = 0; i < remoteSpkAdpcm.size(); i++) {
                     SpeakerListenerTarget t = remoteSpkAdpcm.get(i);
-                    AudioPackets.getChannel()
-                        .sendTo(
-                            new PacketAudioStream(
-                                host.audioNodeUuid,
-                                AudioPackets.MODE_SPEAKER,
-                                t.speaker.xCoord,
-                                t.speaker.yCoord,
-                                t.speaker.zCoord,
-                                t.speaker.getMaxRange(),
-                                t.speaker.getVolume(),
-                                epoch,
-                                seq,
-                                AudioPackets.CODEC_ADPCM,
-                                (byte) 1,
-                                AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                                (byte) 0,
-                                mnAdpcmBatch),
-                            t.player);
+                    sendPacketToPlayer(
+                        t.playerUuid,
+                        t.player,
+                        new PacketAudioStream(
+                            host.audioNodeUuid,
+                            t.mode,
+                            t.x,
+                            t.y,
+                            t.z,
+                            t.maxRange,
+                            t.volume,
+                            epoch,
+                            seq,
+                            AudioPackets.CODEC_ADPCM,
+                            (byte) 1,
+                            AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                            t.extraFlags,
+                            mnAdpcmBatch));
                 }
             }
         }
@@ -1501,6 +1879,44 @@ public final class AudioServerManager {
         prevSet.addAll(curSet);
     }
 
+    private static void sendSilenceToDepartedPortables(RegisteredAudioHost host, Set<PortableListenKey> prevSet,
+        Set<PortableListenKey> curSet, Map<UUID, EntityPlayerMP> playerById) {
+        if (!prevSet.isEmpty()) {
+            int epoch = host.streamEpoch.get();
+            int seq = host.playbackSeq.get();
+            for (PortableListenKey oldKey : prevSet) {
+                if (!curSet.contains(oldKey)) {
+                    EntityPlayerMP mp = playerById.get(oldKey.playerUuid);
+                    if (mp != null || testPacketSink != null) {
+                        byte hardStopFlags = (byte) (AudioPackets.STREAM_FLAG_SILENCE_END
+                            | AudioPackets.STREAM_FLAG_HARD_STOP
+                            | (oldKey.selfCarrier ? AudioPackets.STREAM_FLAG_PORTABLE_SELF : 0));
+                        sendPacketToPlayer(
+                            oldKey.playerUuid,
+                            mp,
+                            new PacketAudioStream(
+                                host.audioNodeUuid,
+                                AudioPackets.MODE_PORTABLE_SPEAKER,
+                                0,
+                                0,
+                                0,
+                                1.0f,
+                                0.0f,
+                                epoch,
+                                seq,
+                                AudioPackets.CODEC_PCM,
+                                (byte) 1,
+                                AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                                hardStopFlags,
+                                null));
+                    }
+                }
+            }
+        }
+        prevSet.clear();
+        prevSet.addAll(curSet);
+    }
+
     private static void sendSilencePacket(List<EntityPlayerMP> targets, UUID hostUuid, byte mode, int x, int y, int z,
         float range, float vol, int epoch, int seq) {
         PacketAudioStream pkt = new PacketAudioStream(
@@ -1528,24 +1944,24 @@ public final class AudioServerManager {
         int seq) {
         for (int i = 0; i < targets.size(); i++) {
             SpeakerListenerTarget t = targets.get(i);
-            AudioPackets.getChannel()
-                .sendTo(
-                    new PacketAudioStream(
-                        hostUuid,
-                        AudioPackets.MODE_SPEAKER,
-                        t.speaker.xCoord,
-                        t.speaker.yCoord,
-                        t.speaker.zCoord,
-                        t.speaker.getMaxRange(),
-                        t.speaker.getVolume(),
-                        epoch,
-                        seq,
-                        AudioPackets.CODEC_PCM,
-                        (byte) 1,
-                        AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                        AudioPackets.STREAM_FLAG_SILENCE_END,
-                        null),
-                    t.player);
+            sendPacketToPlayer(
+                t.playerUuid,
+                t.player,
+                new PacketAudioStream(
+                    hostUuid,
+                    t.mode,
+                    t.x,
+                    t.y,
+                    t.z,
+                    t.maxRange,
+                    t.volume,
+                    epoch,
+                    seq,
+                    AudioPackets.CODEC_PCM,
+                    (byte) 1,
+                    AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                    (byte) (AudioPackets.STREAM_FLAG_SILENCE_END | t.extraFlags),
+                    null));
         }
     }
 
@@ -1610,14 +2026,57 @@ public final class AudioServerManager {
         }
     }
 
+    private static final class PortableListenKey {
+
+        final UUID playerUuid;
+        final boolean selfCarrier;
+
+        PortableListenKey(UUID playerUuid, boolean selfCarrier) {
+            this.playerUuid = playerUuid;
+            this.selfCarrier = selfCarrier;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof PortableListenKey)) {
+                return false;
+            }
+            PortableListenKey that = (PortableListenKey) o;
+            return selfCarrier == that.selfCarrier && playerUuid.equals(that.playerUuid);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * playerUuid.hashCode() + (selfCarrier ? 1 : 0);
+        }
+    }
+
     private static final class SpeakerListenerTarget {
 
+        final UUID playerUuid;
         final EntityPlayerMP player;
-        final TileEntitySpeaker speaker;
+        final byte mode;
+        final int x;
+        final int y;
+        final int z;
+        final float maxRange;
+        final float volume;
+        final byte extraFlags;
 
-        SpeakerListenerTarget(EntityPlayerMP player, TileEntitySpeaker speaker) {
+        SpeakerListenerTarget(UUID playerUuid, EntityPlayerMP player, byte mode, int x, int y, int z, float maxRange,
+            float volume, byte extraFlags) {
+            this.playerUuid = playerUuid;
             this.player = player;
-            this.speaker = speaker;
+            this.mode = mode;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.maxRange = maxRange;
+            this.volume = volume;
+            this.extraFlags = extraFlags;
         }
     }
 
@@ -1631,9 +2090,10 @@ public final class AudioServerManager {
         final int z;
         final float maxRange;
         final float volume;
+        final byte extraFlags;
 
         LocalDirectTarget(UUID playerUuid, EntityPlayerMP player, byte mode, int x, int y, int z, float maxRange,
-            float volume) {
+            float volume, byte extraFlags) {
             this.playerUuid = playerUuid;
             this.player = player;
             this.mode = mode;
@@ -1642,6 +2102,7 @@ public final class AudioServerManager {
             this.z = z;
             this.maxRange = maxRange;
             this.volume = volume;
+            this.extraFlags = extraFlags;
         }
     }
 }

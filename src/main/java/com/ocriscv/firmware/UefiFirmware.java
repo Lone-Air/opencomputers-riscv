@@ -1260,10 +1260,10 @@ public final class UefiFirmware {
                 loaded.entryPc,
                 imgPages));
 
-        // 10. Configure CPU for RV64GC Supervisor-mode UEFI entry: a0 = ImageHandle, a1 = SystemTable.
+        // 10. Configure CPU for RV64GCV Supervisor-mode UEFI entry: a0 = ImageHandle, a1 = SystemTable.
         cpu.reset(loaded.entryPc);
         CsrFile csrs = cpu.getCsrs();
-        csrs.setMisa(CsrFile.MISA_RV64GC);
+        csrs.setMisa(CsrFile.MISA_RV64GCV);
         try {
             csrs.write(CSR_SATP, 0L, 0L);
             csrs.write(CSR_MEDELEG, SMODE_MEDELEG, 0L);

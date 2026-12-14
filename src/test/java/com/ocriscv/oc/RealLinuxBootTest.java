@@ -117,7 +117,7 @@ public class RealLinuxBootTest {
             arch.getCpu()
                 .getPrivilege());
         assertEquals(
-            CsrFile.MISA_RV64GC,
+            CsrFile.MISA_RV64GCV,
             arch.getCpu()
                 .getCsrs()
                 .getMisa());

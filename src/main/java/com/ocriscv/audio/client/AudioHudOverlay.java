@@ -1,5 +1,7 @@
 package com.ocriscv.audio.client;
 
+import java.util.List;
+
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.FontRenderer;
 import net.minecraft.client.gui.Gui;
@@ -14,6 +16,7 @@ import org.lwjgl.opengl.GL11;
 
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.audio.ItemHeadphones;
+import com.ocriscv.audio.ItemPortableSpeaker;
 import com.ocriscv.display.client.AngelicaRenderCompat;
 
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
@@ -61,16 +64,32 @@ public final class AudioHudOverlay {
         boolean noSignal = false;
         EntityPlayer player = mc.thePlayer;
         if (player != null) {
-            ItemStack held = player.getHeldItem();
-            if (ItemHeadphones.isActivePlaybackEligible(held)
+            ItemStack activeHp = ItemHeadphones.findActiveHeadphones(player);
+            if (ItemHeadphones.isActivePlaybackEligible(activeHp)
                 && !ItemHeadphones.isWithinWirelessRange(
-                    held,
+                    activeHp,
                     player.dimension,
                     player.posX,
                     player.posY,
                     player.posZ,
                     maxRange)) {
                 noSignal = true;
+            }
+            if (!noSignal) {
+                List<ItemStack> activeSpeakers = ItemPortableSpeaker.findActivePortableSpeakers(player);
+                for (int i = 0; i < activeSpeakers.size(); i++) {
+                    ItemStack spk = activeSpeakers.get(i);
+                    if (!ItemPortableSpeaker.isWithinWirelessRange(
+                        spk,
+                        player.dimension,
+                        player.posX,
+                        player.posY,
+                        player.posZ,
+                        maxRange)) {
+                        noSignal = true;
+                        break;
+                    }
+                }
             }
         }
         if (!micLive && !noSignal) {

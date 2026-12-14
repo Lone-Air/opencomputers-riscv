@@ -4,6 +4,8 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayOutputStream;
@@ -21,11 +23,14 @@ import java.util.UUID;
 
 import net.minecraft.entity.Entity;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.entity.player.InventoryPlayer;
+import net.minecraft.inventory.IInventory;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.ChatComponentTranslation;
 import net.minecraft.util.ChunkCoordinates;
+import net.minecraft.util.DamageSource;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.IChatComponent;
 import net.minecraft.world.World;
@@ -42,6 +47,8 @@ import com.ocriscv.net.NetworkConduitGeometry;
 import com.ocriscv.net.TileEntityNetworkConduit;
 import com.ocriscv.oc.RiscVAnalyzerHandler;
 import com.ocriscv.oc.RiscVArchitecture;
+
+import baubles.api.BaubleType;
 
 import cpw.mods.fml.common.registry.GameRegistry;
 import io.netty.buffer.ByteBuf;
@@ -93,6 +100,7 @@ public class AudioTransportAndMixingTest {
 
     @After
     public void tearDown() {
+        BaublesCompat.setTestProvider(null);
         AudioClientEngine.clearStreamsForTest();
         AudioServerManager.clearAll();
         AudioLocalBridge.clearAll();
@@ -833,12 +841,14 @@ public class AudioTransportAndMixingTest {
             "com/ocriscv/audio/AudioStreamExecutor.class",
             "com/ocriscv/audio/AudioStreamExecutor$HostEncoderContext.class",
             "com/ocriscv/audio/AudioServerManager.class",
+            "com/ocriscv/audio/BaublesCompat.class",
             "com/ocriscv/audio/AudioHardwareMode.class",
             "com/ocriscv/audio/ItemSoundCard.class",
             "com/ocriscv/audio/DriverSoundCard.class",
             "com/ocriscv/audio/SoundCardEnvironment.class",
             "com/ocriscv/audio/TileEntitySpeaker.class",
             "com/ocriscv/audio/TileEntityMicrophone.class",
+            "com/ocriscv/recipe/OcRiscVRecipeRegistry.class",
             "com/ocriscv/platform/UsbDevice.class",
             "com/ocriscv/platform/UsbAudioDevice.class",
             "com/ocriscv/platform/XhciUsbPciDevice.class",
@@ -868,7 +878,8 @@ public class AudioTransportAndMixingTest {
         String[] iconBearingClasses = new String[] {
             "com/ocriscv/audio/BlockSpeaker.class",
             "com/ocriscv/audio/BlockMicrophone.class",
-            "com/ocriscv/audio/ItemHeadphones.class"
+            "com/ocriscv/audio/ItemHeadphones.class",
+            "com/ocriscv/audio/ItemPortableSpeaker.class"
         };
         for (int i = 0; i < iconBearingClasses.length; i++) {
             String resPath = iconBearingClasses[i];
@@ -876,8 +887,324 @@ public class AudioTransportAndMixingTest {
             assertNotNull("Expected compiled class resource on classpath: " + resPath, cpAscii);
             assertFalse(resPath + " MUST NOT reference org/lwjgl/", cpAscii.contains("org/lwjgl/"));
             assertFalse(resPath + " MUST NOT reference javax/sound/", cpAscii.contains("javax/sound/"));
+            assertFalse(resPath + " MUST NOT reference paulscode/", cpAscii.contains("paulscode/"));
             assertFalse(resPath + " MUST NOT reference com/ocriscv/audio/client/",
                 cpAscii.contains("com/ocriscv/audio/client/"));
+        }
+
+        // BaublesCompat must NEVER directly bind baubles/api/IBauble or baubles/api/BaubleType (pure reflection)
+        String baublesCompatCp = readClassBytesAsAscii("com/ocriscv/audio/BaublesCompat.class");
+        assertNotNull(baublesCompatCp);
+        assertFalse("BaublesCompat must not directly reference baubles/api/IBauble",
+            baublesCompatCp.contains("baubles/api/IBauble"));
+        assertFalse("BaublesCompat must not directly reference baubles/api/BaubleType",
+            baublesCompatCp.contains("baubles/api/BaubleType"));
+    }
+
+    @Test
+    public void testWearableHeadphonesHelmetArmorSlotBaublesPriorityAndKeybindMicToggle() throws Exception {
+        ItemHeadphones plainItem = new ItemHeadphones(false);
+        ItemHeadphones headsetItem = new ItemHeadphones(true);
+        ItemStack plainStack = new ItemStack(plainItem);
+        ItemStack headsetStack = new ItemStack(headsetItem);
+
+        // 1. Helmet armor slot ONLY (armorType == 0), zero combat armor/durability, clean layer_1 textures
+        assertTrue("Headphones MUST be valid in Helmet slot (armorType == 0)",
+            plainItem.isValidArmor(plainStack, 0, null));
+        assertFalse("Headphones MUST NOT fit chestplate slot", plainItem.isValidArmor(plainStack, 1, null));
+        assertFalse("Headphones MUST NOT fit leggings slot", plainItem.isValidArmor(plainStack, 2, null));
+        assertFalse("Headphones MUST NOT fit boots slot", plainItem.isValidArmor(plainStack, 3, null));
+        assertTrue("Headset MUST be valid in Helmet slot (armorType == 0)",
+            headsetItem.isValidArmor(headsetStack, 0, null));
+        assertFalse(headsetItem.isValidArmor(headsetStack, 1, null));
+        assertFalse(headsetItem.isValidArmor(headsetStack, 2, null));
+        assertFalse(headsetItem.isValidArmor(headsetStack, 3, null));
+
+        assertEquals(ItemHeadphones.ARMOR_TEXTURE_HEADPHONES,
+            plainItem.getArmorTexture(plainStack, null, 0, null));
+        assertEquals(ItemHeadphones.ARMOR_TEXTURE_HEADSET,
+            headsetItem.getArmorTexture(headsetStack, null, 0, null));
+        assertEquals(0, plainItem.getMaxDamage());
+        assertEquals(0, plainItem.getArmorDisplay(null, plainStack, 0));
+        assertEquals(0.0D, plainItem.getProperties(null, plainStack, DamageSource.generic, 10.0D, 0).AbsorbRatio,
+            1e-9D);
+        assertEquals(-1, plainItem.getColor(plainStack));
+        assertFalse(plainItem.hasColor(plainStack));
+
+        // Verify both 64x32 armor layer textures exist on classpath
+        assertNotNull("headphones_layer_1.png resource must exist",
+            AudioTransportAndMixingTest.class.getClassLoader()
+                .getResource("assets/ocriscv/textures/models/armor/headphones_layer_1.png"));
+        assertNotNull("headset_layer_1.png resource must exist",
+            AudioTransportAndMixingTest.class.getClassLoader()
+                .getResource("assets/ocriscv/textures/models/armor/headset_layer_1.png"));
+
+        // 2. Baubles IBauble contract
+        assertEquals(BaubleType.AMULET, plainItem.getBaubleType(plainStack));
+        assertEquals(BaubleType.AMULET, headsetItem.getBaubleType(headsetStack));
+        assertTrue(plainItem.canEquip(plainStack, null));
+        assertTrue(plainItem.canUnequip(plainStack, null));
+
+        // 3. findActiveHeadphones strict priority: Held -> Helmet (armorInventory[3]) -> Baubles (including expanded slots)
+        World serverWorld = createHeadlessWorld(false, 0, null);
+        List<IChatComponent> chatLog = new ArrayList<IChatComponent>();
+        EntityPlayer player = createMockPlayerWithInventory(serverWorld, false, chatLog);
+        final MockBaublesInventory baublesInv = new MockBaublesInventory(8); // GTNH Baubles-Expanded 8 slots
+        BaublesCompat.setTestProvider(new BaublesCompat.BaublesProvider() {
+
+            @Override
+            public IInventory getBaubles(EntityPlayer p) {
+                return baublesInv;
+            }
+        });
+
+        UUID hostHeld = UUID.randomUUID();
+        UUID hostHelmet = UUID.randomUUID();
+        UUID hostBauble = UUID.randomUUID();
+
+        ItemStack heldHp = new ItemStack(plainItem);
+        ItemHeadphones.bindToHost(heldHp, hostHeld, 0, 1, 64, 1, "held");
+        ItemHeadphones.setPowerOn(heldHp, true);
+
+        ItemStack helmetHs = new ItemStack(headsetItem);
+        ItemHeadphones.bindToHost(helmetHs, hostHelmet, 0, 2, 64, 2, "helmet");
+        ItemHeadphones.setPowerOn(helmetHs, true);
+
+        ItemStack baubleHs = new ItemStack(headsetItem);
+        ItemHeadphones.bindToHost(baubleHs, hostBauble, 0, 3, 64, 3, "bauble");
+        ItemHeadphones.setPowerOn(baubleHs, true);
+
+        // Place in all 3 locations -> Held wins
+        player.inventory.currentItem = 0;
+        player.inventory.mainInventory[0] = heldHp;
+        player.inventory.armorInventory[ItemHeadphones.HELMET_ARMOR_SLOT_INDEX] = helmetHs;
+        baublesInv.setInventorySlotContents(5, baubleHs);
+        assertSame("Held must take top priority", heldHp, ItemHeadphones.findActiveHeadphones(player));
+
+        // Turn Held OFF (or switch to empty hotbar slot) -> Helmet armorInventory[3] wins!
+        player.inventory.currentItem = 1;
+        assertSame("Helmet armorInventory[3] must win when hand is empty", helmetHs,
+            ItemHeadphones.findActiveHeadphones(player));
+
+        // Remove Helmet -> Baubles expanded slot 5 wins!
+        player.inventory.armorInventory[ItemHeadphones.HELMET_ARMOR_SLOT_INDEX] = null;
+        assertSame("Baubles slot must win when neither held nor Helmet active", baubleHs,
+            ItemHeadphones.findActiveHeadphones(player));
+
+        // 4. Keybind boom-mic toggle works when worn in Baubles slot AND syncs Baubles dirty flag!
+        assertFalse(ItemHeadphones.isMicOn(baubleHs));
+        baublesInv.dirtyCount = 0;
+        assertTrue(AudioServerManager.handleToggleHeadsetMicAction(player));
+        assertTrue("Boom-mic keybind MUST enable micOn on Baubles-worn Headset", ItemHeadphones.isMicOn(baubleHs));
+        assertTrue("Baubles inventory MUST be marked dirty so NBT syncs to client", baublesInv.dirtyCount > 0);
+        assertEquals("chat.ocriscv.audio.mic_on", ((ChatComponentTranslation) chatLog.get(chatLog.size() - 1)).getKey());
+
+        assertTrue(AudioServerManager.handleToggleHeadsetMicAction(player));
+        assertFalse("Second keybind press MUST disable micOn on Baubles-worn Headset", ItemHeadphones.isMicOn(baubleHs));
+        assertEquals("chat.ocriscv.audio.mic_off",
+            ((ChatComponentTranslation) chatLog.get(chatLog.size() - 1)).getKey());
+
+        // 5. Keybind boom-mic toggle works when worn in Helmet slot (holding empty hand!)
+        baublesInv.setInventorySlotContents(5, null);
+        player.inventory.armorInventory[ItemHeadphones.HELMET_ARMOR_SLOT_INDEX] = helmetHs;
+        assertFalse(ItemHeadphones.isMicOn(helmetHs));
+        assertTrue(AudioServerManager.handleToggleHeadsetMicAction(player));
+        assertTrue("Boom-mic keybind MUST enable micOn on Helmet-worn Headset", ItemHeadphones.isMicOn(helmetHs));
+
+        // Powered-OFF Helmet Headset refuses mic toggle with power_required
+        ItemHeadphones.setPowerOn(helmetHs, false);
+        assertFalse(AudioServerManager.handleToggleHeadsetMicAction(player));
+        assertEquals("chat.ocriscv.audio.power_required",
+            ((ChatComponentTranslation) chatLog.get(chatLog.size() - 1)).getKey());
+    }
+
+    @Test
+    public void testPortableSpeakerPairingNoHoldInventoryBaublesSpatialBroadcastAndRangeCutoff() throws Exception {
+        ItemPortableSpeaker portableItem = new ItemPortableSpeaker();
+        assertFalse("doesSneakBypassUse MUST return false", portableItem.doesSneakBypassUse(null, 0, 0, 0, null));
+        assertEquals(BaubleType.BELT, portableItem.getBaubleType(new ItemStack(portableItem)));
+        assertTrue(portableItem.canEquip(new ItemStack(portableItem), null));
+        assertTrue(portableItem.canUnequip(new ItemStack(portableItem), null));
+        assertNotNull("portable_speaker.png resource must exist",
+            AudioTransportAndMixingTest.class.getClassLoader()
+                .getResource("assets/ocriscv/textures/items/portable_speaker.png"));
+        assertNotNull("portable_speaker_on.png resource must exist",
+            AudioTransportAndMixingTest.class.getClassLoader()
+                .getResource("assets/ocriscv/textures/items/portable_speaker_on.png"));
+
+        // 1. Pairing: client onItemUseFirst MUST return false, client onItemUse returns true, server pairs NBT!
+        final UUID hostA = UUID.fromString("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        final UUID hostB = UUID.fromString("11111111-2222-3333-4444-555555555555");
+        SoundCardEnvironment soundCard = createMockSoundCard(hostA, 10.5D, 64.0D, 20.5D, 0);
+        OfflineMachineHostTile offlineCase = new OfflineMachineHostTile(soundCard);
+        World clientWorld = createHeadlessWorld(true, 0, offlineCase);
+        World serverWorld = createHeadlessWorld(false, 0, offlineCase);
+        List<IChatComponent> chatLog = new ArrayList<IChatComponent>();
+        EntityPlayer player = createMockPlayerWithInventory(serverWorld, true, chatLog);
+
+        ItemStack spkA = new ItemStack(portableItem);
+        assertFalse("Client onItemUseFirst MUST return false so click reaches server",
+            portableItem.onItemUseFirst(spkA, player, clientWorld, 10, 64, 20, 1, 0.5f, 0.5f, 0.5f));
+        assertFalse(ItemPortableSpeaker.isPaired(spkA));
+        assertTrue("Client onItemUse must return true to suppress air toggle",
+            portableItem.onItemUse(spkA, player, clientWorld, 10, 64, 20, 1, 0.5f, 0.5f, 0.5f));
+        assertTrue("Server onItemUseFirst must pair Portable Speaker cleanly",
+            portableItem.onItemUseFirst(spkA, player, serverWorld, 10, 64, 20, 1, 0.5f, 0.5f, 0.5f));
+        assertTrue(ItemPortableSpeaker.isPaired(spkA));
+        assertEquals(hostA, ItemPortableSpeaker.getBoundNodeUuid(spkA));
+        assertEquals("chat.ocriscv.audio.paired", ((ChatComponentTranslation) chatLog.get(0)).getKey());
+
+        // Power toggle via right-click in air
+        assertFalse(ItemPortableSpeaker.isPowerOn(spkA));
+        portableItem.onItemRightClick(spkA, serverWorld, player);
+        assertTrue(ItemPortableSpeaker.isPowerOn(spkA));
+        assertEquals("chat.ocriscv.portable_speaker.power_on", ((ChatComponentTranslation) chatLog.get(1)).getKey());
+
+        // 2. No-hold inventory + Baubles detection (slot 27 in main backpack + Baubles slot 3, hand empty!)
+        final MockBaublesInventory baublesInv = new MockBaublesInventory(4);
+        BaublesCompat.setTestProvider(new BaublesCompat.BaublesProvider() {
+
+            @Override
+            public IInventory getBaubles(EntityPlayer p) {
+                return baublesInv;
+            }
+        });
+        ItemStack spkADup = new ItemStack(portableItem);
+        ItemPortableSpeaker.bindToHost(spkADup, hostA, 0, 10, 64, 20, "(10, 64, 20)");
+        ItemPortableSpeaker.setPowerOn(spkADup, true);
+
+        ItemStack spkB = new ItemStack(portableItem);
+        ItemPortableSpeaker.bindToHost(spkB, hostB, 0, 15, 64, 25, "(15, 64, 25)");
+        ItemPortableSpeaker.setPowerOn(spkB, true);
+
+        ItemStack spkOff = new ItemStack(portableItem);
+        ItemPortableSpeaker.bindToHost(spkOff, UUID.randomUUID(), 0, 0, 64, 0, "off");
+        ItemPortableSpeaker.setPowerOn(spkOff, false);
+
+        player.inventory.currentItem = 0; // empty hand!
+        player.inventory.mainInventory[27] = spkA; // backpack slot (NOT hotbar!)
+        player.inventory.mainInventory[28] = spkADup; // duplicate same host -> deduplicated
+        player.inventory.mainInventory[29] = spkOff; // powered OFF -> ignored
+        baublesInv.setInventorySlotContents(3, spkB); // Baubles BELT slot
+
+        List<ItemStack> active = ItemPortableSpeaker.findActivePortableSpeakers(player);
+        assertEquals("Must find both backpack (hostA) and Baubles (hostB), deduplicating hostA & ignoring OFF",
+            2, active.size());
+        assertEquals(hostA, ItemPortableSpeaker.getBoundNodeUuid(active.get(0)));
+        assertEquals(hostB, ItemPortableSpeaker.getBoundNodeUuid(active.get(1)));
+
+        // 3. 16-block spatial broadcast to carrier & nearby players + Anti-Double-Echo suppression!
+        UUID carrierId = UUID.randomUUID();
+        UUID nearbyId = UUID.randomUUID();
+        UUID farId = UUID.randomUUID();
+        List<AudioServerManager.PortableSpeakerCarrier> carriers = Collections.singletonList(
+            new AudioServerManager.PortableSpeakerCarrier(carrierId, 0, 10.2D, 64.0D, 20.8D));
+
+        // Carrier gets smooth self-carrier stream (16m range, centered at floor(x, y+1, z))
+        AudioServerManager.PortableBroadcastRecipient selfRec = AudioServerManager
+            .resolvePortableSpeakerRecipientForListener(hostA, carrierId, null, 0, 10.2D, 64.0D, 20.8D, carriers);
+        assertNotNull(selfRec);
+        assertTrue(selfRec.selfCarrier);
+        assertEquals(16.0f, selfRec.maxRange, 1e-6f);
+        assertEquals(10, selfRec.x);
+        assertEquals(65, selfRec.y);
+        assertEquals(20, selfRec.z);
+
+        // Nearby listener 12 blocks away gets 3D spatial stream at carrier's position
+        AudioServerManager.PortableBroadcastRecipient nearRec = AudioServerManager
+            .resolvePortableSpeakerRecipientForListener(hostA, nearbyId, null, 0, 22.2D, 64.0D, 20.8D, carriers);
+        assertNotNull(nearRec);
+        assertFalse(nearRec.selfCarrier);
+        assertEquals(16.0f, nearRec.maxRange, 1e-6f);
+        assertEquals(10, nearRec.x);
+        assertEquals(65, nearRec.y);
+        assertEquals(20, nearRec.z);
+
+        // Far listener 25 blocks away (> 16 + 4) or in another dimension receives null
+        assertNull(AudioServerManager
+            .resolvePortableSpeakerRecipientForListener(hostA, farId, null, 0, 36.0D, 64.0D, 20.8D, carriers));
+        assertNull(AudioServerManager
+            .resolvePortableSpeakerRecipientForListener(hostA, nearbyId, null, -1, 10.2D, 64.0D, 20.8D, carriers));
+
+        // Anti-Double-Echo: wearing Headphones for SAME hostA suppresses Portable Speaker for both carrier & nearby!
+        assertNull("Anti-Double-Echo must suppress carrier's Portable Speaker when wearing Headphones for same host",
+            AudioServerManager
+                .resolvePortableSpeakerRecipientForListener(hostA, carrierId, hostA, 0, 10.2D, 64.0D, 20.8D, carriers));
+        assertNull("Anti-Double-Echo must suppress nearby Portable Speaker when wearing Headphones for same host",
+            AudioServerManager
+                .resolvePortableSpeakerRecipientForListener(hostA, nearbyId, hostA, 0, 14.0D, 64.0D, 20.8D, carriers));
+        assertNotNull("Headphones on DIFFERENT hostB must NOT suppress Portable Speaker from hostA",
+            AudioServerManager
+                .resolvePortableSpeakerRecipientForListener(hostA, nearbyId, hostB, 0, 14.0D, 64.0D, 20.8D, carriers));
+
+        // 4. 64-block wireless cutoff + debounced warning + HARD_STOP emission
+        AudioHostChannel ch = new AudioHostChannel();
+        final List<PacketAudioStream> sentPkts = new ArrayList<PacketAudioStream>();
+        final List<ChatComponentTranslation> sentChats = new ArrayList<ChatComponentTranslation>();
+        try {
+            AudioServerManager.registerHost(hostA, ch, null, 0, 10.5D, 64.5D, 20.5D);
+            AudioServerManager.setTestPacketSink(new AudioServerManager.TestPacketSink() {
+
+                @Override
+                public void onPacket(UUID pid, PacketAudioStream pkt) {
+                    sentPkts.add(pkt);
+                }
+            });
+            AudioServerManager.setTestChatSink(new AudioServerManager.TestChatSink() {
+
+                @Override
+                public void onChat(UUID pid, ChatComponentTranslation msg) {
+                    sentChats.add(msg);
+                }
+            });
+            AudioServerManager.PlayerAudioSession sess = new AudioServerManager.PlayerAudioSession(carrierId);
+            try {
+                List<ItemStack> onlyHostA = Collections.singletonList(spkA);
+                List<UUID> inRange = AudioServerManager.evaluatePlayerPortableSpeakerRanges(
+                    carrierId, null, sess, onlyHostA, 0, 74.0D, 64.5D, 20.5D, 64.0D);
+                assertEquals(Collections.singletonList(hostA), inRange);
+                assertFalse(sess.portableOutOfRangeNotified);
+                assertTrue(sentChats.isEmpty());
+                assertTrue(sentPkts.isEmpty());
+
+                // Walk beyond 64 blocks -> cut off, 1 warning + 1 HARD_STOP packet
+                List<UUID> outRange = AudioServerManager.evaluatePlayerPortableSpeakerRanges(
+                    carrierId, null, sess, onlyHostA, 0, 76.0D, 64.5D, 20.5D, 64.0D);
+                assertTrue(outRange.isEmpty());
+                assertTrue(sess.portableOutOfRangeNotified);
+                assertEquals(1, sentChats.size());
+                assertEquals("chat.ocriscv.portable_speaker.out_of_range", sentChats.get(0).getKey());
+                assertEquals(1, sentPkts.size());
+                assertEquals(AudioPackets.MODE_PORTABLE_SPEAKER, sentPkts.get(0).mode);
+                assertTrue((sentPkts.get(0).flags & AudioPackets.STREAM_FLAG_HARD_STOP) != 0);
+                assertTrue((sentPkts.get(0).flags & AudioPackets.STREAM_FLAG_PORTABLE_SELF) != 0);
+
+                // Still out of range -> debounced (no duplicate spam)
+                AudioServerManager.evaluatePlayerPortableSpeakerRanges(
+                    carrierId, null, sess, onlyHostA, 0, 90.0D, 64.5D, 20.5D, 64.0D);
+                assertEquals(1, sentChats.size());
+                assertEquals(1, sentPkts.size());
+
+                // Moving carrier smoothly updates single client stream in-place (zero source recreation!)
+                AudioClientEngine.handleStreamPacket(new PacketAudioStream(
+                    hostA, AudioPackets.MODE_PORTABLE_SPEAKER, 10, 65, 20, 16.0f, 1.0f, 1, 1,
+                    AudioPackets.CODEC_PCM, (byte) 1, 48000, (byte) 0, null));
+                AudioClientEngine.handleStreamPacket(new PacketAudioStream(
+                    hostA, AudioPackets.MODE_PORTABLE_SPEAKER, 11, 65, 20, 16.0f, 1.0f, 1, 2,
+                    AudioPackets.CODEC_PCM, (byte) 1, 48000, (byte) 0, null));
+                assertEquals("Moving Portable Speaker must update existing stream in-place (count stays 1)",
+                    1, AudioClientEngine.getActiveStreamCountForTest());
+                AudioClientEngine.handleStreamPacket(new PacketAudioStream(
+                    hostA, AudioPackets.MODE_PORTABLE_SPEAKER, 0, 0, 0, 1.0f, 0.0f, 1, 3,
+                    AudioPackets.CODEC_PCM, (byte) 1, 48000,
+                    (byte) (AudioPackets.STREAM_FLAG_SILENCE_END | AudioPackets.STREAM_FLAG_HARD_STOP), null));
+                assertEquals("HARD_STOP must immediately remove Portable Speaker stream",
+                    0, AudioClientEngine.getActiveStreamCountForTest());
+            } finally {
+                sess.close();
+            }
+        } finally {
+            ch.close();
         }
     }
 
@@ -1233,5 +1560,97 @@ public class AudioTransportAndMixingTest {
         player.sneaking = sneaking;
         player.chatOut = chatOut;
         return player;
+    }
+
+    private static EntityPlayer createMockPlayerWithInventory(World world, boolean sneaking,
+        List<IChatComponent> chatOut) throws Exception {
+        EntityPlayer player = createMockSneakingPlayer(world, sneaking, chatOut);
+        player.inventory = new InventoryPlayer(player);
+        return player;
+    }
+
+    private static final class MockBaublesInventory implements IInventory {
+
+        private final ItemStack[] slots;
+        int dirtyCount;
+
+        MockBaublesInventory(int size) {
+            this.slots = new ItemStack[size];
+        }
+
+        @Override
+        public int getSizeInventory() {
+            return slots.length;
+        }
+
+        @Override
+        public ItemStack getStackInSlot(int slot) {
+            return (slot >= 0 && slot < slots.length) ? slots[slot] : null;
+        }
+
+        @Override
+        public ItemStack decrStackSize(int slot, int count) {
+            ItemStack cur = getStackInSlot(slot);
+            if (cur == null) {
+                return null;
+            }
+            ItemStack split = cur.splitStack(count);
+            if (cur.stackSize <= 0) {
+                slots[slot] = null;
+            }
+            markDirty();
+            return split;
+        }
+
+        @Override
+        public ItemStack getStackInSlotOnClosing(int slot) {
+            ItemStack cur = getStackInSlot(slot);
+            slots[slot] = null;
+            return cur;
+        }
+
+        @Override
+        public void setInventorySlotContents(int slot, ItemStack stack) {
+            if (slot >= 0 && slot < slots.length) {
+                slots[slot] = stack;
+                markDirty();
+            }
+        }
+
+        @Override
+        public String getInventoryName() {
+            return "MockBaubles";
+        }
+
+        @Override
+        public boolean hasCustomInventoryName() {
+            return false;
+        }
+
+        @Override
+        public int getInventoryStackLimit() {
+            return 1;
+        }
+
+        @Override
+        public void markDirty() {
+            dirtyCount++;
+        }
+
+        @Override
+        public boolean isUseableByPlayer(EntityPlayer player) {
+            return true;
+        }
+
+        @Override
+        public void openInventory() {}
+
+        @Override
+        public void closeInventory() {}
+
+        @Override
+        public boolean isItemValidForSlot(int slot, ItemStack stack) {
+            return true;
+        }
     }
 }

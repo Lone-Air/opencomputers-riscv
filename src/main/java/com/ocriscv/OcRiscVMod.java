@@ -6,7 +6,6 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.Callable;
 
-import net.minecraft.init.Blocks;
 import net.minecraft.item.ItemStack;
 import net.minecraft.network.NetworkSystem;
 import net.minecraft.server.MinecraftServer;
@@ -24,6 +23,7 @@ import com.ocriscv.audio.BlockMicrophone;
 import com.ocriscv.audio.BlockSpeaker;
 import com.ocriscv.audio.DriverSoundCard;
 import com.ocriscv.audio.ItemHeadphones;
+import com.ocriscv.audio.ItemPortableSpeaker;
 import com.ocriscv.audio.ItemSoundCard;
 import com.ocriscv.audio.TileEntityMicrophone;
 import com.ocriscv.audio.TileEntitySpeaker;
@@ -56,17 +56,16 @@ import com.ocriscv.optical.TileEntityOpticalDrive;
 import com.ocriscv.optical.gui.OcRiscVGuiHandler;
 import com.ocriscv.optical.net.OcRiscVNetwork;
 import com.ocriscv.platform.SparseDiskBlockBackend;
+import com.ocriscv.recipe.OcRiscVRecipeRegistry;
 import com.ocriscv.storage.BlockDataDownloader;
 import com.ocriscv.storage.BlockDataEraser;
 import com.ocriscv.storage.DriverLargeHdd;
 import com.ocriscv.storage.DriverLargeMemory;
-import com.ocriscv.storage.HddTier;
 import com.ocriscv.storage.ItemBlockDataDownloader;
 import com.ocriscv.storage.ItemLargeHdd;
 import com.ocriscv.storage.ItemLargeMemory;
 import com.ocriscv.storage.PacketDataEraserAction;
 import com.ocriscv.storage.PacketDataEraserState;
-import com.ocriscv.storage.RamTier;
 import com.ocriscv.storage.ServerDiskRegistry;
 import com.ocriscv.storage.TileEntityDataDownloader;
 import com.ocriscv.storage.TileEntityDataEraser;
@@ -95,7 +94,6 @@ import li.cil.oc.api.Driver;
 import li.cil.oc.api.FileSystem;
 import li.cil.oc.api.Items;
 import li.cil.oc.api.Machine;
-import li.cil.oc.api.detail.ItemInfo;
 
 /**
  * OpenComputers (GTNH 1.7.10) addon providing a 64-bit RISC-V (RV64IMAC + Zicsr) CPU architecture,
@@ -147,6 +145,7 @@ public class OcRiscVMod {
     public static ItemSoundCard itemSoundCard;
     public static ItemHeadphones itemHeadphones;
     public static ItemHeadphones itemHeadset;
+    public static ItemPortableSpeaker itemPortableSpeaker;
     public static ItemSmartTerminal itemSmartTerminal;
     public static ItemSmartTerminalServer itemSmartTerminalServer;
 
@@ -231,6 +230,7 @@ public class OcRiscVMod {
         OcRiscVConfig.synchronizeConfiguration(event.getSuggestedConfigurationFile());
         ServerIsoRegistry.init(event.getModConfigurationDirectory());
         ServerDiskRegistry.init(event.getModConfigurationDirectory());
+        OcRiscVRecipeRegistry.init(event.getModConfigurationDirectory());
 
         blockOpticalDrive = new BlockOpticalDrive();
         GameRegistry.registerBlock(blockOpticalDrive, "optical_drive");
@@ -318,6 +318,9 @@ public class OcRiscVMod {
         itemHeadset = new ItemHeadphones(true);
         GameRegistry.registerItem(itemHeadset, ItemHeadphones.REGISTRY_NAME_HEADSET);
 
+        itemPortableSpeaker = new ItemPortableSpeaker();
+        GameRegistry.registerItem(itemPortableSpeaker, ItemPortableSpeaker.REGISTRY_NAME);
+
         itemSmartTerminal = new ItemSmartTerminal();
         GameRegistry.registerItem(itemSmartTerminal, ItemSmartTerminal.REGISTRY_NAME);
 
@@ -362,7 +365,7 @@ public class OcRiscVMod {
         registerEdk2UefiEeprom();
         registerRiscOsFloppy();
         registerLibocSdkFloppy();
-        registerOpticalAndStorageRecipes();
+        OcRiscVRecipeRegistry.registerAllRecipes();
     }
 
     @Mod.EventHandler
@@ -510,50 +513,21 @@ public class OcRiscVMod {
         }
         ItemStack biosEeprom = Items.registerEEPROM(BIOS_EEPROM_NAME, biosCode, null, false);
         LOG.info("Registered OpenComputers EEPROM '{}' ({} bytes)", BIOS_EEPROM_NAME, biosCode.length);
-
-        ItemInfo baseEeprom = Items.get("eeprom");
-        if (biosEeprom != null && baseEeprom != null) {
-            ItemStack emptyEeprom = baseEeprom.createItemStack(1);
-            if (emptyEeprom != null) {
-                GameRegistry.addShapelessRecipe(biosEeprom.copy(), emptyEeprom, new ItemStack(Blocks.redstone_torch));
-            }
-        }
+        OcRiscVRecipeRegistry.registerSpecialStack(OcRiscVRecipeRegistry.SPECIAL_EEPROM_BIOS, biosEeprom);
     }
 
     private void registerLinuxBootEeprom() {
         byte[] magic = "OCLINUX1".getBytes(StandardCharsets.US_ASCII);
         ItemStack linuxEeprom = Items.registerEEPROM(LINUX_BOOT_EEPROM_NAME, magic, null, false);
         LOG.info("Registered OpenComputers EEPROM '{}' ({} bytes)", LINUX_BOOT_EEPROM_NAME, magic.length);
-
-        ItemInfo baseEeprom = Items.get("eeprom");
-        if (linuxEeprom != null && baseEeprom != null) {
-            ItemStack emptyEeprom = baseEeprom.createItemStack(1);
-            if (emptyEeprom != null) {
-                GameRegistry.addShapelessRecipe(
-                    linuxEeprom.copy(),
-                    emptyEeprom,
-                    new ItemStack(net.minecraft.init.Items.compass));
-            }
-        }
+        OcRiscVRecipeRegistry.registerSpecialStack(OcRiscVRecipeRegistry.SPECIAL_EEPROM_LINUX, linuxEeprom);
     }
 
     private void registerEdk2UefiEeprom() {
         byte[] magic = RiscVArchitecture.EDK2_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII);
         ItemStack edk2Eeprom = Items.registerEEPROM(EDK2_UEFI_EEPROM_NAME, magic, null, false);
         LOG.info("Registered OpenComputers EEPROM '{}' ({} bytes)", EDK2_UEFI_EEPROM_NAME, magic.length);
-
-        ItemInfo baseEeprom = Items.get("eeprom");
-        if (edk2Eeprom != null && baseEeprom != null) {
-            ItemStack anyEeprom = baseEeprom.createItemStack(1);
-            if (anyEeprom != null) {
-                // Shapeless recipe matches ANY OC EEPROM (blank, Lua BIOS, RISC-V BIOS, or RISC-V Linux)
-                // because Minecraft ShapelessRecipes matches Item + metadata damage while ignoring NBT.
-                GameRegistry.addShapelessRecipe(
-                    edk2Eeprom.copy(),
-                    anyEeprom,
-                    new ItemStack(net.minecraft.init.Items.repeater));
-            }
-        }
+        OcRiscVRecipeRegistry.registerSpecialStack(OcRiscVRecipeRegistry.SPECIAL_EEPROM_EDK2, edk2Eeprom);
     }
 
     private void registerRiscOsFloppy() {
@@ -565,14 +539,7 @@ public class OcRiscVMod {
             }
         }, true);
         LOG.info("Registered OpenComputers loot floppy '{}'", RISCOS_FLOPPY_NAME);
-
-        ItemInfo baseFloppy = Items.get("floppy");
-        if (floppy != null && baseFloppy != null) {
-            ItemStack emptyFloppy = baseFloppy.createItemStack(1);
-            if (emptyFloppy != null) {
-                GameRegistry.addShapelessRecipe(floppy.copy(), emptyFloppy, new ItemStack(Blocks.redstone_torch));
-            }
-        }
+        OcRiscVRecipeRegistry.registerSpecialStack(OcRiscVRecipeRegistry.SPECIAL_FLOPPY_RISCOS, floppy);
     }
 
     private void registerLibocSdkFloppy() {
@@ -584,563 +551,7 @@ public class OcRiscVMod {
             }
         }, true);
         LOG.info("Registered OpenComputers loot floppy '{}'", LIBOC_SDK_FLOPPY_NAME);
-
-        ItemInfo baseFloppy = Items.get("floppy");
-        if (floppy != null && baseFloppy != null) {
-            ItemStack emptyFloppy = baseFloppy.createItemStack(1);
-            if (emptyFloppy != null) {
-                GameRegistry
-                    .addShapelessRecipe(floppy.copy(), emptyFloppy, new ItemStack(net.minecraft.init.Items.book));
-            }
-        }
-    }
-
-    private void registerOpticalAndStorageRecipes() {
-        Object chip1 = ocOrFallback("chip1", net.minecraft.init.Items.redstone);
-        Object chip2 = ocOrFallback("chip2", net.minecraft.init.Items.gold_ingot);
-        Object chip3 = ocOrFallback("chip3", net.minecraft.init.Items.diamond);
-        Object transistor = ocOrFallback("transistor", Blocks.glass_pane);
-
-        // Optical Disc Drive (read-only)
-        GameRegistry.addShapedRecipe(
-            new ItemStack(blockOpticalDrive),
-            "III",
-            "GTG",
-            "ICI",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'G',
-            Blocks.glass_pane,
-            'T',
-            transistor,
-            'C',
-            chip1);
-
-        // Tier 4 TrueColor Pixel Screen
-        Object screen3 = ocOrFallback("screen3", Blocks.glass_pane);
-        Object gpu3 = ocOrFallback("graphicsCard3", net.minecraft.init.Items.diamond);
-        GameRegistry.addShapedRecipe(
-            new ItemStack(blockScreenT4),
-            "GCG",
-            "DSD",
-            "GKG",
-            'G',
-            net.minecraft.init.Items.gold_ingot,
-            'C',
-            chip3,
-            'D',
-            gpu3,
-            'S',
-            screen3,
-            'K',
-            Blocks.glass_pane);
-
-        // Tier 3 RISC-V Graphics Accelerator Card (Turbo T4 + 2D Hardware Accelerator + VirtIO-Gfx)
-        GameRegistry.addShapedRecipe(
-            new ItemStack(itemGraphicsAccelerator),
-            "GDG",
-            "RCR",
-            "GMG",
-            'G',
-            net.minecraft.init.Items.gold_ingot,
-            'D',
-            net.minecraft.init.Items.diamond,
-            'R',
-            net.minecraft.init.Items.redstone,
-            'C',
-            chip3,
-            'M',
-            gpu3);
-
-        // Tier 2 OC World Bridge Card (Linux org.ocriscv.bridge RPC + OC components & live signals)
-        Object redstoneCard1 = ocOrFallback("redstoneCard1", Blocks.redstone_block);
-        GameRegistry.addShapedRecipe(
-            new ItemStack(itemOcBridgeCard),
-            "GEG",
-            "ICI",
-            "GRG",
-            'G',
-            net.minecraft.init.Items.gold_ingot,
-            'E',
-            net.minecraft.init.Items.ender_pearl,
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'C',
-            chip2,
-            'R',
-            redstoneCard1);
-
-        // Optical Disc Burner (powered laser burner)
-        Object capacitor = ocOrFallback("capacitor", Blocks.redstone_block);
-        GameRegistry.addShapedRecipe(
-            new ItemStack(blockOpticalBurner),
-            "GCG",
-            "RDR",
-            "IPI",
-            'G',
-            net.minecraft.init.Items.gold_ingot,
-            'C',
-            chip2,
-            'R',
-            net.minecraft.init.Items.redstone,
-            'D',
-            new ItemStack(blockOpticalDrive),
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'P',
-            capacitor);
-
-        // Optical Disc Maker (powered optical press & ROM ISO stamper; replaces all 12 crafting-table disc recipes)
-        GameRegistry.addShapedRecipe(
-            new ItemStack(blockOpticalDiscMaker),
-            "IPI",
-            "GCG",
-            "IKI",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'P',
-            Blocks.piston,
-            'G',
-            Blocks.glass_pane,
-            'C',
-            chip1,
-            'K',
-            capacitor);
-
-        // Data Downloader (powered multi-format virtual hard disk flasher)
-        Object baseHdd = ocOrFallback("hdd1", Blocks.iron_block);
-        GameRegistry.addShapedRecipe(
-            new ItemStack(blockDataDownloader),
-            "ICI",
-            "HPH",
-            "IKI",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'C',
-            chip2,
-            'H',
-            Blocks.hopper,
-            'P',
-            baseHdd,
-            'K',
-            capacitor);
-
-        // Hard Drive Data Eraser (powered magnetic degausser & world-save disk/RAID eraser)
-        GameRegistry.addShapedRecipe(
-            new ItemStack(blockDataEraser),
-            "IRI",
-            "BCB",
-            "IKI",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'R',
-            Blocks.redstone_block,
-            'B',
-            Blocks.iron_bars,
-            'C',
-            chip1,
-            'K',
-            capacitor);
-
-        // Progressive High-Capacity Hard Disk Drives (128 MB .. 64 GB)
-        ItemStack hdd128 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_128);
-        ItemStack hdd256 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_256);
-        ItemStack hdd512 = ItemLargeHdd.createStack(itemLargeHdd, HddTier.MB_512);
-        ItemStack hdd1g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_1);
-        ItemStack hdd4g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_4);
-        ItemStack hdd8g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_8);
-        ItemStack hdd16g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_16);
-        ItemStack hdd32g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_32);
-        ItemStack hdd64g = ItemLargeHdd.createStack(itemLargeHdd, HddTier.GB_64);
-
-        GameRegistry.addShapedRecipe(
-            hdd128.copy(),
-            "IRI",
-            "IHI",
-            "ICI",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'R',
-            net.minecraft.init.Items.redstone,
-            'H',
-            baseHdd,
-            'C',
-            chip1);
-
-        GameRegistry.addShapedRecipe(
-            hdd256.copy(),
-            "GCG",
-            "H H",
-            "GRG",
-            'G',
-            net.minecraft.init.Items.gold_ingot,
-            'C',
-            chip2,
-            'H',
-            hdd128.copy(),
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        GameRegistry.addShapedRecipe(
-            hdd512.copy(),
-            "DCD",
-            "H H",
-            "DRD",
-            'D',
-            net.minecraft.init.Items.diamond,
-            'C',
-            chip2,
-            'H',
-            hdd256.copy(),
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        GameRegistry.addShapedRecipe(
-            hdd1g.copy(),
-            "DCD",
-            "H H",
-            "DED",
-            'D',
-            net.minecraft.init.Items.diamond,
-            'C',
-            chip3,
-            'H',
-            hdd512.copy(),
-            'E',
-            net.minecraft.init.Items.emerald);
-
-        GameRegistry.addShapedRecipe(
-            hdd4g.copy(),
-            "EHE",
-            "HCH",
-            "EHE",
-            'E',
-            net.minecraft.init.Items.emerald,
-            'H',
-            hdd1g.copy(),
-            'C',
-            chip3);
-
-        GameRegistry.addShapedRecipe(
-            hdd8g.copy(),
-            "DCD",
-            "H H",
-            "DBD",
-            'D',
-            net.minecraft.init.Items.diamond,
-            'C',
-            chip3,
-            'H',
-            hdd4g.copy(),
-            'B',
-            Blocks.emerald_block);
-
-        GameRegistry.addShapedRecipe(
-            hdd16g.copy(),
-            "ECE",
-            "H H",
-            "EBE",
-            'E',
-            net.minecraft.init.Items.emerald,
-            'C',
-            chip3,
-            'H',
-            hdd8g.copy(),
-            'B',
-            Blocks.diamond_block);
-
-        GameRegistry.addShapedRecipe(
-            hdd32g.copy(),
-            "BCB",
-            "H H",
-            "BEB",
-            'B',
-            Blocks.diamond_block,
-            'C',
-            chip3,
-            'H',
-            hdd16g.copy(),
-            'E',
-            Blocks.emerald_block);
-
-        GameRegistry.addShapedRecipe(
-            hdd64g.copy(),
-            "ECE",
-            "HNH",
-            "ECE",
-            'E',
-            Blocks.emerald_block,
-            'C',
-            chip3,
-            'H',
-            hdd32g.copy(),
-            'N',
-            net.minecraft.init.Items.nether_star);
-
-        // Progressive High-Capacity Memory Sticks (16 MB .. 512 MB)
-        ItemStack ram16 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_16);
-        ItemStack ram32 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_32);
-        ItemStack ram64 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_64);
-        ItemStack ram128 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_128);
-        ItemStack ram256 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_256);
-        ItemStack ram512 = ItemLargeMemory.createStack(itemLargeMemory, RamTier.MB_512);
-
-        Object baseRam = ocOrFallback("ram1", net.minecraft.init.Items.iron_ingot);
-        GameRegistry.addShapedRecipe(
-            ram16.copy(),
-            "GCG",
-            "RMR",
-            "III",
-            'G',
-            net.minecraft.init.Items.gold_ingot,
-            'C',
-            chip1,
-            'R',
-            net.minecraft.init.Items.redstone,
-            'M',
-            baseRam,
-            'I',
-            net.minecraft.init.Items.iron_ingot);
-
-        GameRegistry.addShapedRecipe(
-            ram32.copy(),
-            "GCG",
-            "M M",
-            "GRG",
-            'G',
-            net.minecraft.init.Items.gold_ingot,
-            'C',
-            chip1,
-            'M',
-            ram16.copy(),
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        GameRegistry.addShapedRecipe(
-            ram64.copy(),
-            "GCG",
-            "M M",
-            "DRD",
-            'G',
-            net.minecraft.init.Items.gold_ingot,
-            'C',
-            chip2,
-            'M',
-            ram32.copy(),
-            'D',
-            net.minecraft.init.Items.diamond,
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        GameRegistry.addShapedRecipe(
-            ram128.copy(),
-            "DCD",
-            "M M",
-            "DRD",
-            'D',
-            net.minecraft.init.Items.diamond,
-            'C',
-            chip2,
-            'M',
-            ram64.copy(),
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        GameRegistry.addShapedRecipe(
-            ram256.copy(),
-            "DCD",
-            "M M",
-            "DED",
-            'D',
-            net.minecraft.init.Items.diamond,
-            'C',
-            chip3,
-            'M',
-            ram128.copy(),
-            'E',
-            net.minecraft.init.Items.emerald);
-
-        GameRegistry.addShapedRecipe(
-            ram512.copy(),
-            "ECE",
-            "M M",
-            "EDE",
-            'E',
-            net.minecraft.init.Items.emerald,
-            'C',
-            chip3,
-            'M',
-            ram256.copy(),
-            'D',
-            net.minecraft.init.Items.diamond);
-
-        // Multi-Lane Patch Cable (ocriscv:network_cable x 8) & Component-Isolating Network Jack (ocriscv:network_jack x 4)
-        Object ocCable = ocOrFallback("cable", Blocks.iron_bars);
-        Object jackChip = ocOrFallback("transistor", chip1);
-        GameRegistry.addShapedRecipe(
-            new ItemStack(itemNetworkCable, 8),
-            "ICI",
-            "GRG",
-            "ICI",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'C',
-            ocCable,
-            'G',
-            net.minecraft.init.Items.gold_nugget,
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        GameRegistry.addShapedRecipe(
-            new ItemStack(itemNetworkJack, 4),
-            "IGI",
-            "CTC",
-            "III",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'G',
-            net.minecraft.init.Items.gold_ingot,
-            'C',
-            ocCable,
-            'T',
-            jackChip);
-
-        // Precision Wire Cutter (ocriscv:wire_cutter)
-        GameRegistry.addShapedRecipe(
-            new ItemStack(itemWireCutter),
-            " I ",
-            "ISI",
-            " R ",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'S',
-            net.minecraft.init.Items.shears,
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        // Full-Duplex Virtual Audio Subsystem: Sound Card (T2), Speaker, Microphone, Headphones, Headset
-        GameRegistry.addShapedRecipe(
-            new ItemStack(itemSoundCard),
-            "GNG",
-            "ICI",
-            "GRG",
-            'G',
-            net.minecraft.init.Items.gold_ingot,
-            'N',
-            Blocks.noteblock,
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'C',
-            chip2,
-            'R',
-            net.minecraft.init.Items.redstone);
-
-        GameRegistry.addShapedRecipe(
-            new ItemStack(blockSpeaker),
-            "III",
-            "BNB",
-            "ICI",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'B',
-            Blocks.iron_bars,
-            'N',
-            Blocks.noteblock,
-            'C',
-            chip1);
-
-        GameRegistry.addShapedRecipe(
-            new ItemStack(blockMicrophone),
-            "IBI",
-            "IRI",
-            "ICI",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'B',
-            Blocks.iron_bars,
-            'R',
-            net.minecraft.init.Items.redstone,
-            'C',
-            chip1);
-
-        GameRegistry.addShapedRecipe(
-            new ItemStack(itemHeadphones),
-            "III",
-            "W W",
-            "C C",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'W',
-            Blocks.wool,
-            'C',
-            chip1);
-
-        GameRegistry.addShapedRecipe(
-            new ItemStack(itemHeadset),
-            "III",
-            "W W",
-            "CMC",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'W',
-            Blocks.wool,
-            'C',
-            chip1,
-            'M',
-            blockMicrophone);
-
-        GameRegistry.addShapelessRecipe(
-            new ItemStack(itemHeadset),
-            new ItemStack(itemHeadphones),
-            new ItemStack(blockMicrophone));
-
-        // Handheld Wireless Smart Terminal & Rack-Mountable Smart Terminal Server
-        Object wlanCard = ocOrFallback("wlanCard2", ocOrFallback("wlanCard1", net.minecraft.init.Items.ender_pearl));
-        Object ocKeyboard = ocOrFallback("keyboard", Blocks.stone_button);
-        GameRegistry.addShapedRecipe(
-            new ItemStack(itemSmartTerminalServer),
-            "IWI",
-            "CSC",
-            "IKI",
-            'I',
-            net.minecraft.init.Items.iron_ingot,
-            'W',
-            wlanCard,
-            'C',
-            chip3,
-            'S',
-            new ItemStack(blockScreenT4),
-            'K',
-            ocKeyboard);
-
-        GameRegistry.addShapedRecipe(
-            new ItemStack(itemSmartTerminal),
-            "GWG",
-            "CSC",
-            "PKP",
-            'G',
-            net.minecraft.init.Items.gold_ingot,
-            'W',
-            wlanCard,
-            'C',
-            chip2,
-            'S',
-            new ItemStack(blockScreenT4),
-            'P',
-            Blocks.glass_pane,
-            'K',
-            ocKeyboard);
-    }
-
-    private static Object ocOrFallback(String ocItemName, Object fallback) {
-        ItemInfo info = Items.get(ocItemName);
-        if (info != null) {
-            ItemStack stack = info.createItemStack(1);
-            if (stack != null) {
-                return stack;
-            }
-        }
-        return fallback;
+        OcRiscVRecipeRegistry.registerSpecialStack(OcRiscVRecipeRegistry.SPECIAL_FLOPPY_LIBOC_SDK, floppy);
     }
 
     public static byte[] readResourceBytes(String path) {

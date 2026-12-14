@@ -32,11 +32,13 @@ public final class AudioPackets {
     // Downlink stream modes
     public static final byte MODE_SPEAKER = 0;
     public static final byte MODE_HEADPHONES = 1;
+    public static final byte MODE_PORTABLE_SPEAKER = 2;
 
     // PacketAudioStream flags
     public static final byte STREAM_FLAG_SILENCE_END = 1 << 0;
     public static final byte STREAM_FLAG_LOCAL_DIRECT = 1 << 1;
     public static final byte STREAM_FLAG_HARD_STOP = 1 << 2;
+    public static final byte STREAM_FLAG_PORTABLE_SELF = 1 << 3;
 
     // PacketAudioMicUplink flags
     public static final byte MIC_FLAG_HEADSET = 1 << 0;

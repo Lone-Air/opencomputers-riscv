@@ -113,10 +113,10 @@ public final class AudioClientMicCapture {
             return;
         }
 
-        ItemStack held = player.getHeldItem();
-        boolean headsetConsent = ItemHeadphones.isActiveMicCaptureEligible(held)
+        ItemStack activeHp = ItemHeadphones.findActiveHeadphones(player);
+        boolean headsetConsent = ItemHeadphones.isActiveMicCaptureEligible(activeHp)
             && ItemHeadphones.isWithinWirelessRange(
-                held,
+                activeHp,
                 player.dimension,
                 player.posX,
                 player.posY,

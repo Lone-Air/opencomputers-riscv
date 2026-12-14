@@ -4,16 +4,21 @@ import java.lang.reflect.Method;
 import java.util.List;
 import java.util.UUID;
 
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.EntityLivingBase;
 import net.minecraft.entity.player.EntityPlayer;
-import net.minecraft.item.Item;
+import net.minecraft.inventory.IInventory;
+import net.minecraft.item.ItemArmor;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.ChatComponentTranslation;
+import net.minecraft.util.DamageSource;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.IIcon;
 import net.minecraft.util.StatCollector;
 import net.minecraft.world.World;
+import net.minecraftforge.common.ISpecialArmor;
 import net.minecraftforge.common.util.ForgeDirection;
 
 import com.ocriscv.OcRiscVConfig;
@@ -21,6 +26,9 @@ import com.ocriscv.net.NetworkConduitGeometry;
 import com.ocriscv.net.TileEntityNetworkConduit;
 import com.ocriscv.optical.OcRiscVCreativeTab;
 
+import baubles.api.BaubleType;
+import baubles.api.IBauble;
+import cpw.mods.fml.common.Optional;
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 import li.cil.oc.api.component.RackMountable;
@@ -47,15 +55,22 @@ import li.cil.oc.api.network.SidedEnvironment;
  * <li><b>Boom-Mic Toggle (Headset ONLY):</b> Sneak + Right-Click in air (or client keybind via
  * {@link PacketAudioClientState}) -&gt; toggles {@code micOn} ({@code ON}/{@code OFF}, strictly
  * defaults {@code OFF}). Plain Headphones ({@code hasMic == false}) NEVER permit {@code micOn}.</li>
- * <li><b>Strict Hand-Active Gate:</b> Private audio playback and boom-mic capture are permitted
- * ONLY while the player's currently held active item ({@code player.getHeldItem()}) is a paired
- * instance with {@code powerOn == true}.</li>
+ * <li><b>Wearable &amp; Active Gate:</b> Private audio playback and boom-mic capture are permitted
+ * while a paired, powered-ON instance is held in hand, worn in the Helmet armor slot
+ * ({@code armorInventory[3]}), or equipped in a Baubles / Baubles-Expanded slot.</li>
  * </ul>
  */
-public class ItemHeadphones extends Item {
+@Optional.Interface(iface = "baubles.api.IBauble", modid = "Baubles", striprefs = true)
+public class ItemHeadphones extends ItemArmor implements ISpecialArmor, IBauble {
 
     public static final String REGISTRY_NAME_HEADPHONES = "headphones";
     public static final String REGISTRY_NAME_HEADSET = "headset";
+
+    /** MC 1.7.10 {@code InventoryPlayer.armorInventory} index for the Helmet slot. */
+    public static final int HELMET_ARMOR_SLOT_INDEX = 3;
+
+    public static final String ARMOR_TEXTURE_HEADPHONES = "ocriscv:textures/models/armor/headphones_layer_1.png";
+    public static final String ARMOR_TEXTURE_HEADSET = "ocriscv:textures/models/armor/headset_layer_1.png";
 
     public static final String NBT_BOUND_UUID = "boundNodeUuid";
     public static final String NBT_BOUND_DIM = "boundDim";
@@ -74,7 +89,34 @@ public class ItemHeadphones extends Item {
     @SideOnly(Side.CLIENT)
     private IIcon iconOn;
 
+    /**
+     * Result of locating a toggleable Headphones/Headset stack on a player (held, Helmet armor
+     * slot, or Baubles inventory slot) so NBT mutations can be synced back cleanly.
+     */
+    public static final class LocatedHeadphones {
+
+        public final ItemStack stack;
+        public final IInventory baublesInventory;
+        public final int baublesSlot;
+
+        public LocatedHeadphones(ItemStack stack, IInventory baublesInventory, int baublesSlot) {
+            this.stack = stack;
+            this.baublesInventory = baublesInventory;
+            this.baublesSlot = baublesSlot;
+        }
+
+        public void syncIfNeeded(EntityPlayer player) {
+            if (baublesInventory != null && baublesSlot >= 0) {
+                BaublesCompat.syncBaubleSlot(baublesInventory, baublesSlot, stack);
+            }
+            if (player != null && player.inventoryContainer != null) {
+                player.inventoryContainer.detectAndSendChanges();
+            }
+        }
+    }
+
     public ItemHeadphones(boolean hasMic) {
+        super(ArmorMaterial.IRON, 0, 0);
         this.hasMic = hasMic;
         String regName = hasMic ? REGISTRY_NAME_HEADSET : REGISTRY_NAME_HEADPHONES;
         setMaxStackSize(1);
@@ -86,6 +128,107 @@ public class ItemHeadphones extends Item {
 
     public boolean hasMic() {
         return hasMic;
+    }
+
+    // -------------------------------------------------------------------------
+    // Helmet Armor Slot & Unbreakable Non-Combat Armor Overrides
+    // -------------------------------------------------------------------------
+
+    @Override
+    public boolean isValidArmor(ItemStack stack, int armorType, Entity entity) {
+        return armorType == 0;
+    }
+
+    @Override
+    public String getArmorTexture(ItemStack stack, Entity entity, int slot, String type) {
+        return hasMic ? ARMOR_TEXTURE_HEADSET : ARMOR_TEXTURE_HEADPHONES;
+    }
+
+    @Override
+    public ArmorProperties getProperties(EntityLivingBase player, ItemStack armor, DamageSource source, double damage,
+        int slot) {
+        return new ArmorProperties(0, 0.0D, 0);
+    }
+
+    @Override
+    public int getArmorDisplay(EntityPlayer player, ItemStack armor, int slot) {
+        return 0;
+    }
+
+    @Override
+    public void damageArmor(EntityLivingBase entity, ItemStack stack, DamageSource source, int damage, int slot) {
+        // Headphones/Headsets are electronic audio accessories, never combat armor.
+    }
+
+    @Override
+    public int getItemEnchantability() {
+        return 0;
+    }
+
+    @Override
+    public boolean isBookEnchantable(ItemStack stack, ItemStack book) {
+        return false;
+    }
+
+    @Override
+    public boolean getIsRepairable(ItemStack toRepair, ItemStack repair) {
+        return false;
+    }
+
+    @Override
+    public boolean hasColor(ItemStack stack) {
+        return false;
+    }
+
+    @Override
+    public int getColor(ItemStack stack) {
+        return -1;
+    }
+
+    @Override
+    @SideOnly(Side.CLIENT)
+    public boolean requiresMultipleRenderPasses() {
+        return false;
+    }
+
+    @Override
+    @SideOnly(Side.CLIENT)
+    public IIcon getIconFromDamageForRenderPass(int damage, int pass) {
+        return iconOff;
+    }
+
+    // -------------------------------------------------------------------------
+    // Optional Baubles / GTNH Baubles-Expanded Integration
+    // -------------------------------------------------------------------------
+
+    @Override
+    @Optional.Method(modid = "Baubles")
+    public BaubleType getBaubleType(ItemStack itemstack) {
+        return BaubleType.AMULET;
+    }
+
+    @Override
+    @Optional.Method(modid = "Baubles")
+    public void onWornTick(ItemStack itemstack, EntityLivingBase player) {}
+
+    @Override
+    @Optional.Method(modid = "Baubles")
+    public void onEquipped(ItemStack itemstack, EntityLivingBase player) {}
+
+    @Override
+    @Optional.Method(modid = "Baubles")
+    public void onUnequipped(ItemStack itemstack, EntityLivingBase player) {}
+
+    @Override
+    @Optional.Method(modid = "Baubles")
+    public boolean canEquip(ItemStack itemstack, EntityLivingBase player) {
+        return true;
+    }
+
+    @Override
+    @Optional.Method(modid = "Baubles")
+    public boolean canUnequip(ItemStack itemstack, EntityLivingBase player) {
+        return true;
     }
 
     // -------------------------------------------------------------------------
@@ -208,11 +351,139 @@ public class ItemHeadphones extends Item {
     }
 
     /**
-     * Strict boom-mic consent gate: returns {@code true} iff {@code heldStack} is a Headset
+     * Strict boom-mic consent gate: returns {@code true} iff {@code stack} is a Headset
      * ({@code hasMic == true}), paired, powered ON, AND manually toggled {@code micOn == true}.
      */
     public static boolean isActiveMicCaptureEligible(ItemStack heldStack) {
         return hasBoomMic(heldStack) && isPaired(heldStack) && isPowerOn(heldStack) && isMicOn(heldStack);
+    }
+
+    /**
+     * Unified active Headphones/Headset resolver shared by server and client. Checks in strict
+     * priority order and returns the first paired, powered-ON instance:
+     * <ol>
+     * <li>Currently held item ({@code player.getHeldItem()})</li>
+     * <li>Helmet armor slot ({@code player.inventory.armorInventory[3]})</li>
+     * <li>Baubles / Baubles-Expanded inventory slots</li>
+     * </ol>
+     */
+    public static ItemStack findActiveHeadphones(EntityPlayer player) {
+        if (player == null) {
+            return null;
+        }
+        ItemStack held = safeGetHeldItem(player);
+        if (isActivePlaybackEligible(held)) {
+            return held;
+        }
+        ItemStack helmet = safeGetHelmetArmor(player);
+        if (isActivePlaybackEligible(helmet)) {
+            return helmet;
+        }
+        IInventory baubles = BaublesCompat.getBaublesInventory(player);
+        if (baubles != null) {
+            int size = baubles.getSizeInventory();
+            for (int i = 0; i < size; i++) {
+                ItemStack slotStack = baubles.getStackInSlot(i);
+                if (isActivePlaybackEligible(slotStack)) {
+                    return slotStack;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Finds the primary Headphones/Headset stack to target when the player presses the Headset
+     * Boom-Mic keybind, supporting held, Helmet armor slot, and Baubles / Baubles-Expanded slots.
+     */
+    public static ItemStack findPrimaryToggleableHeadphones(EntityPlayer player) {
+        LocatedHeadphones found = locatePrimaryToggleableHeadphones(player);
+        return (found != null) ? found.stack : null;
+    }
+
+    /**
+     * Locates the primary Headphones/Headset stack along with its Baubles slot metadata (when worn
+     * in Baubles) so keybind toggles immediately persist and sync NBT back to the client.
+     *
+     * <p>
+     * Priority: (1) Powered-ON Boom-Mic Headset in Held -&gt; Helmet -&gt; Baubles, (2) any
+     * Boom-Mic Headset in Held -&gt; Helmet -&gt; Baubles, (3) any Plain Headphones in Held -&gt;
+     * Helmet -&gt; Baubles (for clear user feedback).
+     */
+    public static LocatedHeadphones locatePrimaryToggleableHeadphones(EntityPlayer player) {
+        if (player == null) {
+            return null;
+        }
+        ItemStack held = safeGetHeldItem(player);
+        ItemStack helmet = safeGetHelmetArmor(player);
+        IInventory baubles = BaublesCompat.getBaublesInventory(player);
+
+        // Pass 1: Powered-ON Headset with boom mic (Held -> Helmet -> Baubles)
+        if (hasBoomMic(held) && isPowerOn(held)) {
+            return new LocatedHeadphones(held, null, -1);
+        }
+        if (hasBoomMic(helmet) && isPowerOn(helmet)) {
+            return new LocatedHeadphones(helmet, null, -1);
+        }
+        if (baubles != null) {
+            int size = baubles.getSizeInventory();
+            for (int i = 0; i < size; i++) {
+                ItemStack s = baubles.getStackInSlot(i);
+                if (hasBoomMic(s) && isPowerOn(s)) {
+                    return new LocatedHeadphones(s, baubles, i);
+                }
+            }
+        }
+
+        // Pass 2: Any Headset with boom mic (even if powered OFF, so server sends power_required)
+        if (hasBoomMic(held)) {
+            return new LocatedHeadphones(held, null, -1);
+        }
+        if (hasBoomMic(helmet)) {
+            return new LocatedHeadphones(helmet, null, -1);
+        }
+        if (baubles != null) {
+            int size = baubles.getSizeInventory();
+            for (int i = 0; i < size; i++) {
+                ItemStack s = baubles.getStackInSlot(i);
+                if (hasBoomMic(s)) {
+                    return new LocatedHeadphones(s, baubles, i);
+                }
+            }
+        }
+
+        // Pass 3: Any Plain Headphones (so server sends no_mic guidance)
+        if (isAnyHeadphones(held)) {
+            return new LocatedHeadphones(held, null, -1);
+        }
+        if (isAnyHeadphones(helmet)) {
+            return new LocatedHeadphones(helmet, null, -1);
+        }
+        if (baubles != null) {
+            int size = baubles.getSizeInventory();
+            for (int i = 0; i < size; i++) {
+                ItemStack s = baubles.getStackInSlot(i);
+                if (isAnyHeadphones(s)) {
+                    return new LocatedHeadphones(s, baubles, i);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static ItemStack safeGetHeldItem(EntityPlayer player) {
+        if (player == null || player.inventory == null) {
+            return null;
+        }
+        return player.getHeldItem();
+    }
+
+    private static ItemStack safeGetHelmetArmor(EntityPlayer player) {
+        if (player == null || player.inventory == null || player.inventory.armorInventory == null
+            || player.inventory.armorInventory.length <= HELMET_ARMOR_SLOT_INDEX) {
+            return null;
+        }
+        return player.inventory.armorInventory[HELMET_ARMOR_SLOT_INDEX];
     }
 
     /**
@@ -356,6 +627,9 @@ public class ItemHeadphones extends Item {
             }
             boolean nextMic = !isMicOn(stack);
             setMicOn(stack, nextMic);
+            if (player.inventoryContainer != null) {
+                player.inventoryContainer.detectAndSendChanges();
+            }
             player.addChatMessage(
                 new ChatComponentTranslation(nextMic ? "chat.ocriscv.audio.mic_on" : "chat.ocriscv.audio.mic_off"));
             return stack;
@@ -364,6 +638,9 @@ public class ItemHeadphones extends Item {
         // Right-Click in air: toggle power ON/OFF
         boolean nextPower = !isPowerOn(stack);
         setPowerOn(stack, nextPower);
+        if (player.inventoryContainer != null) {
+            player.inventoryContainer.detectAndSendChanges();
+        }
         player.addChatMessage(
             new ChatComponentTranslation(nextPower ? "chat.ocriscv.audio.power_on" : "chat.ocriscv.audio.power_off"));
         return stack;

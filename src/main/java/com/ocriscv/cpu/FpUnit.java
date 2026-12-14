@@ -21,8 +21,8 @@ public final class FpUnit {
     public static final long CANONICAL_NAN_D = 0x7FF8_0000_0000_0000L;
     public static final long NAN_BOX_MASK = 0xFFFF_FFFF_0000_0000L;
 
-    private static final int SIGN_MASK_F = 0x8000_0000;
-    private static final long SIGN_MASK_D = 0x8000_0000_0000_0000L;
+    static final int SIGN_MASK_F = 0x8000_0000;
+    static final long SIGN_MASK_D = 0x8000_0000_0000_0000L;
 
     private final long[] fregs = new long[32];
 
@@ -74,6 +74,13 @@ public final class FpUnit {
 
     public static float unboxFloat(long reg) {
         return Float.intBitsToFloat(unboxFloatBits(reg));
+    }
+
+    public static int canonicalFloatBits(float val) {
+        if (Float.isNaN(val)) {
+            return CANONICAL_NAN_F;
+        }
+        return Float.floatToRawIntBits(val);
     }
 
     public static long canonicalDoubleBits(double val) {
@@ -552,7 +559,7 @@ public final class FpUnit {
         return effective;
     }
 
-    private static float addFloat(float a, float b, int rm) {
+    static float addFloat(float a, float b, int rm) {
         if (a == 0.0f && b == 0.0f) {
             boolean aNeg = (Float.floatToRawIntBits(a) & SIGN_MASK_F) != 0;
             boolean bNeg = (Float.floatToRawIntBits(b) & SIGN_MASK_F) != 0;
@@ -568,7 +575,7 @@ public final class FpUnit {
         return res;
     }
 
-    private static double addDouble(double a, double b, int rm) {
+    static double addDouble(double a, double b, int rm) {
         if (a == 0.0 && b == 0.0) {
             boolean aNeg = (Double.doubleToRawLongBits(a) & SIGN_MASK_D) != 0L;
             boolean bNeg = (Double.doubleToRawLongBits(b) & SIGN_MASK_D) != 0L;
@@ -584,7 +591,7 @@ public final class FpUnit {
         return res;
     }
 
-    private static void checkAddSubFlagsF(int aBits, int bBits, float a, float b, boolean isSub, CsrFile csrs) {
+    static void checkAddSubFlagsF(int aBits, int bBits, float a, float b, boolean isSub, CsrFile csrs) {
         if (isSignalingNanF(aBits) || isSignalingNanF(bBits)) {
             csrs.accrueFflags(FLAG_NV);
             return;
@@ -597,7 +604,7 @@ public final class FpUnit {
         }
     }
 
-    private static void checkAddSubFlagsD(long aBits, long bBits, double a, double b, boolean isSub, CsrFile csrs) {
+    static void checkAddSubFlagsD(long aBits, long bBits, double a, double b, boolean isSub, CsrFile csrs) {
         if (isSignalingNanD(aBits) || isSignalingNanD(bBits)) {
             csrs.accrueFflags(FLAG_NV);
             return;
@@ -610,7 +617,7 @@ public final class FpUnit {
         }
     }
 
-    private static float fmaFloat(float a, float b, float c, int rm, CsrFile csrs) {
+    static float fmaFloat(float a, float b, float c, int rm, CsrFile csrs) {
         if (Float.isNaN(a) || Float.isNaN(b) || Float.isNaN(c)) {
             return Float.NaN;
         }
@@ -641,7 +648,7 @@ public final class FpUnit {
         return exact.floatValue();
     }
 
-    private static double fmaDouble(double a, double b, double c, int rm, CsrFile csrs) {
+    static double fmaDouble(double a, double b, double c, int rm, CsrFile csrs) {
         if (Double.isNaN(a) || Double.isNaN(b) || Double.isNaN(c)) {
             return Double.NaN;
         }
@@ -672,7 +679,7 @@ public final class FpUnit {
         return exact.doubleValue();
     }
 
-    private static int minMaxF(int aBits, int bBits, boolean isMax, CsrFile csrs) {
+    static int minMaxF(int aBits, int bBits, boolean isMax, CsrFile csrs) {
         if (isSignalingNanF(aBits) || isSignalingNanF(bBits)) {
             csrs.accrueFflags(FLAG_NV);
         }
@@ -701,7 +708,7 @@ public final class FpUnit {
         return (a < b) ? aBits : bBits;
     }
 
-    private static long minMaxD(long aBits, long bBits, boolean isMax, CsrFile csrs) {
+    static long minMaxD(long aBits, long bBits, boolean isMax, CsrFile csrs) {
         if (isSignalingNanD(aBits) || isSignalingNanD(bBits)) {
             csrs.accrueFflags(FLAG_NV);
         }
@@ -817,7 +824,7 @@ public final class FpUnit {
         }
     }
 
-    private static double roundToIntegral(double v, int rm) {
+    static double roundToIntegral(double v, int rm) {
         if (Double.isInfinite(v) || Double.isNaN(v)) {
             return v;
         }
@@ -842,21 +849,21 @@ public final class FpUnit {
         }
     }
 
-    private static float unsignedLongToFloat(long x) {
+    static float unsignedLongToFloat(long x) {
         if (x >= 0L) {
             return (float) x;
         }
         return ((float) ((x >>> 1) | (x & 1L))) * 2.0f;
     }
 
-    private static double unsignedLongToDouble(long x) {
+    static double unsignedLongToDouble(long x) {
         if (x >= 0L) {
             return (double) x;
         }
         return ((double) ((x >>> 1) | (x & 1L))) * 2.0;
     }
 
-    private static long classifyFloat(int bits) {
+    static long classifyFloat(int bits) {
         boolean neg = (bits & SIGN_MASK_F) != 0;
         int exp = (bits >>> 23) & 0xFF;
         int frac = bits & 0x7F_FFFF;
@@ -876,7 +883,7 @@ public final class FpUnit {
         return neg ? (1L << 1) : (1L << 6);
     }
 
-    private static long classifyDouble(long bits) {
+    static long classifyDouble(long bits) {
         boolean neg = (bits & SIGN_MASK_D) != 0L;
         int exp = (int) ((bits >>> 52) & 0x7FFL);
         long frac = bits & 0x000F_FFFF_FFFF_FFFFL;
@@ -896,11 +903,11 @@ public final class FpUnit {
         return neg ? (1L << 1) : (1L << 6);
     }
 
-    private static boolean isSignalingNanF(int bits) {
+    static boolean isSignalingNanF(int bits) {
         return (bits & 0x7F80_0000) == 0x7F80_0000 && (bits & 0x0040_0000) == 0 && (bits & 0x003F_FFFF) != 0;
     }
 
-    private static boolean isSignalingNanD(long bits) {
+    static boolean isSignalingNanD(long bits) {
         return (bits & 0x7FF0_0000_0000_0000L) == 0x7FF0_0000_0000_0000L && (bits & 0x0008_0000_0000_0000L) == 0L
             && (bits & 0x0007_FFFF_FFFF_FFFFL) != 0L;
     }

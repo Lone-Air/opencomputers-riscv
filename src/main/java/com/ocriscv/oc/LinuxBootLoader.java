@@ -466,7 +466,7 @@ public final class LinuxBootLoader {
         // Configure CPU state for RISC-V Supervisor-mode boot with Host SBI.
         cpu.reset(entryPc);
         CsrFile csrs = cpu.getCsrs();
-        csrs.setMisa(CsrFile.MISA_RV64GC);
+        csrs.setMisa(CsrFile.MISA_RV64GCV);
         configureSupervisorBootCsrs(csrs);
         cpu.setPrivilege(RiscVCpu.PRIV_S);
         cpu.setHostSbiEnabled(true);

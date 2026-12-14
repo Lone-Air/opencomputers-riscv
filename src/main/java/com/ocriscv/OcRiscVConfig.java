@@ -90,6 +90,7 @@ public final class OcRiscVConfig {
     public static final int DEFAULT_AUDIO_OPUS_MONO_BITRATE_KBPS = 64;
     public static final int MIN_AUDIO_OPUS_BITRATE_KBPS = 16;
     public static final int MAX_AUDIO_OPUS_BITRATE_KBPS = 256;
+    public static final boolean DEFAULT_ENABLE_CUSTOM_RECIPES = true;
 
     private static final int DEFAULT_INSTRUCTIONS_PER_TICK_SLICE = 50000;
     private static final int DEFAULT_MIN_RAM_BYTES = 64 * 1024;
@@ -152,6 +153,7 @@ public final class OcRiscVConfig {
     public static int audioOpusStereoBitrateKbps = DEFAULT_AUDIO_OPUS_STEREO_BITRATE_KBPS;
     public static int audioOpusMonoBitrateKbps = DEFAULT_AUDIO_OPUS_MONO_BITRATE_KBPS;
     public static boolean audioForceNetworkCodecInSingleplayer = false;
+    public static boolean enableCustomRecipes = DEFAULT_ENABLE_CUSTOM_RECIPES;
 
     private OcRiscVConfig() {}
 
@@ -590,6 +592,12 @@ public final class OcRiscVConfig {
             Configuration.CATEGORY_GENERAL,
             false,
             "If true, disables the zero-copy same-JVM singleplayer direct audio ring buffer bypass and forces networked Opus/ADPCM encoding in singleplayer (useful for testing/benchmarking).");
+
+        enableCustomRecipes = cfg.getBoolean(
+            "enableCustomRecipes",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_ENABLE_CUSTOM_RECIPES,
+            "If true, loads crafting recipes from config/ocriscv/recipes.json (auto-generating the file with all default recipes on first launch). If false, registers built-in default recipes directly.");
 
         boolean migrated = false;
         if (readConfigVersion < CURRENT_CONFIG_VERSION) {

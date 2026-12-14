@@ -291,6 +291,8 @@ public class OcRiscVConfigTest {
         assertEquals(1.0D, OcRiscVConfig.vmInputMouseSensitivity, 1e-9D);
         assertTrue(saved.contains("S:vmInputReleaseKey=BOTH"));
         assertTrue(saved.contains("B:vmInputAutoCaptureOnClick=true"));
+        assertTrue(saved.contains("B:enableCustomRecipes=true"));
+        assertTrue(OcRiscVConfig.enableCustomRecipes);
 
         // Verify > 2 GiB (2048 MiB and 4096 MiB) 64-bit long config values with zero 32-bit int overflow!
         File cfg2g = new File(tempDir, "ram_2g.cfg");
