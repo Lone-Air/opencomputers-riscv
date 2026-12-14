@@ -249,8 +249,10 @@ public final class XhciUsbPciDevice extends PciDevice {
     public static final long MICROFRAME_NANOS = 125_000L;
     /** Real-time USB 2.0 Full-Speed Isochronous frame interval (1.000 ms). */
     public static final long ISOCH_FRAME_NANOS = 1_000_000L;
-    /** Maximum Isochronous catch-up frames processed in a single {@link #poll()} burst (8 ms). */
+    /** Maximum Isochronous frames processed in a normal {@link #poll()} burst (8 ms). */
     public static final int MAX_ISOCH_BURST_FRAMES = 8;
+    /** Bounded Isochronous catch-up ceiling when lag accumulates across a tick (50 ms = 1 MC tick). */
+    public static final int MAX_ISOCH_CATCHUP_FRAMES = 50;
 
     /** Monotonic nanosecond clock abstraction (injectable for deterministic unit tests). */
     public interface NanoClock {
@@ -1263,6 +1265,30 @@ public final class XhciUsbPciDevice extends PciDevice {
                     EndpointState ep = sl.eps[dci];
                     if (ep.state == EP_RUNNING
                         && (ep.epType == EP_TYPE_ISOCH_OUT || ep.epType == EP_TYPE_ISOCH_IN)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
+    /** Returns {@code true} if any configured slot has a running Isochronous endpoint with queued TDs. */
+    public boolean hasPendingIsochTransfers() {
+        synchronized (stateLock) {
+            if ((usbcmd & USBCMD_RS) == 0) {
+                return false;
+            }
+            for (int s = 1; s <= MAX_SLOTS; s++) {
+                SlotState sl = slots[s];
+                if (!sl.enabled || sl.state != SLOT_CONFIGURED) {
+                    continue;
+                }
+                for (int dci = 2; dci <= MAX_DCI; dci++) {
+                    EndpointState ep = sl.eps[dci];
+                    if (ep.state == EP_RUNNING
+                        && (ep.epType == EP_TYPE_ISOCH_OUT || ep.epType == EP_TYPE_ISOCH_IN)
+                        && ep.isochNextDueNanos != 0L) {
                         return true;
                     }
                 }
@@ -3572,8 +3598,11 @@ public final class XhciUsbPciDevice extends PciDevice {
         boolean deliveredAny = false;
         int framesProcessed = 0;
         int noopGuard = 0;
+        int burstCap = (nowNanos > ep.isochNextDueNanos + (long) MAX_ISOCH_BURST_FRAMES * ISOCH_FRAME_NANOS)
+            ? MAX_ISOCH_CATCHUP_FRAMES
+            : MAX_ISOCH_BURST_FRAMES;
 
-        while (ep.state == EP_RUNNING && framesProcessed < MAX_ISOCH_BURST_FRAMES && noopGuard < MAX_RING_STEPS
+        while (ep.state == EP_RUNNING && framesProcessed < burstCap && noopGuard < MAX_RING_STEPS
             && nowNanos >= ep.isochNextDueNanos) {
             if (!advancePastLinksLocked(ep)) {
                 ep.isochNextDueNanos = 0L;
@@ -3797,9 +3826,9 @@ public final class XhciUsbPciDevice extends PciDevice {
             deliveredAny = true;
         }
 
-        // Clamp stale lag after pauses so catch-up bursts never exceed MAX_ISOCH_BURST_FRAMES (8 ms).
+        // Clamp stale lag after long pauses so catch-up bursts never exceed MAX_ISOCH_CATCHUP_FRAMES (50 ms).
         if (ep.isochNextDueNanos != 0L
-            && (nowNanos - ep.isochNextDueNanos) > (long) MAX_ISOCH_BURST_FRAMES * ISOCH_FRAME_NANOS) {
+            && (nowNanos - ep.isochNextDueNanos) > (long) MAX_ISOCH_CATCHUP_FRAMES * ISOCH_FRAME_NANOS) {
             ep.isochNextDueNanos = nowNanos;
         }
         return deliveredAny;

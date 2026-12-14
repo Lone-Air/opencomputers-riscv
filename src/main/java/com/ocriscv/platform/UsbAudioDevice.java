@@ -116,7 +116,8 @@ public final class UsbAudioDevice implements UsbDevice {
     private short speakerVolLeft = SPK_VOL_MAX;
     private short speakerVolRight = SPK_VOL_MAX;
     private boolean micMuted;
-    private short micVol = 0; // 0.0 dB unity
+    private short micVolLeft = 0; // 0.0 dB unity
+    private short micVolRight = 0; // 0.0 dB unity
 
     // Endpoint sampling rates
     private int playbackSampleRate = RATE_48000;
@@ -133,6 +134,7 @@ public final class UsbAudioDevice implements UsbDevice {
     private long controlTransfers;
     private long classControlTransfers;
     private long stalledControlTransfers;
+    private long classStalledControlTransfers;
     private long playbackPackets;
     private long capturePackets;
     private long playbackBytesTotal;
@@ -140,6 +142,10 @@ public final class UsbAudioDevice implements UsbDevice {
 
     public synchronized long getStalledControlTransfers() {
         return stalledControlTransfers;
+    }
+
+    public synchronized long getClassStalledControlTransfers() {
+        return classStalledControlTransfers;
     }
 
     public UsbAudioDevice(AudioHostChannel channel) {
@@ -194,7 +200,15 @@ public final class UsbAudioDevice implements UsbDevice {
     }
 
     public synchronized short getMicVol() {
-        return micVol;
+        return (short) ((micVolLeft + micVolRight) >> 1);
+    }
+
+    public synchronized short getMicVolLeft() {
+        return micVolLeft;
+    }
+
+    public synchronized short getMicVolRight() {
+        return micVolRight;
     }
 
     public synchronized long getControlTransfers() {
@@ -243,7 +257,8 @@ public final class UsbAudioDevice implements UsbDevice {
             speakerVolLeft = SPK_VOL_MAX;
             speakerVolRight = SPK_VOL_MAX;
             micMuted = false;
-            micVol = 0;
+            micVolLeft = 0;
+            micVolRight = 0;
             playbackSampleRate = RATE_48000;
             captureSampleRate = RATE_48000;
         }
@@ -301,6 +316,9 @@ public final class UsbAudioDevice implements UsbDevice {
         }
         if (res == null) {
             stalledControlTransfers++;
+            if (type == 1) {
+                classStalledControlTransfers++;
+            }
         }
         return res;
     }
@@ -469,6 +487,10 @@ public final class UsbAudioDevice implements UsbDevice {
                     }
                     return EMPTY_BYTES;
                 }
+                if (bRequest == UAC_SET_RES) {
+                    // Linux snd-usb-audio probes volume resolution via UAC_SET_RES; ACK cleanly with 0 stalls.
+                    return EMPTY_BYTES;
+                }
                 return null;
             }
             return null;
@@ -488,8 +510,11 @@ public final class UsbAudioDevice implements UsbDevice {
             if (cs == FU_VOLUME_CONTROL) {
                 if (dirIn) {
                     switch (bRequest) {
-                        case UAC_GET_CUR:
-                            return truncate(le16(micVol), wLength);
+                        case UAC_GET_CUR: {
+                            short v = (cn == 2) ? micVolRight
+                                : ((cn == 1) ? micVolLeft : (short) ((micVolLeft + micVolRight) >> 1));
+                            return truncate(le16(v), wLength);
+                        }
                         case UAC_GET_MIN:
                             return truncate(le16(MIC_VOL_MIN), wLength);
                         case UAC_GET_MAX:
@@ -501,7 +526,18 @@ public final class UsbAudioDevice implements UsbDevice {
                     }
                 }
                 if (bRequest == UAC_SET_CUR && outData != null && outData.length >= 2) {
-                    micVol = clampMicVol(getLe16Signed(outData, 0));
+                    short v = clampMicVol(getLe16Signed(outData, 0));
+                    if (cn == 1) {
+                        micVolLeft = v;
+                    } else if (cn == 2) {
+                        micVolRight = v;
+                    } else {
+                        micVolLeft = v;
+                        micVolRight = v;
+                    }
+                    return EMPTY_BYTES;
+                }
+                if (bRequest == UAC_SET_RES) {
                     return EMPTY_BYTES;
                 }
                 return null;
@@ -674,8 +710,10 @@ public final class UsbAudioDevice implements UsbDevice {
                 capScratch = new short[totalSamples];
             }
             ch.readCaptureFrames(capScratch, 0, frameCount, captureSampleRate, channels);
-            float gain = volumeDb256ToLinear(micVol);
-            boolean unity = (Math.abs(gain - 1.0f) < 0.0001f);
+            float gainL = volumeDb256ToLinear(micVolLeft);
+            float gainR = volumeDb256ToLinear(micVolRight);
+            float gainMono = (channels == 1) ? volumeDb256ToLinear((short) ((micVolLeft + micVolRight) >> 1)) : gainL;
+            boolean unity = (Math.abs(gainL - 1.0f) < 0.0001f && Math.abs(gainR - 1.0f) < 0.0001f);
             int p = 0;
             if (unity) {
                 for (int i = 0; i < totalSamples; i++) {
@@ -683,9 +721,18 @@ public final class UsbAudioDevice implements UsbDevice {
                     out[p++] = (byte) (s & 0xFF);
                     out[p++] = (byte) ((s >>> 8) & 0xFF);
                 }
+            } else if (channels == 2) {
+                for (int f = 0; f < frameCount; f++) {
+                    short sl = clampShort(Math.round(capScratch[f * 2] * gainL));
+                    short sr = clampShort(Math.round(capScratch[f * 2 + 1] * gainR));
+                    out[p++] = (byte) (sl & 0xFF);
+                    out[p++] = (byte) ((sl >>> 8) & 0xFF);
+                    out[p++] = (byte) (sr & 0xFF);
+                    out[p++] = (byte) ((sr >>> 8) & 0xFF);
+                }
             } else {
                 for (int i = 0; i < totalSamples; i++) {
-                    short s = clampShort(Math.round(capScratch[i] * gain));
+                    short s = clampShort(Math.round(capScratch[i] * gainMono));
                     out[p++] = (byte) (s & 0xFF);
                     out[p++] = (byte) ((s >>> 8) & 0xFF);
                 }
@@ -732,7 +779,8 @@ public final class UsbAudioDevice implements UsbDevice {
         tag.setShort("spkVolL", speakerVolLeft);
         tag.setShort("spkVolR", speakerVolRight);
         tag.setBoolean("micMute", micMuted);
-        tag.setShort("micVol", micVol);
+        tag.setShort("micVol", micVolLeft);
+        tag.setShort("micVolR", micVolRight);
         tag.setInteger("pbRate", playbackSampleRate);
         tag.setInteger("capRate", captureSampleRate);
         tag.setInteger("capFrac", captureFracAcc);
@@ -753,7 +801,8 @@ public final class UsbAudioDevice implements UsbDevice {
         speakerVolLeft = tag.hasKey("spkVolL") ? clampSpeakerVol(tag.getShort("spkVolL")) : SPK_VOL_MAX;
         speakerVolRight = tag.hasKey("spkVolR") ? clampSpeakerVol(tag.getShort("spkVolR")) : SPK_VOL_MAX;
         micMuted = tag.getBoolean("micMute");
-        micVol = tag.hasKey("micVol") ? clampMicVol(tag.getShort("micVol")) : 0;
+        micVolLeft = tag.hasKey("micVol") ? clampMicVol(tag.getShort("micVol")) : 0;
+        micVolRight = tag.hasKey("micVolR") ? clampMicVol(tag.getShort("micVolR")) : micVolLeft;
         int pr = tag.getInteger("pbRate");
         playbackSampleRate = (pr == RATE_44100) ? RATE_44100 : RATE_48000;
         int cr = tag.getInteger("capRate");
@@ -843,16 +892,16 @@ public final class UsbAudioDevice implements UsbDevice {
             },
             0,
             12);
-        // FU5: Microphone Feature Unit (Master Mute + Gain) - 10 bytes
+        // FU5: Microphone Feature Unit (Master Mute + Left/Right Capture Volume) - 10 bytes
         ac.write(
             new byte[] {
                 10, 0x24, 0x06,
                 ID_FU_MIC,
                 ID_IT_MIC,
                 1, // bControlSize = 1
-                0x03, // bmaControls(0) Master: Mute | Volume
-                0x00, // bmaControls(1)
-                0x00, // bmaControls(2)
+                0x01, // bmaControls(0) Master: Mute
+                0x02, // bmaControls(1) Left: Volume
+                0x02, // bmaControls(2) Right: Volume
                 0 // iFeature
             },
             0,

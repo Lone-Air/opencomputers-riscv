@@ -36,6 +36,7 @@ public final class AudioPackets {
     // PacketAudioStream flags
     public static final byte STREAM_FLAG_SILENCE_END = 1 << 0;
     public static final byte STREAM_FLAG_LOCAL_DIRECT = 1 << 1;
+    public static final byte STREAM_FLAG_HARD_STOP = 1 << 2;
 
     // PacketAudioMicUplink flags
     public static final byte MIC_FLAG_HEADSET = 1 << 0;

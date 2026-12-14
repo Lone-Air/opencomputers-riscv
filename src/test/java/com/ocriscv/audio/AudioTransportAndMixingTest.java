@@ -16,12 +16,17 @@ import java.util.UUID;
 
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.util.ChatComponentTranslation;
+import net.minecraft.util.EnumChatFormatting;
 
 import org.junit.After;
 import org.junit.BeforeClass;
 import org.junit.Test;
 
 import com.ocriscv.OcRiscVConfig;
+import com.ocriscv.audio.client.AudioClientEngine;
+import com.ocriscv.oc.RiscVAnalyzerHandler;
+import com.ocriscv.oc.RiscVArchitecture;
 
 import cpw.mods.fml.common.registry.GameRegistry;
 import io.netty.buffer.ByteBuf;
@@ -68,6 +73,7 @@ public class AudioTransportAndMixingTest {
 
     @After
     public void tearDown() {
+        AudioClientEngine.clearStreamsForTest();
         AudioServerManager.clearAll();
         AudioLocalBridge.clearAll();
     }
@@ -364,6 +370,252 @@ public class AudioTransportAndMixingTest {
     }
 
     @Test
+    public void testHostChannelWallClockIdleTimeoutAndTailPreservation() {
+        final long[] now = new long[] { 1_000_000_000L };
+        AudioHostChannel ch = new AudioHostChannel();
+        ch.setNanoClockForTest(new AudioHostChannel.NanoClock() {
+
+            @Override
+            public long nanoTime() {
+                return now[0];
+            }
+        });
+
+        try {
+            // 1. LiberNT stuck-active regression (Bug #L1): stream stays active (no SET_INTERFACE(1,0)),
+            //    yet playback stops writing frames -> must transition to DTX idle after 250 ms & clear RMS!
+            ch.setStreamActive(true, false);
+            short[] tone = new short[FRAME * 2];
+            for (int i = 0; i < FRAME; i++) {
+                short s = (short) (16000.0 * Math.sin(2.0 * Math.PI * 440.0 * (i / 48000.0)));
+                tone[i * 2] = s;
+                tone[i * 2 + 1] = s;
+            }
+            assertEquals(FRAME, ch.writePlaybackFrames48kStereo(tone, 0, FRAME));
+            assertFalse("Active tone must clear DTX idle", ch.isPlaybackDtxIdle());
+            assertTrue("Active tone RMS must be > 5000", ch.getLastPlaybackRms() > 5000.0f);
+
+            // Drain playback ring (simulating AudioServerManager)
+            short[] drainBuf = new short[FRAME * 2];
+            assertEquals(FRAME, ch.readPlaybackFrames(drainBuf, 0, FRAME));
+            assertEquals(0, ch.availablePlaybackFrames());
+
+            // 200 ms elapsed: still active (under 250 ms wall-clock timeout)
+            now[0] += 200_000_000L;
+            assertFalse("Must not time out before 250 ms", ch.isPlaybackDtxIdle());
+            assertTrue("RMS must remain intact before timeout", ch.getLastPlaybackRms() > 5000.0f);
+
+            // 255 ms total elapsed without SET_INTERFACE(1,0): MUST transition to DTX idle & zero RMS!
+            now[0] += 55_000_000L;
+            assertTrue("LiberNT stuck-active playback MUST idle after 250 ms wall-clock timeout",
+                ch.isPlaybackDtxIdle());
+            assertEquals("Wall-clock timeout must clear stuck playback RMS to 0", 0.0f, ch.getLastPlaybackRms(), 1e-6f);
+            assertTrue("isPlaybackActive still reflects guest interface alt", ch.isPlaybackActive());
+
+            // Writing fresh tone resumes playback immediately
+            now[0] += 10_000_000L;
+            assertEquals(FRAME, ch.writePlaybackFrames48kStereo(tone, 0, FRAME));
+            assertFalse("Fresh audio after idle timeout must immediately clear DTX idle", ch.isPlaybackDtxIdle());
+            assertTrue(ch.getLastPlaybackRms() > 5000.0f);
+
+            // 2. Tail preservation on setStreamActive(false, false) (Bug #M2):
+            //    Write a second 20 ms chunk (total 40 ms = 1920 frames), then deactivate playback ->
+            //    unread frames MUST remain in playbackRing until drained!
+            assertEquals(FRAME, ch.writePlaybackFrames48kStereo(tone, 0, FRAME));
+            assertEquals(FRAME * 2, ch.availablePlaybackFrames());
+            ch.setStreamActive(false, false);
+            assertFalse(ch.isPlaybackActive());
+            assertEquals("setStreamActive(false) MUST NOT wipe unread tail frames from playbackRing",
+                FRAME * 2, ch.availablePlaybackFrames());
+            assertFalse("Channel with unread tail frames must stay non-idle until drained", ch.isPlaybackDtxIdle());
+
+            // Once tail frames are drained, channel transitions cleanly to DTX idle
+            short[] tailOut = new short[FRAME * 4];
+            assertEquals(FRAME * 2, ch.readPlaybackFrames(tailOut, 0, FRAME * 2));
+            assertEquals(0, ch.availablePlaybackFrames());
+            assertTrue("Channel must become DTX idle once tail is drained after stop", ch.isPlaybackDtxIdle());
+
+            // 3. Explicit reset() MUST clear playbackRing completely
+            ch.setStreamActive(true, false);
+            assertEquals(FRAME, ch.writePlaybackFrames48kStereo(tone, 0, FRAME));
+            ch.reset();
+            assertEquals(0, ch.availablePlaybackFrames());
+            assertTrue(ch.isPlaybackDtxIdle());
+        } finally {
+            ch.close();
+        }
+    }
+
+    @Test
+    public void testSingleplayerShortChimeZeroStartupLossAndGracefulVsHardStopFlags() {
+        UUID hostId = UUID.randomUUID();
+        UUID playerId = UUID.randomUUID();
+        AudioHostChannel ch = new AudioHostChannel();
+        final List<PacketAudioStream> sent = new ArrayList<PacketAudioStream>();
+
+        try {
+            AudioServerManager.registerHost(hostId, ch, null, 0, 10.0, 64.0, 20.0);
+            AudioServerManager.RegisteredAudioHost host = AudioServerManager.getHost(hostId);
+            assertNotNull(host);
+            AudioServerManager.setTestPacketSink(new AudioServerManager.TestPacketSink() {
+
+                @Override
+                public void onPacket(UUID pid, PacketAudioStream pkt) {
+                    sent.add(pkt);
+                }
+            });
+
+            // 1. Short 40 ms chime (1920 stereo frames) written AND stopped BEFORE the first server tick
+            //    (while localDownlink is NOT yet attached!) -> ZERO startup frames may be dropped!
+            ch.setStreamActive(true, false);
+            int chimeFrames = FRAME * 2; // 40 ms @ 48 kHz
+            short[] chime = new short[chimeFrames * 2];
+            for (int i = 0; i < chimeFrames; i++) {
+                chime[i * 2] = (short) (2000 + i * 3);
+                chime[i * 2 + 1] = (short) (-2000 - i * 3);
+            }
+            assertEquals(chimeFrames, ch.writePlaybackFrames48kStereo(chime, 0, chimeFrames));
+            ch.setStreamActive(false, false);
+
+            // Tick 1: listener present -> must backfill ALL 1920 frames into AudioLocalBridge and send LOCAL_DIRECT!
+            AudioServerManager.tickHostPlaybackLocalForTest(
+                host, playerId, AudioPackets.MODE_SPEAKER, 10, 64, 20, 24.0f, 1.0f, true);
+            AudioDirectRingBuffer localRing = AudioLocalBridge.getDownlink(hostId);
+            assertNotNull("Local bridge downlink must be created on tick 1", localRing);
+            assertEquals("ALL 40 ms (1920 frames) of short chime MUST reach AudioLocalBridge with 0 startup loss",
+                chimeFrames, localRing.availableFrames());
+            short[] gotChime = new short[chimeFrames * 2];
+            assertEquals(chimeFrames, localRing.readFrames(gotChime, 0, chimeFrames));
+            assertArrayEquals("Backfilled 40 ms chime PCM must be bit-exact", chime, gotChime);
+            assertEquals(1, sent.size());
+            assertTrue((sent.get(0).flags & AudioPackets.STREAM_FLAG_LOCAL_DIRECT) != 0);
+            assertEquals(0, sent.get(0).flags & AudioPackets.STREAM_FLAG_SILENCE_END);
+            assertEquals(0, sent.get(0).flags & AudioPackets.STREAM_FLAG_HARD_STOP);
+
+            // Feed tick 1 packet into AudioClientEngine -> stream created and NOT draining
+            AudioClientEngine.handleStreamPacket(sent.get(0));
+            assertEquals(1, AudioClientEngine.getActiveStreamCountForTest());
+            assertFalse(AudioClientEngine.isStreamDrainingForTest(hostId, AudioPackets.MODE_SPEAKER, 10, 64, 20));
+
+            // Tick 2: tail drained -> emits ONE graceful SILENCE_END (NO HARD_STOP!)
+            sent.clear();
+            AudioServerManager.tickHostPlaybackLocalForTest(
+                host, playerId, AudioPackets.MODE_SPEAKER, 10, 64, 20, 24.0f, 1.0f, true);
+            assertEquals(1, sent.size());
+            PacketAudioStream gracefulEnd = sent.get(0);
+            assertTrue("Normal end-of-playback must set STREAM_FLAG_SILENCE_END",
+                (gracefulEnd.flags & AudioPackets.STREAM_FLAG_SILENCE_END) != 0);
+            assertEquals("Normal end-of-playback MUST NOT set STREAM_FLAG_HARD_STOP",
+                0, gracefulEnd.flags & AudioPackets.STREAM_FLAG_HARD_STOP);
+
+            // Feed graceful SILENCE_END into AudioClientEngine -> MUST remain alive in draining=true!
+            AudioClientEngine.handleStreamPacket(gracefulEnd);
+            assertEquals("Graceful SILENCE_END must NOT immediately kill active stream",
+                1, AudioClientEngine.getActiveStreamCountForTest());
+            assertTrue("Graceful SILENCE_END must mark stream draining=true",
+                AudioClientEngine.isStreamDrainingForTest(hostId, AudioPackets.MODE_SPEAKER, 10, 64, 20));
+
+            // New audio arriving while draining must clear draining seamlessly!
+            PacketAudioStream resumePkt = new PacketAudioStream(
+                hostId, AudioPackets.MODE_SPEAKER, 10, 64, 20, 24.0f, 1.0f, 1, 2,
+                AudioPackets.CODEC_PCM, (byte) 1, 48000, AudioPackets.STREAM_FLAG_LOCAL_DIRECT, null);
+            AudioClientEngine.handleStreamPacket(resumePkt);
+            assertFalse("New non-silence packet must clear draining flag seamlessly",
+                AudioClientEngine.isStreamDrainingForTest(hostId, AudioPackets.MODE_SPEAKER, 10, 64, 20));
+
+            // 2. Pre-attached local downlink: while idle, localDownlink stays attached so a partial
+            //    < 960-frame burst (500 frames) mirrors straight into AudioLocalBridge with 0 ms latency!
+            assertTrue("localDownlink must stay attached while local listener remains in range",
+                host.localDownlinkAttached);
+            ch.setStreamActive(true, false);
+            short[] burst500 = new short[500 * 2];
+            Arrays.fill(burst500, (short) 9876);
+            assertEquals(500, ch.writePlaybackFrames48kStereo(burst500, 0, 500));
+            assertEquals("Pre-attached local bridge must mirror 500-frame burst immediately before next tick",
+                500, localRing.availableFrames());
+            localRing.clear();
+
+            // 3. Listener departs while unread frames sit in AudioLocalBridge -> server MUST emit
+            //    SILENCE_END | HARD_STOP, detach localDownlink, and clear stale localRing frames so
+            //    re-entering range later never replays stale audio from a prior listening session!
+            assertEquals(500, ch.writePlaybackFrames48kStereo(burst500, 0, 500));
+            assertEquals(500, localRing.availableFrames());
+            sent.clear();
+            AudioServerManager.tickHostPlaybackLocalForTest(
+                host, playerId, AudioPackets.MODE_SPEAKER, 10, 64, 20, 24.0f, 1.0f, false);
+            assertEquals(1, sent.size());
+            PacketAudioStream hardStop = sent.get(0);
+            assertTrue("Departed listener must receive STREAM_FLAG_SILENCE_END",
+                (hardStop.flags & AudioPackets.STREAM_FLAG_SILENCE_END) != 0);
+            assertTrue("Departed listener must receive STREAM_FLAG_HARD_STOP",
+                (hardStop.flags & AudioPackets.STREAM_FLAG_HARD_STOP) != 0);
+            assertFalse("localDownlink must detach when no local listener remains", host.localDownlinkAttached);
+            assertEquals("Stale unread frames in localRing must be cleared on detach", 0, localRing.availableFrames());
+
+            AudioClientEngine.handleStreamPacket(hardStop);
+            assertEquals("HARD_STOP must immediately remove stream from AudioClientEngine",
+                0, AudioClientEngine.getActiveStreamCountForTest());
+        } finally {
+            ch.close();
+        }
+    }
+
+    /** Synthetic lwjgl3ify-style ALCcontext wrapper that does NOT override equals()/hashCode(). */
+    private static final class FakeLwjgl3ifyContextWrapper {
+
+        @SuppressWarnings("unused")
+        private final long context;
+
+        FakeLwjgl3ifyContextWrapper(long context) {
+            this.context = context;
+        }
+    }
+
+    /** Synthetic wrapper without any native long field (tests safe fallback to CONTEXT_HANDLE_FALLBACK). */
+    private static final class OpaqueContextWrapper {
+    }
+
+    @Test
+    public void testClientEngineLwjgl3ifyContextHandleExtractionAndEpochSafety() {
+        // 1. Two distinct wrapper instances sharing the same native handle (lwjgl3ify no-equals trap!)
+        long nativePtr = 0x0000_7F88_1234_5678L;
+        FakeLwjgl3ifyContextWrapper w1 = new FakeLwjgl3ifyContextWrapper(nativePtr);
+        FakeLwjgl3ifyContextWrapper w2 = new FakeLwjgl3ifyContextWrapper(nativePtr);
+        FakeLwjgl3ifyContextWrapper wDifferent = new FakeLwjgl3ifyContextWrapper(0x0000_7F88_9999_0000L);
+        assertFalse("Precondition: lwjgl3ify wrapper does NOT override equals()", w1.equals(w2));
+
+        long h1 = AudioClientEngine.extractContextHandle(w1);
+        long h2 = AudioClientEngine.extractContextHandle(w2);
+        long hDiff = AudioClientEngine.extractContextHandle(wDifferent);
+        assertEquals(nativePtr, h1);
+        assertEquals(nativePtr, h2);
+        assertTrue("Distinct lwjgl3ify wrappers with same native handle MUST match (zero OpenAL source drops!)",
+            AudioClientEngine.isSameContextHandle(h1, 0, h2, 0));
+        assertFalse("Different native context handle MUST mismatch",
+            AudioClientEngine.isSameContextHandle(h1, 0, hDiff, 0));
+        assertFalse("F3+S reload epoch increment MUST invalidate even identical pointer addresses",
+            AudioClientEngine.isSameContextHandle(h1, 0, h2, 1));
+
+        // 2. Opaque wrapper with no long field -> safe CONTEXT_HANDLE_FALLBACK (1L), never reference identity!
+        OpaqueContextWrapper o1 = new OpaqueContextWrapper();
+        OpaqueContextWrapper o2 = new OpaqueContextWrapper();
+        assertFalse(o1.equals(o2));
+        long oh1 = AudioClientEngine.extractContextHandle(o1);
+        long oh2 = AudioClientEngine.extractContextHandle(o2);
+        assertEquals(AudioClientEngine.CONTEXT_HANDLE_FALLBACK, oh1);
+        assertEquals(AudioClientEngine.CONTEXT_HANDLE_FALLBACK, oh2);
+        assertTrue(AudioClientEngine.isSameContextHandle(oh1, 3, oh2, 3));
+        assertFalse(AudioClientEngine.isSameContextHandle(oh1, 3, oh2, 4));
+
+        // 3. ALC10.alcGetCurrentContext() null / exception fallback when AL.isCreated() == true
+        assertEquals(0L, AudioClientEngine.extractContextHandle(null));
+        assertEquals(0L, AudioClientEngine.resolveContextHandle(false, w1, w2));
+        assertEquals(nativePtr, AudioClientEngine.resolveContextHandle(true, null, w1));
+        assertEquals(AudioClientEngine.CONTEXT_HANDLE_FALLBACK,
+            AudioClientEngine.resolveContextHandle(true, null, null));
+    }
+
+    @Test
     public void testDedicatedServerZeroClientLwjglJavaxSoundBytecodeSafety() throws Exception {
         String[] strictCommonClasses = new String[] {
             "com/ocriscv/audio/NativeAudioBridge.class",
@@ -388,6 +640,7 @@ public class AudioTransportAndMixingTest {
             "com/ocriscv/platform/UsbAudioDevice.class",
             "com/ocriscv/platform/XhciUsbPciDevice.class",
             "com/ocriscv/platform/VirtioSoundDevice.class",
+            "com/ocriscv/oc/RiscVAnalyzerHandler.class",
             "com/ocriscv/CommonProxy.class"
         };
 
@@ -419,6 +672,56 @@ public class AudioTransportAndMixingTest {
             assertFalse(resPath + " MUST NOT reference com/ocriscv/audio/client/",
                 cpAscii.contains("com/ocriscv/audio/client/"));
         }
+    }
+
+    @Test
+    public void testAnalyzerAudioDiagnosticsFormatting() {
+        RiscVArchitecture.AudioDiagnostics uacPlaying = new RiscVArchitecture.AudioDiagnostics(
+            "UAC 1.0 (USB Port 3)",
+            true,
+            true,
+            false,
+            2,
+            1,
+            1);
+        ChatComponentTranslation vmLine = RiscVAnalyzerHandler.formatAudioLine(-1, uacPlaying);
+        assertEquals("chat.ocriscv.analyzer.audio", vmLine.getKey());
+        assertEquals("UAC 1.0 (USB Port 3)", vmLine.getFormatArgs()[0]);
+        assertEquals("Playback", vmLine.getFormatArgs()[1]);
+        assertEquals(Integer.valueOf(2), vmLine.getFormatArgs()[2]);
+        assertEquals(Integer.valueOf(1), vmLine.getFormatArgs()[3]);
+        assertEquals(Integer.valueOf(1), vmLine.getFormatArgs()[4]);
+        assertEquals(EnumChatFormatting.GREEN, vmLine.getChatStyle()
+            .getColor());
+
+        RiscVArchitecture.AudioDiagnostics virtioIdle = new RiscVArchitecture.AudioDiagnostics(
+            "VirtIO-Sound (MMIO)",
+            true,
+            false,
+            false,
+            1,
+            0,
+            0);
+        ChatComponentTranslation rackLine = RiscVAnalyzerHandler.formatAudioLine(3, virtioIdle);
+        assertEquals("chat.ocriscv.analyzer.rack.audio", rackLine.getKey());
+        assertEquals(Integer.valueOf(3), rackLine.getFormatArgs()[0]);
+        assertEquals("VirtIO-Sound (MMIO)", rackLine.getFormatArgs()[1]);
+        assertEquals("Idle", rackLine.getFormatArgs()[2]);
+        assertEquals(EnumChatFormatting.AQUA, rackLine.getChatStyle()
+            .getColor());
+
+        RiscVArchitecture.AudioDiagnostics pendingReboot = new RiscVArchitecture.AudioDiagnostics(
+            "Reboot required for VirtIO-Sound",
+            false,
+            false,
+            false,
+            0,
+            0,
+            0);
+        ChatComponentTranslation warnLine = RiscVAnalyzerHandler.formatAudioLine(-1, pendingReboot);
+        assertEquals("Pending Reboot", warnLine.getFormatArgs()[1]);
+        assertEquals(EnumChatFormatting.YELLOW, warnLine.getChatStyle()
+            .getColor());
     }
 
     private static String readClassBytesAsAscii(String resourcePath) throws Exception {

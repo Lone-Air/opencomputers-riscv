@@ -34,7 +34,9 @@ import org.junit.Test;
 
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
+import com.ocriscv.audio.AudioDirectRingBuffer;
 import com.ocriscv.audio.AudioHostChannel;
+import com.ocriscv.audio.AudioLocalBridge;
 import com.ocriscv.audio.AudioServerManager;
 import com.ocriscv.audio.SoundCardEnvironment;
 import com.ocriscv.cpu.NativeExecutionSession;
@@ -122,6 +124,7 @@ public class UsbAudioXhciTest {
     @After
     public void tearDown() {
         AudioServerManager.clearAll();
+        AudioLocalBridge.clearAll();
         OcRiscVConfig.enableNativeAccelerator = savedAccel;
         OcRiscVConfig.enableNativeJit = savedJit;
         OcRiscVConfig.unlimitedExecutionSpeed = savedUnlimited;
@@ -239,7 +242,7 @@ public class UsbAudioXhciTest {
         assertNotNull(dev.handleControlRequest(0x01, 0x0B, 2, 2, 0, null)); // IF 2 Alt 2 (stereo)
         assertEquals(2, dev.getCaptureAlt());
 
-        // FU2 Speaker Mute + L/R Volume & FU5 Mic Mute + Gain
+        // FU2 Speaker Mute + L/R Volume & FU5 Mic Mute + L/R Volume + UAC_SET_RES (0 stalls!)
         byte[] minVol = dev.handleControlRequest(0xA1, UsbAudioDevice.UAC_GET_MIN, 0x0201, 0x0200, 2, null);
         assertEquals(UsbAudioDevice.SPK_VOL_MIN, (short) ((minVol[0] & 0xFF) | ((minVol[1] & 0xFF) << 8)));
         // Set Left speaker to -6 dB (~0.5 gain) and Mute = 1 -> verify playback PCM is muted!
@@ -249,6 +252,25 @@ public class UsbAudioXhciTest {
         assertEquals(minus6Db, dev.getSpeakerVolLeft());
         assertNotNull(dev.handleControlRequest(0x21, UsbAudioDevice.UAC_SET_CUR, 0x0100, 0x0200, 1, new byte[] { 1 }));
         assertTrue(dev.isSpeakerMuted());
+
+        // UAC_SET_RES on FU2 (Speaker) & FU5 (Mic) must ACK cleanly with 0 class stalls!
+        assertNotNull("FU2 UAC_SET_RES must ACK cleanly",
+            dev.handleControlRequest(0x21, UsbAudioDevice.UAC_SET_RES, 0x0201, 0x0200, 2, new byte[] { 0, 1 }));
+        assertNotNull("FU5 UAC_SET_RES must ACK cleanly",
+            dev.handleControlRequest(0x21, UsbAudioDevice.UAC_SET_RES, 0x0201, 0x0500, 2, new byte[] { 0, 1 }));
+        // FU5 per-channel L/R volume (cn=1, cn=2) + master mute (cn=0)
+        short plus6Db = (short) (6 * 256);
+        assertNotNull(dev.handleControlRequest(0x21, UsbAudioDevice.UAC_SET_CUR, 0x0201, 0x0500, 2,
+            new byte[] { (byte) (plus6Db & 0xFF), (byte) ((plus6Db >>> 8) & 0xFF) }));
+        assertNotNull(dev.handleControlRequest(0x21, UsbAudioDevice.UAC_SET_CUR, 0x0202, 0x0500, 2,
+            new byte[] { (byte) (minus6Db & 0xFF), (byte) ((minus6Db >>> 8) & 0xFF) }));
+        assertEquals(plus6Db, dev.getMicVolLeft());
+        assertEquals(minus6Db, dev.getMicVolRight());
+        assertEquals(0, dev.getMicVol());
+        assertNotNull(dev.handleControlRequest(0x21, UsbAudioDevice.UAC_SET_CUR, 0x0100, 0x0500, 1, new byte[] { 1 }));
+        assertTrue(dev.isMicMuted());
+        assertEquals("Zero UAC class control stalls expected on valid FU2/FU5 requests",
+            0L, dev.getClassStalledControlTransfers());
 
         // SAMPLING_FREQ_CONTROL on EP2 OUT & EP3 IN (44100 Hz)
         assertNotNull(dev.handleControlRequest(0x22, UsbAudioDevice.UAC_SET_CUR, 0x0100, 0x02, 3,
@@ -517,10 +539,12 @@ public class UsbAudioXhciTest {
     }
 
     // -------------------------------------------------------------------------
-    // 3. LIVE ALPINE LINUX 3.25 PROOF (/tmp/ copy deleted in finally!)
-    //    - Boot EDK II PCIe with Sound Card installed -> Linux snd-usb-audio
-    //      detects UAC 1.0 Full-Duplex device cleanly (/proc/asound/cards + stream0),
-    //      0 errors, jitFallbackSteps == 0!
+    // 3. LIVE ALPINE LINUX 3.25 EDK II PROOF (/tmp/ copy deleted in finally!)
+    //    - Cold boot EDK II PCIe with Sound Card installed -> OpenRC hwdrivers
+    //      auto-loads snd-usb-audio WITHOUT manual modprobe, exposes 6 ALSA mixer
+    //      controls with 0 FU2/FU5 SET_RES stalls, plays real 440 Hz stereo PCM
+    //      into UsbAudioDevice -> AudioHostChannel (maxAmp > 10000), passes live
+    //      hot-unplug + hot-replug, jitFallbackSteps == 0!
     // -------------------------------------------------------------------------
 
     @Test
@@ -551,11 +575,17 @@ public class UsbAudioXhciTest {
             env.addGenericComponent("sound-card-1", SoundCardEnvironment.COMPONENT_NAME, soundCard);
 
             arch = env.createArch(256L * 1024L * 1024L);
+            arch.setDecoupledCpuModeForTest(Boolean.TRUE);
             assertTrue(arch.initialize());
             bootIntoEdk2(arch);
 
             assertNotNull("USB Audio must attach on Port 3 when Sound Card is installed", arch.getUsbAudioDevice());
             assertNull("VirtIO-Sound must NOT duplicate in PCIe mode", arch.getVirtioSoundDevice());
+
+            RiscVArchitecture.AudioDiagnostics audioDiag = arch.getAudioDiagnostics();
+            assertNotNull("Analyzer AudioDiagnostics must be present with Sound Card", audioDiag);
+            assertEquals("UAC 1.0 (USB Port 3)", audioDiag.getBackend());
+            assertTrue(audioDiag.isReady());
 
             final StringBuilder serial = new StringBuilder();
             arch.setUartTxObserverForTest(new RiscVArchitecture.UartTxObserver() {
@@ -568,15 +598,16 @@ public class UsbAudioXhciTest {
                 }
             });
 
-            boolean loggedIn = bootAlpineToRootShell(arch, serial, 90_000L);
-            assertTrue("Alpine 3.25 must reach root shell:\n" + tailSync(serial, 2500), loggedIn);
+            boolean loggedIn = VirtioSoundDeviceTest.bootAlpineOpenRcAndLoginRoot(arch, serial, 90_000L);
+            assertTrue("Alpine 3.25 EDK II must reach root shell:\n" + tailSync(serial, 2500), loggedIn);
 
-            // Probe USB audio device & load snd-usb-audio kernel driver!
-            String probeOut = runAlpineCmd(
+            // Run real OpenRC sysinit (mdev + hwdrivers modalias auto-load, ZERO manual modprobe!)
+            String probeOut = VirtioSoundDeviceTest.runAlpineDecoupledCmd(
                 arch,
                 serial,
                 "mount -t proc proc /proc 2>/dev/null; mount -t sysfs sysfs /sys 2>/dev/null; "
-                    + "modprobe snd-usb-audio 2>&1; sleep 0.5; "
+                    + "mount -t devtmpfs devtmpfs /dev 2>/dev/null; mount -t tmpfs tmpfs /run 2>/dev/null; "
+                    + "/sbin/openrc sysinit 2>&1; sleep 0.6; "
                     + "echo USB_PIDS=$(cat /sys/bus/usb/devices/*/idProduct 2>/dev/null | tr '\\n' ' '); "
                     + "echo ---CARDS---; cat /proc/asound/cards 2>&1; "
                     + "echo ---STREAM0---; cat /proc/asound/card0/stream0 2>&1; "
@@ -585,7 +616,7 @@ public class UsbAudioXhciTest {
                 35_000L);
 
             assertTrue("Linux must enumerate USB Audio PID 0003:\n" + probeOut, probeOut.contains("0003"));
-            assertTrue("snd-usb-audio must register ALSA card in /proc/asound/cards:\n" + probeOut,
+            assertTrue("OpenRC hwdrivers must auto-load snd-usb-audio WITHOUT manual modprobe:\n" + probeOut,
                 probeOut.contains("OC-RISCV USB Audio") || probeOut.contains("USB-Audio"));
             assertTrue("ALSA stream0 must advertise Playback:\n" + probeOut, probeOut.contains("Playback:"));
             assertTrue("ALSA stream0 must advertise Capture:\n" + probeOut, probeOut.contains("Capture:"));
@@ -595,8 +626,33 @@ public class UsbAudioXhciTest {
             assertTrue("UsbAudioDevice must be configured by Linux", arch.getUsbAudioDevice().isConfigured());
             long audioCtrl = arch.getUsbAudioDevice().getControlTransfers();
             long audioClassCtrl = arch.getUsbAudioDevice().getClassControlTransfers();
+            long audioClassStalls = arch.getUsbAudioDevice().getClassStalledControlTransfers();
             assertTrue("snd-usb-audio must issue UAC class control transfers (FU2/FU5), got " + audioClassCtrl,
                 audioClassCtrl > 0L);
+            assertEquals("snd-usb-audio probe MUST have 0 FU2/FU5 UAC class stalls (SET_RES accepted!)",
+                0L, audioClassStalls);
+
+            // Upload RV64 ALSA probe -> verify 6 mixer controls + real 440 Hz stereo PCM playback!
+            VirtioSoundDeviceTest.uploadAlsaProbeBinary(arch, serial);
+            AudioHostChannel ch = arch.getAudioHostChannel();
+            assertNotNull(ch);
+            UUID tapId = UUID.randomUUID();
+            ch.attachLocalDownlink(tapId);
+            AudioDirectRingBuffer tapRing = AudioLocalBridge.getDownlink(tapId);
+            assertNotNull(tapRing);
+
+            final int[] playStats = new int[2]; // [frames, maxAmp]
+            String playOut = VirtioSoundDeviceTest.runAlpineDecoupledCmdWithTap(
+                arch, serial, "/tmp/a", "USB_PLAY_DONE", 25_000L, tapRing, playStats);
+            assertTrue("snd-usb-audio must expose 6 ALSA mixer controls (CTL_COUNT=6):\n" + playOut,
+                playOut.contains("CTL_COUNT=6"));
+            assertTrue("ALSA USB Audio playback must succeed (PLAY_OK=5):\n" + playOut,
+                playOut.contains("PLAY_OK=5"));
+            long isochPkts = arch.getUsbAudioDevice().getPlaybackPackets();
+            assertTrue("UsbAudioDevice must receive Isoch OUT packets (>= 200), got " + isochPkts, isochPkts >= 200L);
+            assertTrue("AudioHostChannel must receive real 440 Hz stereo PCM (maxAmp > 10000), got maxAmp="
+                + playStats[1] + " frames=" + playStats[0],
+                playStats[1] > 10000 && playStats[0] >= 8000);
 
             // Live hot-unplug Sound Card -> verify Port 3 detaches cleanly & Linux removes ALSA card!
             env.removeComponent("sound-card-1");
@@ -605,7 +661,7 @@ public class UsbAudioXhciTest {
             arch.syncHotplugPeripheralsOnServerThread();
             assertNull("Port 3 UsbAudioDevice must detach on Sound Card removal", arch.getUsbAudioDevice());
 
-            String unplugOut = runAlpineCmd(
+            String unplugOut = VirtioSoundDeviceTest.runAlpineDecoupledCmd(
                 arch,
                 serial,
                 "sleep 0.5; echo AFTER_UNPLUG=$(cat /proc/asound/cards 2>&1)",
@@ -621,7 +677,7 @@ public class UsbAudioXhciTest {
             arch.syncHotplugPeripheralsOnServerThread();
             assertNotNull("Port 3 UsbAudioDevice must reattach on Sound Card hot-reinsert", arch.getUsbAudioDevice());
 
-            String replugOut = runAlpineCmd(
+            String replugOut = VirtioSoundDeviceTest.runAlpineDecoupledCmd(
                 arch,
                 serial,
                 "sleep 0.8; echo AFTER_REPLUG=$(cat /proc/asound/cards 2>&1)",
@@ -629,6 +685,8 @@ public class UsbAudioXhciTest {
                 20_000L);
             assertTrue("ALSA card must cleanly reappear after Sound Card hot-reinsert:\n" + replugOut,
                 replugOut.contains("OC-RISCV USB Audio") || replugOut.contains("USB-Audio"));
+            assertEquals("Replugged UsbAudioDevice must also have 0 UAC class stalls",
+                0L, arch.getUsbAudioDevice().getClassStalledControlTransfers());
 
             NativeExecutionSession ns = arch.getNativeSession();
             assertNotNull(ns);
@@ -636,7 +694,10 @@ public class UsbAudioXhciTest {
                 ns.getJitFallbackSteps());
             System.out.printf(
                 Locale.ROOT,
-                "[LiveAlpineUsbAudio] PASS! snd-usb-audio full-duplex Playback+Capture (48k/44.1k S16_LE) + hot-unplug + hot-replug | audioCtrl=%d classCtrl=%d | jitSteps=%d | fb=0%n",
+                "[LiveAlpineUsbAudio] PASS! EDK II auto-loaded snd-usb-audio (6 ALSA controls, 0 class stalls) + 440Hz playback (maxAmp=%d, %d frames, %d isoch pkts) + hot-unplug + hot-replug | audioCtrl=%d classCtrl=%d | jitSteps=%d | fb=0%n",
+                playStats[1],
+                playStats[0],
+                isochPkts,
                 audioCtrl,
                 audioClassCtrl,
                 ns.getJitExecSteps());
@@ -650,9 +711,12 @@ public class UsbAudioXhciTest {
 
     // -------------------------------------------------------------------------
     // 4. LIVE LIBERNT PROOF (/tmp/ copy deleted in finally!)
-    //    - Boot LiberNT with Sound Card installed -> usbxhci.sys + usbccgp.sys
-    //      + usbaudio.sys enumerates Port 3 UAC 1.0 cleanly, 0 BSOD, 0 crashes,
-    //      jitFallbackSteps == 0!
+    //    - Boot LiberNT with Sound Card + FAT16 USB drive containing TEST440.WAV
+    //    - Verify usbxhci.sys + usbccgp.sys + usbaudio.sys enumerate with 0 UAC stalls
+    //    - Play real WAV via mplay32 -> verify real non-zero PCM streams into
+    //      UsbAudioDevice -> AudioHostChannel -> AudioLocalBridge (maxAmp > 10000)
+    //    - Verify playback transitions cleanly back to isPlaybackDtxIdle() == true
+    //      (Bug #L1 fixed!) after WAV playback stops, jitFallbackSteps == 0!
     // -------------------------------------------------------------------------
 
     @Test
@@ -667,6 +731,13 @@ public class UsbAudioXhciTest {
         File bootOcDir = new File(ocDir, bootAddr);
         assertTrue(bootOcDir.mkdirs());
         File bootSvhd = new File(disksDir, bootAddr + ".svhd");
+
+        // Build a read-only FAT16 USB drive in /tmp/ containing a 0.6s 440Hz stereo S16_LE WAV (amp 20000)
+        byte[] wavBytes = buildTestWav440Hz(48000, 2, 28800, 20000);
+        OcFloppyBlockBackend wavFloppy = new OcFloppyBlockBackend(
+            new SingleFileReadOnlyOcFs("TEST440.WAV", wavBytes),
+            "WAVDISK",
+            true);
 
         RiscVArchitecture arch = null;
         try {
@@ -691,21 +762,52 @@ public class UsbAudioXhciTest {
             env.addGenericComponent("sound-card-1", SoundCardEnvironment.COMPONENT_NAME, soundCard);
 
             arch = env.createArch(512L * 1024L * 1024L);
+            arch.setDecoupledCpuModeForTest(Boolean.TRUE);
             assertTrue(arch.initialize());
             bootIntoEdk2(arch);
 
             XhciUsbPciDevice xhci = arch.getXhciUsb();
             PciEcamHostBridge pci = arch.getPciHost();
             UsbAudioDevice usbAudio = arch.getUsbAudioDevice();
+            AudioHostChannel ch = arch.getAudioHostChannel();
             assertNotNull(xhci);
             assertNotNull(pci);
             assertNotNull("Sound Card must attach Port 3 UsbAudioDevice for LiberNT", usbAudio);
+            assertNotNull(ch);
+
+            // Attach FAT16 WAV USB drive on xHCI Port 4 so LiberNT assigns it a drive letter cleanly
+            UsbMassStorageDevice wavUsb = new UsbMassStorageDevice(
+                VirtioScsiDevice.TargetKind.FLOPPY,
+                wavFloppy,
+                "WAVDISK",
+                "WAVDISK",
+                "0004");
+            assertTrue(xhci.attachPortDevice(XhciUsbPciDevice.STORAGE_PORT_START, wavUsb, false));
+
+            // Tap AudioLocalBridge to verify real non-zero PCM flows end-to-end into singleplayer bridge!
+            UUID tapId = UUID.randomUUID();
+            ch.attachLocalDownlink(tapId);
+            AudioDirectRingBuffer tapRing = AudioLocalBridge.getDownlink(tapId);
+            assertNotNull(tapRing);
+
+            final StringBuilder serial = new StringBuilder();
+            arch.setUartTxObserverForTest(new RiscVArchitecture.UartTxObserver() {
+
+                @Override
+                public void onUartTx(byte[] bytes) {
+                    synchronized (serial) {
+                        serial.append(new String(bytes, StandardCharsets.ISO_8859_1));
+                    }
+                }
+            });
 
             long t0 = System.nanoTime();
-            long bootDeadline = t0 + 240_000_000_000L;
+            long bootDeadline = t0 + 180_000_000_000L;
+            long lastLog = t0;
+            long modeSetNanos = 0L;
             int enterKicks = 0;
-            boolean audioEnumerated = false;
-            OcRiscVConfig.maxSliceMillis = 20;
+            boolean desktopReady = false;
+            BochsDisplayPciDevice bochs = arch.getBochsDisplay();
 
             while (System.nanoTime() < bootDeadline) {
                 ExecutionResult res = stepOnce(arch);
@@ -721,80 +823,204 @@ public class UsbAudioXhciTest {
                         enterKicks++;
                     }
                 }
-                if (res instanceof ExecutionResult.Sleep && ((ExecutionResult.Sleep) res).ticks > 0) {
-                    arch.getClint()
-                        .tick(arch.isEdk2OsEntered() ? 50_000L : 250_000L, arch.getCpu().getCsrs());
+                long now = System.nanoTime();
+                boolean hwReady = arch.isEdk2OsEntered() && xhci.isControllerRunning() && xhci.isKeyboardReady()
+                    && xhci.isTabletReady() && usbAudio.isConfigured() && usbAudio.getClassControlTransfers() >= 6L
+                    && wavUsb.getCompletedCommands() >= 2L;
+                if (hwReady && modeSetNanos == 0L) {
+                    modeSetNanos = now;
+                    System.out.printf(
+                        Locale.ROOT,
+                        "[LiveLiberNtUsbAudio] HW+USB Audio ready in %dms: %dx%d classCtrl=%d classStalls=%d wavCmds=%d%n",
+                        (now - t0) / 1_000_000L,
+                        bochs != null ? bochs.getActiveWidth() : 0,
+                        bochs != null ? bochs.getActiveHeight() : 0,
+                        usbAudio.getClassControlTransfers(),
+                        usbAudio.getClassStalledControlTransfers(),
+                        wavUsb.getCompletedCommands());
                 }
-                if (arch.isEdk2OsEntered() && xhci.isControllerRunning() && xhci.isKeyboardReady()
-                    && xhci.isTabletReady() && usbAudio.isConfigured() && usbAudio.getControlTransfers() >= 4L) {
-                    audioEnumerated = true;
-                    break;
+                if (hwReady) {
+                    arch.syncT4DisplayOnServerThread();
+                    int nonBlack = countNonBlackPixels(screenT4.getBuffer());
+                    boolean oobeReady = tailSync(serial, 65536).contains("Storage expansion offered")
+                        && nonBlack > 120_000;
+                    boolean fallbackReady = nonBlack > 120_000 && (now - modeSetNanos) >= 90_000_000_000L;
+                    if (oobeReady || fallbackReady) {
+                        System.out.printf(
+                            Locale.ROOT,
+                            "[LiveLiberNtUsbAudio] Desktop ready in %dms: nonBlack=%d oobe=%s kbdRep=%d wavCmds=%d%n",
+                            (now - t0) / 1_000_000L,
+                            nonBlack,
+                            oobeReady,
+                            xhci.getKeyboardCompletedReports(),
+                            wavUsb.getCompletedCommands());
+                        desktopReady = true;
+                        break;
+                    }
                 }
+                if (now - lastLog >= 10_000_000_000L) {
+                    lastLog = now;
+                    arch.syncT4DisplayOnServerThread();
+                    System.out.printf(
+                        Locale.ROOT,
+                        "[LiveLiberNtUsbAudio] +%ds os=%s run=%s kbd=%s tab=%s cfg=%s cls=%d nonBlack=%d wav=%d%n",
+                        (now - t0) / 1_000_000_000L,
+                        arch.isEdk2OsEntered(),
+                        xhci.isControllerRunning(),
+                        xhci.isKeyboardReady(),
+                        xhci.isTabletReady(),
+                        usbAudio.isConfigured(),
+                        usbAudio.getClassControlTransfers(),
+                        countNonBlackPixels(screenT4.getBuffer()),
+                        wavUsb.getCompletedCommands());
+                }
+                Thread.sleep(15L);
             }
             long enumMs = (System.nanoTime() - t0) / 1_000_000L;
             assertTrue(
-                "LiberNT usbxhci.sys + usbccgp.sys + usbaudio.sys MUST enumerate Port 3 UAC 1.0 audio (osEntered="
+                "LiberNT usbxhci.sys + usbccgp.sys + usbaudio.sys + desktop MUST be ready (osEntered="
                     + arch.isEdk2OsEntered()
                     + " run=" + xhci.isControllerRunning()
                     + " kbd=" + xhci.isKeyboardReady()
                     + " tab=" + xhci.isTabletReady()
                     + " audioCfg=" + usbAudio.isConfigured()
-                    + " audioCtrl=" + usbAudio.getControlTransfers() + ")",
-                audioEnumerated);
+                    + " classCtrl=" + usbAudio.getClassControlTransfers()
+                    + " osMode=" + (bochs != null && bochs.isOsModeSet())
+                    + " wavCmds=" + wavUsb.getCompletedCommands() + ")\nSerial tail:\n" + tailSync(serial, 1500),
+                desktopReady);
 
-            // Step until LiberNT reaches OS display mode + PnP settles (or usbaudio.sys sends UAC
-            // class requests), proving 0 BSOD / 0 crashes across usbxhci.sys + usbccgp.sys + usbaudio.sys!
-            BochsDisplayPciDevice bochs = arch.getBochsDisplay();
-            long maxPostEnd = System.nanoTime() + 45_000_000_000L;
-            long postModeDeadline = 0L;
-            long postClassDeadline = 0L;
-            while (System.nanoTime() < maxPostEnd) {
+            assertEquals("LiberNT usbaudio.sys MUST have 0 UAC class control stalls",
+                0L, usbAudio.getClassStalledControlTransfers());
+
+            // Wait 6 s so Explorer + LiberNT Setup finish settling, then open Run dialog via Win+R,
+            // wait 5 s for Run to render, and click directly inside its unobstructed Open: box (150, 625).
+            sleepAndDrainLiberNt(arch, ch, tapRing, null, 6_000L);
+            sendWinR(arch, xhci);
+            sleepAndDrainLiberNt(arch, ch, tapRing, null, 5_000L);
+            xhci.pushMouseMovePixel(150, 625, 1024, 768);
+            sleepAndDrainLiberNt(arch, ch, tapRing, null, 150L);
+            xhci.pushMouseButton(0, true);
+            sleepAndDrainLiberNt(arch, ch, tapRing, null, 120L);
+            xhci.pushMouseButton(0, false);
+            sleepAndDrainLiberNt(arch, ch, tapRing, null, 500L);
+
+            // Type command to find TEST440.WAV on D..H and open it in LiberNT mplay32 (without /play
+            // flags, since ReactOS mplay32 treats its entire command line as the media file path).
+            typeAsciiSlow(arch, xhci,
+                "cmd /c for %d in (D E F G H) do if exist %d:\\TEST440.WAV mplay32 %d:\\TEST440.WAV");
+            sleepAndDrainLiberNt(arch, ch, tapRing, null, 200L);
+            xhci.pushHidKey(0x28, true); // Enter
+            sleepAndDrainLiberNt(arch, ch, tapRing, null, 80L);
+            xhci.pushHidKey(0x28, false);
+            System.out.printf(
+                Locale.ROOT,
+                "[LiveLiberNtUsbAudio] Sent Win+R mplay32 command (kbdRep=%d wavCmds=%d)%n",
+                xhci.getKeyboardCompletedReports(),
+                wavUsb.getCompletedCommands());
+
+            // Wait for mplay32 to load TEST440.WAV, then trigger Play (Ctrl+P, fallback Alt+P+Enter)
+            int[] wavStats = new int[2]; // [frames, maxAmp]
+            long playStartNanos = System.nanoTime();
+            long playDeadline = playStartNanos + 25_000_000_000L;
+            int kickStage = 0;
+            boolean sawAudio = false;
+            long lastPktCount = 0L;
+            long lastPktChangeNanos = 0L;
+
+            while (System.nanoTime() < playDeadline) {
                 ExecutionResult res = stepOnce(arch);
-                assertFalse("LiberNT crashed after USB Audio enumeration: " + res,
-                    res instanceof ExecutionResult.Error);
-                assertFalse("LiberNT BSOD/rebooted after USB Audio enumeration",
-                    res instanceof ExecutionResult.Shutdown);
-                if (res instanceof ExecutionResult.Sleep && ((ExecutionResult.Sleep) res).ticks > 0) {
-                    arch.getClint()
-                        .tick(50_000L, arch.getCpu().getCsrs());
-                }
+                assertFalse("LiberNT crashed during WAV playback: " + res, res instanceof ExecutionResult.Error);
+                assertFalse("LiberNT BSOD/rebooted during WAV playback", res instanceof ExecutionResult.Shutdown);
+                drainHostAndTap(ch, tapRing, wavStats);
+
+                long pkts = usbAudio.getPlaybackPackets();
                 long now = System.nanoTime();
-                if (postModeDeadline == 0L && bochs != null && bochs.isOsModeSet()) {
-                    postModeDeadline = now + 10_000_000_000L;
+                if (pkts != lastPktCount) {
+                    lastPktCount = pkts;
+                    lastPktChangeNanos = now;
                 }
-                if (postClassDeadline == 0L && usbAudio.getClassControlTransfers() > 0L) {
-                    postClassDeadline = now + 3_000_000_000L;
+                if (!sawAudio && pkts >= 100L && wavStats[1] > 10000) {
+                    sawAudio = true;
                 }
-                if (postClassDeadline != 0L && now >= postClassDeadline) {
+                if (!sawAudio && pkts == 0L) {
+                    long elapsedMs = (now - playStartNanos) / 1_000_000L;
+                    if (kickStage == 0 && elapsedMs >= 4_000L) {
+                        kickStage = 1;
+                        // Ctrl+P starts playback in ReactOS/LiberNT mplay32
+                        xhci.pushHidKey(0xE0, true);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 80L);
+                        xhci.pushHidKey(0x13, true);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 80L);
+                        xhci.pushHidKey(0x13, false);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 60L);
+                        xhci.pushHidKey(0xE0, false);
+                    } else if (kickStage == 1 && elapsedMs >= 8_000L) {
+                        kickStage = 2;
+                        // Fallback: Alt+P -> Enter (Play menu -> Play)
+                        xhci.pushHidKey(0xE2, true);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 80L);
+                        xhci.pushHidKey(0x13, true);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 80L);
+                        xhci.pushHidKey(0x13, false);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 60L);
+                        xhci.pushHidKey(0xE2, false);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 400L);
+                        xhci.pushHidKey(0x28, true);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 80L);
+                        xhci.pushHidKey(0x28, false);
+                    } else if (kickStage == 2 && elapsedMs >= 12_000L) {
+                        kickStage = 3;
+                        // Fallback 2: click Play toolbar button directly
+                        xhci.pushMouseMovePixel(172, 255, 1024, 768);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 150L);
+                        xhci.pushMouseButton(0, true);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 120L);
+                        xhci.pushMouseButton(0, false);
+                    }
+                }
+                // Once WAV finished streaming and stayed quiet for >= 600 ms, check DTX idle transition!
+                if (sawAudio && lastPktChangeNanos != 0L && (now - lastPktChangeNanos) >= 600_000_000L
+                    && ch.availablePlaybackFrames() == 0) {
                     break;
                 }
-                if (postModeDeadline != 0L && now >= postModeDeadline) {
-                    break;
-                }
+                Thread.sleep(10L);
             }
+
+            assertTrue(
+                "LiberNT mplay32 MUST stream real non-zero TEST440.WAV PCM into UsbAudioDevice -> AudioHostChannel -> AudioLocalBridge (pkts="
+                    + usbAudio.getPlaybackPackets() + " frames=" + wavStats[0] + " maxAmp=" + wavStats[1]
+                    + " pbAlt=" + usbAudio.getPlaybackAlt() + " kbdRep=" + xhci.getKeyboardCompletedReports()
+                    + " wavCmds=" + wavUsb.getCompletedCommands() + ")\nSerial tail:\n" + tailSync(serial, 2500),
+                sawAudio);
+
+            // Drain any remaining frames and wait up to 500 ms so wall-clock idle timeout (250 ms) triggers cleanly!
+            sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 500L);
+            assertTrue(
+                "After LiberNT WAV playback stops (even without SET_INTERFACE(1,0)), AudioHostChannel MUST return to isPlaybackDtxIdle()==true (Bug #L1 fix!)",
+                ch.isPlaybackDtxIdle());
+            assertEquals("Idle playback RMS must clear to 0 after LiberNT WAV finishes",
+                0.0f, ch.getLastPlaybackRms(), 1e-6f);
 
             NativeExecutionSession ns = arch.getNativeSession();
             assertNotNull(ns);
-            assertTrue(
-                "LiberNT usbaudio.sys MUST load and issue UAC 1.0 class-specific control transfers (got "
-                    + usbAudio.getClassControlTransfers() + ")",
-                usbAudio.getClassControlTransfers() >= 6L);
-            assertEquals("TCG-JIT fallback steps MUST be 0 during live LiberNT USB Audio proof!", 0L,
+            assertEquals("TCG-JIT fallback steps MUST be 0 during live LiberNT WAV playback proof!", 0L,
                 ns.getJitFallbackSteps());
             assertEquals("Zero undecoded PCI MMIO accesses expected", 0L, pci.getUndecodedMmioAccesses());
             System.out.printf(
                 Locale.ROOT,
-                "[LiveLiberNtUsbAudio] PASS! usbxhci+usbccgp+usbaudio Port 3 UAC 1.0 enumerated in %dms | audioCtrlXfers=%d classCtrlXfers=%d stalls=%d | xhciCmds=%d | jitSteps=%d | fb=0%n",
+                "[LiveLiberNtUsbAudio] PASS! usbxhci+usbccgp+usbaudio enum in %dms (0 class stalls) + mplay32 TEST440.WAV (pkts=%d, frames=%d, maxAmp=%d, dtxIdleAfter=true) | audioCtrlXfers=%d classCtrlXfers=%d | jitSteps=%d | fb=0%n",
                 enumMs,
+                usbAudio.getPlaybackPackets(),
+                wavStats[0],
+                wavStats[1],
                 usbAudio.getControlTransfers(),
                 usbAudio.getClassControlTransfers(),
-                usbAudio.getStalledControlTransfers(),
-                xhci.getCommandsProcessed(),
                 ns.getJitExecSteps());
         } finally {
             if (arch != null) {
                 arch.close();
             }
+            wavFloppy.close();
             deleteIfExists(bootSvhd);
         }
     }
@@ -802,6 +1028,252 @@ public class UsbAudioXhciTest {
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
+
+    private static byte[] buildTestWav440Hz(int sampleRate, int channels, int frameCount, int amplitude) {
+        int dataBytes = frameCount * channels * 2;
+        byte[] wav = new byte[44 + dataBytes];
+        System.arraycopy("RIFF".getBytes(StandardCharsets.US_ASCII), 0, wav, 0, 4);
+        putLe32(wav, 4, 36 + dataBytes);
+        System.arraycopy("WAVE".getBytes(StandardCharsets.US_ASCII), 0, wav, 8, 4);
+        System.arraycopy("fmt ".getBytes(StandardCharsets.US_ASCII), 0, wav, 12, 4);
+        putLe32(wav, 16, 16); // PCM fmt chunk size
+        putLe16(wav, 20, 1); // PCM format
+        putLe16(wav, 22, channels);
+        putLe32(wav, 24, sampleRate);
+        putLe32(wav, 28, sampleRate * channels * 2); // byteRate
+        putLe16(wav, 32, channels * 2); // blockAlign
+        putLe16(wav, 34, 16); // bitsPerSample
+        System.arraycopy("data".getBytes(StandardCharsets.US_ASCII), 0, wav, 36, 4);
+        putLe32(wav, 40, dataBytes);
+        int off = 44;
+        for (int f = 0; f < frameCount; f++) {
+            short s = (short) Math.round(amplitude * Math.sin(2.0 * Math.PI * 440.0 * (f / (double) sampleRate)));
+            for (int c = 0; c < channels; c++) {
+                wav[off++] = (byte) (s & 0xFF);
+                wav[off++] = (byte) ((s >>> 8) & 0xFF);
+            }
+        }
+        return wav;
+    }
+
+    private static void putLe16(byte[] dst, int off, int v) {
+        dst[off] = (byte) (v & 0xFF);
+        dst[off + 1] = (byte) ((v >>> 8) & 0xFF);
+    }
+
+    private static void putLe32(byte[] dst, int off, int v) {
+        dst[off] = (byte) (v & 0xFF);
+        dst[off + 1] = (byte) ((v >>> 8) & 0xFF);
+        dst[off + 2] = (byte) ((v >>> 16) & 0xFF);
+        dst[off + 3] = (byte) ((v >>> 24) & 0xFF);
+    }
+
+    private static int countNonBlackPixels(ScreenT4Buffer buf) {
+        int count = 0;
+        int w = buf.getWidth();
+        int h = buf.getHeight();
+        for (int y = 0; y < h; y += 2) {
+            for (int x = 0; x < w; x += 2) {
+                if ((buf.getPixel(x, y) & 0x00FF_FFFF) != 0) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    private static void drainHostAndTap(AudioHostChannel ch, AudioDirectRingBuffer tapRing, int[] wavStats) {
+        short[] hostDiscard = new short[2048 * 2];
+        while (ch.availablePlaybackFrames() > 0) {
+            int got = ch.readPlaybackFrames(hostDiscard, 0, Math.min(2048, ch.availablePlaybackFrames()));
+            if (got <= 0) {
+                break;
+            }
+        }
+        if (tapRing != null) {
+            if (wavStats != null) {
+                VirtioSoundDeviceTest.drainTapStats(tapRing, hostDiscard, wavStats);
+            } else {
+                tapRing.clear();
+            }
+        }
+    }
+
+    private static void sleepAndDrainLiberNt(RiscVArchitecture arch, AudioHostChannel ch,
+        AudioDirectRingBuffer tapRing, int[] wavStats, long durationMs) throws InterruptedException {
+        long end = System.nanoTime() + durationMs * 1_000_000L;
+        while (System.nanoTime() < end) {
+            ExecutionResult res = stepOnce(arch);
+            assertFalse("LiberNT errored: " + res, res instanceof ExecutionResult.Error);
+            assertFalse("LiberNT shut down unexpectedly", res instanceof ExecutionResult.Shutdown);
+            drainHostAndTap(ch, tapRing, wavStats);
+            Thread.sleep(10L);
+        }
+    }
+
+    private static void sendWinR(RiscVArchitecture arch, XhciUsbPciDevice xhci) throws InterruptedException {
+        xhci.pushHidKey(0xE3, true); // Left Win
+        stepOnce(arch);
+        Thread.sleep(60L);
+        xhci.pushHidKey(0x15, true); // 'r'
+        stepOnce(arch);
+        Thread.sleep(60L);
+        xhci.pushHidKey(0x15, false);
+        stepOnce(arch);
+        Thread.sleep(60L);
+        xhci.pushHidKey(0xE3, false);
+        stepOnce(arch);
+    }
+
+    private static void typeAsciiSlow(RiscVArchitecture arch, XhciUsbPciDevice xhci, String text)
+        throws InterruptedException {
+        for (int i = 0; i < text.length(); i++) {
+            xhci.pushAsciiChar(text.charAt(i));
+            stepOnce(arch);
+            Thread.sleep(25L);
+        }
+    }
+
+    private static final class SingleFileReadOnlyOcFs implements FileSystem {
+
+        private final String fileName;
+        private final byte[] fileBytes;
+        private Handle activeHandle;
+
+        SingleFileReadOnlyOcFs(String fileName, byte[] fileBytes) {
+            this.fileName = fileName;
+            this.fileBytes = fileBytes;
+        }
+
+        private boolean matches(String path) {
+            if (path == null) {
+                return false;
+            }
+            String p = path.startsWith("/") ? path.substring(1) : path;
+            return fileName.equalsIgnoreCase(p);
+        }
+
+        @Override
+        public boolean isReadOnly() {
+            return true;
+        }
+
+        @Override
+        public long spaceTotal() {
+            return 512L * 1024L;
+        }
+
+        @Override
+        public long spaceUsed() {
+            return fileBytes.length;
+        }
+
+        @Override
+        public boolean exists(String path) {
+            return path != null && ("/".equals(path) || "".equals(path) || matches(path));
+        }
+
+        @Override
+        public long size(String path) {
+            return matches(path) ? fileBytes.length : 0L;
+        }
+
+        @Override
+        public boolean isDirectory(String path) {
+            return path == null || "".equals(path) || "/".equals(path);
+        }
+
+        @Override
+        public long lastModified(String path) {
+            return 0L;
+        }
+
+        @Override
+        public String[] list(String path) {
+            return isDirectory(path) ? new String[] { fileName } : new String[0];
+        }
+
+        @Override
+        public boolean delete(String path) {
+            return false;
+        }
+
+        @Override
+        public boolean makeDirectory(String path) {
+            return false;
+        }
+
+        @Override
+        public boolean rename(String from, String to) {
+            return false;
+        }
+
+        @Override
+        public boolean setLastModified(String path, long time) {
+            return false;
+        }
+
+        @Override
+        public int open(String path, Mode mode) {
+            if (mode != Mode.Read || !matches(path)) {
+                return -1;
+            }
+            activeHandle = new Handle() {
+
+                private int pos;
+
+                @Override
+                public long position() {
+                    return pos;
+                }
+
+                @Override
+                public long length() {
+                    return fileBytes.length;
+                }
+
+                @Override
+                public void close() {
+                    activeHandle = null;
+                }
+
+                @Override
+                public int read(byte[] into) {
+                    if (pos >= fileBytes.length) {
+                        return -1;
+                    }
+                    int n = Math.min(into.length, fileBytes.length - pos);
+                    System.arraycopy(fileBytes, pos, into, 0, n);
+                    pos += n;
+                    return n;
+                }
+
+                @Override
+                public long seek(long to) {
+                    pos = (int) Math.max(0L, Math.min((long) fileBytes.length, to));
+                    return pos;
+                }
+
+                @Override
+                public void write(byte[] value) {}
+            };
+            return 1;
+        }
+
+        @Override
+        public Handle getHandle(int handle) {
+            return (handle == 1) ? activeHandle : null;
+        }
+
+        @Override
+        public void close() {}
+
+        @Override
+        public void load(NBTTagCompound nbt) {}
+
+        @Override
+        public void save(NBTTagCompound nbt) {}
+    }
 
     private static final class EventCursor {
 
@@ -877,13 +1349,13 @@ public class UsbAudioXhciTest {
         return RiscVArchitecture.EDK2_BOOT_MAGIC_STRING.getBytes(StandardCharsets.US_ASCII);
     }
 
-    private static String shortUuid() {
+    static String shortUuid() {
         return UUID.randomUUID()
             .toString()
             .substring(0, 8);
     }
 
-    private static void bootIntoEdk2(RiscVArchitecture arch) {
+    static void bootIntoEdk2(RiscVArchitecture arch) {
         for (int i = 0; i < 16 && !arch.isEdk2Mode(); i++) {
             ExecutionResult res = stepOnce(arch);
             if (res instanceof ExecutionResult.Error) {
@@ -893,7 +1365,7 @@ public class UsbAudioXhciTest {
         assertTrue("Expected VM to enter EDK II mode", arch.isEdk2Mode());
     }
 
-    private static ExecutionResult stepOnce(RiscVArchitecture arch) {
+    static ExecutionResult stepOnce(RiscVArchitecture arch) {
         ExecutionResult res = arch.runThreaded(false);
         int guard = 0;
         while (res instanceof ExecutionResult.SynchronizedCall && guard++ < 8) {
@@ -903,7 +1375,7 @@ public class UsbAudioXhciTest {
         return res;
     }
 
-    private static void pushUartBytes(Uart16550Device uart, byte[] data) {
+    static void pushUartBytes(Uart16550Device uart, byte[] data) {
         for (int i = 0; i < data.length; i++) {
             uart.pushRxByte(data[i] & 0xFF);
         }
@@ -994,19 +1466,19 @@ public class UsbAudioXhciTest {
         }
     }
 
-    private static String tailSync(StringBuilder sb, int maxChars) {
+    static String tailSync(StringBuilder sb, int maxChars) {
         synchronized (sb) {
             return (sb.length() <= maxChars) ? sb.toString() : sb.substring(sb.length() - maxChars);
         }
     }
 
-    private static void deleteIfExists(File f) {
+    static void deleteIfExists(File f) {
         if (f != null && f.exists()) {
             f.delete();
         }
     }
 
-    private static void deleteRecursive(File f) {
+    static void deleteRecursive(File f) {
         if (f == null || !f.exists()) {
             return;
         }
@@ -1022,7 +1494,7 @@ public class UsbAudioXhciTest {
     }
 
     // Minimal OC Machine/Network simulation harness for live guest OS proofs
-    private static final class SimVmEnv {
+    static final class SimVmEnv {
 
         private final String machineUuid;
         private final byte[] eepromBytes;

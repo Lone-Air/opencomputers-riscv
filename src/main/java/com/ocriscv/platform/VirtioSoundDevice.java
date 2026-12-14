@@ -1,8 +1,10 @@
 package com.ocriscv.platform;
 
 import java.io.Closeable;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
 
@@ -70,6 +72,7 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
     public static final long REG_CONFIG_BASE = 0x100L;
 
     public static final long VIRTIO_F_VERSION_1 = 1L << 32;
+    public static final long VIRTIO_SND_F_CTLS = 1L << 0;
 
     public static final int VRING_DESC_F_NEXT = 1;
     public static final int VRING_DESC_F_WRITE = 2;
@@ -79,11 +82,22 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
     public static final int STREAM_CAPTURE = 1;
     public static final int NUM_STREAMS = 2;
 
+    // VirtIO-Sound ALSA mixer controls (VirtIO 1.2 §5.14.6.9)
+    public static final int CTL_MASTER_PLAYBACK_VOLUME = 0;
+    public static final int CTL_MASTER_PLAYBACK_SWITCH = 1;
+    public static final int CTL_CAPTURE_VOLUME = 2;
+    public static final int CTL_CAPTURE_SWITCH = 3;
+    public static final int NUM_CONTROLS = 4;
+
+    public static final int CTL_VOL_MIN = 0;
+    public static final int CTL_VOL_MAX = 100;
+    public static final int CTL_VOL_STEP = 1;
+
     // VirtIO-Sound directions
     public static final int VIRTIO_SND_D_OUTPUT = 0;
     public static final int VIRTIO_SND_D_INPUT = 1;
 
-    // VirtIO-Sound control request codes
+    // VirtIO-Sound control request codes (include/uapi/linux/virtio_snd.h)
     public static final int VIRTIO_SND_R_JACK_INFO = 0x0001;
     public static final int VIRTIO_SND_R_JACK_REMAP = 0x0002;
     public static final int VIRTIO_SND_R_PCM_INFO = 0x0100;
@@ -93,6 +107,22 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
     public static final int VIRTIO_SND_R_PCM_START = 0x0104;
     public static final int VIRTIO_SND_R_PCM_STOP = 0x0105;
     public static final int VIRTIO_SND_R_CHMAP_INFO = 0x0200;
+    public static final int VIRTIO_SND_R_CTL_INFO = 0x0300;
+    public static final int VIRTIO_SND_R_CTL_ENUM_ITEMS = 0x0301;
+    public static final int VIRTIO_SND_R_CTL_READ = 0x0302;
+    public static final int VIRTIO_SND_R_CTL_WRITE = 0x0303;
+
+    // VirtIO-Sound control roles, types, and access bit masks (uapi/linux/virtio_snd.h)
+    public static final int VIRTIO_SND_CTL_ROLE_UNDEFINED = 0;
+    public static final int VIRTIO_SND_CTL_ROLE_VOLUME = 1;
+    public static final int VIRTIO_SND_CTL_ROLE_MUTE = 2;
+    public static final int VIRTIO_SND_CTL_ROLE_GAIN = 3;
+
+    public static final int VIRTIO_SND_CTL_TYPE_BOOLEAN = 0;
+    public static final int VIRTIO_SND_CTL_TYPE_INTEGER = 1;
+
+    public static final int VIRTIO_SND_CTL_ACCESS_READ = 1 << 0;
+    public static final int VIRTIO_SND_CTL_ACCESS_WRITE = 1 << 1;
 
     // VirtIO-Sound response status codes
     public static final int VIRTIO_SND_S_OK = 0x8000;
@@ -111,6 +141,9 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
 
     public static final int PCM_INFO_STRUCT_SIZE = 32;
     public static final int PCM_STATUS_STRUCT_SIZE = 8;
+    public static final int CTL_INFO_STRUCT_SIZE_PACKED = 92;
+    public static final int CTL_INFO_STRUCT_SIZE = 96;
+    public static final int CTL_VALUE_STRUCT_SIZE = 512;
 
     public static final int STATE_IDLE = 0;
     public static final int STATE_PARAMS_SET = 1;
@@ -264,6 +297,13 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
     private int configGeneration;
     private boolean closed;
 
+    // VirtIO-Sound ALSA mixer controls (default unmuted at 100%)
+    private int playbackVolLeft = CTL_VOL_MAX;
+    private int playbackVolRight = CTL_VOL_MAX;
+    private boolean playbackSwitch = true;
+    private int captureVol = CTL_VOL_MAX;
+    private boolean captureSwitch = true;
+
     // Telemetry
     private long controlRequests;
     private long txTransfersCompleted;
@@ -327,6 +367,30 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
         return streams[STREAM_PLAYBACK].state == STATE_RUNNING || streams[STREAM_CAPTURE].state == STATE_RUNNING;
     }
 
+    public synchronized boolean hasPendingTransfers() {
+        return !pendingTx.isEmpty() || !pendingRx.isEmpty();
+    }
+
+    public synchronized int getPlaybackVolumeLeft() {
+        return playbackVolLeft;
+    }
+
+    public synchronized int getPlaybackVolumeRight() {
+        return playbackVolRight;
+    }
+
+    public synchronized boolean isPlaybackSwitchOn() {
+        return playbackSwitch;
+    }
+
+    public synchronized int getCaptureVolume() {
+        return captureVol;
+    }
+
+    public synchronized boolean isCaptureSwitchOn() {
+        return captureSwitch;
+    }
+
     public synchronized long getControlRequests() {
         return controlRequests;
     }
@@ -346,6 +410,11 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
         driverFeaturesSel = 0;
         queueSel = 0;
         interruptStatus = 0;
+        playbackVolLeft = CTL_VOL_MAX;
+        playbackVolRight = CTL_VOL_MAX;
+        playbackSwitch = true;
+        captureVol = CTL_VOL_MAX;
+        captureSwitch = true;
         for (int i = 0; i < NUM_QUEUES; i++) {
             queues[i].reset();
         }
@@ -562,7 +631,7 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
             return VENDOR_ID_QEMU;
         }
         if (offset == REG_DEVICE_FEATURES) {
-            long features = VIRTIO_F_VERSION_1;
+            long features = VIRTIO_F_VERSION_1 | VIRTIO_SND_F_CTLS;
             if (deviceFeaturesSel == 0) {
                 return (int) features;
             }
@@ -591,13 +660,15 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
     }
 
     /**
-     * {@code struct virtio_snd_config}: {@code le32 jacks (0), le32 streams (2), le32 chmaps (0)}.
+     * {@code struct virtio_snd_config} (16 bytes): {@code le32 jacks (0), le32 streams (2),
+     * le32 chmaps (0), le32 controls (4)}.
      */
     private long readConfigBytesLocked(int rel, int width) {
-        byte[] cfg = new byte[12];
+        byte[] cfg = new byte[16];
         putLe32(cfg, 0, 0); // jacks = 0
         putLe32(cfg, 4, NUM_STREAMS); // streams = 2
         putLe32(cfg, 8, 0); // chmaps = 0
+        putLe32(cfg, 12, NUM_CONTROLS); // controls = 4 (VIRTIO_SND_F_CTLS)
         long res = 0L;
         for (int i = 0; i < width; i++) {
             int idx = rel + i;
@@ -764,12 +835,150 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
                 flushPendingForStreamLocked(sid);
                 return le32Bytes(VIRTIO_SND_S_OK);
             }
+            case VIRTIO_SND_R_CTL_INFO:
+                return handleCtlInfoLocked(req);
+            case VIRTIO_SND_R_CTL_READ:
+                return handleCtlReadLocked(req);
+            case VIRTIO_SND_R_CTL_WRITE:
+                return handleCtlWriteLocked(req);
             case VIRTIO_SND_R_JACK_INFO:
             case VIRTIO_SND_R_CHMAP_INFO:
                 return le32Bytes(VIRTIO_SND_S_BAD_MSG);
             default:
                 return le32Bytes(VIRTIO_SND_S_NOT_SUPP);
         }
+    }
+
+    private byte[] handleCtlInfoLocked(byte[] req) {
+        if (req.length < 16) {
+            return le32Bytes(VIRTIO_SND_S_BAD_MSG);
+        }
+        int startId = getLe32(req, 4);
+        int count = getLe32(req, 8);
+        int entrySize = getLe32(req, 12);
+        if (startId < 0 || count < 0 || startId > NUM_CONTROLS || count > NUM_CONTROLS - startId
+            || entrySize < CTL_INFO_STRUCT_SIZE_PACKED || entrySize > 256) {
+            return le32Bytes(VIRTIO_SND_S_BAD_MSG);
+        }
+        // On LP64 (riscv64/x86_64) union value contains __le64 so offsetof(value)==72 and sizeof==96;
+        // on 32-bit packed/ILP32 (entrySize==92), value starts at offset 68.
+        int valueOff = (entrySize >= CTL_INFO_STRUCT_SIZE) ? 72 : 68;
+        int rwAccess = VIRTIO_SND_CTL_ACCESS_READ | VIRTIO_SND_CTL_ACCESS_WRITE;
+        byte[] out = new byte[4 + count * entrySize];
+        putLe32(out, 0, VIRTIO_SND_S_OK);
+        for (int i = 0; i < count; i++) {
+            int cid = startId + i;
+            int off = 4 + i * entrySize;
+            putLe32(out, off, 0); // hda_fn_nid
+            if (cid == CTL_MASTER_PLAYBACK_VOLUME) {
+                putLe32(out, off + 4, VIRTIO_SND_CTL_ROLE_VOLUME);
+                putLe32(out, off + 8, VIRTIO_SND_CTL_TYPE_INTEGER);
+                putLe32(out, off + 12, rwAccess);
+                putLe32(out, off + 16, 2); // stereo L/R
+                putLe32(out, off + 20, 0); // index
+                putAsciiName44(out, off + 24, "Master Playback Volume");
+                putLe32(out, off + valueOff, CTL_VOL_MIN);
+                putLe32(out, off + valueOff + 4, CTL_VOL_MAX);
+                putLe32(out, off + valueOff + 8, CTL_VOL_STEP);
+            } else if (cid == CTL_MASTER_PLAYBACK_SWITCH) {
+                putLe32(out, off + 4, VIRTIO_SND_CTL_ROLE_MUTE);
+                putLe32(out, off + 8, VIRTIO_SND_CTL_TYPE_BOOLEAN);
+                putLe32(out, off + 12, rwAccess);
+                putLe32(out, off + 16, 1);
+                putLe32(out, off + 20, 0);
+                putAsciiName44(out, off + 24, "Master Playback Switch");
+            } else if (cid == CTL_CAPTURE_VOLUME) {
+                putLe32(out, off + 4, VIRTIO_SND_CTL_ROLE_GAIN);
+                putLe32(out, off + 8, VIRTIO_SND_CTL_TYPE_INTEGER);
+                putLe32(out, off + 12, rwAccess);
+                putLe32(out, off + 16, 1);
+                putLe32(out, off + 20, 0);
+                putAsciiName44(out, off + 24, "Capture Volume");
+                putLe32(out, off + valueOff, CTL_VOL_MIN);
+                putLe32(out, off + valueOff + 4, CTL_VOL_MAX);
+                putLe32(out, off + valueOff + 8, CTL_VOL_STEP);
+            } else if (cid == CTL_CAPTURE_SWITCH) {
+                putLe32(out, off + 4, VIRTIO_SND_CTL_ROLE_MUTE);
+                putLe32(out, off + 8, VIRTIO_SND_CTL_TYPE_BOOLEAN);
+                putLe32(out, off + 12, rwAccess);
+                putLe32(out, off + 16, 1);
+                putLe32(out, off + 20, 0);
+                putAsciiName44(out, off + 24, "Capture Switch");
+            }
+        }
+        return out;
+    }
+
+    private byte[] handleCtlReadLocked(byte[] req) {
+        if (req.length < 8) {
+            return le32Bytes(VIRTIO_SND_S_BAD_MSG);
+        }
+        int cid = getLe32(req, 4);
+        if (cid < 0 || cid >= NUM_CONTROLS) {
+            return le32Bytes(VIRTIO_SND_S_BAD_MSG);
+        }
+        byte[] out = new byte[4 + CTL_VALUE_STRUCT_SIZE];
+        putLe32(out, 0, VIRTIO_SND_S_OK);
+        if (cid == CTL_MASTER_PLAYBACK_VOLUME) {
+            putLe32(out, 4, playbackVolLeft);
+            putLe32(out, 8, playbackVolRight);
+        } else if (cid == CTL_MASTER_PLAYBACK_SWITCH) {
+            putLe32(out, 4, playbackSwitch ? 1 : 0);
+        } else if (cid == CTL_CAPTURE_VOLUME) {
+            putLe32(out, 4, captureVol);
+        } else if (cid == CTL_CAPTURE_SWITCH) {
+            putLe32(out, 4, captureSwitch ? 1 : 0);
+        }
+        return out;
+    }
+
+    private byte[] handleCtlWriteLocked(byte[] req) {
+        if (req.length < 12) {
+            return le32Bytes(VIRTIO_SND_S_BAD_MSG);
+        }
+        int cid = getLe32(req, 4);
+        if (cid < 0 || cid >= NUM_CONTROLS) {
+            return le32Bytes(VIRTIO_SND_S_BAD_MSG);
+        }
+        if (cid == CTL_MASTER_PLAYBACK_VOLUME) {
+            if (req.length < 16) {
+                return le32Bytes(VIRTIO_SND_S_BAD_MSG);
+            }
+            int vL = getLe32(req, 8);
+            int vR = getLe32(req, 12);
+            if (vL < CTL_VOL_MIN || vL > CTL_VOL_MAX || vR < CTL_VOL_MIN || vR > CTL_VOL_MAX) {
+                return le32Bytes(VIRTIO_SND_S_BAD_MSG);
+            }
+            playbackVolLeft = vL;
+            playbackVolRight = vR;
+            return le32Bytes(VIRTIO_SND_S_OK);
+        }
+        if (cid == CTL_MASTER_PLAYBACK_SWITCH) {
+            int sw = getLe32(req, 8);
+            playbackSwitch = (sw != 0);
+            return le32Bytes(VIRTIO_SND_S_OK);
+        }
+        if (cid == CTL_CAPTURE_VOLUME) {
+            int v = getLe32(req, 8);
+            if (v < CTL_VOL_MIN || v > CTL_VOL_MAX) {
+                return le32Bytes(VIRTIO_SND_S_BAD_MSG);
+            }
+            captureVol = v;
+            return le32Bytes(VIRTIO_SND_S_OK);
+        }
+        if (cid == CTL_CAPTURE_SWITCH) {
+            int sw = getLe32(req, 8);
+            captureSwitch = (sw != 0);
+            return le32Bytes(VIRTIO_SND_S_OK);
+        }
+        return le32Bytes(VIRTIO_SND_S_BAD_MSG);
+    }
+
+    private static void putAsciiName44(byte[] dst, int off, String name) {
+        byte[] ascii = name.getBytes(StandardCharsets.US_ASCII);
+        int len = Math.min(ascii.length, 43);
+        System.arraycopy(ascii, 0, dst, off, len);
+        dst[off + len] = 0;
     }
 
     // -------------------------------------------------------------------------
@@ -864,7 +1073,8 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
             PendingXfer xfer = pendingTx.pollFirst();
             AudioHostChannel ch = this.channel;
             if (ch != null && !ch.isClosed() && xfer.txPcmData != null && xfer.pcmByteLen > 0) {
-                ch.writePlaybackBytesLe(xfer.txPcmData, 0, xfer.pcmByteLen, s.sampleRate, s.channels);
+                byte[] pcmOut = applyPlaybackMixerLocked(xfer.txPcmData, xfer.pcmByteLen, s.channels);
+                ch.writePlaybackBytesLe(pcmOut, 0, xfer.pcmByteLen, s.sampleRate, s.channels);
             }
             byte[] st = buildPcmStatus(VIRTIO_SND_S_OK, 0);
             try {
@@ -906,6 +1116,7 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
             AudioHostChannel ch = this.channel;
             if (ch != null && !ch.isClosed() && frameCount > 0) {
                 ch.readCaptureBytesLe(outBuf, 0, frameCount, s.sampleRate, s.channels);
+                applyCaptureMixerInPlaceLocked(outBuf, frameCount * bytesPerFrame);
             }
             putLe32(outBuf, xfer.pcmByteLen, VIRTIO_SND_S_OK);
             putLe32(outBuf, xfer.pcmByteLen + 4, 0);
@@ -1074,6 +1285,11 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
         for (int i = 0; i < NUM_STREAMS; i++) {
             streams[i].save(nbt, i);
         }
+        nbt.setInteger("vsndPbVolL", playbackVolLeft);
+        nbt.setInteger("vsndPbVolR", playbackVolRight);
+        nbt.setBoolean("vsndPbSw", playbackSwitch);
+        nbt.setInteger("vsndCapVol", captureVol);
+        nbt.setBoolean("vsndCapSw", captureSwitch);
     }
 
     public synchronized void load(NBTTagCompound nbt) {
@@ -1093,8 +1309,97 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
         }
         streams[STREAM_PLAYBACK].load(nbt, STREAM_PLAYBACK, 2);
         streams[STREAM_CAPTURE].load(nbt, STREAM_CAPTURE, 1);
+        // Backward-compatible with v0.22.0 snapshots (which predate VIRTIO_SND_F_CTLS)
+        if (nbt.hasKey("vsndPbVolL")) {
+            playbackVolLeft = clampCtlVol(nbt.getInteger("vsndPbVolL"));
+        }
+        if (nbt.hasKey("vsndPbVolR")) {
+            playbackVolRight = clampCtlVol(nbt.getInteger("vsndPbVolR"));
+        }
+        if (nbt.hasKey("vsndPbSw")) {
+            playbackSwitch = nbt.getBoolean("vsndPbSw");
+        }
+        if (nbt.hasKey("vsndCapVol")) {
+            captureVol = clampCtlVol(nbt.getInteger("vsndCapVol"));
+        }
+        if (nbt.hasKey("vsndCapSw")) {
+            captureSwitch = nbt.getBoolean("vsndCapSw");
+        }
         syncChannelStreamStateLocked();
         updateIrqLocked();
+    }
+
+    private byte[] applyPlaybackMixerLocked(byte[] pcmData, int byteLen, int channels) {
+        if (!playbackSwitch || (playbackVolLeft == 0 && playbackVolRight == 0)) {
+            return new byte[byteLen];
+        }
+        if (playbackVolLeft == CTL_VOL_MAX && playbackVolRight == CTL_VOL_MAX) {
+            return pcmData;
+        }
+        if (channels == 2) {
+            float gainL = playbackVolLeft / (float) CTL_VOL_MAX;
+            float gainR = playbackVolRight / (float) CTL_VOL_MAX;
+            int limit = byteLen & ~3;
+            for (int p = 0; p < limit; p += 4) {
+                short l = (short) ((pcmData[p] & 0xFF) | (pcmData[p + 1] << 8));
+                short r = (short) ((pcmData[p + 2] & 0xFF) | (pcmData[p + 3] << 8));
+                short sl = clampShort(Math.round(l * gainL));
+                short sr = clampShort(Math.round(r * gainR));
+                pcmData[p] = (byte) (sl & 0xFF);
+                pcmData[p + 1] = (byte) ((sl >>> 8) & 0xFF);
+                pcmData[p + 2] = (byte) (sr & 0xFF);
+                pcmData[p + 3] = (byte) ((sr >>> 8) & 0xFF);
+            }
+        } else {
+            float gain = ((playbackVolLeft + playbackVolRight) * 0.5f) / (float) CTL_VOL_MAX;
+            scalePcmS16LeInPlace(pcmData, byteLen, gain);
+        }
+        return pcmData;
+    }
+
+    private void applyCaptureMixerInPlaceLocked(byte[] pcmData, int byteLen) {
+        if (byteLen <= 0) {
+            return;
+        }
+        if (!captureSwitch || captureVol == 0) {
+            Arrays.fill(pcmData, 0, byteLen, (byte) 0);
+            return;
+        }
+        if (captureVol == CTL_VOL_MAX) {
+            return;
+        }
+        float gain = captureVol / (float) CTL_VOL_MAX;
+        scalePcmS16LeInPlace(pcmData, byteLen, gain);
+    }
+
+    private static void scalePcmS16LeInPlace(byte[] pcmData, int byteLen, float gain) {
+        int limit = byteLen & ~1;
+        for (int p = 0; p < limit; p += 2) {
+            short s = (short) ((pcmData[p] & 0xFF) | (pcmData[p + 1] << 8));
+            short scaled = clampShort(Math.round(s * gain));
+            pcmData[p] = (byte) (scaled & 0xFF);
+            pcmData[p + 1] = (byte) ((scaled >>> 8) & 0xFF);
+        }
+    }
+
+    private static int clampCtlVol(int v) {
+        if (v < CTL_VOL_MIN) {
+            return CTL_VOL_MIN;
+        }
+        if (v > CTL_VOL_MAX) {
+            return CTL_VOL_MAX;
+        }
+        return v;
+    }
+
+    private static short clampShort(long v) {
+        if (v > 32767L) {
+            return 32767;
+        }
+        if (v < -32768L) {
+            return -32768;
+        }
+        return (short) v;
     }
 
     private static int sumLengths(List<Descriptor> descs) {

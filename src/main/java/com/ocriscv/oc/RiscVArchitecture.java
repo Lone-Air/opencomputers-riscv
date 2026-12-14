@@ -427,6 +427,57 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
+    /** Thread-safe snapshot of a running RISC-V VM's virtual Sound Card backend and routing telemetry. */
+    public static final class AudioDiagnostics {
+
+        private final String backend;
+        private final boolean ready;
+        private final boolean playbackActive;
+        private final boolean captureActive;
+        private final int speakerCount;
+        private final int microphoneCount;
+        private final int headphoneCount;
+
+        public AudioDiagnostics(String backend, boolean ready, boolean playbackActive, boolean captureActive,
+            int speakerCount, int microphoneCount, int headphoneCount) {
+            this.backend = backend;
+            this.ready = ready;
+            this.playbackActive = playbackActive;
+            this.captureActive = captureActive;
+            this.speakerCount = speakerCount;
+            this.microphoneCount = microphoneCount;
+            this.headphoneCount = headphoneCount;
+        }
+
+        public String getBackend() {
+            return backend;
+        }
+
+        public boolean isReady() {
+            return ready;
+        }
+
+        public boolean isPlaybackActive() {
+            return playbackActive;
+        }
+
+        public boolean isCaptureActive() {
+            return captureActive;
+        }
+
+        public int getSpeakerCount() {
+            return speakerCount;
+        }
+
+        public int getMicrophoneCount() {
+            return microphoneCount;
+        }
+
+        public int getHeadphoneCount() {
+            return headphoneCount;
+        }
+    }
+
     /** Weak identity key so {@link Machine} lookup never invokes proxy {@code hashCode()}/{@code equals()}. */
     private static final class MachineIdentityKey extends WeakReference<Machine> {
 
@@ -1592,6 +1643,44 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         String ocUuid = (ep != null) ? ep.getLocalAddress() : null;
         boolean lanActive = (ep != null && ep.isActive());
         return new NetworkDiagnostics(macStr, ipStr, ocUuid, net.isLinkUp(), lanActive, extActive);
+    }
+
+    /**
+     * Returns live Sound Card telemetry (backend, playback/capture activity, and connected
+     * Speaker/Microphone/Headphone counts) for Analyzer display, or {@code null} when no Sound Card
+     * is installed or attached to this VM.
+     */
+    public AudioDiagnostics getAudioDiagnostics() {
+        UsbAudioDevice usb = this.usbAudioDevice;
+        VirtioSoundDevice vsnd = this.virtioSoundDevice;
+        AudioHostChannel ch = this.audioHostChannel;
+        SoundCardEnvironment env = this.attachedSoundCardEnv;
+        if (env == null && hasSoundCardComponent()) {
+            env = findSoundCardEnvironment();
+        }
+        if (usb == null && vsnd == null && env == null) {
+            return null;
+        }
+        String backend;
+        boolean ready;
+        if (usb != null) {
+            backend = "UAC 1.0 (USB Port 3)";
+            ready = true;
+        } else if (vsnd != null) {
+            backend = "VirtIO-Sound (MMIO)";
+            ready = true;
+        } else {
+            backend = "Reboot required for VirtIO-Sound";
+            ready = false;
+        }
+        boolean pb = ch != null && !ch.isClosed()
+            && !ch.isPlaybackDtxIdle()
+            && (ch.isPlaybackActive() || ch.availablePlaybackFrames() > 0);
+        boolean cap = ch != null && !ch.isClosed() && ch.isCaptureActive();
+        int spkCount = (env != null) ? env.findReachableSpeakers().size() : 0;
+        int micCount = (env != null) ? env.findReachableMicrophones().size() : 0;
+        int hpCount = (env != null) ? AudioServerManager.getPairedHeadphoneCount(env.getAudioNodeUuid()) : 0;
+        return new AudioDiagnostics(backend, ready, pb, cap, spkCount, micCount, hpCount);
     }
 
     public FramebufferDevice getFramebuffer() {
@@ -2961,12 +3050,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
-    private long capWfiParkNanosForAudio(int hartId, long parkNanos) {
-        if (hartId == 0 && parkNanos > AUDIO_ACTIVE_WFI_CAP_NANOS) {
-            AudioHostChannel audio = this.audioHostChannel;
-            if (audio != null && (audio.isPlaybackActive() || audio.isCaptureActive())) {
-                return AUDIO_ACTIVE_WFI_CAP_NANOS;
+    private boolean isAudioStreamingActively() {
+        AudioHostChannel audio = this.audioHostChannel;
+        if (audio != null && !audio.isClosed()) {
+            if ((audio.isPlaybackActive() && !audio.isPlaybackDtxIdle())
+                || audio.availablePlaybackFrames() > 0
+                || audio.isCaptureActive()) {
+                return true;
             }
+        }
+        XhciUsbPciDevice xhci = this.xhciUsb;
+        if (xhci != null && xhci.hasPendingIsochTransfers()) {
+            return true;
+        }
+        VirtioSoundDevice vsnd = this.virtioSoundDevice;
+        return vsnd != null && vsnd.hasPendingTransfers();
+    }
+
+    private long capWfiParkNanosForAudio(int hartId, long parkNanos) {
+        if (hartId == 0 && parkNanos > AUDIO_ACTIVE_WFI_CAP_NANOS && isAudioStreamingActively()) {
+            return AUDIO_ACTIVE_WFI_CAP_NANOS;
         }
         return parkNanos;
     }
@@ -5431,7 +5534,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                             if (flushRes != null) {
                                 return flushRes;
                             }
-                            return new ExecutionResult.Sleep(1);
+                            return new ExecutionResult.Sleep(isAudioStreamingActively() ? 0 : 1);
                         }
                         case UNHANDLED_TRAP: {
                             drainUartToConsole();
@@ -5961,10 +6064,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         break;
                     }
                     case NativeCpuBridge.EXIT_WFI: {
-                        AudioHostChannel activeAudio = this.audioHostChannel;
-                        if (pendingVirtioInputFlush
-                            || (activeAudio != null
-                                && (activeAudio.isPlaybackActive() || activeAudio.isCaptureActive()))) {
+                        boolean audioActive = isAudioStreamingActively();
+                        if (pendingVirtioInputFlush || audioActive) {
                             pollVirtioNet();
                             long plicPending = plic.getPendingMipBitsForHart(0);
                             long plicClear = (CsrFile.MIP_MEIP | CsrFile.MIP_SEIP) & ~plicPending;
@@ -5982,7 +6083,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         if (flushRes != null) {
                             return flushRes;
                         }
-                        return new ExecutionResult.Sleep(1);
+                        return new ExecutionResult.Sleep(audioActive ? 0 : 1);
                     }
                     case NativeCpuBridge.EXIT_UNHANDLED_TRAP: {
                         drainUartToConsole();

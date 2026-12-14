@@ -68,10 +68,14 @@ public class ItemNetworkJack extends Item {
             if (!(te instanceof TileEntityNetworkConduit)) {
                 return false;
             }
+            TileEntityNetworkConduit destConduit = (TileEntityNetworkConduit) te;
+            if (!destConduit.canAddJack(attachFace, quadrant)) {
+                return false;
+            }
             if (world.isRemote) {
                 return true;
             }
-            if (!((TileEntityNetworkConduit) te).addJack(attachFace, quadrant)) {
+            if (!destConduit.addJack(attachFace, quadrant)) {
                 return false;
             }
             if (!player.capabilities.isCreativeMode) {

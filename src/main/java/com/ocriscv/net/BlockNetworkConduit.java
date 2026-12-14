@@ -151,6 +151,26 @@ public class BlockNetworkConduit extends BlockContainer {
         blockIcon = iconCable;
     }
 
+    @SideOnly(Side.CLIENT)
+    public IIcon getIconJackUp() {
+        return iconJackUp != null ? iconJackUp : blockIcon;
+    }
+
+    @SideOnly(Side.CLIENT)
+    public IIcon getIconJackDown() {
+        return iconJackDown != null ? iconJackDown : blockIcon;
+    }
+
+    @SideOnly(Side.CLIENT)
+    public IIcon getIconJackSide() {
+        return iconJackSide != null ? iconJackSide : blockIcon;
+    }
+
+    @SideOnly(Side.CLIENT)
+    public IIcon getIconBoot() {
+        return iconBoot != null ? iconBoot : blockIcon;
+    }
+
     @Override
     @SideOnly(Side.CLIENT)
     public IIcon getIcon(int side, int meta) {
@@ -418,6 +438,9 @@ public class BlockNetworkConduit extends BlockContainer {
         // 1. Vanilla Dye recolors ONLY the aimed CableChannel.
         if (held != null && held.getItem() == Items.dye) {
             NetworkConduitGeometry.SubPartHit hit = raytracePlayer(world, x, y, z, player, conduit);
+            if (hit == null) {
+                hit = conduit.findNearSubPartHit(side, hitX, hitY, hitZ);
+            }
             if (hit != null && hit.type == NetworkConduitGeometry.PartType.CABLE) {
                 byte dyeColor = (byte) (held.getItemDamage() & 15);
                 if (!world.isRemote) {
@@ -434,9 +457,15 @@ public class BlockNetworkConduit extends BlockContainer {
         // 2. Shift+Right-Click with bare hand toggles/disconnects the aimed cable arm.
         if (player.isSneaking() && held == null) {
             NetworkConduitGeometry.SubPartHit hit = raytracePlayer(world, x, y, z, player, conduit);
+            if (hit == null) {
+                hit = conduit.findNearSubPartHit(side, hitX, hitY, hitZ);
+            }
             if (hit != null && hit.type == NetworkConduitGeometry.PartType.CABLE) {
                 ForgeDirection targetFace = ForgeDirection.getOrientation(hit.sideHit);
-                int hitOct = ((hit.hitX >= 0.5) ? 1 : 0) | ((hit.hitY >= 0.5) ? 2 : 0) | ((hit.hitZ >= 0.5) ? 4 : 0);
+                int hitOct = NetworkConduitGeometry.octantForPoint(hit.hitX, hit.hitY, hit.hitZ);
+                if (!conduit.canToggleCableArm(hit.index, targetFace, hitOct)) {
+                    return false;
+                }
                 if (!world.isRemote) {
                     conduit.toggleCableArm(hit.index, targetFace, hitOct);
                     world.notifyBlocksOfNeighborChange(x, y, z, this);
@@ -478,14 +507,33 @@ public class BlockNetworkConduit extends BlockContainer {
     // Shared Player Look-Vector Sub-Part Raytracer (Server & Client Consistent)
     // -------------------------------------------------------------------------
 
+    /**
+     * Computes exact world-space player eye Y coordinate consistent between client
+     * {@code EntityPlayerSP} and server {@code EntityPlayerMP} (applying MC 1.7.10's {@code -0.08D}
+     * sneaking eye-height drop on server where {@code EntityPlayerMP.getEyeHeight()} stays
+     * {@code 1.62F}).
+     */
+    public static double computePlayerEyeY(boolean isRemote, double posY, float eyeHeight, float defaultEyeHeight,
+        boolean sneaking) {
+        double eyeY = posY + (double) (isRemote ? eyeHeight - defaultEyeHeight : eyeHeight);
+        if (!isRemote && sneaking) {
+            eyeY -= 0.08D;
+        }
+        return eyeY;
+    }
+
     public static NetworkConduitGeometry.SubPartHit raytracePlayer(World world, int x, int y, int z,
         EntityPlayer player, TileEntityNetworkConduit conduit) {
         if (world == null || player == null || conduit == null) {
             return null;
         }
         double eyeX = player.posX;
-        double eyeY = player.posY
-            + (double) (world.isRemote ? player.getEyeHeight() - player.getDefaultEyeHeight() : player.getEyeHeight());
+        double eyeY = computePlayerEyeY(
+            world.isRemote,
+            player.posY,
+            player.getEyeHeight(),
+            player.getDefaultEyeHeight(),
+            player.isSneaking());
         double eyeZ = player.posZ;
         float pitch = player.rotationPitch;
         float yaw = player.rotationYaw;

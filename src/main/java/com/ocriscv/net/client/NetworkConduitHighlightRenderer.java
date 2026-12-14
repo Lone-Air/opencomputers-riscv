@@ -73,11 +73,12 @@ public final class NetworkConduitHighlightRenderer {
         double interpZ = player.lastTickPosZ + (player.posZ - player.lastTickPosZ) * (double) event.partialTicks;
 
         // 1. Sub-part selection highlight when aiming directly at a BlockNetworkConduit.
+        TileEntityNetworkConduit clickedConduit = null;
         if (targetBlock == OcRiscVMod.blockNetworkConduit) {
             TileEntity te = world.getTileEntity(bx, by, bz);
             if (te instanceof TileEntityNetworkConduit) {
-                TileEntityNetworkConduit conduit = (TileEntityNetworkConduit) te;
-                List<NetworkConduitGeometry.Box> subBoxes = conduit.collectBoxesForSubHit(event.target.subHit);
+                clickedConduit = (TileEntityNetworkConduit) te;
+                List<NetworkConduitGeometry.Box> subBoxes = clickedConduit.collectBoxesForSubHit(event.target.subHit);
                 if (!subBoxes.isEmpty()) {
                     drawWireframeBoxes(subBoxes, bx, by, bz, interpX, interpY, interpZ, 0.0F, 0.0F, 0.0F, 0.55F, 2.0F);
                     event.setCanceled(true);
@@ -105,23 +106,60 @@ public final class NetworkConduitHighlightRenderer {
         double hitY = clamp01(event.target.hitVec.yCoord - by);
         double hitZ = clamp01(event.target.hitVec.zCoord - bz);
 
-        if (holdingCable && targetBlock == OcRiscVMod.blockNetworkConduit) {
+        int snappedQuadrant = -1;
+        if (holdingCable && clickedConduit != null) {
             NetworkConduitGeometry.PartType hitType = NetworkConduitGeometry.decodePartType(event.target.subHit);
             int hitIdx = NetworkConduitGeometry.decodePartIndex(event.target.subHit);
+            int hitPortId = NetworkConduitGeometry.decodeHitPortId(event.target.subHit);
             if (hitType == NetworkConduitGeometry.PartType.JACK && hitIdx >= 0
                 && hitIdx < NetworkConduitGeometry.NUM_PORTS) {
                 ForgeDirection jackFace = NetworkConduitGeometry.faceOfPort(hitIdx);
-                if (clickedSide != jackFace) {
-                    int opp = NetworkConduitGeometry.oppositePort(hitIdx);
-                    int o1 = NetworkConduitGeometry.octantForPort(hitIdx);
-                    int o2 = NetworkConduitGeometry.octantForPort(opp);
-                    List<NetworkConduitGeometry.Box> preview = NetworkConduitGeometry.buildCableChannelBoxes(
-                        NetworkConduitGeometry.portBit(hitIdx) | NetworkConduitGeometry.portBit(opp),
-                        NetworkConduitGeometry.octantBit(o1) | NetworkConduitGeometry.octantBit(o2),
-                        NetworkConduitGeometry.portBit(hitIdx));
-                    drawWireframeBoxes(preview, bx, by, bz, interpX, interpY, interpZ, 0.25F, 0.85F, 1.0F, 0.70F, 2.0F);
+                if (clickedSide != jackFace && clickedConduit.findChannelForPort(hitIdx) == null
+                    && clickedConduit.canPlugCableIntoJack(hitIdx)) {
+                    List<NetworkConduitGeometry.Box> preview = clickedConduit.previewPlugCableIntoJack(hitIdx);
+                    if (!preview.isEmpty()) {
+                        drawWireframeBoxes(
+                            preview,
+                            bx,
+                            by,
+                            bz,
+                            interpX,
+                            interpY,
+                            interpZ,
+                            0.25F,
+                            0.85F,
+                            1.0F,
+                            0.70F,
+                            2.0F);
+                    }
                     return;
                 }
+                snappedQuadrant = NetworkConduitGeometry
+                    .snappedQuadrantForSubHit(hitType, hitIdx, hitPortId, clickedSide, hitX, hitY, hitZ);
+            } else if (hitType == NetworkConduitGeometry.PartType.CABLE) {
+                if (player.isSneaking()) {
+                    int hitOct = NetworkConduitGeometry.octantForPoint(hitX, hitY, hitZ);
+                    List<NetworkConduitGeometry.Box> preview = clickedConduit
+                        .previewToggleCableArm(hitIdx, clickedSide, hitOct);
+                    if (!preview.isEmpty()) {
+                        drawWireframeBoxes(
+                            preview,
+                            bx,
+                            by,
+                            bz,
+                            interpX,
+                            interpY,
+                            interpZ,
+                            1.0F,
+                            0.78F,
+                            0.20F,
+                            0.80F,
+                            2.0F);
+                    }
+                    return;
+                }
+                snappedQuadrant = NetworkConduitGeometry
+                    .snappedQuadrantForSubHit(hitType, hitIdx, hitPortId, clickedSide, hitX, hitY, hitZ);
             }
         }
 
@@ -132,24 +170,46 @@ public final class NetworkConduitHighlightRenderer {
             return;
         }
         Block destBlock = world.getBlock(tx, ty, tz);
-        if (destBlock != OcRiscVMod.blockNetworkConduit && !destBlock.isReplaceable(world, tx, ty, tz)) {
+        boolean destIsConduit = (destBlock == OcRiscVMod.blockNetworkConduit);
+        if (!destIsConduit && !destBlock.isReplaceable(world, tx, ty, tz)) {
             return;
         }
+        TileEntityNetworkConduit destConduit = null;
+        if (destIsConduit) {
+            TileEntity te = world.getTileEntity(tx, ty, tz);
+            if (!(te instanceof TileEntityNetworkConduit)) {
+                return;
+            }
+            destConduit = (TileEntityNetworkConduit) te;
+        }
+
         ForgeDirection attachFace = clickedSide.getOpposite();
-        int q = NetworkConduitGeometry.quadrantForFace(attachFace, hitX, hitY, hitZ);
+        int q = (snappedQuadrant >= 0) ? snappedQuadrant
+            : NetworkConduitGeometry.quadrantForFace(attachFace, hitX, hitY, hitZ);
         int entryPort = NetworkConduitGeometry.portId(attachFace, q);
 
         if (holdingJack) {
+            if (destConduit != null && !destConduit.canAddJack(attachFace, q)) {
+                return;
+            }
             NetworkConduitGeometry.Box jackPreview = NetworkConduitGeometry.jackBox(entryPort);
             drawWireframeBox(jackPreview, tx, ty, tz, interpX, interpY, interpZ, 0.20F, 0.95F, 0.45F, 0.75F, 2.0F);
         } else {
-            int exitPort = NetworkConduitGeometry.oppositePort(entryPort);
-            int o1 = NetworkConduitGeometry.octantForPort(entryPort);
-            int o2 = NetworkConduitGeometry.octantForPort(exitPort);
-            List<NetworkConduitGeometry.Box> preview = NetworkConduitGeometry.buildCableChannelBoxes(
-                NetworkConduitGeometry.portBit(entryPort) | NetworkConduitGeometry.portBit(exitPort),
-                NetworkConduitGeometry.octantBit(o1) | NetworkConduitGeometry.octantBit(o2),
-                0);
+            List<NetworkConduitGeometry.Box> preview;
+            if (destConduit != null) {
+                preview = destConduit.previewAddOrBendCable(attachFace, q);
+                if (preview.isEmpty()) {
+                    return;
+                }
+            } else {
+                int exitPort = NetworkConduitGeometry.oppositePort(entryPort);
+                int o1 = NetworkConduitGeometry.octantForPort(entryPort);
+                int o2 = NetworkConduitGeometry.octantForPort(exitPort);
+                preview = NetworkConduitGeometry.buildCableChannelBoxes(
+                    NetworkConduitGeometry.portBit(entryPort) | NetworkConduitGeometry.portBit(exitPort),
+                    NetworkConduitGeometry.octantBit(o1) | NetworkConduitGeometry.octantBit(o2),
+                    0);
+            }
             drawWireframeBoxes(preview, tx, ty, tz, interpX, interpY, interpZ, 0.25F, 0.85F, 1.0F, 0.70F, 2.0F);
         }
     }

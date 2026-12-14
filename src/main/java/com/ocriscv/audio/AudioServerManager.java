@@ -203,6 +203,7 @@ public final class AudioServerManager {
 
         // Reusable per-tick buffers (server thread only)
         final short[][] drainedStereo = new short[MAX_DRAIN_FRAMES_PER_TICK][FRAME_SAMPLES * 2];
+        final int[] drainedFrameCounts = new int[MAX_DRAIN_FRAMES_PER_TICK];
         final short[] mixedCaptureMono = new short[FRAME_SAMPLES];
 
         RegisteredAudioHost(UUID audioNodeUuid, AudioHostChannel channel, SoundCardEnvironment soundCard, int dimId,
@@ -229,6 +230,30 @@ public final class AudioServerManager {
     private static final ConcurrentHashMap<UUID, RegisteredAudioHost> HOSTS = new ConcurrentHashMap<UUID, RegisteredAudioHost>();
     private static final ConcurrentHashMap<UUID, PlayerAudioSession> SESSIONS = new ConcurrentHashMap<UUID, PlayerAudioSession>();
     private static final ConcurrentLinkedQueue<UUID> PENDING_REMOVED_HOSTS = new ConcurrentLinkedQueue<UUID>();
+
+    /** Package-private packet capture hook for headless unit tests (always null in production). */
+    interface TestPacketSink {
+
+        void onPacket(UUID playerUuid, PacketAudioStream pkt);
+    }
+
+    private static volatile TestPacketSink testPacketSink;
+
+    static void setTestPacketSink(TestPacketSink sink) {
+        testPacketSink = sink;
+    }
+
+    private static void sendPacketToPlayer(UUID playerUuid, EntityPlayerMP player, PacketAudioStream pkt) {
+        TestPacketSink sink = testPacketSink;
+        if (sink != null) {
+            sink.onPacket(playerUuid, pkt);
+            return;
+        }
+        if (player != null) {
+            AudioPackets.getChannel()
+                .sendTo(pkt, player);
+        }
+    }
 
     private AudioServerManager() {}
 
@@ -298,6 +323,7 @@ public final class AudioServerManager {
         }
         SESSIONS.clear();
         PENDING_REMOVED_HOSTS.clear();
+        testPacketSink = null;
         AudioPackets.clearServerTasks();
         AudioLocalBridge.clearAll();
         AudioStreamExecutor.shutdown();
@@ -766,7 +792,8 @@ public final class AudioServerManager {
     private static void tickHostPlayback(RegisteredAudioHost host, List<EntityPlayerMP> players,
         Map<UUID, UUID> playerActiveHpHost, Map<UUID, EntityPlayerMP> playerById) {
         AudioHostChannel ch = host.channel;
-        boolean playingNow = ch.isPlaybackActive() && !ch.isPlaybackDtxIdle();
+        boolean playingNow = (ch.isPlaybackActive() && !ch.isPlaybackDtxIdle())
+            || (ch.availablePlaybackFrames() > 0 && !ch.isPlaybackDtxIdle());
         List<TileEntitySpeaker> speakers = (host.soundCard != null) ? host.soundCard.findReachableSpeakers() : null;
 
         if (speakers != null) {
@@ -803,7 +830,8 @@ public final class AudioServerManager {
                     if (localTargets == null) {
                         localTargets = new ArrayList<LocalDirectTarget>();
                     }
-                    localTargets.add(new LocalDirectTarget(p, AudioPackets.MODE_HEADPHONES, 0, 0, 0, 64.0f, 1.0f));
+                    localTargets
+                        .add(new LocalDirectTarget(pid, p, AudioPackets.MODE_HEADPHONES, 0, 0, 0, 64.0f, 1.0f));
                 } else {
                     currentRemoteHpIds.add(pid);
                     if (s.opusCapable && NativeAudioBridge.isOpusAvailable()) {
@@ -844,6 +872,7 @@ public final class AudioServerManager {
                         }
                         localTargets.add(
                             new LocalDirectTarget(
+                                pid,
                                 p,
                                 AudioPackets.MODE_SPEAKER,
                                 spk.xCoord,
@@ -870,46 +899,70 @@ public final class AudioServerManager {
             }
         }
 
-        // Notify any listener who just left range / unequipped / powered off to stop immediately (<= 50 ms)
+        dispatchHostPlayback(
+            host,
+            playingNow,
+            localTargets,
+            remoteHpOpus,
+            remoteHpAdpcm,
+            remoteSpkOpus,
+            remoteSpkAdpcm,
+            currentRemoteHpIds,
+            currentRemoteSpkKeys,
+            currentLocalHpIds,
+            currentLocalSpkKeys,
+            playerById);
+    }
+
+    /**
+     * Package-private deterministic singleplayer local-listener playback tick helper for unit tests.
+     * Executes the exact same production {@link #dispatchHostPlayback} pipeline without requiring a
+     * running {@link MinecraftServer}.
+     */
+    static void tickHostPlaybackLocalForTest(RegisteredAudioHost host, UUID localPlayerUuid, byte mode, int x, int y,
+        int z, float maxRange, float volume, boolean listenerPresent) {
+        AudioHostChannel ch = host.channel;
+        boolean playingNow = (ch.isPlaybackActive() && !ch.isPlaybackDtxIdle())
+            || (ch.availablePlaybackFrames() > 0 && !ch.isPlaybackDtxIdle());
+        List<LocalDirectTarget> localTargets = null;
+        Set<UUID> currentLocalHpIds = new HashSet<UUID>();
+        Set<SpeakerListenKey> currentLocalSpkKeys = new HashSet<SpeakerListenKey>();
+        if (listenerPresent && localPlayerUuid != null) {
+            localTargets = new ArrayList<LocalDirectTarget>(1);
+            localTargets.add(new LocalDirectTarget(localPlayerUuid, null, mode, x, y, z, maxRange, volume));
+            if (mode == AudioPackets.MODE_HEADPHONES) {
+                currentLocalHpIds.add(localPlayerUuid);
+            } else {
+                currentLocalSpkKeys.add(new SpeakerListenKey(localPlayerUuid, x, y, z));
+            }
+        }
+        dispatchHostPlayback(
+            host,
+            playingNow,
+            localTargets,
+            null,
+            null,
+            null,
+            null,
+            new HashSet<UUID>(),
+            new HashSet<SpeakerListenKey>(),
+            currentLocalHpIds,
+            currentLocalSpkKeys,
+            new HashMap<UUID, EntityPlayerMP>());
+    }
+
+    private static void dispatchHostPlayback(RegisteredAudioHost host, boolean playingNow,
+        List<LocalDirectTarget> localTargets, List<EntityPlayerMP> remoteHpOpus, List<EntityPlayerMP> remoteHpAdpcm,
+        List<SpeakerListenerTarget> remoteSpkOpus, List<SpeakerListenerTarget> remoteSpkAdpcm,
+        Set<UUID> currentRemoteHpIds, Set<SpeakerListenKey> currentRemoteSpkKeys, Set<UUID> currentLocalHpIds,
+        Set<SpeakerListenKey> currentLocalSpkKeys, Map<UUID, EntityPlayerMP> playerById) {
+        AudioHostChannel ch = host.channel;
+
+        // Notify any listener who just left range / unequipped / powered off to hard-stop immediately (<= 50 ms)
         sendSilenceToDepartedHeadphones(host, host.activeRemoteHeadphoneListeners, currentRemoteHpIds, playerById);
         sendSilenceToDepartedSpeakers(host, host.activeRemoteSpeakerListeners, currentRemoteSpkKeys, playerById);
         sendSilenceToDepartedHeadphones(host, host.activeLocalHeadphoneListeners, currentLocalHpIds, playerById);
         sendSilenceToDepartedSpeakers(host, host.activeLocalSpeakerListeners, currentLocalSpkKeys, playerById);
-
-        // Attach/detach zero-copy local downlink ring buffer for singleplayer host
-        boolean needLocal = (localTargets != null && !localTargets.isEmpty() && playingNow);
-        if (needLocal && !host.localDownlinkAttached) {
-            ch.attachLocalDownlink(host.audioNodeUuid);
-            host.localDownlinkAttached = true;
-        } else if (!needLocal && host.localDownlinkAttached) {
-            ch.detachLocalDownlink(host.audioNodeUuid);
-            host.localDownlinkAttached = false;
-        }
-
-        if (needLocal) {
-            int epoch = host.streamEpoch.get();
-            for (int i = 0; i < localTargets.size(); i++) {
-                LocalDirectTarget lt = localTargets.get(i);
-                AudioPackets.getChannel()
-                    .sendTo(
-                        new PacketAudioStream(
-                            host.audioNodeUuid,
-                            lt.mode,
-                            lt.x,
-                            lt.y,
-                            lt.z,
-                            lt.maxRange,
-                            lt.volume,
-                            epoch,
-                            0,
-                            AudioPackets.CODEC_PCM,
-                            (byte) (lt.mode == AudioPackets.MODE_HEADPHONES ? 2 : 1),
-                            AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                            AudioPackets.STREAM_FLAG_LOCAL_DIRECT,
-                            null),
-                        lt.player);
-            }
-        }
 
         boolean needRemoteHpOpus = (remoteHpOpus != null && !remoteHpOpus.isEmpty());
         boolean needRemoteHpAdpcm = (remoteHpAdpcm != null && !remoteHpAdpcm.isEmpty());
@@ -924,13 +977,93 @@ public final class AudioServerManager {
             if (got < FRAME_SAMPLES) {
                 break;
             }
+            host.drainedFrameCounts[drained] = got;
             drained++;
+        }
+        // Flush any final < 960-frame partial tail (zero-padded to FRAME_SAMPLES) once stream stops or times out
+        if (drained < MAX_DRAIN_FRAMES_PER_TICK && ch.availablePlaybackFrames() > 0
+            && ch.availablePlaybackFrames() < FRAME_SAMPLES
+            && (!ch.isPlaybackActive() || ch.isPlaybackWriteTimedOut())) {
+            int got = ch.readPlaybackFrames(host.drainedStereo[drained], 0, FRAME_SAMPLES);
+            if (got > 0) {
+                Arrays.fill(host.drainedStereo[drained], got * 2, FRAME_SAMPLES * 2, (short) 0);
+                host.drainedFrameCounts[drained] = got;
+                drained++;
+            }
+        }
+
+        // Attach zero-copy local downlink ring buffer whenever ANY local direct listener exists
+        // (even before playingNow flips true!), backfilling any pre-attach drained frames so 0 ms
+        // of startup audio is ever dropped.
+        boolean hasLocalListeners = (localTargets != null && !localTargets.isEmpty());
+        if (hasLocalListeners && !host.localDownlinkAttached) {
+            AudioDirectRingBuffer localRing = AudioLocalBridge
+                .getOrCreateDownlink(host.audioNodeUuid, AudioHostChannel.CANONICAL_CHANNELS);
+            if (localRing != null) {
+                localRing.clear();
+            }
+            if (playingNow && localRing != null && localRing.isActive()) {
+                for (int d = 0; d < drained; d++) {
+                    int nFrames = host.drainedFrameCounts[d];
+                    if (nFrames > 0) {
+                        localRing.writeFrames(host.drainedStereo[d], 0, nFrames);
+                    }
+                }
+                // If singleplayer-only (!anyRemote), also backfill any remaining pre-attach frames
+                // (including < 960-frame startup chunks) so literally 0 ms of startup audio is lost!
+                if (!anyRemote && ch.availablePlaybackFrames() > 0) {
+                    short[] remBuf = host.drainedStereo[0];
+                    int guard = 0;
+                    while (guard++ < 16 && ch.availablePlaybackFrames() > 0) {
+                        int got = ch.readPlaybackFrames(remBuf, 0, FRAME_SAMPLES);
+                        if (got <= 0) {
+                            break;
+                        }
+                        localRing.writeFrames(remBuf, 0, got);
+                    }
+                }
+            }
+            ch.attachLocalDownlink(host.audioNodeUuid);
+            host.localDownlinkAttached = true;
+        } else if (!hasLocalListeners && host.localDownlinkAttached) {
+            ch.detachLocalDownlink(host.audioNodeUuid);
+            AudioDirectRingBuffer localRing = AudioLocalBridge.getDownlink(host.audioNodeUuid);
+            if (localRing != null) {
+                localRing.clear();
+            }
+            host.localDownlinkAttached = false;
+        }
+
+        if (hasLocalListeners && playingNow) {
+            int epoch = host.streamEpoch.get();
+            for (int i = 0; i < localTargets.size(); i++) {
+                LocalDirectTarget lt = localTargets.get(i);
+                sendPacketToPlayer(
+                    lt.playerUuid,
+                    lt.player,
+                    new PacketAudioStream(
+                        host.audioNodeUuid,
+                        lt.mode,
+                        lt.x,
+                        lt.y,
+                        lt.z,
+                        lt.maxRange,
+                        lt.volume,
+                        epoch,
+                        0,
+                        AudioPackets.CODEC_PCM,
+                        (byte) (lt.mode == AudioPackets.MODE_HEADPHONES ? 2 : 1),
+                        AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                        AudioPackets.STREAM_FLAG_LOCAL_DIRECT,
+                        null));
+            }
+            host.wasStreamingAudio = true;
         }
 
         if (!playingNow || drained == 0) {
             if (host.wasStreamingAudio && !playingNow) {
                 host.wasStreamingAudio = false;
-                // Emit ONE DTX FLAG_SILENCE_END packet, then 0 B/s idle
+                // Emit ONE graceful DTX STREAM_FLAG_SILENCE_END (NO HARD_STOP), then 0 B/s idle
                 int epoch = host.streamEpoch.get();
                 int seq = host.playbackSeq.incrementAndGet();
                 if (needRemoteHpOpus) {
@@ -950,24 +1083,24 @@ public final class AudioServerManager {
                 if (localTargets != null) {
                     for (int i = 0; i < localTargets.size(); i++) {
                         LocalDirectTarget lt = localTargets.get(i);
-                        AudioPackets.getChannel()
-                            .sendTo(
-                                new PacketAudioStream(
-                                    host.audioNodeUuid,
-                                    lt.mode,
-                                    lt.x,
-                                    lt.y,
-                                    lt.z,
-                                    lt.maxRange,
-                                    lt.volume,
-                                    epoch,
-                                    seq,
-                                    AudioPackets.CODEC_PCM,
-                                    (byte) 2,
-                                    AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                                    (byte) (AudioPackets.STREAM_FLAG_LOCAL_DIRECT | AudioPackets.STREAM_FLAG_SILENCE_END),
-                                    null),
-                                lt.player);
+                        sendPacketToPlayer(
+                            lt.playerUuid,
+                            lt.player,
+                            new PacketAudioStream(
+                                host.audioNodeUuid,
+                                lt.mode,
+                                lt.x,
+                                lt.y,
+                                lt.z,
+                                lt.maxRange,
+                                lt.volume,
+                                epoch,
+                                seq,
+                                AudioPackets.CODEC_PCM,
+                                (byte) (lt.mode == AudioPackets.MODE_HEADPHONES ? 2 : 1),
+                                AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                                (byte) (AudioPackets.STREAM_FLAG_LOCAL_DIRECT | AudioPackets.STREAM_FLAG_SILENCE_END),
+                                null));
                     }
                 }
             }
@@ -1146,6 +1279,7 @@ public final class AudioServerManager {
     }
 
     private static void sendWildcardSilenceForRemovedHost(UUID removedHostUuid, List<EntityPlayerMP> players) {
+        byte hardStopFlags = (byte) (AudioPackets.STREAM_FLAG_SILENCE_END | AudioPackets.STREAM_FLAG_HARD_STOP);
         PacketAudioStream hpSilence = new PacketAudioStream(
             removedHostUuid,
             AudioPackets.MODE_HEADPHONES,
@@ -1159,7 +1293,7 @@ public final class AudioServerManager {
             AudioPackets.CODEC_PCM,
             (byte) 2,
             AudioHostChannel.CANONICAL_SAMPLE_RATE,
-            AudioPackets.STREAM_FLAG_SILENCE_END,
+            hardStopFlags,
             null);
         PacketAudioStream spkSilence = new PacketAudioStream(
             removedHostUuid,
@@ -1174,17 +1308,15 @@ public final class AudioServerManager {
             AudioPackets.CODEC_PCM,
             (byte) 1,
             AudioHostChannel.CANONICAL_SAMPLE_RATE,
-            AudioPackets.STREAM_FLAG_SILENCE_END,
+            hardStopFlags,
             null);
         for (int i = 0; i < players.size(); i++) {
             EntityPlayerMP mp = players.get(i);
             if (mp == null) {
                 continue;
             }
-            AudioPackets.getChannel()
-                .sendTo(hpSilence, mp);
-            AudioPackets.getChannel()
-                .sendTo(spkSilence, mp);
+            sendPacketToPlayer(mp.getUniqueID(), mp, hpSilence);
+            sendPacketToPlayer(mp.getUniqueID(), mp, spkSilence);
         }
     }
 
@@ -1193,28 +1325,29 @@ public final class AudioServerManager {
         if (!prevSet.isEmpty()) {
             int epoch = host.streamEpoch.get();
             int seq = host.playbackSeq.get();
+            byte hardStopFlags = (byte) (AudioPackets.STREAM_FLAG_SILENCE_END | AudioPackets.STREAM_FLAG_HARD_STOP);
             for (UUID oldId : prevSet) {
                 if (!curSet.contains(oldId)) {
                     EntityPlayerMP mp = playerById.get(oldId);
-                    if (mp != null) {
-                        AudioPackets.getChannel()
-                            .sendTo(
-                                new PacketAudioStream(
-                                    host.audioNodeUuid,
-                                    AudioPackets.MODE_HEADPHONES,
-                                    0,
-                                    0,
-                                    0,
-                                    0.0f,
-                                    0.0f,
-                                    epoch,
-                                    seq,
-                                    AudioPackets.CODEC_PCM,
-                                    (byte) 2,
-                                    AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                                    AudioPackets.STREAM_FLAG_SILENCE_END,
-                                    null),
-                                mp);
+                    if (mp != null || testPacketSink != null) {
+                        sendPacketToPlayer(
+                            oldId,
+                            mp,
+                            new PacketAudioStream(
+                                host.audioNodeUuid,
+                                AudioPackets.MODE_HEADPHONES,
+                                0,
+                                0,
+                                0,
+                                0.0f,
+                                0.0f,
+                                epoch,
+                                seq,
+                                AudioPackets.CODEC_PCM,
+                                (byte) 2,
+                                AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                                hardStopFlags,
+                                null));
                     }
                 }
             }
@@ -1228,28 +1361,29 @@ public final class AudioServerManager {
         if (!prevSet.isEmpty()) {
             int epoch = host.streamEpoch.get();
             int seq = host.playbackSeq.get();
+            byte hardStopFlags = (byte) (AudioPackets.STREAM_FLAG_SILENCE_END | AudioPackets.STREAM_FLAG_HARD_STOP);
             for (SpeakerListenKey oldKey : prevSet) {
                 if (!curSet.contains(oldKey)) {
                     EntityPlayerMP mp = playerById.get(oldKey.playerUuid);
-                    if (mp != null) {
-                        AudioPackets.getChannel()
-                            .sendTo(
-                                new PacketAudioStream(
-                                    host.audioNodeUuid,
-                                    AudioPackets.MODE_SPEAKER,
-                                    oldKey.x,
-                                    oldKey.y,
-                                    oldKey.z,
-                                    1.0f,
-                                    0.0f,
-                                    epoch,
-                                    seq,
-                                    AudioPackets.CODEC_PCM,
-                                    (byte) 1,
-                                    AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                                    AudioPackets.STREAM_FLAG_SILENCE_END,
-                                    null),
-                                mp);
+                    if (mp != null || testPacketSink != null) {
+                        sendPacketToPlayer(
+                            oldKey.playerUuid,
+                            mp,
+                            new PacketAudioStream(
+                                host.audioNodeUuid,
+                                AudioPackets.MODE_SPEAKER,
+                                oldKey.x,
+                                oldKey.y,
+                                oldKey.z,
+                                1.0f,
+                                0.0f,
+                                epoch,
+                                seq,
+                                AudioPackets.CODEC_PCM,
+                                (byte) 1,
+                                AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                                hardStopFlags,
+                                null));
                     }
                 }
             }
@@ -1380,6 +1514,7 @@ public final class AudioServerManager {
 
     private static final class LocalDirectTarget {
 
+        final UUID playerUuid;
         final EntityPlayerMP player;
         final byte mode;
         final int x;
@@ -1388,7 +1523,9 @@ public final class AudioServerManager {
         final float maxRange;
         final float volume;
 
-        LocalDirectTarget(EntityPlayerMP player, byte mode, int x, int y, int z, float maxRange, float volume) {
+        LocalDirectTarget(UUID playerUuid, EntityPlayerMP player, byte mode, int x, int y, int z, float maxRange,
+            float volume) {
+            this.playerUuid = playerUuid;
             this.player = player;
             this.mode = mode;
             this.x = x;

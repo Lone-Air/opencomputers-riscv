@@ -50,16 +50,24 @@ public final class RiscVAnalyzerHandler {
         public final int rackSlot;
         public final RiscVArchitecture.ExecutionDiagnostics diagnostics;
         public final RiscVArchitecture.NetworkDiagnostics networkDiagnostics;
+        public final RiscVArchitecture.AudioDiagnostics audioDiagnostics;
 
         public AnalyzedTarget(int rackSlot, RiscVArchitecture.ExecutionDiagnostics diagnostics) {
-            this(rackSlot, diagnostics, null);
+            this(rackSlot, diagnostics, null, null);
         }
 
         public AnalyzedTarget(int rackSlot, RiscVArchitecture.ExecutionDiagnostics diagnostics,
             RiscVArchitecture.NetworkDiagnostics networkDiagnostics) {
+            this(rackSlot, diagnostics, networkDiagnostics, null);
+        }
+
+        public AnalyzedTarget(int rackSlot, RiscVArchitecture.ExecutionDiagnostics diagnostics,
+            RiscVArchitecture.NetworkDiagnostics networkDiagnostics,
+            RiscVArchitecture.AudioDiagnostics audioDiagnostics) {
             this.rackSlot = rackSlot;
             this.diagnostics = diagnostics;
             this.networkDiagnostics = networkDiagnostics;
+            this.audioDiagnostics = audioDiagnostics;
         }
     }
 
@@ -160,7 +168,12 @@ public final class RiscVAnalyzerHandler {
         if (target instanceof MachineHost) {
             RiscVArchitecture arch = resolveRunningRiscVArchitecture(((MachineHost) target).machine());
             if (arch != null) {
-                results.add(new AnalyzedTarget(-1, arch.getExecutionDiagnostics(), arch.getNetworkDiagnostics()));
+                results.add(
+                    new AnalyzedTarget(
+                        -1,
+                        arch.getExecutionDiagnostics(),
+                        arch.getNetworkDiagnostics(),
+                        arch.getAudioDiagnostics()));
             }
         }
         if (target instanceof Rack) {
@@ -172,7 +185,11 @@ public final class RiscVAnalyzerHandler {
                     RiscVArchitecture arch = resolveRunningRiscVArchitecture(((MachineHost) mountable).machine());
                     if (arch != null) {
                         results.add(
-                            new AnalyzedTarget(slot + 1, arch.getExecutionDiagnostics(), arch.getNetworkDiagnostics()));
+                            new AnalyzedTarget(
+                                slot + 1,
+                                arch.getExecutionDiagnostics(),
+                                arch.getNetworkDiagnostics(),
+                                arch.getAudioDiagnostics()));
                     }
                 }
             }
@@ -189,7 +206,7 @@ public final class RiscVAnalyzerHandler {
             return buildConduitHitMessages((TileEntityNetworkConduit) target, null);
         }
         List<AnalyzedTarget> running = collectRunningTargets(target);
-        List<IChatComponent> lines = new ArrayList<IChatComponent>(running.size() * 3);
+        List<IChatComponent> lines = new ArrayList<IChatComponent>(running.size() * 4);
         for (int i = 0; i < running.size(); i++) {
             AnalyzedTarget entry = running.get(i);
             lines.add(formatExecutionModeLine(entry.rackSlot, entry.diagnostics));
@@ -197,8 +214,58 @@ public final class RiscVAnalyzerHandler {
             if (entry.networkDiagnostics != null) {
                 lines.add(formatNetworkLine(entry.rackSlot, entry.networkDiagnostics));
             }
+            if (entry.audioDiagnostics != null) {
+                lines.add(formatAudioLine(entry.rackSlot, entry.audioDiagnostics));
+            }
         }
         return lines;
+    }
+
+    public static ChatComponentTranslation formatAudioLine(int rackSlot,
+        RiscVArchitecture.AudioDiagnostics audioDiag) {
+        String backend = audioDiag.getBackend() != null ? audioDiag.getBackend() : "-";
+        String state;
+        if (!audioDiag.isReady()) {
+            state = "Pending Reboot";
+        } else if (audioDiag.isPlaybackActive() && audioDiag.isCaptureActive()) {
+            state = "Playback+Capture";
+        } else if (audioDiag.isPlaybackActive()) {
+            state = "Playback";
+        } else if (audioDiag.isCaptureActive()) {
+            state = "Capture";
+        } else {
+            state = "Idle";
+        }
+        ChatComponentTranslation line;
+        if (rackSlot > 0) {
+            line = new ChatComponentTranslation(
+                "chat.ocriscv.analyzer.rack.audio",
+                Integer.valueOf(rackSlot),
+                backend,
+                state,
+                Integer.valueOf(audioDiag.getSpeakerCount()),
+                Integer.valueOf(audioDiag.getMicrophoneCount()),
+                Integer.valueOf(audioDiag.getHeadphoneCount()));
+        } else {
+            line = new ChatComponentTranslation(
+                "chat.ocriscv.analyzer.audio",
+                backend,
+                state,
+                Integer.valueOf(audioDiag.getSpeakerCount()),
+                Integer.valueOf(audioDiag.getMicrophoneCount()),
+                Integer.valueOf(audioDiag.getHeadphoneCount()));
+        }
+        if (!audioDiag.isReady()) {
+            line.getChatStyle()
+                .setColor(EnumChatFormatting.YELLOW);
+        } else if (audioDiag.isPlaybackActive() || audioDiag.isCaptureActive()) {
+            line.getChatStyle()
+                .setColor(EnumChatFormatting.GREEN);
+        } else {
+            line.getChatStyle()
+                .setColor(EnumChatFormatting.AQUA);
+        }
+        return line;
     }
 
     public static ChatComponentTranslation formatNetworkLine(int rackSlot,

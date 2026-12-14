@@ -69,12 +69,16 @@ public class ItemNetworkCable extends Item {
                 TileEntityNetworkConduit clickedConduit = (TileEntityNetworkConduit) te;
                 NetworkConduitGeometry.SubPartHit hit = BlockNetworkConduit
                     .raytracePlayer(world, x, y, z, player, clickedConduit);
+                if (hit == null) {
+                    hit = clickedConduit.findNearSubPartHit(side, hitX, hitY, hitZ);
+                }
                 if (hit != null) {
                     if (hit.type == NetworkConduitGeometry.PartType.JACK) {
-                        // Clicking the inner face of a Jack plugs a cable directly into that Jack
-                        // inside the SAME block!
+                        // Clicking the inner face of an unplugged Jack plugs a cable directly into
+                        // that Jack inside the SAME block!
                         ForgeDirection jackFace = NetworkConduitGeometry.faceOfPort(hit.index);
-                        if (clickedSide != jackFace) {
+                        if (clickedSide != jackFace && clickedConduit.findChannelForPort(hit.index) == null
+                            && clickedConduit.canPlugCableIntoJack(hit.index)) {
                             if (world.isRemote) {
                                 return true;
                             }
@@ -89,13 +93,23 @@ public class ItemNetworkCable extends Item {
                                 world.notifyBlocksOfNeighborChange(x, y, z, OcRiscVMod.blockNetworkConduit);
                                 return true;
                             }
+                            return false;
                         }
-                        snappedQuadrant = NetworkConduitGeometry.quadrantOfPort(hit.index);
+                        snappedQuadrant = NetworkConduitGeometry.snappedQuadrantForSubHit(
+                            hit.type,
+                            hit.index,
+                            hit.hitPortId,
+                            clickedSide,
+                            hit.hitX,
+                            hit.hitY,
+                            hit.hitZ);
                     } else if (hit.type == NetworkConduitGeometry.PartType.CABLE) {
                         // Shift+Right-Click on a cable's side bends/toggles an arm toward clickedSide.
                         if (player.isSneaking()) {
-                            int hitOct = ((hit.hitX >= 0.5) ? 1 : 0) | ((hit.hitY >= 0.5) ? 2 : 0)
-                                | ((hit.hitZ >= 0.5) ? 4 : 0);
+                            int hitOct = NetworkConduitGeometry.octantForPoint(hit.hitX, hit.hitY, hit.hitZ);
+                            if (!clickedConduit.canToggleCableArm(hit.index, clickedSide, hitOct)) {
+                                return false;
+                            }
                             if (world.isRemote) {
                                 return true;
                             }
@@ -106,13 +120,14 @@ public class ItemNetworkCable extends Item {
                             }
                             return false;
                         }
-                        if (hit.hitPortId >= 0) {
-                            snappedQuadrant = NetworkConduitGeometry.quadrantOfPort(hit.hitPortId);
-                        } else {
-                            int hitOct = ((hit.hitX >= 0.5) ? 1 : 0) | ((hit.hitY >= 0.5) ? 2 : 0)
-                                | ((hit.hitZ >= 0.5) ? 4 : 0);
-                            snappedQuadrant = NetworkConduitGeometry.projectedQuadrantOfOctant(hitOct, clickedSide);
-                        }
+                        snappedQuadrant = NetworkConduitGeometry.snappedQuadrantForSubHit(
+                            hit.type,
+                            hit.index,
+                            hit.hitPortId,
+                            clickedSide,
+                            hit.hitX,
+                            hit.hitY,
+                            hit.hitZ);
                     }
                 }
             }
@@ -136,10 +151,14 @@ public class ItemNetworkCable extends Item {
             if (!(te instanceof TileEntityNetworkConduit)) {
                 return false;
             }
+            TileEntityNetworkConduit destConduit = (TileEntityNetworkConduit) te;
+            if (!destConduit.canAddOrBendCable(attachFace, quadrant)) {
+                return false;
+            }
             if (world.isRemote) {
                 return true;
             }
-            TileEntityNetworkConduit.PlacementOutcome res = ((TileEntityNetworkConduit) te)
+            TileEntityNetworkConduit.PlacementOutcome res = destConduit
                 .addOrBendCable(attachFace, quadrant, NetworkConduitGeometry.DEFAULT_CABLE_COLOR);
             if (res == TileEntityNetworkConduit.PlacementOutcome.FAILED) {
                 return false;

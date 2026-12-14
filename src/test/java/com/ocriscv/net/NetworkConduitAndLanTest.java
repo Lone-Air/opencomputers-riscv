@@ -334,6 +334,452 @@ public class NetworkConduitAndLanTest {
         restored.disposeAllNodes();
     }
 
+    @Test
+    public void testBoundaryOriginRaytraceHorizontalAndVerticalCableCrossSections() {
+        double[] epsOffsets = new double[] { 0.0, 1.0e-12, -1.0e-12 };
+        ForgeDirection[][] axisPairs = new ForgeDirection[][] { { ForgeDirection.WEST, ForgeDirection.EAST },
+            { ForgeDirection.NORTH, ForgeDirection.SOUTH }, { ForgeDirection.DOWN, ForgeDirection.UP } };
+
+        for (int a = 0; a < axisPairs.length; a++) {
+            ForgeDirection lowFace = axisPairs[a][0];
+            ForgeDirection highFace = axisPairs[a][1];
+            for (int q = 0; q < 4; q++) {
+                TileEntityNetworkConduit conduit = new TileEntityNetworkConduit();
+                assertEquals(
+                    TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+                    conduit.addOrBendCable(lowFace, q, (byte) 4));
+                int lowPort = NetworkConduitGeometry.portId(lowFace, q);
+                int highPort = NetworkConduitGeometry.portId(highFace, q);
+                int lowOct = NetworkConduitGeometry.octantForPort(lowPort);
+                double cx = NetworkConduitGeometry.octantCenterX(lowOct);
+                double cy = NetworkConduitGeometry.octantCenterY(lowOct);
+                double cz = NetworkConduitGeometry.octantCenterZ(lowOct);
+
+                ForgeDirection[] ends = new ForgeDirection[] { lowFace, highFace };
+                for (int e = 0; e < ends.length; e++) {
+                    ForgeDirection entryFace = ends[e];
+                    int expectedPort = (e == 0) ? lowPort : highPort;
+                    for (int ep = 0; ep < epsOffsets.length; ep++) {
+                        double jitter = epsOffsets[ep];
+                        // Simulate MC 1.7.10 World.func_147447_a placing ray start right on the block boundary face.
+                        double sx = (entryFace == ForgeDirection.WEST) ? jitter
+                            : ((entryFace == ForgeDirection.EAST) ? 1.0 + jitter : cx);
+                        double sy = (entryFace == ForgeDirection.DOWN) ? jitter
+                            : ((entryFace == ForgeDirection.UP) ? 1.0 + jitter : cy);
+                        double sz = (entryFace == ForgeDirection.NORTH) ? jitter
+                            : ((entryFace == ForgeDirection.SOUTH) ? 1.0 + jitter : cz);
+
+                        // Aim inward with a slight off-axis tilt to exercise all 3 slab intervals.
+                        double ex = sx - entryFace.offsetX * 3.0 + (entryFace.offsetX == 0 ? 0.04 : 0.0);
+                        double ey = sy - entryFace.offsetY * 3.0 + (entryFace.offsetY == 0 ? -0.03 : 0.0);
+                        double ez = sz - entryFace.offsetZ * 3.0 + (entryFace.offsetZ == 0 ? 0.02 : 0.0);
+
+                        NetworkConduitGeometry.SubPartHit hit = conduit.raytrace(sx, sy, sz, ex, ey, ez);
+                        assertNotNull(
+                            "Boundary ray entering " + entryFace + " q=" + q + " jitter=" + jitter + " must hit",
+                            hit);
+                        assertEquals(NetworkConduitGeometry.PartType.CABLE, hit.type);
+                        assertEquals(0, hit.index);
+                        assertEquals(
+                            "Boundary ray on " + entryFace + " q=" + q + " MUST return exact face, never spurious UP",
+                            entryFace.ordinal(),
+                            hit.sideHit);
+                        assertEquals(expectedPort, hit.hitPortId);
+                        assertTrue("Hit t must be clamped in [0, 1]", hit.t >= 0.0 && hit.t <= 1.0);
+
+                        // Verify snapped quadrant + collinear adjacent block extension.
+                        int snappedQ = NetworkConduitGeometry.snappedQuadrantForSubHit(
+                            hit.type,
+                            hit.index,
+                            hit.hitPortId,
+                            entryFace,
+                            hit.hitX,
+                            hit.hitY,
+                            hit.hitZ);
+                        assertEquals(q, snappedQ);
+
+                        TileEntityNetworkConduit nextBlock = new TileEntityNetworkConduit();
+                        assertEquals(
+                            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+                            nextBlock.addOrBendCable(entryFace.getOpposite(), snappedQ, (byte) 4));
+                        int expectedNextMask = NetworkConduitGeometry.portBit(lowPort)
+                            | NetworkConduitGeometry.portBit(highPort);
+                        assertEquals(
+                            "Collinear extension from " + entryFace + " q=" + q + " must stay aligned on same axis",
+                            expectedNextMask,
+                            nextBlock.getChannel(0).facePortMask);
+                        nextBlock.disposeAllNodes();
+
+                        // Outward-leaving boundary ray starting on the same face aimed AWAY must return null!
+                        double outX = sx + entryFace.offsetX * 3.0;
+                        double outY = sy + entryFace.offsetY * 3.0;
+                        double outZ = sz + entryFace.offsetZ * 3.0;
+                        if (Math.abs(jitter) <= 1.0e-12) {
+                            NetworkConduitGeometry.SubPartHit outward = conduit.raytrace(sx, sy, sz, outX, outY, outZ);
+                            assertNull(
+                                "Outward-leaving ray on " + entryFace + " q=" + q + " jitter=" + jitter
+                                    + " must return null",
+                                outward);
+                        }
+                    }
+                }
+                conduit.disposeAllNodes();
+            }
+        }
+    }
+
+    @Test
+    public void testBoundaryOriginRaytraceFlushJacksAndInnerPlugParity() {
+        double[] epsOffsets = new double[] { 0.0, 1.0e-12, -1.0e-12 };
+        for (int f = 0; f < ForgeDirection.VALID_DIRECTIONS.length; f++) {
+            ForgeDirection jackFace = ForgeDirection.VALID_DIRECTIONS[f];
+            ForgeDirection innerFace = jackFace.getOpposite();
+            for (int q = 0; q < 4; q++) {
+                TileEntityNetworkConduit conduit = new TileEntityNetworkConduit();
+                assertTrue(conduit.addJack(jackFace, q));
+                int portId = NetworkConduitGeometry.portId(jackFace, q);
+                int oct = NetworkConduitGeometry.octantForPort(portId);
+                double cx = NetworkConduitGeometry.octantCenterX(oct);
+                double cy = NetworkConduitGeometry.octantCenterY(oct);
+                double cz = NetworkConduitGeometry.octantCenterZ(oct);
+
+                // 1. Outer flush face hit from block boundary -> exact jackFace (never spurious UP!).
+                for (int ep = 0; ep < epsOffsets.length; ep++) {
+                    double jitter = epsOffsets[ep];
+                    double sx = (jackFace == ForgeDirection.WEST) ? jitter
+                        : ((jackFace == ForgeDirection.EAST) ? 1.0 + jitter : cx);
+                    double sy = (jackFace == ForgeDirection.DOWN) ? jitter
+                        : ((jackFace == ForgeDirection.UP) ? 1.0 + jitter : cy);
+                    double sz = (jackFace == ForgeDirection.NORTH) ? jitter
+                        : ((jackFace == ForgeDirection.SOUTH) ? 1.0 + jitter : cz);
+
+                    double ex = sx - jackFace.offsetX * 2.0 + (jackFace.offsetX == 0 ? 0.02 : 0.0);
+                    double ey = sy - jackFace.offsetY * 2.0 + (jackFace.offsetY == 0 ? -0.02 : 0.0);
+                    double ez = sz - jackFace.offsetZ * 2.0 + (jackFace.offsetZ == 0 ? 0.01 : 0.0);
+
+                    NetworkConduitGeometry.SubPartHit outerHit = conduit.raytrace(sx, sy, sz, ex, ey, ez);
+                    assertNotNull("Boundary ray on flush Jack " + jackFace + " q=" + q + " must hit", outerHit);
+                    assertEquals(NetworkConduitGeometry.PartType.JACK, outerHit.type);
+                    assertEquals(portId, outerHit.index);
+                    assertEquals(
+                        "Flush Jack outer face on " + jackFace + " q=" + q + " must return exact face",
+                        jackFace.ordinal(),
+                        outerHit.sideHit);
+                    assertEquals(
+                        q,
+                        NetworkConduitGeometry.snappedQuadrantForSubHit(
+                            outerHit.type,
+                            outerHit.index,
+                            outerHit.hitPortId,
+                            jackFace,
+                            outerHit.hitX,
+                            outerHit.hitY,
+                            outerHit.hitZ));
+
+                    // Outward-leaving ray on flush Jack outer face returns null!
+                    assertNull(
+                        conduit.raytrace(
+                            sx,
+                            sy,
+                            sz,
+                            sx + jackFace.offsetX * 2.0,
+                            sy + jackFace.offsetY * 2.0,
+                            sz + jackFace.offsetZ * 2.0));
+                }
+
+                // 2. Inner face hit from opposite boundary -> sideHit == innerFace, plug preview & plug succeed!
+                double isx = (innerFace == ForgeDirection.WEST) ? 0.0
+                    : ((innerFace == ForgeDirection.EAST) ? 1.0 : cx);
+                double isy = (innerFace == ForgeDirection.DOWN) ? 0.0 : ((innerFace == ForgeDirection.UP) ? 1.0 : cy);
+                double isz = (innerFace == ForgeDirection.NORTH) ? 0.0
+                    : ((innerFace == ForgeDirection.SOUTH) ? 1.0 : cz);
+                NetworkConduitGeometry.SubPartHit innerHit = conduit.raytrace(
+                    isx,
+                    isy,
+                    isz,
+                    isx - innerFace.offsetX * 2.0,
+                    isy - innerFace.offsetY * 2.0,
+                    isz - innerFace.offsetZ * 2.0);
+                assertNotNull("Inner ray at Jack " + jackFace + " q=" + q + " must hit", innerHit);
+                assertEquals(NetworkConduitGeometry.PartType.JACK, innerHit.type);
+                assertEquals(portId, innerHit.index);
+                assertEquals(innerFace.ordinal(), innerHit.sideHit);
+
+                assertTrue(conduit.canPlugCableIntoJack(portId));
+                List<NetworkConduitGeometry.Box> previewBefore = conduit.previewPlugCableIntoJack(portId);
+                assertEquals(1, previewBefore.size());
+
+                assertEquals(
+                    TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+                    conduit.plugCableIntoJack(portId, (byte) 4));
+                List<NetworkConduitGeometry.Box> actualBoxes = NetworkConduitGeometry.buildCableChannelBoxes(
+                    conduit.getChannel(0).facePortMask,
+                    conduit.getChannel(0).octantMask,
+                    conduit.getJackPortMask());
+                assertBoxesEqual(previewBefore, actualBoxes);
+
+                // 3. Once plugged, inner-face plug feasibility & preview MUST be false/empty (no desync!).
+                assertNotNull(conduit.findChannelForPort(portId));
+                assertFalse(conduit.canPlugCableIntoJack(portId));
+                assertTrue(conduit.previewPlugCableIntoJack(portId).isEmpty());
+                assertEquals(
+                    TileEntityNetworkConduit.PlacementOutcome.FAILED,
+                    conduit.plugCableIntoJack(portId, (byte) 4));
+
+                conduit.disposeAllNodes();
+            }
+        }
+    }
+
+    @Test
+    public void testServerSneakEyeHeightAndPreviewPlacementParity() {
+        // 1. Client vs server sneaking eye-height parity (eliminates +0.08D server overshoot).
+        double feetY = 64.0D;
+        double clientStand = BlockNetworkConduit.computePlayerEyeY(true, feetY + 1.62D, 1.62F, 1.62F, false);
+        double serverStand = BlockNetworkConduit.computePlayerEyeY(false, feetY, 1.62F, 1.62F, false);
+        assertEquals(feetY + 1.62D, clientStand, 1.0e-6);
+        assertEquals(clientStand, serverStand, 1.0e-6);
+
+        double clientSneak = BlockNetworkConduit.computePlayerEyeY(true, feetY + 1.54D, 1.62F, 1.62F, true);
+        double serverSneak = BlockNetworkConduit.computePlayerEyeY(false, feetY, 1.62F, 1.62F, true);
+        assertEquals(feetY + 1.54D, clientSneak, 1.0e-6);
+        assertEquals("Server sneaking eyeY must match client EntityPlayerSP exactly", clientSneak, serverSneak, 1.0e-6);
+
+        // 2. Destination conduit preview parity: straight, L-bend with trim, 1-octant stub, FAILED, Jack occupied.
+        TileEntityNetworkConduit dest = new TileEntityNetworkConduit();
+        assertTrue(dest.canAddJack(ForgeDirection.WEST, 0));
+        assertTrue(dest.addJack(ForgeDirection.WEST, 0));
+        assertFalse("Occupied jack slot must report canAddJack=false", dest.canAddJack(ForgeDirection.WEST, 0));
+
+        // Straight cable preview matches actual boxes.
+        assertTrue(dest.canAddOrBendCable(ForgeDirection.WEST, 0));
+        List<NetworkConduitGeometry.Box> straightPreview = dest.previewAddOrBendCable(ForgeDirection.WEST, 0);
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            dest.addOrBendCable(ForgeDirection.WEST, 0, (byte) 4));
+        assertBoxesEqual(
+            straightPreview,
+            NetworkConduitGeometry.buildCableChannelBoxes(
+                dest.getChannel(0).facePortMask,
+                dest.getChannel(0).octantMask,
+                dest.getJackPortMask()));
+
+        // Duplicate entry on same port -> canAddOrBendCable=false and empty preview.
+        assertFalse(dest.canAddOrBendCable(ForgeDirection.WEST, 0));
+        assertTrue(dest.previewAddOrBendCable(ForgeDirection.WEST, 0).isEmpty());
+
+        // Perpendicular entry into octant 0 -> L-bend preview matches actual L-bend boxes!
+        assertTrue(dest.canAddOrBendCable(ForgeDirection.DOWN, 0));
+        List<NetworkConduitGeometry.Box> bendPreview = dest.previewAddOrBendCable(ForgeDirection.DOWN, 0);
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.MODIFIED_EXISTING,
+            dest.addOrBendCable(ForgeDirection.DOWN, 0, (byte) 4));
+        assertBoxesEqual(
+            bendPreview,
+            NetworkConduitGeometry.buildCableChannelBoxes(
+                dest.getChannel(0).facePortMask,
+                dest.getChannel(0).octantMask,
+                dest.getJackPortMask()));
+
+        // Entering from UP q=0 (octant 2 free, octant 0 occupied) -> 1-octant stub preview matches actual stub!
+        assertTrue(dest.canAddOrBendCable(ForgeDirection.UP, 0));
+        List<NetworkConduitGeometry.Box> stubPreview = dest.previewAddOrBendCable(ForgeDirection.UP, 0);
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            dest.addOrBendCable(ForgeDirection.UP, 0, (byte) 1));
+        assertBoxesEqual(
+            stubPreview,
+            NetworkConduitGeometry.buildCableChannelBoxes(
+                dest.getChannel(1).facePortMask,
+                dest.getChannel(1).octantMask,
+                dest.getJackPortMask()));
+
+        // 3. Shift+Right-Click toggle preview & portless leaf octant pruning parity.
+        TileEntityNetworkConduit toggler = new TileEntityNetworkConduit();
+        toggler.addOrBendCable(ForgeDirection.WEST, 0, (byte) 4);
+        assertEquals(0b11, toggler.getChannel(0).octantMask & 0xFF);
+        assertTrue(toggler.canToggleCableArm(0, ForgeDirection.EAST, 1));
+        List<NetworkConduitGeometry.Box> togglePreview = toggler.previewToggleCableArm(0, ForgeDirection.EAST, 1);
+        assertTrue(toggler.toggleCableArm(0, ForgeDirection.EAST, 1));
+        assertEquals("Toggling off EAST arm prunes orphaned octant 1", 0b01, toggler.getChannel(0).octantMask & 0xFF);
+        assertBoxesEqual(
+            togglePreview,
+            NetworkConduitGeometry.buildCableChannelBoxes(
+                toggler.getChannel(0).facePortMask,
+                toggler.getChannel(0).octantMask,
+                toggler.getJackPortMask()));
+        // Toggling off the last remaining port must preserve the single remaining octant (never 0 octants!).
+        assertTrue(toggler.toggleCableArm(0, ForgeDirection.WEST, 0));
+        assertEquals(0b01, toggler.getChannel(0).octantMask & 0xFF);
+
+        // 4. Quantized near-hit fallback recovers the clicked sub-part under 1/16 C08 rounding.
+        NetworkConduitGeometry.SubPartHit nearJack = dest
+            .findNearSubPartHit(ForgeDirection.WEST.ordinal(), 0.0, 4.0 / 16.0, 4.0 / 16.0);
+        assertNotNull(nearJack);
+        assertEquals(NetworkConduitGeometry.PartType.JACK, nearJack.type);
+        assertEquals(NetworkConduitGeometry.portId(ForgeDirection.WEST, 0), nearJack.index);
+
+        dest.disposeAllNodes();
+        toggler.disposeAllNodes();
+    }
+
+    @Test
+    public void testFullUvBoxWindingNormalsChiralityAndBootUvRotation() {
+        double[] verts = new double[20];
+
+        // 1. Verify ALL 6 faces x both unrotated & 90-deg rotated across every Jack quadrant!
+        for (int q = 0; q < 4; q++) {
+            NetworkConduitGeometry.Box sampleJack = NetworkConduitGeometry
+                .jackBox(NetworkConduitGeometry.portId(ForgeDirection.NORTH, q));
+            for (int side = 0; side < ForgeDirection.VALID_DIRECTIONS.length; side++) {
+                ForgeDirection dir = ForgeDirection.getOrientation(side);
+                for (int r = 0; r < 2; r++) {
+                    boolean rotate90 = (r == 1);
+                    NetworkConduitGeometry.fillFullUvFaceVertices(
+                        sampleJack.minX,
+                        sampleJack.minY,
+                        sampleJack.minZ,
+                        sampleJack.maxX,
+                        sampleJack.maxY,
+                        sampleJack.maxZ,
+                        side,
+                        0.0,
+                        0.0,
+                        1.0,
+                        1.0,
+                        rotate90,
+                        verts);
+
+                    // Check outward CCW normal for BOTH triangles (0,1,2) and (0,2,3) matches ForgeDirection!
+                    double[] n1 = cross3(
+                        verts[5] - verts[0],
+                        verts[6] - verts[1],
+                        verts[7] - verts[2],
+                        verts[10] - verts[0],
+                        verts[11] - verts[1],
+                        verts[12] - verts[2]);
+                    double[] n2 = cross3(
+                        verts[10] - verts[0],
+                        verts[11] - verts[1],
+                        verts[12] - verts[2],
+                        verts[15] - verts[0],
+                        verts[16] - verts[1],
+                        verts[17] - verts[2]);
+                    double dot1 = n1[0] * dir.offsetX + n1[1] * dir.offsetY + n1[2] * dir.offsetZ;
+                    double dot2 = n2[0] * dir.offsetX + n2[1] * dir.offsetY + n2[2] * dir.offsetZ;
+                    assertTrue("Tri 1 outward normal must align with " + dir + " (rot=" + rotate90 + ")", dot1 > 1e-9);
+                    assertTrue("Tri 2 outward normal must align with " + dir + " (rot=" + rotate90 + ")", dot2 > 1e-9);
+
+                    // Verify full [0,1]x[0,1] UV corner coverage regardless of quadrant & unmirrored chirality!
+                    int uvCornerMask = 0;
+                    double[] p00 = null;
+                    double[] p10 = null;
+                    double[] p01 = null;
+                    for (int v = 0; v < 4; v++) {
+                        int off = v * 5;
+                        double u = verts[off + 3];
+                        double vv = verts[off + 4];
+                        int ui = (u > 0.5) ? 1 : 0;
+                        int vi = (vv > 0.5) ? 1 : 0;
+                        uvCornerMask |= 1 << (ui | (vi << 1));
+                        if (ui == 0 && vi == 0) {
+                            p00 = new double[] { verts[off], verts[off + 1], verts[off + 2] };
+                        } else if (ui == 1 && vi == 0) {
+                            p10 = new double[] { verts[off], verts[off + 1], verts[off + 2] };
+                        } else if (ui == 0 && vi == 1) {
+                            p01 = new double[] { verts[off], verts[off + 1], verts[off + 2] };
+                        }
+                    }
+                    assertEquals("All 4 full-UV corners must be covered on " + dir + " q=" + q, 0xF, uvCornerMask);
+                    assertNotNull(p00);
+                    assertNotNull(p10);
+                    assertNotNull(p01);
+
+                    // Unmirrored chirality: (vDir x uDir) . n > 0 (right=+U, up=-V => right x up = +n).
+                    double[] ch = cross3(
+                        p01[0] - p00[0],
+                        p01[1] - p00[1],
+                        p01[2] - p00[2],
+                        p10[0] - p00[0],
+                        p10[1] - p00[1],
+                        p10[2] - p00[2]);
+                    double chirality = ch[0] * dir.offsetX + ch[1] * dir.offsetY + ch[2] * dir.offsetZ;
+                    assertTrue(
+                        "Face " + dir + " (rot=" + rotate90 + ") must be unmirrored (chirality > 0)",
+                        chirality > 1e-9);
+                }
+            }
+        }
+
+        // 2. Verify boot UV rotation aligns +V strictly along the cable axis on every side face of all 3 axes!
+        for (int bf = 0; bf < ForgeDirection.VALID_DIRECTIONS.length; bf++) {
+            ForgeDirection bootFace = ForgeDirection.VALID_DIRECTIONS[bf];
+            NetworkConduitGeometry.Box boot = NetworkConduitGeometry
+                .cableBootBox(NetworkConduitGeometry.portId(bootFace, 0), true);
+            for (int side = 0; side < ForgeDirection.VALID_DIRECTIONS.length; side++) {
+                ForgeDirection boxFace = ForgeDirection.getOrientation(side);
+                if (boxFace == bootFace || boxFace == bootFace.getOpposite()) {
+                    continue;
+                }
+                boolean rot = NetworkConduitGeometry.shouldRotateBootFaceUv(bootFace, boxFace);
+                NetworkConduitGeometry.fillFullUvFaceVertices(
+                    boot.minX,
+                    boot.minY,
+                    boot.minZ,
+                    boot.maxX,
+                    boot.maxY,
+                    boot.maxZ,
+                    side,
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    rot,
+                    verts);
+                double[] p00 = null;
+                double[] p01 = null;
+                for (int v = 0; v < 4; v++) {
+                    int off = v * 5;
+                    int ui = (verts[off + 3] > 0.5) ? 1 : 0;
+                    int vi = (verts[off + 4] > 0.5) ? 1 : 0;
+                    if (ui == 0 && vi == 0) {
+                        p00 = new double[] { verts[off], verts[off + 1], verts[off + 2] };
+                    } else if (ui == 0 && vi == 1) {
+                        p01 = new double[] { verts[off], verts[off + 1], verts[off + 2] };
+                    }
+                }
+                assertNotNull(p00);
+                assertNotNull(p01);
+                double vx = p01[0] - p00[0];
+                double vy = p01[1] - p00[1];
+                double vz = p01[2] - p00[2];
+                double alongCableAxis = Math.abs(vx * bootFace.offsetX + vy * bootFace.offsetY + vz * bootFace.offsetZ);
+                assertTrue(
+                    "Boot " + bootFace + " side " + boxFace + " +V must run along cable axis so ribs wrap around cable",
+                    alongCableAxis > 1e-6);
+            }
+        }
+    }
+
+    private static double[] cross3(double ax, double ay, double az, double bx, double by, double bz) {
+        return new double[] { ay * bz - az * by, az * bx - ax * bz, ax * by - ay * bx };
+    }
+
+    private static void assertBoxesEqual(List<NetworkConduitGeometry.Box> expected,
+        List<NetworkConduitGeometry.Box> actual) {
+        assertEquals("Box count mismatch", expected.size(), actual.size());
+        for (int i = 0; i < expected.size(); i++) {
+            NetworkConduitGeometry.Box a = expected.get(i);
+            NetworkConduitGeometry.Box b = actual.get(i);
+            assertEquals(a.minX, b.minX, 1.0e-9);
+            assertEquals(a.minY, b.minY, 1.0e-9);
+            assertEquals(a.minZ, b.minZ, 1.0e-9);
+            assertEquals(a.maxX, b.maxX, 1.0e-9);
+            assertEquals(a.maxY, b.maxY, 1.0e-9);
+            assertEquals(a.maxZ, b.maxZ, 1.0e-9);
+        }
+    }
+
     // =========================================================================
     // 2. Anti-Short-Circuit SidedEnvironment, Jack Isolation, Loop Guard & Dedup
     // =========================================================================

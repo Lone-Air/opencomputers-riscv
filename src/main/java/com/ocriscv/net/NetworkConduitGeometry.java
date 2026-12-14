@@ -72,6 +72,28 @@ public final class NetworkConduitGeometry {
     public static final int SUBHIT_TYPE_CABLE = 1;
 
     private static final double EPS = 1.0e-7;
+    private static final double RAY_EPS = 1.0e-12;
+
+    /**
+     * Exact CCW outward-normal vertex &amp; unmirrored full-UV corner table for all 6 block faces
+     * ({@code ForgeDirection.ordinal() 0..5}). Each vertex entry is
+     * {@code {isMaxX, isMaxY, isMaxZ, isMaxU, isMaxV}} matching MC 1.7.10 {@code RenderBlocks}
+     * outward winding so backface culling (OpenGL and Angelica Vulkan) never hides any face and
+     * full-UV textures ({@code [minU..maxU] x [minV..maxV]}) render unmirrored on all 6 faces.
+     */
+    private static final byte[][][] FULL_UV_FACE_QUADS = new byte[][][] {
+        // 0: DOWN (-Y) -> (x0,y0,z1, u0,v0), (x0,y0,z0, u0,v1), (x1,y0,z0, u1,v1), (x1,y0,z1, u1,v0)
+        { { 0, 0, 1, 0, 0 }, { 0, 0, 0, 0, 1 }, { 1, 0, 0, 1, 1 }, { 1, 0, 1, 1, 0 } },
+        // 1: UP (+Y) -> (x1,y1,z1, u1,v1), (x1,y1,z0, u1,v0), (x0,y1,z0, u0,v0), (x0,y1,z1, u0,v1)
+        { { 1, 1, 1, 1, 1 }, { 1, 1, 0, 1, 0 }, { 0, 1, 0, 0, 0 }, { 0, 1, 1, 0, 1 } },
+        // 2: NORTH (-Z) -> (x0,y1,z0, u1,v0), (x1,y1,z0, u0,v0), (x1,y0,z0, u0,v1), (x0,y0,z0, u1,v1)
+        { { 0, 1, 0, 1, 0 }, { 1, 1, 0, 0, 0 }, { 1, 0, 0, 0, 1 }, { 0, 0, 0, 1, 1 } },
+        // 3: SOUTH (+Z) -> (x0,y1,z1, u0,v0), (x0,y0,z1, u0,v1), (x1,y0,z1, u1,v1), (x1,y1,z1, u1,v0)
+        { { 0, 1, 1, 0, 0 }, { 0, 0, 1, 0, 1 }, { 1, 0, 1, 1, 1 }, { 1, 1, 1, 1, 0 } },
+        // 4: WEST (-X) -> (x0,y1,z1, u1,v0), (x0,y1,z0, u0,v0), (x0,y0,z0, u0,v1), (x0,y0,z1, u1,v1)
+        { { 0, 1, 1, 1, 0 }, { 0, 1, 0, 0, 0 }, { 0, 0, 0, 0, 1 }, { 0, 0, 1, 1, 1 } },
+        // 5: EAST (+X) -> (x1,y0,z1, u0,v1), (x1,y0,z0, u1,v1), (x1,y1,z0, u1,v0), (x1,y1,z1, u0,v0)
+        { { 1, 0, 1, 0, 1 }, { 1, 0, 0, 1, 1 }, { 1, 1, 0, 1, 0 }, { 1, 1, 1, 0, 0 } } };
 
     private NetworkConduitGeometry() {}
 
@@ -631,20 +653,101 @@ public final class NetworkConduitGeometry {
     }
 
     /**
+     * Returns the octant ({@code 0..7}) containing block-local point {@code (hx, hy, hz)}.
+     */
+    public static int octantForPoint(double hx, double hy, double hz) {
+        return ((hx >= 0.5) ? 1 : 0) | ((hy >= 0.5) ? 2 : 0) | ((hz >= 0.5) ? 4 : 0);
+    }
+
+    /**
+     * Resolves the snapped placement quadrant ({@code 0..3}) on {@code clickedSide} when clicking
+     * an existing conduit sub-part, ensuring identical quadrant snapping between client highlight
+     * preview and server placement. Returns {@code -1} if no sub-part snap applies.
+     */
+    public static int snappedQuadrantForSubHit(PartType hitType, int hitIndex, int hitPortId,
+        ForgeDirection clickedSide, double hitX, double hitY, double hitZ) {
+        if (hitType == null || clickedSide == null || clickedSide == ForgeDirection.UNKNOWN) {
+            return -1;
+        }
+        if (hitType == PartType.JACK && hitIndex >= 0 && hitIndex < NUM_PORTS) {
+            if (faceOfPort(hitIndex) == clickedSide) {
+                return quadrantOfPort(hitIndex);
+            }
+            return projectedQuadrantOfOctant(octantForPort(hitIndex), clickedSide);
+        }
+        if (hitType == PartType.CABLE) {
+            if (hitPortId >= 0 && hitPortId < NUM_PORTS && faceOfPort(hitPortId) == clickedSide) {
+                return quadrantOfPort(hitPortId);
+            }
+            int hitOct = octantForPoint(hitX, hitY, hitZ);
+            return projectedQuadrantOfOctant(hitOct, clickedSide);
+        }
+        return -1;
+    }
+
+    /**
+     * Returns whether a boot collar mounted on {@code bootPortFace} should rotate its full-UV
+     * coordinates by 90 degrees on {@code boxFace} so strain-relief ribs wrap perpendicular to the
+     * cable axis across all 3 axes.
+     */
+    public static boolean shouldRotateBootFaceUv(ForgeDirection bootPortFace, ForgeDirection boxFace) {
+        if (bootPortFace == null || boxFace == null) {
+            return false;
+        }
+        if (bootPortFace == ForgeDirection.WEST || bootPortFace == ForgeDirection.EAST) {
+            return boxFace == ForgeDirection.NORTH || boxFace == ForgeDirection.SOUTH
+                || boxFace == ForgeDirection.DOWN
+                || boxFace == ForgeDirection.UP;
+        }
+        if (bootPortFace == ForgeDirection.NORTH || bootPortFace == ForgeDirection.SOUTH) {
+            return boxFace == ForgeDirection.WEST || boxFace == ForgeDirection.EAST;
+        }
+        return false;
+    }
+
+    /**
+     * Writes 4 vertices x 5 doubles ({@code x, y, z, u, v}) for {@code sideOrdinal (0..5)} of a
+     * full-UV axis-aligned box into {@code out20} (length {@code >= 20}). Zero heap allocations.
+     */
+    public static void fillFullUvFaceVertices(double x0, double y0, double z0, double x1, double y1, double z1,
+        int sideOrdinal, double u0, double v0, double u1, double v1, boolean rotateUv90, double[] out20) {
+        if (sideOrdinal < 0 || sideOrdinal >= NUM_FACES || out20 == null || out20.length < 20) {
+            throw new IllegalArgumentException("Invalid side or output buffer");
+        }
+        byte[][] quad = FULL_UV_FACE_QUADS[sideOrdinal];
+        for (int i = 0; i < 4; i++) {
+            byte[] pos = quad[i];
+            byte[] uv = quad[rotateUv90 ? ((i + 1) & 3) : i];
+            int off = i * 5;
+            out20[off] = (pos[0] == 0) ? x0 : x1;
+            out20[off + 1] = (pos[1] == 0) ? y0 : y1;
+            out20[off + 2] = (pos[2] == 0) ? z0 : z1;
+            out20[off + 3] = (uv[3] == 0) ? u0 : u1;
+            out20[off + 4] = (uv[4] == 0) ? v0 : v1;
+        }
+    }
+
+    /**
      * Exact slab ray-AABB intersection for a segment from {@code (sx, sy, sz)} to {@code (ex, ey, ez)}
      * in block-local coordinates. Returns the earliest hit in {@code [0, 1]} or {@code null}.
+     *
+     * <p>
+     * Uses unconstrained slab entry/exit {@code [tEnter, tExit]} so rays starting directly on a
+     * flush block boundary face ({@code 0.0} or {@code 1.0}, as passed by Minecraft 1.7.10
+     * {@code World.func_147447_a}) always preserve the exact true entry face instead of falling
+     * back to {@code UP}, while strictly rejecting outward-leaving boundary rays.
      */
     public static RayHit raytraceBox(Box b, double sx, double sy, double sz, double ex, double ey, double ez) {
         double dx = ex - sx;
         double dy = ey - sy;
         double dz = ez - sz;
 
-        double tMin = 0.0;
-        double tMax = 1.0;
-        int hitSide = -1;
+        double tEnter = Double.NEGATIVE_INFINITY;
+        double tExit = Double.POSITIVE_INFINITY;
+        int enterSide = -1;
 
         // X slab
-        if (Math.abs(dx) < EPS) {
+        if (Math.abs(dx) < RAY_EPS) {
             if (sx < b.minX || sx > b.maxX) {
                 return null;
             }
@@ -659,20 +762,17 @@ public final class NetworkConduitGeometry {
                 t2 = tmp;
                 side = ForgeDirection.EAST.ordinal();
             }
-            if (t1 > tMin) {
-                tMin = t1;
-                hitSide = side;
+            if (t1 > tEnter) {
+                tEnter = t1;
+                enterSide = side;
             }
-            if (t2 < tMax) {
-                tMax = t2;
-            }
-            if (tMin > tMax) {
-                return null;
+            if (t2 < tExit) {
+                tExit = t2;
             }
         }
 
         // Y slab
-        if (Math.abs(dy) < EPS) {
+        if (Math.abs(dy) < RAY_EPS) {
             if (sy < b.minY || sy > b.maxY) {
                 return null;
             }
@@ -687,20 +787,17 @@ public final class NetworkConduitGeometry {
                 t2 = tmp;
                 side = ForgeDirection.UP.ordinal();
             }
-            if (t1 > tMin) {
-                tMin = t1;
-                hitSide = side;
+            if (t1 > tEnter) {
+                tEnter = t1;
+                enterSide = side;
             }
-            if (t2 < tMax) {
-                tMax = t2;
-            }
-            if (tMin > tMax) {
-                return null;
+            if (t2 < tExit) {
+                tExit = t2;
             }
         }
 
         // Z slab
-        if (Math.abs(dz) < EPS) {
+        if (Math.abs(dz) < RAY_EPS) {
             if (sz < b.minZ || sz > b.maxZ) {
                 return null;
             }
@@ -715,26 +812,23 @@ public final class NetworkConduitGeometry {
                 t2 = tmp;
                 side = ForgeDirection.SOUTH.ordinal();
             }
-            if (t1 > tMin) {
-                tMin = t1;
-                hitSide = side;
+            if (t1 > tEnter) {
+                tEnter = t1;
+                enterSide = side;
             }
-            if (t2 < tMax) {
-                tMax = t2;
-            }
-            if (tMin > tMax) {
-                return null;
+            if (t2 < tExit) {
+                tExit = t2;
             }
         }
 
-        if (hitSide < 0) {
-            // Ray origin started inside the box; pick nearest exit face direction for deterministic side.
-            hitSide = ForgeDirection.UP.ordinal();
+        if (tEnter > tExit || tEnter > 1.0 || tExit <= RAY_EPS || (tEnter <= 0.0 && tExit <= 0.0) || enterSide < 0) {
+            return null;
         }
-        double hx = sx + dx * tMin;
-        double hy = sy + dy * tMin;
-        double hz = sz + dz * tMin;
-        return new RayHit(tMin, hitSide, hx, hy, hz);
+        double tHit = (tEnter > 0.0) ? tEnter : 0.0;
+        double hx = sx + dx * tHit;
+        double hy = sy + dy * tHit;
+        double hz = sz + dz * tHit;
+        return new RayHit(tHit, enterSide, hx, hy, hz);
     }
 
     /**

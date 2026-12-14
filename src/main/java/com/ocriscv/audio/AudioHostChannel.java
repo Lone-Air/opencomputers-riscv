@@ -33,6 +33,21 @@ public final class AudioHostChannel {
     public static final int DTX_SILENCE_MS = 100;
     public static final int DTX_SILENCE_FRAMES = (CANONICAL_SAMPLE_RATE * DTX_SILENCE_MS) / 1000; // 4800 frames
     public static final float DTX_SILENCE_RMS_THRESHOLD = 4.0f;
+    public static final long PLAYBACK_IDLE_TIMEOUT_NANOS = 250_000_000L; // 250 ms wall-clock idle timeout
+
+    /** Monotonic nanosecond clock source (injectable for deterministic unit testing). */
+    public interface NanoClock {
+
+        long nanoTime();
+    }
+
+    private static final NanoClock SYSTEM_CLOCK = new NanoClock() {
+
+        @Override
+        public long nanoTime() {
+            return System.nanoTime();
+        }
+    };
 
     private static final int MIN_SAMPLE_RATE = 8000;
     private static final int MAX_SAMPLE_RATE = 192000;
@@ -71,6 +86,8 @@ public final class AudioHostChannel {
     private volatile boolean closed;
 
     // Playback DTX & telemetry
+    private volatile NanoClock nanoClock = SYSTEM_CLOCK;
+    private volatile long lastPlaybackWriteNanos;
     private volatile boolean playbackDtxIdle = true;
     private volatile float lastPlaybackRms;
     private long consecutiveSilentFrames = DTX_SILENCE_FRAMES;
@@ -91,6 +108,10 @@ public final class AudioHostChannel {
             ringCapacityFrames,
             CANONICAL_CHANNELS,
             AudioDirectRingBuffer.OverrunPolicy.DROP_OLDEST);
+    }
+
+    public void setNanoClockForTest(NanoClock clock) {
+        this.nanoClock = (clock != null) ? clock : SYSTEM_CLOCK;
     }
 
     /**
@@ -135,11 +156,15 @@ public final class AudioHostChannel {
         this.captureActive = capture;
         if (!playback && wasPlayback) {
             synchronized (playbackWriteLock) {
-                playbackRing.clear();
+                // Do NOT clear unread frames from playbackRing here so AudioServerManager drains the
+                // final tail cleanly before sending graceful STREAM_FLAG_SILENCE_END (full clear stays
+                // in reset() and close()).
                 resetPlaybackResamplerLocked();
-                playbackDtxIdle = true;
                 lastPlaybackRms = 0.0f;
                 consecutiveSilentFrames = DTX_SILENCE_FRAMES;
+                if (playbackRing.availableFrames() == 0) {
+                    playbackDtxIdle = true;
+                }
             }
         }
         if (!capture && wasCapture) {
@@ -353,22 +378,28 @@ public final class AudioHostChannel {
             sumSq += s * s;
         }
         float rms = (float) Math.sqrt(sumSq / (double) totalSamples);
+
+        // Write playback ring & stamp lastPlaybackWriteNanos BEFORE clearing playbackDtxIdle
+        // so concurrent readers never observe playbackDtxIdle==false with an empty ring or stale timestamp.
+        int written = playbackRing.writeFrames(outBuf, outOffset, outFrames);
+        totalPlaybackFrames.addAndGet(outFrames);
+        this.lastPlaybackWriteNanos = this.nanoClock.nanoTime();
         this.lastPlaybackRms = rms;
+        boolean nowIdle = this.playbackDtxIdle;
         if (rms > DTX_SILENCE_RMS_THRESHOLD) {
             this.consecutiveSilentFrames = 0L;
+            nowIdle = false;
             this.playbackDtxIdle = false;
         } else {
             this.consecutiveSilentFrames += outFrames;
             if (this.consecutiveSilentFrames >= DTX_SILENCE_FRAMES) {
+                nowIdle = true;
                 this.playbackDtxIdle = true;
             }
         }
 
-        int written = playbackRing.writeFrames(outBuf, outOffset, outFrames);
-        totalPlaybackFrames.addAndGet(outFrames);
-
-        // Mirror directly into same-JVM singleplayer listeners via AudioLocalBridge
-        if (!localDownlinkIds.isEmpty()) {
+        // Mirror directly into same-JVM singleplayer listeners via AudioLocalBridge while not DTX idle
+        if (!nowIdle && !localDownlinkIds.isEmpty()) {
             for (UUID targetId : localDownlinkIds) {
                 AudioDirectRingBuffer localRing = AudioLocalBridge.getDownlink(targetId);
                 if (localRing != null && localRing.isActive()) {
@@ -396,11 +427,50 @@ public final class AudioHostChannel {
         return closed ? 0 : playbackRing.availableFrames();
     }
 
+    /**
+     * Returns {@code true} if no playback frames have been written for at least
+     * {@link #PLAYBACK_IDLE_TIMEOUT_NANOS} (250 ms).
+     */
+    public boolean isPlaybackWriteTimedOut() {
+        long lastWrite = this.lastPlaybackWriteNanos;
+        return lastWrite != 0L && (this.nanoClock.nanoTime() - lastWrite) >= PLAYBACK_IDLE_TIMEOUT_NANOS;
+    }
+
     public boolean isPlaybackDtxIdle() {
-        return playbackDtxIdle;
+        if (playbackDtxIdle) {
+            return true;
+        }
+        if (playbackRing.availableFrames() != 0) {
+            return false;
+        }
+        boolean stopped = !playbackActive;
+        long lastWrite = this.lastPlaybackWriteNanos;
+        boolean timedOut = lastWrite != 0L && (this.nanoClock.nanoTime() - lastWrite) >= PLAYBACK_IDLE_TIMEOUT_NANOS;
+        if (!stopped && !timedOut) {
+            return false;
+        }
+        // Slow-path idle transition: synchronize on leaf playbackWriteLock and re-verify so a
+        // concurrent writePlaybackFramesLocked() on the vCPU thread can never be clobbered.
+        synchronized (playbackWriteLock) {
+            if (playbackDtxIdle) {
+                return true;
+            }
+            if (playbackRing.availableFrames() == 0) {
+                long lw = this.lastPlaybackWriteNanos;
+                if (!playbackActive || (lw != 0L && (this.nanoClock.nanoTime() - lw) >= PLAYBACK_IDLE_TIMEOUT_NANOS)) {
+                    this.lastPlaybackRms = 0.0f;
+                    this.playbackDtxIdle = true;
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     public float getLastPlaybackRms() {
+        if (isPlaybackDtxIdle()) {
+            return 0.0f;
+        }
         return lastPlaybackRms;
     }
 
@@ -599,6 +669,7 @@ public final class AudioHostChannel {
             resetPlaybackResamplerLocked();
             playbackDtxIdle = true;
             lastPlaybackRms = 0.0f;
+            lastPlaybackWriteNanos = 0L;
             consecutiveSilentFrames = DTX_SILENCE_FRAMES;
         }
         synchronized (captureReadLock) {
@@ -620,6 +691,7 @@ public final class AudioHostChannel {
         this.captureActive = false;
         this.playbackDtxIdle = true;
         this.lastPlaybackRms = 0.0f;
+        this.lastPlaybackWriteNanos = 0L;
         localDownlinkIds.clear();
         playbackRing.deactivate();
         captureRing.deactivate();
