@@ -918,10 +918,10 @@ public class UsbAudioXhciTest {
                 xhci.getKeyboardCompletedReports(),
                 wavUsb.getCompletedCommands());
 
-            // Wait for mplay32 to load TEST440.WAV, then trigger Play (Ctrl+P, fallback Alt+P+Enter)
+            // Wait for mplay32 to load TEST440.WAV, then trigger Play (Ctrl+P with retry, fallback Alt+P+Enter)
             int[] wavStats = new int[2]; // [frames, maxAmp]
             long playStartNanos = System.nanoTime();
-            long playDeadline = playStartNanos + 25_000_000_000L;
+            long playDeadline = playStartNanos + 30_000_000_000L;
             int kickStage = 0;
             boolean sawAudio = false;
             long lastPktCount = 0L;
@@ -954,8 +954,18 @@ public class UsbAudioXhciTest {
                         xhci.pushHidKey(0x13, false);
                         sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 60L);
                         xhci.pushHidKey(0xE0, false);
-                    } else if (kickStage == 1 && elapsedMs >= 8_000L) {
+                    } else if (kickStage == 1 && elapsedMs >= 9_000L) {
                         kickStage = 2;
+                        // Retry Ctrl+P once mplay32 finishes opening TEST440.WAV on slower hosts
+                        xhci.pushHidKey(0xE0, true);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 80L);
+                        xhci.pushHidKey(0x13, true);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 80L);
+                        xhci.pushHidKey(0x13, false);
+                        sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 60L);
+                        xhci.pushHidKey(0xE0, false);
+                    } else if (kickStage == 2 && elapsedMs >= 14_000L) {
+                        kickStage = 3;
                         // Fallback: Alt+P -> Enter (Play menu -> Play)
                         xhci.pushHidKey(0xE2, true);
                         sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 80L);
@@ -968,8 +978,8 @@ public class UsbAudioXhciTest {
                         xhci.pushHidKey(0x28, true);
                         sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 80L);
                         xhci.pushHidKey(0x28, false);
-                    } else if (kickStage == 2 && elapsedMs >= 12_000L) {
-                        kickStage = 3;
+                    } else if (kickStage == 3 && elapsedMs >= 18_000L) {
+                        kickStage = 4;
                         // Fallback 2: click Play toolbar button directly
                         xhci.pushMouseMovePixel(172, 255, 1024, 768);
                         sleepAndDrainLiberNt(arch, ch, tapRing, wavStats, 150L);
@@ -1576,7 +1586,9 @@ public class UsbAudioXhciTest {
                             return machineNode;
                         }
                         if ("components".equals(name)) {
-                            return new LinkedHashMap<String, String>(componentTypes);
+                            synchronized (componentTypes) {
+                                return new LinkedHashMap<String, String>(componentTypes);
+                            }
                         }
                         if ("isRunning".equals(name)) {
                             return Boolean.TRUE;
@@ -1671,13 +1683,17 @@ public class UsbAudioXhciTest {
                         return defaultReturn(method.getReturnType());
                     }
                 });
-            componentTypes.put(addr, typeName);
-            componentsByAddr.put(addr, comp);
+            synchronized (componentTypes) {
+                componentTypes.put(addr, typeName);
+                componentsByAddr.put(addr, comp);
+            }
         }
 
         void removeComponent(String addr) {
-            componentTypes.remove(addr);
-            componentsByAddr.remove(addr);
+            synchronized (componentTypes) {
+                componentTypes.remove(addr);
+                componentsByAddr.remove(addr);
+            }
         }
 
         RiscVArchitecture createArch(final long ramBytes) {

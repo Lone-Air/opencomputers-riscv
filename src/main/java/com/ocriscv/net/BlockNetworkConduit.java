@@ -462,7 +462,8 @@ public class BlockNetworkConduit extends BlockContainer {
             }
             if (hit != null && hit.type == NetworkConduitGeometry.PartType.CABLE) {
                 ForgeDirection targetFace = ForgeDirection.getOrientation(hit.sideHit);
-                int hitOct = NetworkConduitGeometry.octantForPoint(hit.hitX, hit.hitY, hit.hitZ);
+                int hitOct = (hit.hitOctant >= 0) ? hit.hitOctant
+                    : NetworkConduitGeometry.octantForPoint(hit.hitX, hit.hitY, hit.hitZ);
                 if (!conduit.canToggleCableArm(hit.index, targetFace, hitOct)) {
                     return false;
                 }
@@ -522,6 +523,32 @@ public class BlockNetworkConduit extends BlockContainer {
         return eyeY;
     }
 
+    /**
+     * Writes the normalized unit look vector {@code [lookX, lookY, lookZ]} for {@code player} into
+     * {@code out3} (length {@code >= 3}), matching Minecraft 1.7.10 pitch/yaw conventions on both
+     * client and dedicated server.
+     */
+    public static void computePlayerLookVector(EntityPlayer player, double[] out3) {
+        if (player == null || out3 == null || out3.length < 3) {
+            return;
+        }
+        computeLookVector(player.rotationYaw, player.rotationPitch, out3);
+    }
+
+    /** Pure-Java yaw/pitch to unit look vector helper (server &amp; client consistent). */
+    public static void computeLookVector(float yaw, float pitch, double[] out3) {
+        if (out3 == null || out3.length < 3) {
+            return;
+        }
+        float f3 = MathHelper.cos(-yaw * 0.017453292F - (float) Math.PI);
+        float f4 = MathHelper.sin(-yaw * 0.017453292F - (float) Math.PI);
+        float f5 = -MathHelper.cos(-pitch * 0.017453292F);
+        float f6 = MathHelper.sin(-pitch * 0.017453292F);
+        out3[0] = f4 * f5;
+        out3[1] = f6;
+        out3[2] = f3 * f5;
+    }
+
     public static NetworkConduitGeometry.SubPartHit raytracePlayer(World world, int x, int y, int z,
         EntityPlayer player, TileEntityNetworkConduit conduit) {
         if (world == null || player == null || conduit == null) {
@@ -535,22 +562,15 @@ public class BlockNetworkConduit extends BlockContainer {
             player.getDefaultEyeHeight(),
             player.isSneaking());
         double eyeZ = player.posZ;
-        float pitch = player.rotationPitch;
-        float yaw = player.rotationYaw;
-        float f3 = MathHelper.cos(-yaw * 0.017453292F - (float) Math.PI);
-        float f4 = MathHelper.sin(-yaw * 0.017453292F - (float) Math.PI);
-        float f5 = -MathHelper.cos(-pitch * 0.017453292F);
-        float f6 = MathHelper.sin(-pitch * 0.017453292F);
-        double lookX = f4 * f5;
-        double lookY = f6;
-        double lookZ = f3 * f5;
+        double[] look = new double[3];
+        computePlayerLookVector(player, look);
         double reach = 7.0D;
         return conduit.raytrace(
             eyeX - x,
             eyeY - y,
             eyeZ - z,
-            (eyeX + lookX * reach) - x,
-            (eyeY + lookY * reach) - y,
-            (eyeZ + lookZ * reach) - z);
+            (eyeX + look[0] * reach) - x,
+            (eyeY + look[1] * reach) - y,
+            (eyeZ + look[2] * reach) - z);
     }
 }

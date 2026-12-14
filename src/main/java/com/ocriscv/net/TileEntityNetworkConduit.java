@@ -13,6 +13,7 @@ import net.minecraft.nbt.NBTTagList;
 import net.minecraft.network.NetworkManager;
 import net.minecraft.network.play.server.S35PacketUpdateTileEntity;
 import net.minecraft.tileentity.TileEntity;
+import net.minecraft.world.World;
 import net.minecraftforge.common.util.Constants;
 import net.minecraftforge.common.util.ForgeDirection;
 
@@ -60,6 +61,7 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
     private static final String NBT_JACKS = "jacks";
     private static final String NBT_FACE_MASK = "faceMask";
     private static final String NBT_OCT_MASK = "octMask";
+    private static final String NBT_EDGE_MASK = "edgeMask";
     private static final String NBT_COLOR = "color";
     private static final String NBT_NODE = "node";
     private static final String NBT_PORT_ID = "portId";
@@ -75,6 +77,33 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
         ADDED_NEW,
         MODIFIED_EXISTING,
         FAILED
+    }
+
+    /** Action classification for Wire Cutter operations and RED/GREEN wireframe highlights. */
+    public enum WireCutterActionKind {
+        NONE,
+        CUT,
+        CONNECT
+    }
+
+    /** Immutable read-only preview of a Wire Cutter operation (action kind + highlighted boxes). */
+    public static final class WireCutterPreview {
+
+        public static final WireCutterPreview EMPTY = new WireCutterPreview(
+            WireCutterActionKind.NONE,
+            Collections.<NetworkConduitGeometry.Box>emptyList());
+
+        public final WireCutterActionKind kind;
+        public final List<NetworkConduitGeometry.Box> boxes;
+
+        public WireCutterPreview(WireCutterActionKind kind, List<NetworkConduitGeometry.Box> boxes) {
+            this.kind = (kind != null) ? kind : WireCutterActionKind.NONE;
+            this.boxes = (boxes != null) ? boxes : Collections.<NetworkConduitGeometry.Box>emptyList();
+        }
+
+        public boolean isValid() {
+            return kind != WireCutterActionKind.NONE && !boxes.isEmpty();
+        }
     }
 
     private static final class ForwardGuard {
@@ -99,6 +128,7 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
 
         public int facePortMask;
         public byte octantMask;
+        public short internalEdgeMask;
         public byte color;
         private Node node;
         private NBTTagCompound pendingNodeNbt;
@@ -121,8 +151,17 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
         };
 
         public CableChannel(int facePortMask, byte octantMask, byte color) {
+            this(
+                facePortMask,
+                octantMask,
+                (short) NetworkConduitGeometry.defaultInternalEdgesForOctants(octantMask & 0xFF),
+                color);
+        }
+
+        public CableChannel(int facePortMask, byte octantMask, short internalEdgeMask, byte color) {
             this.facePortMask = facePortMask & 0x00FF_FFFF;
             this.octantMask = octantMask;
+            this.internalEdgeMask = (short) sanitizeInternalEdges(octantMask & 0xFF, internalEdgeMask);
             this.color = (byte) (color & 15);
         }
 
@@ -170,6 +209,9 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
         void writeToNBT(NBTTagCompound tag, boolean includeNode) {
             tag.setInteger(NBT_FACE_MASK, facePortMask & 0x00FF_FFFF);
             tag.setByte(NBT_OCT_MASK, octantMask);
+            tag.setShort(
+                NBT_EDGE_MASK,
+                (short) (internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK));
             tag.setByte(NBT_COLOR, (byte) (color & 15));
             if (includeNode) {
                 if (node != null) {
@@ -185,9 +227,12 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
         static CableChannel readFromNBT(NBTTagCompound tag, boolean includeNode) {
             int fMask = tag.getInteger(NBT_FACE_MASK) & 0x00FF_FFFF;
             byte oMask = tag.getByte(NBT_OCT_MASK);
+            short eMask = tag.hasKey(NBT_EDGE_MASK)
+                ? (short) sanitizeInternalEdges(oMask & 0xFF, tag.getShort(NBT_EDGE_MASK))
+                : (short) NetworkConduitGeometry.defaultInternalEdgesForOctants(oMask & 0xFF);
             byte col = tag.hasKey(NBT_COLOR) ? (byte) (tag.getByte(NBT_COLOR) & 15)
                 : NetworkConduitGeometry.DEFAULT_CABLE_COLOR;
-            CableChannel ch = new CableChannel(fMask, oMask, col);
+            CableChannel ch = new CableChannel(fMask, oMask, eMask, col);
             if (includeNode && tag.hasKey(NBT_NODE, Constants.NBT.TAG_COMPOUND)) {
                 ch.pendingNodeNbt = (NBTTagCompound) tag.getCompoundTag(NBT_NODE)
                     .copy();
@@ -741,9 +786,1083 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
         return worldObj.getTileEntity(nx, ny, nz);
     }
 
+    /**
+     * Checks whether block {@code (x, y, z)} exposes an OpenComputers network connection on
+     * {@code sideOnNeighbor}, working consistently on both server and client (where OC client
+     * TileEntities may return {@code null} from {@code sidedNode}/{@code node} while still
+     * implementing {@link SidedEnvironment#canConnect} / {@link Environment}).
+     */
+    public static boolean hasVanillaOcConnection(World world, int x, int y, int z, ForgeDirection sideOnNeighbor) {
+        if (world == null || sideOnNeighbor == null || sideOnNeighbor == ForgeDirection.UNKNOWN) {
+            return false;
+        }
+        TileEntity te = world.getTileEntity(x, y, z);
+        if (te == null || te instanceof TileEntityNetworkConduit) {
+            return false;
+        }
+        if (te instanceof SidedEnvironment) {
+            SidedEnvironment sided = (SidedEnvironment) te;
+            if (!world.isRemote && sided.sidedNode(sideOnNeighbor) != null) {
+                return true;
+            }
+            return sided.canConnect(sideOnNeighbor);
+        }
+        if (te instanceof Environment) {
+            if (!world.isRemote) {
+                return ((Environment) te).node() != null;
+            }
+            return true;
+        }
+        return false;
+    }
+
     // -------------------------------------------------------------------------
-    // Mutations (Placement, L-Bend, Toggle, Dye, Removal)
+    // Mutations (Placement, Smart Connect, Rings, Merging, Wire Cutter, Dye)
     // -------------------------------------------------------------------------
+
+    private static final class SmartCablePlan {
+
+        static final SmartCablePlan FAILED = new SmartCablePlan(PlacementOutcome.FAILED, -1, -1, 0, 0, 0);
+
+        final PlacementOutcome outcome;
+        final int targetChannelIndex;
+        final int absorbChannelIndex;
+        final int nextFacePortMask;
+        final int nextOctantMask;
+        final int nextEdgeMask;
+
+        SmartCablePlan(PlacementOutcome outcome, int targetChannelIndex, int absorbChannelIndex, int nextFacePortMask,
+            int nextOctantMask, int nextEdgeMask) {
+            this.outcome = outcome;
+            this.targetChannelIndex = targetChannelIndex;
+            this.absorbChannelIndex = absorbChannelIndex;
+            this.nextFacePortMask = nextFacePortMask & 0x00FF_FFFF;
+            this.nextOctantMask = nextOctantMask & 0xFF;
+            this.nextEdgeMask = sanitizeInternalEdges(this.nextOctantMask, nextEdgeMask);
+        }
+    }
+
+    private int findChannelIndexForOctant(int octant) {
+        int bit = NetworkConduitGeometry.octantBit(octant);
+        if (bit == 0) {
+            return -1;
+        }
+        for (int i = 0; i < channels.size(); i++) {
+            if ((channels.get(i).octantMask & bit) != 0) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private PlacementOutcome applySmartCablePlan(SmartCablePlan plan, byte color) {
+        if (plan == null || plan.outcome == PlacementOutcome.FAILED) {
+            return PlacementOutcome.FAILED;
+        }
+        if (plan.outcome == PlacementOutcome.ADDED_NEW) {
+            CableChannel created = new CableChannel(
+                plan.nextFacePortMask,
+                (byte) plan.nextOctantMask,
+                (short) plan.nextEdgeMask,
+                color);
+            channels.add(created);
+            onTopologyMutated();
+            return PlacementOutcome.ADDED_NEW;
+        }
+        CableChannel target = getChannel(plan.targetChannelIndex);
+        if (target == null) {
+            return PlacementOutcome.FAILED;
+        }
+        target.facePortMask = plan.nextFacePortMask;
+        target.octantMask = (byte) plan.nextOctantMask;
+        target.internalEdgeMask = (short) plan.nextEdgeMask;
+        if (plan.absorbChannelIndex >= 0 && plan.absorbChannelIndex != plan.targetChannelIndex
+            && plan.absorbChannelIndex < channels.size()) {
+            CableChannel absorbed = channels.remove(plan.absorbChannelIndex);
+            absorbed.disposeNode();
+        }
+        onTopologyMutated();
+        return PlacementOutcome.MODIFIED_EXISTING;
+    }
+
+    /**
+     * Pure read-only preview for placing via {@link #addOrSmartConnectCable} into a brand-new empty
+     * conduit block (zero TileEntity allocation).
+     */
+    public static List<NetworkConduitGeometry.Box> previewNewConduitAddOrSmartConnectCable(ForgeDirection attachFace,
+        int quadrant, ForgeDirection preferredExitDir) {
+        if (attachFace == null || attachFace == ForgeDirection.UNKNOWN) {
+            return Collections.emptyList();
+        }
+        int entryPort = NetworkConduitGeometry.portId(attachFace, quadrant);
+        int o1 = NetworkConduitGeometry.octantForPort(entryPort);
+        int bit1 = NetworkConduitGeometry.octantBit(o1);
+        boolean isTurn = (preferredExitDir != null && preferredExitDir != ForgeDirection.UNKNOWN
+            && preferredExitDir != attachFace
+            && preferredExitDir != attachFace.getOpposite());
+        if (!isTurn) {
+            int exitPort = NetworkConduitGeometry.oppositePort(entryPort);
+            int o2 = NetworkConduitGeometry.octantForPort(exitPort);
+            int edgeBit = NetworkConduitGeometry.internalEdgeBit(NetworkConduitGeometry.internalEdgeId(o1, o2));
+            return NetworkConduitGeometry.buildCableChannelBoxes(
+                NetworkConduitGeometry.portBit(entryPort) | NetworkConduitGeometry.portBit(exitPort),
+                bit1 | NetworkConduitGeometry.octantBit(o2),
+                edgeBit,
+                0);
+        }
+        int portOnO1 = NetworkConduitGeometry.portForOctantOnFace(o1, preferredExitDir);
+        if (portOnO1 >= 0) {
+            return NetworkConduitGeometry.buildCableChannelBoxes(
+                NetworkConduitGeometry.portBit(entryPort) | NetworkConduitGeometry.portBit(portOnO1),
+                bit1,
+                0,
+                0);
+        }
+        int oNext = NetworkConduitGeometry.flipOctantAlongAxis(o1, preferredExitDir);
+        int exitPort = NetworkConduitGeometry.portForOctantOnFace(oNext, preferredExitDir);
+        int edgeBit = NetworkConduitGeometry.internalEdgeBit(NetworkConduitGeometry.internalEdgeId(o1, oNext));
+        return NetworkConduitGeometry.buildCableChannelBoxes(
+            NetworkConduitGeometry.portBit(entryPort) | NetworkConduitGeometry.portBit(exitPort),
+            bit1 | NetworkConduitGeometry.octantBit(oNext),
+            edgeBit,
+            0);
+    }
+
+    /**
+     * Pure read-only preview for placing via {@link #addStraightCableAlongAxis} into a brand-new
+     * empty conduit block (zero TileEntity allocation).
+     */
+    public static List<NetworkConduitGeometry.Box> previewNewConduitStraightCableAlongAxis(ForgeDirection axisDir,
+        int octant) {
+        if (axisDir == null || axisDir == ForgeDirection.UNKNOWN || octant < 0
+            || octant >= NetworkConduitGeometry.NUM_OCTANTS) {
+            return Collections.emptyList();
+        }
+        int o1 = octant;
+        int o2 = NetworkConduitGeometry.flipOctantAlongAxis(o1, axisDir);
+        int p1 = NetworkConduitGeometry
+            .portForOctantOnFace(o1, NetworkConduitGeometry.faceAwayFromAdjacentOctant(o1, o2));
+        int p2 = NetworkConduitGeometry
+            .portForOctantOnFace(o2, NetworkConduitGeometry.faceAwayFromAdjacentOctant(o2, o1));
+        if (p1 < 0 || p2 < 0) {
+            return Collections.emptyList();
+        }
+        int edgeBit = NetworkConduitGeometry.internalEdgeBit(NetworkConduitGeometry.internalEdgeId(o1, o2));
+        return NetworkConduitGeometry.buildCableChannelBoxes(
+            NetworkConduitGeometry.portBit(p1) | NetworkConduitGeometry.portBit(p2),
+            NetworkConduitGeometry.octantBit(o1) | NetworkConduitGeometry.octantBit(o2),
+            edgeBit,
+            0);
+    }
+
+    private SmartCablePlan planSmartConnect(ForgeDirection attachFace, int quadrant, ForgeDirection preferredExitDir,
+        boolean allowMerge) {
+        if (attachFace == null || attachFace == ForgeDirection.UNKNOWN) {
+            return SmartCablePlan.FAILED;
+        }
+        int entryPort = NetworkConduitGeometry.portId(attachFace, quadrant);
+        int entryBit = NetworkConduitGeometry.portBit(entryPort);
+        int o1 = NetworkConduitGeometry.octantForPort(entryPort);
+        int bit1 = NetworkConduitGeometry.octantBit(o1);
+
+        boolean isTurn = (preferredExitDir != null && preferredExitDir != ForgeDirection.UNKNOWN
+            && preferredExitDir != attachFace
+            && preferredExitDir != attachFace.getOpposite());
+        boolean singleOctantBend = false;
+        int targetOct;
+        int exitPort;
+        if (!isTurn) {
+            exitPort = NetworkConduitGeometry.oppositePort(entryPort);
+            targetOct = NetworkConduitGeometry.octantForPort(exitPort);
+        } else {
+            int portOnO1 = NetworkConduitGeometry.portForOctantOnFace(o1, preferredExitDir);
+            if (portOnO1 >= 0) {
+                singleOctantBend = true;
+                targetOct = o1;
+                exitPort = portOnO1;
+            } else {
+                targetOct = NetworkConduitGeometry.flipOctantAlongAxis(o1, preferredExitDir);
+                exitPort = NetworkConduitGeometry.portForOctantOnFace(targetOct, preferredExitDir);
+            }
+        }
+        if (exitPort < 0) {
+            return SmartCablePlan.FAILED;
+        }
+        int exitBit = NetworkConduitGeometry.portBit(exitPort);
+        int bitTarget = NetworkConduitGeometry.octantBit(targetOct);
+        int bridgeBit = singleOctantBend ? 0
+            : NetworkConduitGeometry.internalEdgeBit(NetworkConduitGeometry.internalEdgeId(o1, targetOct));
+
+        int idxA = findChannelIndexForOctant(o1);
+        int idxB = singleOctantBend ? idxA : findChannelIndexForOctant(targetOct);
+
+        if (!allowMerge) {
+            if (idxA >= 0 || channels.size() >= NetworkConduitGeometry.MAX_CABLE_CHANNELS) {
+                return SmartCablePlan.FAILED;
+            }
+            if (singleOctantBend) {
+                return new SmartCablePlan(PlacementOutcome.ADDED_NEW, -1, -1, entryBit | exitBit, bit1, 0);
+            }
+            if (idxB < 0) {
+                return new SmartCablePlan(
+                    PlacementOutcome.ADDED_NEW,
+                    -1,
+                    -1,
+                    entryBit | exitBit,
+                    bit1 | bitTarget,
+                    bridgeBit);
+            }
+            return new SmartCablePlan(PlacementOutcome.ADDED_NEW, -1, -1, entryBit, bit1, 0);
+        }
+
+        // allowMerge == true
+        if (idxA < 0) {
+            if (singleOctantBend) {
+                if (channels.size() >= NetworkConduitGeometry.MAX_CABLE_CHANNELS) {
+                    return SmartCablePlan.FAILED;
+                }
+                return new SmartCablePlan(PlacementOutcome.ADDED_NEW, -1, -1, entryBit | exitBit, bit1, 0);
+            }
+            if (idxB < 0) {
+                if (channels.size() >= NetworkConduitGeometry.MAX_CABLE_CHANNELS) {
+                    return SmartCablePlan.FAILED;
+                }
+                return new SmartCablePlan(
+                    PlacementOutcome.ADDED_NEW,
+                    -1,
+                    -1,
+                    entryBit | exitBit,
+                    bit1 | bitTarget,
+                    bridgeBit);
+            }
+            // o1 is FREE and targetOct is owned by chB -> bridge o1 + entryPort directly into chB!
+            CableChannel chB = channels.get(idxB);
+            int nFace = chB.facePortMask | entryBit;
+            int nOct = (chB.octantMask & 0xFF) | bit1;
+            int nEdge = (chB.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK) | bridgeBit;
+            return new SmartCablePlan(PlacementOutcome.MODIFIED_EXISTING, idxB, -1, nFace, nOct, nEdge);
+        }
+
+        // o1 is already owned by chA.
+        CableChannel chA = channels.get(idxA);
+        int oldFace = chA.facePortMask & 0x00FF_FFFF;
+        int oldOct = chA.octantMask & 0xFF;
+        int oldEdge = chA.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK;
+        boolean hadEntry = (oldFace & entryBit) != 0;
+
+        if (!isTurn) {
+            if (hadEntry) {
+                return SmartCablePlan.FAILED;
+            }
+            int nFace = oldFace | entryBit;
+            int nOct = oldOct;
+            int nEdge = oldEdge;
+            int trimPort = findUnusedStraightTailPort(nFace, nOct, nEdge, o1);
+            if (trimPort >= 0) {
+                int otherOct = NetworkConduitGeometry.octantForPort(trimPort);
+                nFace &= ~NetworkConduitGeometry.portBit(trimPort);
+                nOct &= ~NetworkConduitGeometry.octantBit(otherOct);
+                nEdge = sanitizeInternalEdges(nOct, nEdge);
+            }
+            return new SmartCablePlan(PlacementOutcome.MODIFIED_EXISTING, idxA, -1, nFace, nOct, nEdge);
+        }
+
+        if (singleOctantBend) {
+            int addPorts = entryBit | exitBit;
+            if ((oldFace & addPorts) == addPorts) {
+                return SmartCablePlan.FAILED;
+            }
+            int nFace = oldFace | addPorts;
+            int nOct = oldOct;
+            int nEdge = oldEdge;
+            if (!hadEntry && Integer.bitCount(oldOct) == 2 && Integer.bitCount(oldEdge) == 1
+                && Integer.bitCount(oldFace) == 2) {
+                int trimPort = findUnusedTailPortOnOtherOctant(oldFace, oldOct, o1);
+                if (trimPort >= 0) {
+                    int otherOct = NetworkConduitGeometry.octantForPort(trimPort);
+                    nFace &= ~NetworkConduitGeometry.portBit(trimPort);
+                    nOct &= ~NetworkConduitGeometry.octantBit(otherOct);
+                    nEdge = sanitizeInternalEdges(nOct, nEdge);
+                }
+            }
+            return new SmartCablePlan(PlacementOutcome.MODIFIED_EXISTING, idxA, -1, nFace, nOct, nEdge);
+        }
+
+        // Perpendicular turn into adjacent targetOct.
+        if (idxB < 0) {
+            int nFace = oldFace | entryBit | exitBit;
+            int nOct = oldOct | bitTarget;
+            int nEdge = oldEdge | bridgeBit;
+            return new SmartCablePlan(PlacementOutcome.MODIFIED_EXISTING, idxA, -1, nFace, nOct, nEdge);
+        }
+        if (idxB == idxA) {
+            int nFace = oldFace | entryBit;
+            int nEdge = oldEdge | bridgeBit;
+            if (nFace == oldFace && nEdge == oldEdge) {
+                return SmartCablePlan.FAILED;
+            }
+            return new SmartCablePlan(PlacementOutcome.MODIFIED_EXISTING, idxA, -1, nFace, oldOct, nEdge);
+        }
+        CableChannel chB = channels.get(idxB);
+        int nFace = oldFace | chB.facePortMask | entryBit;
+        int nOct = oldOct | (chB.octantMask & 0xFF);
+        int nEdge = oldEdge | (chB.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK) | bridgeBit;
+        return new SmartCablePlan(PlacementOutcome.MODIFIED_EXISTING, idxA, idxB, nFace, nOct, nEdge);
+    }
+
+    /** Checks whether {@link #addOrSmartConnectCable} will succeed without mutating state. */
+    public boolean canAddOrSmartConnectCable(ForgeDirection attachFace, int quadrant, ForgeDirection preferredExitDir,
+        boolean allowMerge) {
+        return planSmartConnect(attachFace, quadrant, preferredExitDir, allowMerge).outcome != PlacementOutcome.FAILED;
+    }
+
+    /** Computes exact preview boxes for {@link #addOrSmartConnectCable} without mutating state. */
+    public List<NetworkConduitGeometry.Box> previewAddOrSmartConnectCable(ForgeDirection attachFace, int quadrant,
+        ForgeDirection preferredExitDir, boolean allowMerge) {
+        SmartCablePlan plan = planSmartConnect(attachFace, quadrant, preferredExitDir, allowMerge);
+        if (plan.outcome == PlacementOutcome.FAILED) {
+            return Collections.emptyList();
+        }
+        return NetworkConduitGeometry
+            .buildCableChannelBoxes(plan.nextFacePortMask, plan.nextOctantMask, plan.nextEdgeMask, getJackPortMask());
+    }
+
+    /**
+     * Places a directional or crosshair-turning cable entering {@code (attachFace, quadrant)} and
+     * exiting toward {@code preferredExitDir} (or straight opposite when {@code null}/collinear).
+     * When {@code allowMerge} is {@code true}, approaching an occupied target octant bridges and
+     * merges directly instead of spawning a dead disconnected stub; when {@code false}, keeps
+     * parallel lanes strictly isolated.
+     */
+    public PlacementOutcome addOrSmartConnectCable(ForgeDirection attachFace, int quadrant,
+        ForgeDirection preferredExitDir, byte color, boolean allowMerge) {
+        SmartCablePlan plan = planSmartConnect(attachFace, quadrant, preferredExitDir, allowMerge);
+        return applySmartCablePlan(plan, color);
+    }
+
+    private SmartCablePlan planStraightAlongAxis(ForgeDirection axisDir, int octant, boolean allowMerge) {
+        if (axisDir == null || axisDir == ForgeDirection.UNKNOWN || octant < 0
+            || octant >= NetworkConduitGeometry.NUM_OCTANTS) {
+            return SmartCablePlan.FAILED;
+        }
+        int o1 = octant;
+        int o2 = NetworkConduitGeometry.flipOctantAlongAxis(o1, axisDir);
+        int p1 = NetworkConduitGeometry
+            .portForOctantOnFace(o1, NetworkConduitGeometry.faceAwayFromAdjacentOctant(o1, o2));
+        int p2 = NetworkConduitGeometry
+            .portForOctantOnFace(o2, NetworkConduitGeometry.faceAwayFromAdjacentOctant(o2, o1));
+        if (p1 < 0 || p2 < 0) {
+            return SmartCablePlan.FAILED;
+        }
+        int p1Bit = NetworkConduitGeometry.portBit(p1);
+        int p2Bit = NetworkConduitGeometry.portBit(p2);
+        int bit1 = NetworkConduitGeometry.octantBit(o1);
+        int bit2 = NetworkConduitGeometry.octantBit(o2);
+        int bridgeBit = NetworkConduitGeometry.internalEdgeBit(NetworkConduitGeometry.internalEdgeId(o1, o2));
+
+        int idx1 = findChannelIndexForOctant(o1);
+        int idx2 = findChannelIndexForOctant(o2);
+
+        if (idx1 < 0 && idx2 < 0) {
+            if (channels.size() >= NetworkConduitGeometry.MAX_CABLE_CHANNELS) {
+                return SmartCablePlan.FAILED;
+            }
+            return new SmartCablePlan(PlacementOutcome.ADDED_NEW, -1, -1, p1Bit | p2Bit, bit1 | bit2, bridgeBit);
+        }
+
+        if (!allowMerge) {
+            if (idx1 < 0 && channels.size() < NetworkConduitGeometry.MAX_CABLE_CHANNELS) {
+                return new SmartCablePlan(PlacementOutcome.ADDED_NEW, -1, -1, p1Bit, bit1, 0);
+            }
+            return SmartCablePlan.FAILED;
+        }
+
+        if (idx1 >= 0 && idx2 < 0) {
+            CableChannel ch1 = channels.get(idx1);
+            int nFace = ch1.facePortMask | p2Bit;
+            int nOct = (ch1.octantMask & 0xFF) | bit2;
+            int nEdge = (ch1.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK) | bridgeBit;
+            return new SmartCablePlan(PlacementOutcome.MODIFIED_EXISTING, idx1, -1, nFace, nOct, nEdge);
+        }
+        if (idx1 < 0 && idx2 >= 0) {
+            CableChannel ch2 = channels.get(idx2);
+            int nFace = ch2.facePortMask | p1Bit;
+            int nOct = (ch2.octantMask & 0xFF) | bit1;
+            int nEdge = (ch2.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK) | bridgeBit;
+            return new SmartCablePlan(PlacementOutcome.MODIFIED_EXISTING, idx2, -1, nFace, nOct, nEdge);
+        }
+        if (idx1 == idx2) {
+            CableChannel ch = channels.get(idx1);
+            int oldFace = ch.facePortMask & 0x00FF_FFFF;
+            int oldEdge = ch.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK;
+            if ((oldEdge & bridgeBit) == 0) {
+                return new SmartCablePlan(
+                    PlacementOutcome.MODIFIED_EXISTING,
+                    idx1,
+                    -1,
+                    oldFace,
+                    ch.octantMask & 0xFF,
+                    oldEdge | bridgeBit);
+            }
+            int nFace = oldFace | p1Bit | p2Bit;
+            if (nFace != oldFace) {
+                return new SmartCablePlan(
+                    PlacementOutcome.MODIFIED_EXISTING,
+                    idx1,
+                    -1,
+                    nFace,
+                    ch.octantMask & 0xFF,
+                    oldEdge);
+            }
+            return SmartCablePlan.FAILED;
+        }
+        // Two distinct channels at o1 and o2 -> bridge and merge!
+        CableChannel ch1 = channels.get(idx1);
+        CableChannel ch2 = channels.get(idx2);
+        int nFace = ch1.facePortMask | ch2.facePortMask;
+        int nOct = (ch1.octantMask & 0xFF) | (ch2.octantMask & 0xFF);
+        int nEdge = (ch1.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK)
+            | (ch2.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK)
+            | bridgeBit;
+        return new SmartCablePlan(PlacementOutcome.MODIFIED_EXISTING, idx1, idx2, nFace, nOct, nEdge);
+    }
+
+    /** Checks whether {@link #addStraightCableAlongAxis} will succeed without mutating state. */
+    public boolean canAddStraightCableAlongAxis(ForgeDirection axisDir, int octant, boolean allowMerge) {
+        return planStraightAlongAxis(axisDir, octant, allowMerge).outcome != PlacementOutcome.FAILED;
+    }
+
+    /** Computes exact preview boxes for {@link #addStraightCableAlongAxis} without mutating state. */
+    public List<NetworkConduitGeometry.Box> previewAddStraightCableAlongAxis(ForgeDirection axisDir, int octant,
+        boolean allowMerge) {
+        SmartCablePlan plan = planStraightAlongAxis(axisDir, octant, allowMerge);
+        if (plan.outcome == PlacementOutcome.FAILED) {
+            return Collections.emptyList();
+        }
+        return NetworkConduitGeometry
+            .buildCableChannelBoxes(plan.nextFacePortMask, plan.nextOctantMask, plan.nextEdgeMask, getJackPortMask());
+    }
+
+    /**
+     * Places a straight 2-octant cable running flat along {@code axisDir} through {@code octant}
+     * and {@code flipOctantAlongAxis(octant, axisDir)} (used when placing along a plain floor/wall).
+     */
+    public PlacementOutcome addStraightCableAlongAxis(ForgeDirection axisDir, int octant, byte color,
+        boolean allowMerge) {
+        SmartCablePlan plan = planStraightAlongAxis(axisDir, octant, allowMerge);
+        return applySmartCablePlan(plan, color);
+    }
+
+    private static final class SmartTurnPlan {
+
+        static final SmartTurnPlan INVALID = new SmartTurnPlan(
+            false,
+            -1,
+            -1,
+            0,
+            0,
+            0,
+            Collections.<NetworkConduitGeometry.Box>emptyList());
+
+        final boolean valid;
+        final int targetChannelIndex;
+        final int absorbChannelIndex;
+        final int nextFacePortMask;
+        final int nextOctantMask;
+        final int nextEdgeMask;
+        final List<NetworkConduitGeometry.Box> previewBoxes;
+
+        SmartTurnPlan(boolean valid, int targetChannelIndex, int absorbChannelIndex, int nextFacePortMask,
+            int nextOctantMask, int nextEdgeMask, List<NetworkConduitGeometry.Box> previewBoxes) {
+            this.valid = valid;
+            this.targetChannelIndex = targetChannelIndex;
+            this.absorbChannelIndex = absorbChannelIndex;
+            this.nextFacePortMask = nextFacePortMask & 0x00FF_FFFF;
+            this.nextOctantMask = nextOctantMask & 0xFF;
+            this.nextEdgeMask = sanitizeInternalEdges(this.nextOctantMask, nextEdgeMask);
+            this.previewBoxes = previewBoxes;
+        }
+    }
+
+    private SmartTurnPlan planSmartTurn(int channelIndex, int hitOctant, ForgeDirection clickedSide,
+        boolean allowMerge) {
+        CableChannel ch = getChannel(channelIndex);
+        if (ch == null || clickedSide == null || clickedSide == ForgeDirection.UNKNOWN) {
+            return SmartTurnPlan.INVALID;
+        }
+        int octMask = ch.octantMask & 0xFF;
+        int faceMask = ch.facePortMask & 0x00FF_FFFF;
+        int edgeMask = ch.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK;
+        int oct = hitOctant;
+        if (oct < 0 || (octMask & NetworkConduitGeometry.octantBit(oct)) == 0) {
+            oct = findBestOctantForFace(ch, clickedSide);
+        }
+        if (oct < 0) {
+            return SmartTurnPlan.INVALID;
+        }
+        int jackMask = getJackPortMask();
+        int port = NetworkConduitGeometry.portForOctantOnFace(oct, clickedSide);
+        if (port >= 0) {
+            int portBit = NetworkConduitGeometry.portBit(port);
+            if ((faceMask & portBit) != 0) {
+                return SmartTurnPlan.INVALID;
+            }
+            List<NetworkConduitGeometry.Box> preview = Collections
+                .singletonList(NetworkConduitGeometry.cableArmBox(port, (jackMask & portBit) != 0));
+            return new SmartTurnPlan(true, channelIndex, -1, faceMask | portBit, octMask, edgeMask, preview);
+        }
+
+        // clickedSide points across the block interior from oct toward nextOct.
+        int nextOct = NetworkConduitGeometry.flipOctantAlongAxis(oct, clickedSide);
+        int edgeId = NetworkConduitGeometry.internalEdgeId(oct, nextOct);
+        int edgeBit = NetworkConduitGeometry.internalEdgeBit(edgeId);
+        int nextIdx = findChannelIndexForOctant(nextOct);
+        if (nextIdx == channelIndex) {
+            if ((edgeMask & edgeBit) == 0) {
+                // Close a ring inside the same block!
+                List<NetworkConduitGeometry.Box> preview = Collections
+                    .singletonList(NetworkConduitGeometry.octantBridgeBox(edgeId));
+                return new SmartTurnPlan(true, channelIndex, -1, faceMask, octMask, edgeMask | edgeBit, preview);
+            }
+            int farPort = NetworkConduitGeometry.portForOctantOnFace(nextOct, clickedSide);
+            if (farPort >= 0) {
+                int farBit = NetworkConduitGeometry.portBit(farPort);
+                if ((faceMask & farBit) == 0) {
+                    List<NetworkConduitGeometry.Box> preview = Collections
+                        .singletonList(NetworkConduitGeometry.cableArmBox(farPort, (jackMask & farBit) != 0));
+                    return new SmartTurnPlan(true, channelIndex, -1, faceMask | farBit, octMask, edgeMask, preview);
+                }
+            }
+            return SmartTurnPlan.INVALID;
+        }
+        if (nextIdx >= 0) {
+            if (!allowMerge) {
+                return SmartTurnPlan.INVALID;
+            }
+            CableChannel other = channels.get(nextIdx);
+            int nFace = faceMask | other.facePortMask;
+            int nOct = octMask | (other.octantMask & 0xFF);
+            int nEdge = edgeMask | (other.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK) | edgeBit;
+            List<NetworkConduitGeometry.Box> preview = Collections
+                .singletonList(NetworkConduitGeometry.octantBridgeBox(edgeId));
+            return new SmartTurnPlan(true, channelIndex, nextIdx, nFace, nOct, nEdge, preview);
+        }
+
+        // nextOct is FREE -> extend ch into nextOct + edge + face arm toward clickedSide.
+        int farPort = NetworkConduitGeometry.portForOctantOnFace(nextOct, clickedSide);
+        int farBit = (farPort >= 0) ? NetworkConduitGeometry.portBit(farPort) : 0;
+        List<NetworkConduitGeometry.Box> preview = new ArrayList<NetworkConduitGeometry.Box>(3);
+        preview.add(NetworkConduitGeometry.octantBridgeBox(edgeId));
+        preview.add(NetworkConduitGeometry.octantHubBox(nextOct));
+        if (farPort >= 0) {
+            preview.add(NetworkConduitGeometry.cableArmBox(farPort, (jackMask & farBit) != 0));
+        }
+        return new SmartTurnPlan(
+            true,
+            channelIndex,
+            -1,
+            faceMask | farBit,
+            octMask | NetworkConduitGeometry.octantBit(nextOct),
+            edgeMask | edgeBit,
+            preview);
+    }
+
+    /** Checks whether {@link #smartTurnOrExtendCableInBlock} would succeed without mutating state. */
+    public boolean canSmartTurnOrExtendCableInBlock(int channelIndex, int hitOctant, ForgeDirection clickedSide,
+        boolean allowMerge) {
+        return planSmartTurn(channelIndex, hitOctant, clickedSide, allowMerge).valid;
+    }
+
+    /** Computes exact preview boxes for {@link #smartTurnOrExtendCableInBlock} without mutating state. */
+    public List<NetworkConduitGeometry.Box> previewSmartTurnOrExtendCableInBlock(int channelIndex, int hitOctant,
+        ForgeDirection clickedSide, boolean allowMerge) {
+        return planSmartTurn(channelIndex, hitOctant, clickedSide, allowMerge).previewBoxes;
+    }
+
+    /**
+     * Turns, extends, merges, or closes a 1-block ring on {@code channelIndex} toward
+     * {@code clickedSide} directly inside this block (used when clicking a cable's perpendicular
+     * side face with {@link ItemNetworkCable} without holding Shift).
+     */
+    public boolean smartTurnOrExtendCableInBlock(int channelIndex, int hitOctant, ForgeDirection clickedSide,
+        boolean allowMerge) {
+        SmartTurnPlan plan = planSmartTurn(channelIndex, hitOctant, clickedSide, allowMerge);
+        if (!plan.valid) {
+            return false;
+        }
+        CableChannel ch = getChannel(plan.targetChannelIndex);
+        if (ch == null) {
+            return false;
+        }
+        ch.facePortMask = plan.nextFacePortMask;
+        ch.octantMask = (byte) plan.nextOctantMask;
+        ch.internalEdgeMask = (short) plan.nextEdgeMask;
+        if (plan.absorbChannelIndex >= 0 && plan.absorbChannelIndex != plan.targetChannelIndex
+            && plan.absorbChannelIndex < channels.size()) {
+            CableChannel absorbed = channels.remove(plan.absorbChannelIndex);
+            absorbed.disposeNode();
+        }
+        onTopologyMutated();
+        return true;
+    }
+
+    private int[] findShortestChannelPath(int chIndexA, int chIndexB, int preferredStartOct) {
+        if (chIndexA == chIndexB) {
+            return null;
+        }
+        CableChannel chA = getChannel(chIndexA);
+        CableChannel chB = getChannel(chIndexB);
+        if (chA == null || chB == null) {
+            return null;
+        }
+        int octsA = chA.octantMask & 0xFF;
+        int octsB = chB.octantMask & 0xFF;
+        if (octsA == 0 || octsB == 0) {
+            return null;
+        }
+        int blocked = getOccupiedOctantMask() & ~octsA & ~octsB;
+        int[] bestPath = null;
+        boolean bestStartsPreferred = false;
+        for (int oA = 0; oA < NetworkConduitGeometry.NUM_OCTANTS; oA++) {
+            if ((octsA & (1 << oA)) == 0) {
+                continue;
+            }
+            for (int oB = 0; oB < NetworkConduitGeometry.NUM_OCTANTS; oB++) {
+                if ((octsB & (1 << oB)) == 0) {
+                    continue;
+                }
+                int[] path = NetworkConduitGeometry.findShortestFreeOctantPath(oA, oB, blocked);
+                if (path == null || path.length < 2) {
+                    continue;
+                }
+                boolean startsPref = (oA == preferredStartOct);
+                if (bestPath == null || path.length < bestPath.length
+                    || (path.length == bestPath.length && startsPref && !bestStartsPreferred)) {
+                    bestPath = path;
+                    bestStartsPreferred = startsPref;
+                }
+            }
+        }
+        return bestPath;
+    }
+
+    private static List<NetworkConduitGeometry.Box> buildPathPreviewBoxes(int[] path) {
+        if (path == null || path.length < 2) {
+            return Collections.emptyList();
+        }
+        List<NetworkConduitGeometry.Box> boxes = new ArrayList<NetworkConduitGeometry.Box>(path.length * 2 - 3);
+        for (int i = 0; i + 1 < path.length; i++) {
+            int e = NetworkConduitGeometry.internalEdgeId(path[i], path[i + 1]);
+            if (e >= 0) {
+                boxes.add(NetworkConduitGeometry.octantBridgeBox(e));
+            }
+            if (i + 1 < path.length - 1) {
+                boxes.add(NetworkConduitGeometry.octantHubBox(path[i + 1]));
+            }
+        }
+        return boxes;
+    }
+
+    /** Computes exact preview boxes for {@link #connectChannelsInSameBlock} without mutating state. */
+    public List<NetworkConduitGeometry.Box> previewConnectChannelsInSameBlock(int chIndexA, int chIndexB,
+        int preferredStartOct) {
+        return buildPathPreviewBoxes(findShortestChannelPath(chIndexA, chIndexB, preferredStartOct));
+    }
+
+    /**
+     * Connects any two {@link CableChannel}s inside this block — even on non-adjacent faces or
+     * diagonally opposite octants (e.g. {@code o=0} to {@code o=7}) — via shortest free-octant BFS,
+     * merging {@code chIndexB} into {@code chIndexA} with a single unified OC {@link Node}.
+     */
+    public boolean connectChannelsInSameBlock(int chIndexA, int chIndexB, int preferredStartOct) {
+        int[] path = findShortestChannelPath(chIndexA, chIndexB, preferredStartOct);
+        if (path == null || path.length < 2) {
+            return false;
+        }
+        CableChannel chA = channels.get(chIndexA);
+        CableChannel chB = channels.get(chIndexB);
+        int pathOcts = 0;
+        int pathEdges = 0;
+        for (int i = 0; i < path.length; i++) {
+            pathOcts |= NetworkConduitGeometry.octantBit(path[i]);
+            if (i + 1 < path.length) {
+                pathEdges |= NetworkConduitGeometry
+                    .internalEdgeBit(NetworkConduitGeometry.internalEdgeId(path[i], path[i + 1]));
+            }
+        }
+        int mergedOcts = ((chA.octantMask & 0xFF) | (chB.octantMask & 0xFF) | pathOcts) & 0xFF;
+        int mergedPorts = (chA.facePortMask | chB.facePortMask) & 0x00FF_FFFF;
+        int mergedEdges = sanitizeInternalEdges(
+            mergedOcts,
+            (chA.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK)
+                | (chB.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK)
+                | pathEdges);
+        chA.octantMask = (byte) mergedOcts;
+        chA.facePortMask = mergedPorts;
+        chA.internalEdgeMask = (short) mergedEdges;
+        channels.remove(chIndexB);
+        chB.disposeNode();
+        onTopologyMutated();
+        return true;
+    }
+
+    /** Read-only preview for Wire Cutter right-click at {@code (channelIndex, hitOctant, hitEdgeId, clickedSide)}. */
+    public WireCutterPreview previewWireCutterToggleAtHit(int channelIndex, int hitOctant, int hitEdgeId,
+        ForgeDirection clickedSide) {
+        CableChannel ch = getChannel(channelIndex);
+        if (ch == null) {
+            return WireCutterPreview.EMPTY;
+        }
+        int octMask = ch.octantMask & 0xFF;
+        int faceMask = ch.facePortMask & 0x00FF_FFFF;
+        int edgeMask = ch.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK;
+        int jackMask = getJackPortMask();
+
+        if (hitEdgeId >= 0) {
+            int edgeBit = NetworkConduitGeometry.internalEdgeBit(hitEdgeId);
+            if (edgeBit == 0 || (edgeMask & edgeBit) == 0) {
+                return WireCutterPreview.EMPTY;
+            }
+            List<Integer> comps = findConnectedComponents(octMask, edgeMask & ~edgeBit);
+            if (comps.size() > 1 && channels.size() + (comps.size() - 1) > NetworkConduitGeometry.MAX_CABLE_CHANNELS) {
+                return WireCutterPreview.EMPTY;
+            }
+            return new WireCutterPreview(
+                WireCutterActionKind.CUT,
+                Collections.singletonList(NetworkConduitGeometry.octantBridgeBox(hitEdgeId)));
+        }
+
+        if (hitOctant < 0 || (octMask & NetworkConduitGeometry.octantBit(hitOctant)) == 0 || clickedSide == null
+            || clickedSide == ForgeDirection.UNKNOWN) {
+            return WireCutterPreview.EMPTY;
+        }
+        int port = NetworkConduitGeometry.portForOctantOnFace(hitOctant, clickedSide);
+        if (port >= 0) {
+            int portBit = NetworkConduitGeometry.portBit(port);
+            boolean hasJack = (jackMask & portBit) != 0;
+            WireCutterActionKind kind = ((faceMask & portBit) != 0) ? WireCutterActionKind.CUT
+                : WireCutterActionKind.CONNECT;
+            return new WireCutterPreview(
+                kind,
+                Collections.singletonList(NetworkConduitGeometry.cableArmBox(port, hasJack)));
+        }
+
+        int nextOct = NetworkConduitGeometry.flipOctantAlongAxis(hitOctant, clickedSide);
+        int edgeId = NetworkConduitGeometry.internalEdgeId(hitOctant, nextOct);
+        int edgeBit = NetworkConduitGeometry.internalEdgeBit(edgeId);
+        int nextIdx = findChannelIndexForOctant(nextOct);
+        if (nextIdx == channelIndex) {
+            if ((edgeMask & edgeBit) != 0) {
+                List<Integer> comps = findConnectedComponents(octMask, edgeMask & ~edgeBit);
+                if (comps.size() > 1
+                    && channels.size() + (comps.size() - 1) > NetworkConduitGeometry.MAX_CABLE_CHANNELS) {
+                    return WireCutterPreview.EMPTY;
+                }
+                return new WireCutterPreview(
+                    WireCutterActionKind.CUT,
+                    Collections.singletonList(NetworkConduitGeometry.octantBridgeBox(edgeId)));
+            }
+            return new WireCutterPreview(
+                WireCutterActionKind.CONNECT,
+                Collections.singletonList(NetworkConduitGeometry.octantBridgeBox(edgeId)));
+        }
+        if (nextIdx >= 0) {
+            return new WireCutterPreview(
+                WireCutterActionKind.CONNECT,
+                Collections.singletonList(NetworkConduitGeometry.octantBridgeBox(edgeId)));
+        }
+        int farPort = NetworkConduitGeometry.portForOctantOnFace(nextOct, clickedSide);
+        List<NetworkConduitGeometry.Box> boxes = new ArrayList<NetworkConduitGeometry.Box>(3);
+        boxes.add(NetworkConduitGeometry.octantBridgeBox(edgeId));
+        boxes.add(NetworkConduitGeometry.octantHubBox(nextOct));
+        if (farPort >= 0) {
+            boxes.add(
+                NetworkConduitGeometry
+                    .cableArmBox(farPort, (jackMask & NetworkConduitGeometry.portBit(farPort)) != 0));
+        }
+        return new WireCutterPreview(WireCutterActionKind.CONNECT, boxes);
+    }
+
+    /**
+     * Precise Wire Cutter right-click action: cuts an internal bridge (opening a ring or splitting
+     * into 2 independent channels with separate OC {@link Node}s), toggles a face port ON/OFF,
+     * toggles/closes an internal bridge, merges an adjacent sibling channel, or extends into a free
+     * adjacent octant.
+     */
+    public WireCutterActionKind wireCutterToggleAtHit(int channelIndex, int hitOctant, int hitEdgeId,
+        ForgeDirection clickedSide) {
+        CableChannel ch = getChannel(channelIndex);
+        if (ch == null) {
+            return WireCutterActionKind.NONE;
+        }
+        int octMask = ch.octantMask & 0xFF;
+        int faceMask = ch.facePortMask & 0x00FF_FFFF;
+        int edgeMask = ch.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK;
+
+        if (hitEdgeId >= 0) {
+            return cutInternalEdge(channelIndex, hitEdgeId);
+        }
+
+        if (hitOctant < 0 || (octMask & NetworkConduitGeometry.octantBit(hitOctant)) == 0 || clickedSide == null
+            || clickedSide == ForgeDirection.UNKNOWN) {
+            return WireCutterActionKind.NONE;
+        }
+
+        int port = NetworkConduitGeometry.portForOctantOnFace(hitOctant, clickedSide);
+        if (port >= 0) {
+            int portBit = NetworkConduitGeometry.portBit(port);
+            if ((faceMask & portBit) != 0) {
+                int nextFace = faceMask & ~portBit;
+                int nextOct = octMask;
+                int nextEdge = edgeMask;
+                if (Integer.bitCount(nextOct) > 1 && !octantHasAnyPort(nextFace, hitOctant)) {
+                    int deg = octantEdgeDegree(nextOct, nextEdge, hitOctant);
+                    if (deg == 0 || (deg == 1 && nextFace != 0)) {
+                        nextOct &= ~NetworkConduitGeometry.octantBit(hitOctant);
+                        nextEdge = sanitizeInternalEdges(nextOct, nextEdge);
+                    }
+                }
+                ch.facePortMask = nextFace;
+                ch.octantMask = (byte) nextOct;
+                ch.internalEdgeMask = (short) nextEdge;
+                onTopologyMutated();
+                return WireCutterActionKind.CUT;
+            }
+            ch.facePortMask = faceMask | portBit;
+            onTopologyMutated();
+            return WireCutterActionKind.CONNECT;
+        }
+
+        int nextOct = NetworkConduitGeometry.flipOctantAlongAxis(hitOctant, clickedSide);
+        int edgeId = NetworkConduitGeometry.internalEdgeId(hitOctant, nextOct);
+        int edgeBit = NetworkConduitGeometry.internalEdgeBit(edgeId);
+        int nextIdx = findChannelIndexForOctant(nextOct);
+        if (nextIdx == channelIndex) {
+            if ((edgeMask & edgeBit) != 0) {
+                return cutInternalEdge(channelIndex, edgeId);
+            }
+            ch.internalEdgeMask = (short) (edgeMask | edgeBit);
+            onTopologyMutated();
+            return WireCutterActionKind.CONNECT;
+        }
+        if (nextIdx >= 0) {
+            CableChannel other = channels.get(nextIdx);
+            int mergedOcts = octMask | (other.octantMask & 0xFF);
+            ch.octantMask = (byte) mergedOcts;
+            ch.facePortMask = (faceMask | other.facePortMask) & 0x00FF_FFFF;
+            ch.internalEdgeMask = (short) sanitizeInternalEdges(
+                mergedOcts,
+                edgeMask | (other.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK) | edgeBit);
+            channels.remove(nextIdx);
+            other.disposeNode();
+            onTopologyMutated();
+            return WireCutterActionKind.CONNECT;
+        }
+
+        // nextOct is FREE -> extend ch into nextOct + edge + face arm toward clickedSide.
+        int farPort = NetworkConduitGeometry.portForOctantOnFace(nextOct, clickedSide);
+        ch.octantMask = (byte) (octMask | NetworkConduitGeometry.octantBit(nextOct));
+        ch.internalEdgeMask = (short) (edgeMask | edgeBit);
+        if (farPort >= 0) {
+            ch.facePortMask = faceMask | NetworkConduitGeometry.portBit(farPort);
+        }
+        onTopologyMutated();
+        return WireCutterActionKind.CONNECT;
+    }
+
+    private WireCutterActionKind cutInternalEdge(int channelIndex, int edgeId) {
+        CableChannel ch = getChannel(channelIndex);
+        int edgeBit = NetworkConduitGeometry.internalEdgeBit(edgeId);
+        if (ch == null || edgeBit == 0) {
+            return WireCutterActionKind.NONE;
+        }
+        int octMask = ch.octantMask & 0xFF;
+        int edgeMask = ch.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK;
+        if ((edgeMask & edgeBit) == 0) {
+            return WireCutterActionKind.NONE;
+        }
+        int nextEdgeMask = edgeMask & ~edgeBit;
+        List<Integer> comps = findConnectedComponents(octMask, nextEdgeMask);
+        if (comps.size() <= 1) {
+            // Still 1 connected component (e.g. opening a closed 4-octant ring into a U-shape!).
+            ch.internalEdgeMask = (short) nextEdgeMask;
+            onTopologyMutated();
+            return WireCutterActionKind.CUT;
+        }
+        if (channels.size() + (comps.size() - 1) > NetworkConduitGeometry.MAX_CABLE_CHANNELS) {
+            return WireCutterActionKind.NONE;
+        }
+        int origPorts = ch.facePortMask & 0x00FF_FFFF;
+        byte origColor = ch.color;
+
+        int comp0Octs = comps.get(0)
+            .intValue();
+        ch.octantMask = (byte) comp0Octs;
+        ch.facePortMask = filterPortsForOctants(origPorts, comp0Octs);
+        ch.internalEdgeMask = (short) sanitizeInternalEdges(comp0Octs, nextEdgeMask);
+
+        for (int c = 1; c < comps.size(); c++) {
+            int compOcts = comps.get(c)
+                .intValue();
+            int compPorts = filterPortsForOctants(origPorts, compOcts);
+            int compEdges = sanitizeInternalEdges(compOcts, nextEdgeMask);
+            channels.add(new CableChannel(compPorts, (byte) compOcts, (short) compEdges, origColor));
+        }
+        onTopologyMutated();
+        return WireCutterActionKind.CUT;
+    }
+
+    private int findNearestReachableSiblingIndex(int channelIndex, int hitOctant, ForgeDirection lookDir) {
+        CableChannel ch = getChannel(channelIndex);
+        if (ch == null || channels.size() < 2) {
+            return -1;
+        }
+        int bestIdx = -1;
+        int bestLen = Integer.MAX_VALUE;
+        int bestLookScore = Integer.MIN_VALUE;
+        boolean bestStartsHit = false;
+        for (int otherIdx = 0; otherIdx < channels.size(); otherIdx++) {
+            if (otherIdx == channelIndex) {
+                continue;
+            }
+            int[] path = findShortestChannelPath(channelIndex, otherIdx, hitOctant);
+            if (path == null || path.length < 2) {
+                continue;
+            }
+            int lookScore = 0;
+            if (lookDir != null && lookDir != ForgeDirection.UNKNOWN) {
+                int startOct = path[0];
+                int endOct = path[path.length - 1];
+                int dx = (endOct & 1) - (startOct & 1);
+                int dy = ((endOct >>> 1) & 1) - ((startOct >>> 1) & 1);
+                int dz = ((endOct >>> 2) & 1) - ((startOct >>> 2) & 1);
+                lookScore = dx * lookDir.offsetX + dy * lookDir.offsetY + dz * lookDir.offsetZ;
+                if (NetworkConduitGeometry.flipOctantAlongAxis(startOct, lookDir) == path[1]) {
+                    lookScore += 2;
+                }
+            }
+            boolean startsHit = (path[0] == hitOctant);
+            if (bestIdx < 0 || path.length < bestLen
+                || (path.length == bestLen && lookScore > bestLookScore)
+                || (path.length == bestLen && lookScore == bestLookScore && startsHit && !bestStartsHit)) {
+                bestIdx = otherIdx;
+                bestLen = path.length;
+                bestLookScore = lookScore;
+                bestStartsHit = startsHit;
+            }
+        }
+        return bestIdx;
+    }
+
+    private int findMissingInternalEdgeInChannel(CableChannel ch, int preferredOctant, ForgeDirection lookDir) {
+        if (ch == null) {
+            return -1;
+        }
+        int octMask = ch.octantMask & 0xFF;
+        int edgeMask = ch.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK;
+        int bestEdge = -1;
+        int bestScore = Integer.MIN_VALUE;
+        for (int e = 0; e < NetworkConduitGeometry.NUM_INTERNAL_EDGES; e++) {
+            if ((edgeMask & (1 << e)) != 0) {
+                continue;
+            }
+            int a = NetworkConduitGeometry.internalEdgeOctantA(e);
+            int b = NetworkConduitGeometry.internalEdgeOctantB(e);
+            if ((octMask & (1 << a)) == 0 || (octMask & (1 << b)) == 0) {
+                continue;
+            }
+            int score = 0;
+            if (a == preferredOctant || b == preferredOctant) {
+                score += 4;
+                if (lookDir != null && lookDir != ForgeDirection.UNKNOWN
+                    && NetworkConduitGeometry.flipOctantAlongAxis(preferredOctant, lookDir) == ((a == preferredOctant)
+                        ? b
+                        : a)) {
+                    score += 4;
+                }
+            }
+            if (bestEdge < 0 || score > bestScore) {
+                bestEdge = e;
+                bestScore = score;
+            }
+        }
+        return bestEdge;
+    }
+
+    /** Read-only preview for Wire Cutter Shift+Right-Click at {@code (channelIndex, hitOctant, lookDir)}. */
+    public WireCutterPreview previewWireCutterShiftAction(int channelIndex, int hitOctant, ForgeDirection lookDir) {
+        CableChannel ch = getChannel(channelIndex);
+        if (ch == null) {
+            return WireCutterPreview.EMPTY;
+        }
+        int octMask = ch.octantMask & 0xFF;
+        int oct = hitOctant;
+        if (oct < 0 || (octMask & NetworkConduitGeometry.octantBit(oct)) == 0) {
+            oct = (octMask != 0) ? Integer.numberOfTrailingZeros(octMask) : -1;
+        }
+        if (oct < 0) {
+            return WireCutterPreview.EMPTY;
+        }
+        if (channels.size() >= 2) {
+            int siblingIdx = findNearestReachableSiblingIndex(channelIndex, oct, lookDir);
+            if (siblingIdx >= 0) {
+                List<NetworkConduitGeometry.Box> pathBoxes = previewConnectChannelsInSameBlock(
+                    channelIndex,
+                    siblingIdx,
+                    oct);
+                if (!pathBoxes.isEmpty()) {
+                    return new WireCutterPreview(WireCutterActionKind.CONNECT, pathBoxes);
+                }
+            }
+        }
+        int missingEdge = findMissingInternalEdgeInChannel(ch, oct, lookDir);
+        if (missingEdge >= 0) {
+            return new WireCutterPreview(
+                WireCutterActionKind.CONNECT,
+                Collections.singletonList(NetworkConduitGeometry.octantBridgeBox(missingEdge)));
+        }
+        if (lookDir != null && lookDir != ForgeDirection.UNKNOWN) {
+            return previewWireCutterToggleAtHit(channelIndex, oct, -1, lookDir);
+        }
+        return WireCutterPreview.EMPTY;
+    }
+
+    /**
+     * Wire Cutter Shift+Right-Click action: bridges &amp; merges the nearest reachable sibling
+     * channel in the same block (even diagonally opposite octants via BFS), or closes an open ring
+     * on a single channel, or toggles the connection along {@code lookDir}.
+     */
+    public WireCutterActionKind wireCutterShiftAction(int channelIndex, int hitOctant, ForgeDirection lookDir) {
+        CableChannel ch = getChannel(channelIndex);
+        if (ch == null) {
+            return WireCutterActionKind.NONE;
+        }
+        int octMask = ch.octantMask & 0xFF;
+        int oct = hitOctant;
+        if (oct < 0 || (octMask & NetworkConduitGeometry.octantBit(oct)) == 0) {
+            oct = (octMask != 0) ? Integer.numberOfTrailingZeros(octMask) : -1;
+        }
+        if (oct < 0) {
+            return WireCutterActionKind.NONE;
+        }
+        if (channels.size() >= 2) {
+            int siblingIdx = findNearestReachableSiblingIndex(channelIndex, oct, lookDir);
+            if (siblingIdx >= 0 && connectChannelsInSameBlock(channelIndex, siblingIdx, oct)) {
+                return WireCutterActionKind.CONNECT;
+            }
+        }
+        int missingEdge = findMissingInternalEdgeInChannel(ch, oct, lookDir);
+        if (missingEdge >= 0) {
+            ch.internalEdgeMask = (short) ((ch.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK)
+                | NetworkConduitGeometry.internalEdgeBit(missingEdge));
+            onTopologyMutated();
+            return WireCutterActionKind.CONNECT;
+        }
+        if (lookDir != null && lookDir != ForgeDirection.UNKNOWN) {
+            return wireCutterToggleAtHit(channelIndex, oct, -1, lookDir);
+        }
+        return WireCutterActionKind.NONE;
+    }
 
     /**
      * Checks whether {@link #addOrBendCable(ForgeDirection, int, byte)} will succeed without
@@ -796,7 +1915,8 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
                 return Collections.emptyList();
             }
             int mask = NetworkConduitGeometry.portBit(entryPort) | NetworkConduitGeometry.portBit(exitPort);
-            return NetworkConduitGeometry.buildCableChannelBoxes(mask, bit1 | bit2, jackMask);
+            int edgeBit = NetworkConduitGeometry.internalEdgeBit(NetworkConduitGeometry.internalEdgeId(o1, o2));
+            return NetworkConduitGeometry.buildCableChannelBoxes(mask, bit1 | bit2, edgeBit, jackMask);
         }
 
         CableChannel existing = findChannelForOctant(o1);
@@ -807,18 +1927,20 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
             }
             int simFaceMask = existing.facePortMask | entryBit;
             int simOctMask = existing.octantMask & 0xFF;
-            int trimPort = findUnusedStraightTailPort(simFaceMask, simOctMask, o1);
+            int simEdgeMask = existing.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK;
+            int trimPort = findUnusedStraightTailPort(simFaceMask, simOctMask, simEdgeMask, o1);
             if (trimPort >= 0) {
                 int otherOct = NetworkConduitGeometry.octantForPort(trimPort);
                 simFaceMask &= ~NetworkConduitGeometry.portBit(trimPort);
                 simOctMask &= ~NetworkConduitGeometry.octantBit(otherOct);
+                simEdgeMask = sanitizeInternalEdges(simOctMask, simEdgeMask);
             }
-            return NetworkConduitGeometry.buildCableChannelBoxes(simFaceMask, simOctMask, jackMask);
+            return NetworkConduitGeometry.buildCableChannelBoxes(simFaceMask, simOctMask, simEdgeMask, jackMask);
         }
 
         if ((occupied & bit1) == 0 && channels.size() < NetworkConduitGeometry.MAX_CABLE_CHANNELS) {
             return NetworkConduitGeometry
-                .buildCableChannelBoxes(NetworkConduitGeometry.portBit(entryPort), bit1, jackMask);
+                .buildCableChannelBoxes(NetworkConduitGeometry.portBit(entryPort), bit1, 0, jackMask);
         }
         return Collections.emptyList();
     }
@@ -919,19 +2041,28 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
     }
 
     private void tryTrimUnusedStraightTailAfterBend(CableChannel ch, int bentOctant) {
-        int trimPort = findUnusedStraightTailPort(ch.facePortMask, ch.octantMask & 0xFF, bentOctant);
+        int trimPort = findUnusedStraightTailPort(
+            ch.facePortMask,
+            ch.octantMask & 0xFF,
+            ch.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK,
+            bentOctant);
         if (trimPort < 0) {
             return;
         }
         int otherOct = NetworkConduitGeometry.octantForPort(trimPort);
         ch.facePortMask &= ~NetworkConduitGeometry.portBit(trimPort);
         ch.octantMask = (byte) ((ch.octantMask & 0xFF) & ~NetworkConduitGeometry.octantBit(otherOct));
+        ch.internalEdgeMask = (short) sanitizeInternalEdges(ch.octantMask & 0xFF, ch.internalEdgeMask);
     }
 
-    private int findUnusedStraightTailPort(int facePortMask, int octMask, int bentOctant) {
-        if (Integer.bitCount(octMask) != 2 || Integer.bitCount(facePortMask) != 3) {
+    private int findUnusedStraightTailPort(int facePortMask, int octMask, int edgeMask, int bentOctant) {
+        if (Integer.bitCount(octMask) != 2 || Integer.bitCount(edgeMask) != 1 || Integer.bitCount(facePortMask) != 3) {
             return -1;
         }
+        return findUnusedTailPortOnOtherOctant(facePortMask, octMask, bentOctant);
+    }
+
+    private int findUnusedTailPortOnOtherOctant(int facePortMask, int octMask, int bentOctant) {
         int otherOct = Integer.numberOfTrailingZeros(octMask & ~NetworkConduitGeometry.octantBit(bentOctant));
         // Find ports in ch belonging to otherOct.
         int otherPorts = 0;
@@ -1010,12 +2141,14 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
         }
         int nextFaceMask = (int) (nextState & 0x00FF_FFFFL);
         int nextOctMask = (int) ((nextState >>> 24) & 0xFFL);
-        return NetworkConduitGeometry.buildCableChannelBoxes(nextFaceMask, nextOctMask, getJackPortMask());
+        int nextEdgeMask = (int) ((nextState >>> 32) & 0x0FFFL);
+        return NetworkConduitGeometry
+            .buildCableChannelBoxes(nextFaceMask, nextOctMask, nextEdgeMask, getJackPortMask());
     }
 
     /**
      * Toggles a cable arm on {@code face} for {@code channelIndex} (used by Shift+Right-Click with
-     * bare hand to disconnect/reconnect arms or Shift+Right-Click with a Patch Cable to bend).
+     * bare hand to disconnect/reconnect arms).
      */
     public boolean toggleCableArm(int channelIndex, ForgeDirection face, int preferredOctant) {
         long nextState = computeToggledCableState(channelIndex, face, preferredOctant);
@@ -1025,6 +2158,7 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
         CableChannel ch = getChannel(channelIndex);
         ch.facePortMask = (int) (nextState & 0x00FF_FFFFL);
         ch.octantMask = (byte) ((nextState >>> 24) & 0xFFL);
+        ch.internalEdgeMask = (short) ((nextState >>> 32) & 0x0FFFL);
         onTopologyMutated();
         return true;
     }
@@ -1036,6 +2170,7 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
         }
         int octMask = ch.octantMask & 0xFF;
         int faceMask = ch.facePortMask & 0x00FF_FFFF;
+        int edgeMask = ch.internalEdgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK;
         int oct = preferredOctant;
         if (oct < 0 || (octMask & NetworkConduitGeometry.octantBit(oct)) == 0) {
             oct = findBestOctantForFace(ch, face);
@@ -1054,6 +2189,7 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
                 return -1L;
             }
             octMask |= nextBit;
+            edgeMask |= NetworkConduitGeometry.internalEdgeBit(NetworkConduitGeometry.internalEdgeId(oct, nextOct));
             port = NetworkConduitGeometry.portForOctantOnFace(nextOct, face);
             if (port < 0) {
                 return -1L;
@@ -1063,16 +2199,96 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
             int portBit = NetworkConduitGeometry.portBit(port);
             if ((faceMask & portBit) != 0) {
                 faceMask &= ~portBit;
-                octMask = prunePortlessLeafOctants(faceMask, octMask);
+                octMask = prunePortlessLeafOctants(faceMask, octMask, edgeMask);
+                edgeMask = sanitizeInternalEdges(octMask, edgeMask);
             } else {
                 faceMask |= portBit;
             }
         }
-        return (((long) (octMask & 0xFF)) << 24) | (faceMask & 0x00FF_FFFFL);
+        return (((long) (edgeMask & 0x0FFF)) << 32) | (((long) (octMask & 0xFF)) << 24) | (faceMask & 0x00FF_FFFFL);
     }
 
-    private static int prunePortlessLeafOctants(int faceMask, int octMask) {
+    private static int sanitizeInternalEdges(int octantMask, int edgeMask) {
+        int effOcts = octantMask & 0xFF;
+        int effEdges = edgeMask & NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK;
+        int valid = 0;
+        for (int e = 0; e < NetworkConduitGeometry.NUM_INTERNAL_EDGES; e++) {
+            int bit = 1 << e;
+            if ((effEdges & bit) != 0) {
+                int a = NetworkConduitGeometry.internalEdgeOctantA(e);
+                int b = NetworkConduitGeometry.internalEdgeOctantB(e);
+                if ((effOcts & (1 << a)) != 0 && (effOcts & (1 << b)) != 0) {
+                    valid |= bit;
+                }
+            }
+        }
+        return valid;
+    }
+
+    private static int octantEdgeDegree(int octMask, int edgeMask, int octant) {
+        int deg = 0;
+        for (int bit = 1; bit <= 4; bit <<= 1) {
+            int nb = octant ^ bit;
+            if ((octMask & (1 << nb)) != 0) {
+                int e = NetworkConduitGeometry.internalEdgeId(octant, nb);
+                if (e >= 0 && (edgeMask & (1 << e)) != 0) {
+                    deg++;
+                }
+            }
+        }
+        return deg;
+    }
+
+    private static List<Integer> findConnectedComponents(int octantMask, int internalEdgeMask) {
+        List<Integer> components = new ArrayList<Integer>(2);
+        int remaining = octantMask & 0xFF;
+        int effEdges = sanitizeInternalEdges(remaining, internalEdgeMask);
+        int[] queue = new int[NetworkConduitGeometry.NUM_OCTANTS];
+        while (remaining != 0) {
+            int seed = Integer.numberOfTrailingZeros(remaining);
+            int comp = 1 << seed;
+            remaining &= ~comp;
+            int head = 0;
+            int tail = 0;
+            queue[tail++] = seed;
+            while (head < tail) {
+                int cur = queue[head++];
+                for (int bit = 1; bit <= 4; bit <<= 1) {
+                    int nb = cur ^ bit;
+                    int nbBit = 1 << nb;
+                    if ((remaining & nbBit) == 0) {
+                        continue;
+                    }
+                    int e = NetworkConduitGeometry.internalEdgeId(cur, nb);
+                    if (e >= 0 && (effEdges & (1 << e)) != 0) {
+                        comp |= nbBit;
+                        remaining &= ~nbBit;
+                        queue[tail++] = nb;
+                    }
+                }
+            }
+            components.add(Integer.valueOf(comp));
+        }
+        return components;
+    }
+
+    private static int filterPortsForOctants(int facePortMask, int octantMask) {
+        int result = 0;
+        for (int p = 0; p < NetworkConduitGeometry.NUM_PORTS; p++) {
+            int bit = 1 << p;
+            if ((facePortMask & bit) != 0) {
+                int o = NetworkConduitGeometry.octantForPort(p);
+                if ((octantMask & (1 << o)) != 0) {
+                    result |= bit;
+                }
+            }
+        }
+        return result;
+    }
+
+    private static int prunePortlessLeafOctants(int faceMask, int octMask, int edgeMask) {
         int cur = octMask & 0xFF;
+        int curEdges = sanitizeInternalEdges(cur, edgeMask);
         boolean changed = true;
         while (changed && Integer.bitCount(cur) > 1) {
             changed = false;
@@ -1081,18 +2297,9 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
                 if ((cur & bit) == 0 || octantHasAnyPort(faceMask, o)) {
                     continue;
                 }
-                int deg = 0;
-                if ((cur & (1 << (o ^ 1))) != 0) {
-                    deg++;
-                }
-                if ((cur & (1 << (o ^ 2))) != 0) {
-                    deg++;
-                }
-                if ((cur & (1 << (o ^ 4))) != 0) {
-                    deg++;
-                }
-                if (deg <= 1) {
+                if (octantEdgeDegree(cur, curEdges, o) <= 1) {
                     cur &= ~bit;
+                    curEdges = sanitizeInternalEdges(cur, curEdges);
                     changed = true;
                     if (Integer.bitCount(cur) <= 1) {
                         break;
@@ -1292,7 +2499,7 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
                 Iterable<Node> curNeighbors = owned.neighbors();
                 if (curNeighbors != null) {
                     for (Node cur : curNeighbors) {
-                        if (cur != null && !targets.contains(cur)) {
+                        if (cur != null && !targets.contains(cur) && (worldObj != null || desired.containsKey(cur))) {
                             if (toDisconnect == null) {
                                 toDisconnect = new ArrayList<Node>(2);
                             }
@@ -1433,7 +2640,9 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
         }
         for (int i = 0; i < channels.size(); i++) {
             CableChannel ch = channels.get(i);
-            all.addAll(NetworkConduitGeometry.buildCableChannelBoxes(ch.facePortMask, ch.octantMask, jackMask));
+            all.addAll(
+                NetworkConduitGeometry
+                    .buildCableChannelBoxes(ch.facePortMask, ch.octantMask, ch.internalEdgeMask, jackMask));
         }
         return all;
     }
@@ -1452,12 +2661,15 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
         if (ch == null) {
             return Collections.emptyList();
         }
-        return NetworkConduitGeometry.buildCableChannelBoxes(ch.facePortMask, ch.octantMask, getJackPortMask());
+        return NetworkConduitGeometry
+            .buildCableChannelBoxes(ch.facePortMask, ch.octantMask, ch.internalEdgeMask, getJackPortMask());
     }
 
     /**
      * Raytraces a block-local ray {@code (sx, sy, sz) -> (ex, ey, ez)} against every individual
-     * {@link JackPort} and {@link CableChannel} segment, returning the closest hit or {@code null}.
+     * {@link JackPort} and {@link CableChannel} arm, hub, and internal bridge, returning the
+     * closest hit (carrying exact {@code hitPortId}, {@code hitOctant}, and {@code hitEdgeId}) or
+     * {@code null}.
      */
     public NetworkConduitGeometry.SubPartHit raytrace(double sx, double sy, double sz, double ex, double ey,
         double ez) {
@@ -1471,11 +2683,13 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
             }
             NetworkConduitGeometry.Box box = NetworkConduitGeometry.jackBox(p);
             NetworkConduitGeometry.RayHit hit = NetworkConduitGeometry.raytraceBox(box, sx, sy, sz, ex, ey, ez);
-            if (hit != null && (best == null || hit.t < best.t)) {
+            if (hit != null && (best == null || hit.t < best.t - 1.0e-9)) {
                 best = new NetworkConduitGeometry.SubPartHit(
                     NetworkConduitGeometry.PartType.JACK,
                     p,
                     p,
+                    NetworkConduitGeometry.octantForPort(p),
+                    -1,
                     box,
                     hit.sideHit,
                     hit.hitX,
@@ -1485,20 +2699,73 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
             }
         }
 
-        // 2. Test all CableChannels (each hub, bridge, and arm individually so hitPortId is accurate).
+        // 2. Test all CableChannels (each face arm, hub, and internal bridge individually).
         for (int i = 0; i < channels.size(); i++) {
             CableChannel ch = channels.get(i);
-            List<NetworkConduitGeometry.Box> boxes = NetworkConduitGeometry
-                .buildCableChannelBoxes(ch.facePortMask, ch.octantMask, jackMask);
-            for (int bIdx = 0; bIdx < boxes.size(); bIdx++) {
-                NetworkConduitGeometry.Box box = boxes.get(bIdx);
+            int effOcts = ch.octantMask & 0xFF;
+            int effEdges = sanitizeInternalEdges(effOcts, ch.internalEdgeMask);
+
+            for (int p = 0; p < NetworkConduitGeometry.NUM_PORTS; p++) {
+                int pBit = 1 << p;
+                if ((ch.facePortMask & pBit) == 0) {
+                    continue;
+                }
+                NetworkConduitGeometry.Box box = NetworkConduitGeometry.cableArmBox(p, (jackMask & pBit) != 0);
                 NetworkConduitGeometry.RayHit hit = NetworkConduitGeometry.raytraceBox(box, sx, sy, sz, ex, ey, ez);
-                if (hit != null && (best == null || hit.t < best.t)) {
-                    int hitPort = resolvePortNearHit(ch, hit.sideHit, hit.hitX, hit.hitY, hit.hitZ);
+                if (hit != null && (best == null || hit.t < best.t - 1.0e-9)) {
                     best = new NetworkConduitGeometry.SubPartHit(
                         NetworkConduitGeometry.PartType.CABLE,
                         i,
-                        hitPort,
+                        p,
+                        NetworkConduitGeometry.octantForPort(p),
+                        -1,
+                        box,
+                        hit.sideHit,
+                        hit.hitX,
+                        hit.hitY,
+                        hit.hitZ,
+                        hit.t);
+                }
+            }
+
+            for (int o = 0; o < NetworkConduitGeometry.NUM_OCTANTS; o++) {
+                if ((effOcts & (1 << o)) == 0) {
+                    continue;
+                }
+                NetworkConduitGeometry.Box box = NetworkConduitGeometry.octantHubBox(o);
+                NetworkConduitGeometry.RayHit hit = NetworkConduitGeometry.raytraceBox(box, sx, sy, sz, ex, ey, ez);
+                if (hit != null && (best == null || hit.t < best.t - 1.0e-9)) {
+                    best = new NetworkConduitGeometry.SubPartHit(
+                        NetworkConduitGeometry.PartType.CABLE,
+                        i,
+                        -1,
+                        o,
+                        -1,
+                        box,
+                        hit.sideHit,
+                        hit.hitX,
+                        hit.hitY,
+                        hit.hitZ,
+                        hit.t);
+                }
+            }
+
+            for (int e = 0; e < NetworkConduitGeometry.NUM_INTERNAL_EDGES; e++) {
+                if ((effEdges & (1 << e)) == 0) {
+                    continue;
+                }
+                NetworkConduitGeometry.Box box = NetworkConduitGeometry.octantBridgeBox(e);
+                NetworkConduitGeometry.RayHit hit = NetworkConduitGeometry.raytraceBox(box, sx, sy, sz, ex, ey, ez);
+                if (hit != null && (best == null || hit.t < best.t - 1.0e-9)) {
+                    int octA = NetworkConduitGeometry.internalEdgeOctantA(e);
+                    int octB = NetworkConduitGeometry.internalEdgeOctantB(e);
+                    int hitOct = nearestEndpointOctant(octA, octB, hit.hitX, hit.hitY, hit.hitZ);
+                    best = new NetworkConduitGeometry.SubPartHit(
+                        NetworkConduitGeometry.PartType.CABLE,
+                        i,
+                        -1,
+                        hitOct,
+                        e,
                         box,
                         hit.sideHit,
                         hit.hitX,
@@ -1534,6 +2801,8 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
                     NetworkConduitGeometry.PartType.JACK,
                     p,
                     p,
+                    NetworkConduitGeometry.octantForPort(p),
+                    -1,
                     box,
                     side,
                     hitX,
@@ -1545,18 +2814,73 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
 
         for (int i = 0; i < channels.size(); i++) {
             CableChannel ch = channels.get(i);
-            List<NetworkConduitGeometry.Box> boxes = NetworkConduitGeometry
-                .buildCableChannelBoxes(ch.facePortMask, ch.octantMask, jackMask);
-            for (int bIdx = 0; bIdx < boxes.size(); bIdx++) {
-                NetworkConduitGeometry.Box box = boxes.get(bIdx);
+            int effOcts = ch.octantMask & 0xFF;
+            int effEdges = sanitizeInternalEdges(effOcts, ch.internalEdgeMask);
+
+            for (int p = 0; p < NetworkConduitGeometry.NUM_PORTS; p++) {
+                int pBit = 1 << p;
+                if ((ch.facePortMask & pBit) == 0) {
+                    continue;
+                }
+                NetworkConduitGeometry.Box box = NetworkConduitGeometry.cableArmBox(p, (jackMask & pBit) != 0);
                 double d2 = distSqPointToBox(hitX, hitY, hitZ, box);
                 if (d2 <= maxDistSq && d2 < bestDistSq) {
                     bestDistSq = d2;
-                    int hitPort = resolvePortNearHit(ch, side, hitX, hitY, hitZ);
                     best = new NetworkConduitGeometry.SubPartHit(
                         NetworkConduitGeometry.PartType.CABLE,
                         i,
-                        hitPort,
+                        p,
+                        NetworkConduitGeometry.octantForPort(p),
+                        -1,
+                        box,
+                        side,
+                        hitX,
+                        hitY,
+                        hitZ,
+                        0.0);
+                }
+            }
+
+            for (int o = 0; o < NetworkConduitGeometry.NUM_OCTANTS; o++) {
+                if ((effOcts & (1 << o)) == 0) {
+                    continue;
+                }
+                NetworkConduitGeometry.Box box = NetworkConduitGeometry.octantHubBox(o);
+                double d2 = distSqPointToBox(hitX, hitY, hitZ, box);
+                if (d2 <= maxDistSq && d2 < bestDistSq) {
+                    bestDistSq = d2;
+                    best = new NetworkConduitGeometry.SubPartHit(
+                        NetworkConduitGeometry.PartType.CABLE,
+                        i,
+                        -1,
+                        o,
+                        -1,
+                        box,
+                        side,
+                        hitX,
+                        hitY,
+                        hitZ,
+                        0.0);
+                }
+            }
+
+            for (int e = 0; e < NetworkConduitGeometry.NUM_INTERNAL_EDGES; e++) {
+                if ((effEdges & (1 << e)) == 0) {
+                    continue;
+                }
+                NetworkConduitGeometry.Box box = NetworkConduitGeometry.octantBridgeBox(e);
+                double d2 = distSqPointToBox(hitX, hitY, hitZ, box);
+                if (d2 <= maxDistSq && d2 < bestDistSq) {
+                    bestDistSq = d2;
+                    int octA = NetworkConduitGeometry.internalEdgeOctantA(e);
+                    int octB = NetworkConduitGeometry.internalEdgeOctantB(e);
+                    int hitOct = nearestEndpointOctant(octA, octB, hitX, hitY, hitZ);
+                    best = new NetworkConduitGeometry.SubPartHit(
+                        NetworkConduitGeometry.PartType.CABLE,
+                        i,
+                        -1,
+                        hitOct,
+                        e,
                         box,
                         side,
                         hitX,
@@ -1569,30 +2893,27 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
         return best;
     }
 
+    private static int nearestEndpointOctant(int octA, int octB, double hx, double hy, double hz) {
+        int pOct = NetworkConduitGeometry.octantForPoint(hx, hy, hz);
+        if (pOct == octA || pOct == octB) {
+            return pOct;
+        }
+        double dAx = hx - NetworkConduitGeometry.octantCenterX(octA);
+        double dAy = hy - NetworkConduitGeometry.octantCenterY(octA);
+        double dAz = hz - NetworkConduitGeometry.octantCenterZ(octA);
+        double dBx = hx - NetworkConduitGeometry.octantCenterX(octB);
+        double dBy = hy - NetworkConduitGeometry.octantCenterY(octB);
+        double dBz = hz - NetworkConduitGeometry.octantCenterZ(octB);
+        double distA = dAx * dAx + dAy * dAy + dAz * dAz;
+        double distB = dBx * dBx + dBy * dBy + dBz * dBz;
+        return (distA <= distB) ? octA : octB;
+    }
+
     private static double distSqPointToBox(double px, double py, double pz, NetworkConduitGeometry.Box b) {
         double dx = (px < b.minX) ? (b.minX - px) : ((px > b.maxX) ? (px - b.maxX) : 0.0);
         double dy = (py < b.minY) ? (b.minY - py) : ((py > b.maxY) ? (py - b.maxY) : 0.0);
         double dz = (pz < b.minZ) ? (b.minZ - pz) : ((pz > b.maxZ) ? (pz - b.maxZ) : 0.0);
         return dx * dx + dy * dy + dz * dz;
-    }
-
-    private static int resolvePortNearHit(CableChannel ch, int sideHit, double hx, double hy, double hz) {
-        ForgeDirection face = ForgeDirection.getOrientation(sideHit);
-        if (face != ForgeDirection.UNKNOWN) {
-            int q = NetworkConduitGeometry.quadrantForFace(face, hx, hy, hz);
-            int candidate = NetworkConduitGeometry.portId(face, q);
-            if ((ch.facePortMask & NetworkConduitGeometry.portBit(candidate)) != 0) {
-                return candidate;
-            }
-        }
-        int oct = ((hx >= 0.5) ? 1 : 0) | ((hy >= 0.5) ? 2 : 0) | ((hz >= 0.5) ? 4 : 0);
-        if (face != ForgeDirection.UNKNOWN) {
-            int octPort = NetworkConduitGeometry.portForOctantOnFace(oct, face);
-            if (octPort >= 0 && (ch.facePortMask & NetworkConduitGeometry.portBit(octPort)) != 0) {
-                return octPort;
-            }
-        }
-        return -1;
     }
 
     // -------------------------------------------------------------------------

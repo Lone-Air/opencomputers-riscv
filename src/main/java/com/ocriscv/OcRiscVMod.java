@@ -37,6 +37,7 @@ import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.net.BlockNetworkConduit;
 import com.ocriscv.net.ItemNetworkCable;
 import com.ocriscv.net.ItemNetworkJack;
+import com.ocriscv.net.ItemWireCutter;
 import com.ocriscv.net.TileEntityNetworkConduit;
 import com.ocriscv.oc.DriverOcBridgeCard;
 import com.ocriscv.oc.ItemOcBridgeCard;
@@ -137,6 +138,7 @@ public class OcRiscVMod {
     public static ItemOcBridgeCard itemOcBridgeCard;
     public static ItemNetworkCable itemNetworkCable;
     public static ItemNetworkJack itemNetworkJack;
+    public static ItemWireCutter itemWireCutter;
     public static ItemSoundCard itemSoundCard;
     public static ItemHeadphones itemHeadphones;
     public static ItemHeadphones itemHeadset;
@@ -296,6 +298,9 @@ public class OcRiscVMod {
 
         itemNetworkJack = new ItemNetworkJack();
         GameRegistry.registerItem(itemNetworkJack, ItemNetworkJack.REGISTRY_NAME);
+
+        itemWireCutter = new ItemWireCutter();
+        GameRegistry.registerItem(itemWireCutter, ItemWireCutter.REGISTRY_NAME);
 
         itemSoundCard = new ItemSoundCard();
         GameRegistry.registerItem(itemSoundCard, ItemSoundCard.REGISTRY_NAME);
@@ -981,6 +986,19 @@ public class OcRiscVMod {
             ocCable,
             'T',
             jackChip);
+
+        // Precision Wire Cutter (ocriscv:wire_cutter)
+        GameRegistry.addShapedRecipe(
+            new ItemStack(itemWireCutter),
+            " I ",
+            "ISI",
+            " R ",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'S',
+            net.minecraft.init.Items.shears,
+            'R',
+            net.minecraft.init.Items.redstone);
 
         // Full-Duplex Virtual Audio Subsystem: Sound Card (T2), Speaker, Microphone, Headphones, Headset
         GameRegistry.addShapedRecipe(

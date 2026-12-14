@@ -32,8 +32,22 @@ public final class NetworkConduitGeometry {
     public static final int QUADRANTS_PER_FACE = 4;
     public static final int NUM_PORTS = NUM_FACES * QUADRANTS_PER_FACE; // 24
     public static final int NUM_OCTANTS = 8;
+    public static final int NUM_INTERNAL_EDGES = 12;
+    public static final int ALL_INTERNAL_EDGES_MASK = 0x0FFF;
     public static final int MAX_CABLE_CHANNELS = 8;
     public static final int MAX_JACK_PORTS = NUM_PORTS;
+
+    /** Cosine threshold (~36.9 deg from axis) distinguishing steep perpendicular look from angled look. */
+    public static final double STEEP_LOOK_COS_THRESHOLD = 0.80;
+
+    /**
+     * Canonical 12 internal edges connecting adjacent octants in the 2x2x2 cube:
+     * X-edges (0..3): (0,1), (2,3), (4,5), (6,7);
+     * Y-edges (4..7): (0,2), (1,3), (4,6), (5,7);
+     * Z-edges (8..11): (0,4), (1,5), (2,6), (3,7).
+     */
+    private static final int[] INTERNAL_EDGE_OCT_A = new int[] { 0, 2, 4, 6, 0, 1, 4, 5, 0, 1, 2, 3 };
+    private static final int[] INTERNAL_EDGE_OCT_B = new int[] { 1, 3, 5, 7, 2, 3, 6, 7, 4, 5, 6, 7 };
 
     /** Default Patch Cable color index (4 = classic Ethernet Blue matching vanilla lapis/blue dye). */
     public static final byte DEFAULT_CABLE_COLOR = 4;
@@ -166,6 +180,10 @@ public final class NetworkConduitGeometry {
         public final int index;
         /** Specific {@code portId (0..23)} hit if applicable, or {@code -1} for an internal hub/bridge. */
         public final int hitPortId;
+        /** Specific octant ({@code 0..7}) hit or nearest endpoint octant, or {@code -1} if unavailable. */
+        public final int hitOctant;
+        /** Specific canonical internal bridge edge ({@code 0..11}) hit by the ray, or {@code -1} otherwise. */
+        public final int hitEdgeId;
         public final Box box;
         public final int sideHit;
         public final double hitX;
@@ -175,9 +193,28 @@ public final class NetworkConduitGeometry {
 
         public SubPartHit(PartType type, int index, int hitPortId, Box box, int sideHit, double hitX, double hitY,
             double hitZ, double t) {
+            this(
+                type,
+                index,
+                hitPortId,
+                (type == PartType.JACK && index >= 0 && index < NUM_PORTS) ? octantForPort(index)
+                    : octantForPoint(hitX, hitY, hitZ),
+                -1,
+                box,
+                sideHit,
+                hitX,
+                hitY,
+                hitZ,
+                t);
+        }
+
+        public SubPartHit(PartType type, int index, int hitPortId, int hitOctant, int hitEdgeId, Box box, int sideHit,
+            double hitX, double hitY, double hitZ, double t) {
             this.type = type;
             this.index = index;
             this.hitPortId = hitPortId;
+            this.hitOctant = hitOctant;
+            this.hitEdgeId = hitEdgeId;
             this.box = box;
             this.sideHit = sideHit;
             this.hitX = hitX;
@@ -187,15 +224,22 @@ public final class NetworkConduitGeometry {
         }
 
         public int encodeSubHit() {
-            return NetworkConduitGeometry.encodeSubHit(type, index, hitPortId);
+            return NetworkConduitGeometry.encodeSubHit(type, index, hitPortId, hitOctant, hitEdgeId);
         }
     }
 
     /** Encodes sub-part identity into Minecraft's {@code MovingObjectPosition.subHit} integer. */
     public static int encodeSubHit(PartType type, int index, int hitPortId) {
+        return encodeSubHit(type, index, hitPortId, -1, -1);
+    }
+
+    /** Encodes sub-part identity including {@code hitOctant (0..7)} and {@code hitEdgeId (0..11)} into {@code subHit}. */
+    public static int encodeSubHit(PartType type, int index, int hitPortId, int hitOctant, int hitEdgeId) {
         int typeBit = (type == PartType.CABLE) ? SUBHIT_TYPE_CABLE : SUBHIT_TYPE_JACK;
         int portEnc = (hitPortId >= 0 && hitPortId < NUM_PORTS) ? (hitPortId + 1) : 0;
-        return (portEnc << 8) | ((typeBit & 1) << 6) | (index & 0x3F);
+        int octEnc = (hitOctant >= 0 && hitOctant < NUM_OCTANTS) ? (hitOctant + 1) : 0;
+        int edgeEnc = (hitEdgeId >= 0 && hitEdgeId < NUM_INTERNAL_EDGES) ? (hitEdgeId + 1) : 0;
+        return (edgeEnc << 20) | (octEnc << 16) | (portEnc << 8) | ((typeBit & 1) << 6) | (index & 0x3F);
     }
 
     public static PartType decodePartType(int subHit) {
@@ -209,6 +253,16 @@ public final class NetworkConduitGeometry {
     public static int decodeHitPortId(int subHit) {
         int portEnc = (subHit >>> 8) & 0xFF;
         return (portEnc > 0 && portEnc <= NUM_PORTS) ? (portEnc - 1) : -1;
+    }
+
+    public static int decodeHitOctant(int subHit) {
+        int octEnc = (subHit >>> 16) & 0x0F;
+        return (octEnc > 0 && octEnc <= NUM_OCTANTS) ? (octEnc - 1) : -1;
+    }
+
+    public static int decodeHitEdgeId(int subHit) {
+        int edgeEnc = (subHit >>> 20) & 0x0F;
+        return (edgeEnc > 0 && edgeEnc <= NUM_INTERNAL_EDGES) ? (edgeEnc - 1) : -1;
     }
 
     /** Returns the RGB color for a cable dye index ({@code 0..15}). */
@@ -419,8 +473,226 @@ public final class NetworkConduitGeometry {
 
     /** Returns whether {@code octantA} and {@code octantB} share a face (Hamming distance == 1). */
     public static boolean areOctantsAdjacent(int octantA, int octantB) {
+        if (octantA < 0 || octantA >= NUM_OCTANTS || octantB < 0 || octantB >= NUM_OCTANTS) {
+            return false;
+        }
         int diff = octantA ^ octantB;
         return diff == 1 || diff == 2 || diff == 4;
+    }
+
+    /**
+     * Returns the canonical internal edge ID ({@code 0..11}) connecting two adjacent octants, or
+     * {@code -1} if {@code octA} and {@code octB} are invalid or not adjacent.
+     */
+    public static int internalEdgeId(int octA, int octB) {
+        if (octA < 0 || octA >= NUM_OCTANTS || octB < 0 || octB >= NUM_OCTANTS || octA == octB) {
+            return -1;
+        }
+        int low = Math.min(octA, octB);
+        int high = Math.max(octA, octB);
+        int diff = low ^ high;
+        if (diff == 1) {
+            // X-edges 0..3: low in {0, 2, 4, 6} -> low >>> 1 in {0, 1, 2, 3}
+            return low >>> 1;
+        }
+        if (diff == 2) {
+            // Y-edges 4..7: low in {0, 1, 4, 5} -> 4 + ox + 2*oz
+            return 4 + (low & 1) + ((low >>> 1) & 2);
+        }
+        if (diff == 4) {
+            // Z-edges 8..11: low in {0, 1, 2, 3} -> 8 + low
+            return 8 + low;
+        }
+        return -1;
+    }
+
+    /** Returns the lower endpoint octant ({@code 0..7}) of canonical internal edge {@code edgeId (0..11)}, or {@code -1}. */
+    public static int internalEdgeOctantA(int edgeId) {
+        if (edgeId < 0 || edgeId >= NUM_INTERNAL_EDGES) {
+            return -1;
+        }
+        return INTERNAL_EDGE_OCT_A[edgeId];
+    }
+
+    /** Returns the upper endpoint octant ({@code 0..7}) of canonical internal edge {@code edgeId (0..11)}, or {@code -1}. */
+    public static int internalEdgeOctantB(int edgeId) {
+        if (edgeId < 0 || edgeId >= NUM_INTERNAL_EDGES) {
+            return -1;
+        }
+        return INTERNAL_EDGE_OCT_B[edgeId];
+    }
+
+    /** Returns the 12-bit mask bit for canonical internal edge {@code edgeId (0..11)}, or {@code 0}. */
+    public static int internalEdgeBit(int edgeId) {
+        return (edgeId >= 0 && edgeId < NUM_INTERNAL_EDGES) ? (1 << edgeId) : 0;
+    }
+
+    /**
+     * Computes the default induced internal edge mask (all adjacent pairs within {@code octantMask})
+     * for backward-compatible loading of legacy v0.22.0/v0.22.1 NBT lacking {@code edgeMask}.
+     */
+    public static int defaultInternalEdgesForOctants(int octantMask) {
+        int eff = octantMask & 0xFF;
+        int edges = 0;
+        for (int e = 0; e < NUM_INTERNAL_EDGES; e++) {
+            int aBit = 1 << INTERNAL_EDGE_OCT_A[e];
+            int bBit = 1 << INTERNAL_EDGE_OCT_B[e];
+            if ((eff & aBit) != 0 && (eff & bBit) != 0) {
+                edges |= (1 << e);
+            }
+        }
+        return edges;
+    }
+
+    /**
+     * Returns the outward block face of {@code fromOct} facing directly away from its adjacent
+     * octant {@code awayFromOct}, or {@link ForgeDirection#UNKNOWN} if not adjacent.
+     */
+    public static ForgeDirection faceAwayFromAdjacentOctant(int fromOct, int awayFromOct) {
+        if (!areOctantsAdjacent(fromOct, awayFromOct)) {
+            return ForgeDirection.UNKNOWN;
+        }
+        int diff = fromOct ^ awayFromOct;
+        if (diff == 1) {
+            return ((fromOct & 1) == 0) ? ForgeDirection.WEST : ForgeDirection.EAST;
+        }
+        if (diff == 2) {
+            return ((fromOct & 2) == 0) ? ForgeDirection.DOWN : ForgeDirection.UP;
+        }
+        return ((fromOct & 4) == 0) ? ForgeDirection.NORTH : ForgeDirection.SOUTH;
+    }
+
+    /**
+     * BFS through the 2x2x2 octant cube from {@code startOct} to {@code targetOct} avoiding any
+     * octant whose bit is set in {@code blockedOctants}. Returns the ordered octant path
+     * {@code [startOct, ..., targetOct]}, or {@code null} if unreachable or invalid.
+     */
+    public static int[] findShortestFreeOctantPath(int startOct, int targetOct, int blockedOctants) {
+        if (startOct < 0 || startOct >= NUM_OCTANTS || targetOct < 0 || targetOct >= NUM_OCTANTS) {
+            return null;
+        }
+        if ((blockedOctants & (1 << startOct)) != 0 || (blockedOctants & (1 << targetOct)) != 0) {
+            return null;
+        }
+        if (startOct == targetOct) {
+            return new int[] { startOct };
+        }
+        int[] queue = new int[NUM_OCTANTS];
+        int[] parent = new int[NUM_OCTANTS];
+        for (int i = 0; i < NUM_OCTANTS; i++) {
+            parent[i] = -1;
+        }
+        int head = 0;
+        int tail = 0;
+        int visited = 1 << startOct;
+        queue[tail++] = startOct;
+
+        while (head < tail) {
+            int cur = queue[head++];
+            for (int bit = 1; bit <= 4; bit <<= 1) {
+                int next = cur ^ bit;
+                int nextMask = 1 << next;
+                if ((visited & nextMask) != 0 || (blockedOctants & nextMask) != 0) {
+                    continue;
+                }
+                parent[next] = cur;
+                if (next == targetOct) {
+                    // Reconstruct path length and ordered array startOct -> ... -> targetOct.
+                    int len = 1;
+                    int p = targetOct;
+                    while (p != startOct) {
+                        p = parent[p];
+                        len++;
+                    }
+                    int[] path = new int[len];
+                    p = targetOct;
+                    for (int idx = len - 1; idx >= 0; idx--) {
+                        path[idx] = p;
+                        p = parent[p];
+                    }
+                    return path;
+                }
+                visited |= nextMask;
+                queue[tail++] = next;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Returns the dominant cardinal {@link ForgeDirection} aligned with look vector
+     * {@code (lookX, lookY, lookZ)} using deterministic horizontal-preferring tie-breaking (X, Z, Y).
+     */
+    public static ForgeDirection dominantLookDirection(double lookX, double lookY, double lookZ) {
+        double ax = Math.abs(lookX);
+        double ay = Math.abs(lookY);
+        double az = Math.abs(lookZ);
+        if (ax >= ay && ax >= az) {
+            return (lookX >= 0.0) ? ForgeDirection.EAST : ForgeDirection.WEST;
+        }
+        if (az >= ay) {
+            return (lookZ >= 0.0) ? ForgeDirection.SOUTH : ForgeDirection.NORTH;
+        }
+        return (lookY >= 0.0) ? ForgeDirection.UP : ForgeDirection.DOWN;
+    }
+
+    /**
+     * Projects look vector {@code (lookX, lookY, lookZ)} onto the plane perpendicular to
+     * {@code axisFace} and returns the dominant perpendicular cardinal {@link ForgeDirection} with
+     * deterministic horizontal-preferring tie-breaking.
+     */
+    public static ForgeDirection dominantPerpendicularDirection(double lookX, double lookY, double lookZ,
+        ForgeDirection axisFace) {
+        if (axisFace == null || axisFace == ForgeDirection.UNKNOWN) {
+            return dominantLookDirection(lookX, lookY, lookZ);
+        }
+        switch (axisFace) {
+            case DOWN:
+            case UP: {
+                double ax = Math.abs(lookX);
+                double az = Math.abs(lookZ);
+                if (ax >= az) {
+                    return (lookX >= 0.0) ? ForgeDirection.EAST : ForgeDirection.WEST;
+                }
+                return (lookZ >= 0.0) ? ForgeDirection.SOUTH : ForgeDirection.NORTH;
+            }
+            case WEST:
+            case EAST: {
+                double az = Math.abs(lookZ);
+                double ay = Math.abs(lookY);
+                if (az >= ay) {
+                    return (lookZ >= 0.0) ? ForgeDirection.SOUTH : ForgeDirection.NORTH;
+                }
+                return (lookY >= 0.0) ? ForgeDirection.UP : ForgeDirection.DOWN;
+            }
+            case NORTH:
+            case SOUTH: {
+                double ax = Math.abs(lookX);
+                double ay = Math.abs(lookY);
+                if (ax >= ay) {
+                    return (lookX >= 0.0) ? ForgeDirection.EAST : ForgeDirection.WEST;
+                }
+                return (lookY >= 0.0) ? ForgeDirection.UP : ForgeDirection.DOWN;
+            }
+            default:
+                return dominantLookDirection(lookX, lookY, lookZ);
+        }
+    }
+
+    /**
+     * Returns whether look vector {@code (lookX, lookY, lookZ)} is steeply aligned along
+     * {@code axisFace}'s axis ({@code |dot(normalize(look), axisFace)| > 0.80}).
+     */
+    public static boolean isLookSteepAlongAxis(double lookX, double lookY, double lookZ, ForgeDirection axisFace) {
+        if (axisFace == null || axisFace == ForgeDirection.UNKNOWN) {
+            return false;
+        }
+        double lenSq = lookX * lookX + lookY * lookY + lookZ * lookZ;
+        if (lenSq < RAY_EPS) {
+            return true;
+        }
+        double dot = lookX * axisFace.offsetX + lookY * axisFace.offsetY + lookZ * axisFace.offsetZ;
+        return Math.abs(dot) > STEEP_LOOK_COS_THRESHOLD * Math.sqrt(lenSq);
     }
 
     public static double octantCenterX(int octant) {
@@ -542,6 +814,14 @@ public final class NetworkConduitGeometry {
         }
     }
 
+    /** Builds the internal 3x3 px bridge bar for canonical internal edge {@code edgeId (0..11)}. */
+    public static Box octantBridgeBox(int edgeId) {
+        if (edgeId < 0 || edgeId >= NUM_INTERNAL_EDGES) {
+            throw new IllegalArgumentException("Invalid internal edge id: " + edgeId);
+        }
+        return octantBridgeBox(INTERNAL_EDGE_OCT_A[edgeId], INTERNAL_EDGE_OCT_B[edgeId]);
+    }
+
     /** Builds the internal 3x3 px bridge bar between two adjacent octants ({@code octA < octB}). */
     public static Box octantBridgeBox(int octA, int octB) {
         int low = Math.min(octA, octB);
@@ -561,27 +841,44 @@ public final class NetworkConduitGeometry {
     }
 
     /**
-     * Builds the non-overlapping set of boxes for one {@code CableChannel}.
-     *
-     * <p>
-     * Fast path: a pure straight-through run (2 opposite ports, 2 octants, no perpendicular arms)
-     * collapses into 1 seamless box spanning face-to-face (inset by {@link #JACK_THICKNESS} on any
-     * end that terminates in a {@code JackPort}).
+     * Backward-compatible overload computing induced internal bridges from {@code octantMask} via
+     * {@link #defaultInternalEdgesForOctants(int)}.
      */
     public static List<Box> buildCableChannelBoxes(int facePortMask, int octantMask, int jackPortMask) {
+        return buildCableChannelBoxes(
+            facePortMask,
+            octantMask,
+            defaultInternalEdgesForOctants(octantMask),
+            jackPortMask);
+    }
+
+    /**
+     * Builds the non-overlapping set of boxes for one {@code CableChannel} with explicit 12-edge
+     * internal topology ({@code internalEdgeMask}).
+     *
+     * <p>
+     * Fast path: a pure straight-through run (2 opposite ports, 2 octants, their 1 internal edge
+     * set, no perpendicular arms) collapses into 1 seamless box spanning face-to-face (inset by
+     * {@link #JACK_THICKNESS} on any end that terminates in a {@code JackPort}).
+     */
+    public static List<Box> buildCableChannelBoxes(int facePortMask, int octantMask, int internalEdgeMask,
+        int jackPortMask) {
         List<Box> boxes = new ArrayList<Box>(4);
         int effOctants = octantMask & 0xFF;
+        int effEdges = internalEdgeMask & ALL_INTERNAL_EDGES_MASK;
         if (effOctants == 0) {
             return boxes;
         }
-        // Check pure straight-through fast path: exactly 2 opposite ports and their 2 octants.
+        // Check pure straight-through fast path: exactly 2 opposite ports, their 2 octants, and their 1 edge set.
         if (Integer.bitCount(facePortMask) == 2 && Integer.bitCount(effOctants) == 2) {
             int p1 = Integer.numberOfTrailingZeros(facePortMask);
             int p2 = Integer.numberOfTrailingZeros(facePortMask & ~(1 << p1));
             if (oppositePort(p1) == p2) {
                 int o1 = octantForPort(p1);
                 int o2 = octantForPort(p2);
-                if (effOctants == (octantBit(o1) | octantBit(o2))) {
+                int edgeId = internalEdgeId(o1, o2);
+                if (effOctants == (octantBit(o1) | octantBit(o2)) && edgeId >= 0
+                    && (effEdges & internalEdgeBit(edgeId)) != 0) {
                     Box straight = buildStraightCableBox(p1, p2, jackPortMask);
                     if (straight != null) {
                         boxes.add(straight);
@@ -591,24 +888,20 @@ public final class NetworkConduitGeometry {
             }
         }
 
-        // General multi-octant / bent / T-junction / stub layout: hubs + internal bridges + face arms.
+        // General multi-octant / bent / T-junction / ring / stub layout: hubs + explicit bridges + face arms.
         for (int o = 0; o < NUM_OCTANTS; o++) {
             if ((effOctants & (1 << o)) != 0) {
                 boxes.add(octantHubBox(o));
             }
         }
-        for (int o = 0; o < NUM_OCTANTS; o++) {
-            if ((effOctants & (1 << o)) == 0) {
+        for (int e = 0; e < NUM_INTERNAL_EDGES; e++) {
+            if ((effEdges & (1 << e)) == 0) {
                 continue;
             }
-            if ((o & 1) == 0 && (effOctants & (1 << (o | 1))) != 0) {
-                boxes.add(octantBridgeBox(o, o | 1));
-            }
-            if ((o & 2) == 0 && (effOctants & (1 << (o | 2))) != 0) {
-                boxes.add(octantBridgeBox(o, o | 2));
-            }
-            if ((o & 4) == 0 && (effOctants & (1 << (o | 4))) != 0) {
-                boxes.add(octantBridgeBox(o, o | 4));
+            int a = INTERNAL_EDGE_OCT_A[e];
+            int b = INTERNAL_EDGE_OCT_B[e];
+            if ((effOctants & (1 << a)) != 0 && (effOctants & (1 << b)) != 0) {
+                boxes.add(octantBridgeBox(e));
             }
         }
         for (int p = 0; p < NUM_PORTS; p++) {

@@ -132,7 +132,7 @@ public final class NetworkConduitBlockRenderer implements ISimpleBlockRenderingH
                 int rgb = NetworkConduitGeometry.getCableColorRgb(ch.color);
                 BlockNetworkConduit.beginSubPartRender(BlockNetworkConduit.RENDER_MODE_CABLE, -1, rgb);
                 List<NetworkConduitGeometry.Box> boxes = NetworkConduitGeometry
-                    .buildCableChannelBoxes(ch.facePortMask, ch.octantMask, jackMask);
+                    .buildCableChannelBoxes(ch.facePortMask, ch.octantMask, ch.internalEdgeMask, jackMask);
                 for (int b = 0; b < boxes.size(); b++) {
                     NetworkConduitGeometry.Box box = boxes.get(b);
                     renderer.setRenderBounds(box.minX, box.minY, box.minZ, box.maxX, box.maxY, box.maxZ);

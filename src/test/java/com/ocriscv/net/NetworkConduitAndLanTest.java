@@ -1568,9 +1568,9 @@ public class NetworkConduitAndLanTest {
     @Test
     public void testDedicatedServerZeroClientClassReferences() throws Exception {
         Class<?>[] serverClasses = new Class<?>[] { NetworkConduitGeometry.class, BlockNetworkConduit.class,
-            TileEntityNetworkConduit.class, ItemNetworkCable.class, ItemNetworkJack.class, OcVmNetEndpoint.class,
-            OcModemBridge.class, UserModeNetStack.class, CommonProxy.class, OcRiscVMod.class, OcRiscVConfig.class,
-            RiscVAnalyzerHandler.class };
+            TileEntityNetworkConduit.class, ItemNetworkCable.class, ItemNetworkJack.class, ItemWireCutter.class,
+            OcVmNetEndpoint.class, OcModemBridge.class, UserModeNetStack.class, CommonProxy.class, OcRiscVMod.class,
+            OcRiscVConfig.class, RiscVAnalyzerHandler.class };
         String[] forbiddenTokens = new String[] { "com/ocriscv/net/client/", "org/lwjgl/",
             "net/minecraft/client/Minecraft", "net/minecraft/client/renderer/RenderBlocks",
             "net/minecraft/client/renderer/RenderGlobal", "net/minecraftforge/client/event/" };
@@ -1587,6 +1587,661 @@ public class NetworkConduitAndLanTest {
                     latin1.contains(forbiddenTokens[f]));
             }
         }
+    }
+
+    // =========================================================================
+    // 6. v0.22.2 Cable Overhaul, Same-Block Rings, Diagonal Routing & Wire Cutter
+    // =========================================================================
+
+    @Test
+    public void testCanonical12EdgesLookHelpersBfsAndSubHitEncoding() {
+        // 1. Canonical 12 internal edges bijection & zero-overlap full hypercube.
+        int seenEdges = 0;
+        for (int e = 0; e < NetworkConduitGeometry.NUM_INTERNAL_EDGES; e++) {
+            int a = NetworkConduitGeometry.internalEdgeOctantA(e);
+            int b = NetworkConduitGeometry.internalEdgeOctantB(e);
+            assertTrue("Edge endpoints must be adjacent", NetworkConduitGeometry.areOctantsAdjacent(a, b));
+            assertEquals(e, NetworkConduitGeometry.internalEdgeId(a, b));
+            assertEquals(e, NetworkConduitGeometry.internalEdgeId(b, a));
+            assertEquals(1 << e, NetworkConduitGeometry.internalEdgeBit(e));
+            seenEdges |= (1 << e);
+        }
+        assertEquals(NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK, seenEdges);
+        assertEquals(-1, NetworkConduitGeometry.internalEdgeId(0, 7));
+        assertEquals(-1, NetworkConduitGeometry.internalEdgeId(0, 3));
+        assertEquals(-1, NetworkConduitGeometry.internalEdgeId(2, 2));
+        assertEquals(
+            NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK,
+            NetworkConduitGeometry.defaultInternalEdgesForOctants(0xFF));
+
+        // Full 8-octant, 12-edge cage with all 24 arms has strictly zero 3D interior overlap!
+        List<NetworkConduitGeometry.Box> fullCage = NetworkConduitGeometry
+            .buildCableChannelBoxes(0x00FF_FFFF, 0xFF, NetworkConduitGeometry.ALL_INTERNAL_EDGES_MASK, 0);
+        assertEquals(8 + 12 + 24, fullCage.size());
+        assertNoInteriorOverlap(fullCage);
+
+        // 2. Look-vector direction helpers across axes.
+        assertEquals(ForgeDirection.EAST, NetworkConduitGeometry.dominantLookDirection(0.9, -0.2, 0.1));
+        assertEquals(ForgeDirection.WEST, NetworkConduitGeometry.dominantLookDirection(-0.8, 0.3, 0.2));
+        assertEquals(ForgeDirection.UP, NetworkConduitGeometry.dominantLookDirection(0.1, 0.95, -0.1));
+        assertEquals(ForgeDirection.DOWN, NetworkConduitGeometry.dominantLookDirection(0.0, -1.0, 0.0));
+        assertEquals(ForgeDirection.NORTH, NetworkConduitGeometry.dominantLookDirection(0.1, 0.0, -0.9));
+        assertEquals(ForgeDirection.SOUTH, NetworkConduitGeometry.dominantLookDirection(-0.2, 0.1, 0.85));
+
+        assertEquals(
+            ForgeDirection.EAST,
+            NetworkConduitGeometry.dominantPerpendicularDirection(0.7, -0.7, 0.1, ForgeDirection.UP));
+        assertEquals(
+            ForgeDirection.NORTH,
+            NetworkConduitGeometry.dominantPerpendicularDirection(-0.5, 0.1, -0.85, ForgeDirection.WEST));
+        assertEquals(
+            ForgeDirection.UP,
+            NetworkConduitGeometry.dominantPerpendicularDirection(0.2, 0.85, -0.5, ForgeDirection.SOUTH));
+
+        assertTrue(NetworkConduitGeometry.isLookSteepAlongAxis(0.0, -1.0, 0.0, ForgeDirection.UP));
+        assertTrue(NetworkConduitGeometry.isLookSteepAlongAxis(0.2, -0.95, 0.1, ForgeDirection.UP));
+        assertFalse(NetworkConduitGeometry.isLookSteepAlongAxis(0.75, -0.66, 0.0, ForgeDirection.UP));
+        assertFalse(NetworkConduitGeometry.isLookSteepAlongAxis(-0.5, 0.0, -0.86, ForgeDirection.EAST));
+        assertTrue(NetworkConduitGeometry.isLookSteepAlongAxis(-0.92, 0.2, 0.1, ForgeDirection.EAST));
+
+        // 3. BFS shortest free octant path (diagonal 0 -> 7, obstacle avoidance, completely blocked).
+        int[] diag = NetworkConduitGeometry.findShortestFreeOctantPath(0, 7, 0);
+        assertNotNull(diag);
+        assertEquals(4, diag.length);
+        assertEquals(0, diag[0]);
+        assertEquals(7, diag[3]);
+        for (int i = 0; i + 1 < diag.length; i++) {
+            assertTrue(NetworkConduitGeometry.areOctantsAdjacent(diag[i], diag[i + 1]));
+        }
+
+        int blocked12 = (1 << 1) | (1 << 2);
+        int[] around = NetworkConduitGeometry.findShortestFreeOctantPath(0, 7, blocked12);
+        assertNotNull(around);
+        assertEquals(4, around.length);
+        assertEquals(4, around[1]); // Forced through octant 4!
+        assertNull(
+            "Blocking all 3 neighbors of 0 must make 7 unreachable",
+            NetworkConduitGeometry.findShortestFreeOctantPath(0, 7, (1 << 1) | (1 << 2) | (1 << 4)));
+
+        // 4. SubHit bit-packing roundtrip for hitPortId, hitOctant, and hitEdgeId.
+        for (int o = 0; o < NetworkConduitGeometry.NUM_OCTANTS; o++) {
+            for (int e = 0; e < NetworkConduitGeometry.NUM_INTERNAL_EDGES; e++) {
+                int enc = NetworkConduitGeometry.encodeSubHit(NetworkConduitGeometry.PartType.CABLE, 3, -1, o, e);
+                assertEquals(NetworkConduitGeometry.PartType.CABLE, NetworkConduitGeometry.decodePartType(enc));
+                assertEquals(3, NetworkConduitGeometry.decodePartIndex(enc));
+                assertEquals(-1, NetworkConduitGeometry.decodeHitPortId(enc));
+                assertEquals(o, NetworkConduitGeometry.decodeHitOctant(enc));
+                assertEquals(e, NetworkConduitGeometry.decodeHitEdgeId(enc));
+            }
+        }
+    }
+
+    @Test
+    public void testCrosshairDirectedFloorWallAndOcMachinePlacement() {
+        // 1. Looking East on a plain floor (clickedSide = UP) -> flat horizontal X-cable on bottom half, NOT vertical!
+        ItemNetworkCable.CablePlacementPlan floorEast = ItemNetworkCable.resolveNonConduitPlacementPlan(
+            false,
+            10,
+            64,
+            10,
+            ForgeDirection.UP,
+            0.25,
+            1.0,
+            0.25,
+            0.80,
+            -0.60,
+            0.0,
+            false);
+        assertEquals(ItemNetworkCable.PlacementOp.ADD_STRAIGHT_ALONG_AXIS, floorEast.op);
+        assertEquals(ForgeDirection.EAST, floorEast.primaryDir);
+        assertEquals(0, floorEast.slotParam); // Bottom-west-north octant (y=0)
+
+        TileEntityNetworkConduit floorConduit = new TileEntityNetworkConduit();
+        List<NetworkConduitGeometry.Box> floorPreview = TileEntityNetworkConduit
+            .previewNewConduitStraightCableAlongAxis(floorEast.primaryDir, floorEast.slotParam);
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            floorConduit
+                .addStraightCableAlongAxis(floorEast.primaryDir, floorEast.slotParam, (byte) 4, floorEast.allowMerge));
+        TileEntityNetworkConduit.CableChannel floorCh = floorConduit.getChannel(0);
+        int expectedHorizPorts = NetworkConduitGeometry.portBit(NetworkConduitGeometry.portId(ForgeDirection.WEST, 0))
+            | NetworkConduitGeometry.portBit(NetworkConduitGeometry.portId(ForgeDirection.EAST, 0));
+        assertEquals("Floor East-aimed cable must run horizontally WEST<->EAST", expectedHorizPorts,
+            floorCh.facePortMask);
+        assertEquals("Must stay in bottom octants 0 & 1", 0b0011, floorCh.octantMask & 0xFF);
+        assertBoxesEqual(
+            floorPreview,
+            NetworkConduitGeometry
+                .buildCableChannelBoxes(floorCh.facePortMask, floorCh.octantMask, floorCh.internalEdgeMask, 0));
+        floorConduit.disposeAllNodes();
+
+        // 2. Looking straight down on a plain floor -> steep -> vertical DOWN<->UP pillar!
+        ItemNetworkCable.CablePlacementPlan floorDown = ItemNetworkCable.resolveNonConduitPlacementPlan(
+            false,
+            10,
+            64,
+            10,
+            ForgeDirection.UP,
+            0.25,
+            1.0,
+            0.25,
+            0.10,
+            -0.98,
+            0.10,
+            false);
+        assertEquals(ItemNetworkCable.PlacementOp.ADD_OR_SMART_CONNECT, floorDown.op);
+        assertEquals(ForgeDirection.DOWN, floorDown.primaryDir);
+        assertEquals(ForgeDirection.UP, floorDown.exitDir);
+
+        TileEntityNetworkConduit vertConduit = new TileEntityNetworkConduit();
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            vertConduit.addOrSmartConnectCable(
+                floorDown.primaryDir,
+                floorDown.slotParam,
+                floorDown.exitDir,
+                (byte) 4,
+                floorDown.allowMerge));
+        int expectedVertPorts = NetworkConduitGeometry.portBit(NetworkConduitGeometry.portId(ForgeDirection.DOWN, 0))
+            | NetworkConduitGeometry.portBit(NetworkConduitGeometry.portId(ForgeDirection.UP, 0));
+        assertEquals(expectedVertPorts, vertConduit.getChannel(0).facePortMask);
+        vertConduit.disposeAllNodes();
+
+        // 3. Clicking OC machine EAST face while looking sideways North -> immediately bends WEST -> NORTH (1-octant L-bend)!
+        ItemNetworkCable.CablePlacementPlan ocNearTurn = ItemNetworkCable.resolveNonConduitPlacementPlan(
+            true,
+            10,
+            64,
+            10,
+            ForgeDirection.EAST,
+            1.0,
+            0.25,
+            0.25,
+            -0.55,
+            0.0,
+            -0.83,
+            false);
+        assertEquals(ItemNetworkCable.PlacementOp.ADD_OR_SMART_CONNECT, ocNearTurn.op);
+        assertEquals(ForgeDirection.WEST, ocNearTurn.primaryDir);
+        assertEquals(ForgeDirection.NORTH, ocNearTurn.exitDir);
+
+        TileEntityNetworkConduit ocNear = new TileEntityNetworkConduit();
+        List<NetworkConduitGeometry.Box> nearPreview = TileEntityNetworkConduit
+            .previewNewConduitAddOrSmartConnectCable(ocNearTurn.primaryDir, ocNearTurn.slotParam, ocNearTurn.exitDir);
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            ocNear.addOrSmartConnectCable(
+                ocNearTurn.primaryDir,
+                ocNearTurn.slotParam,
+                ocNearTurn.exitDir,
+                (byte) 4,
+                true));
+        assertEquals(
+            NetworkConduitGeometry.portBit(NetworkConduitGeometry.portId(ForgeDirection.WEST, 0))
+                | NetworkConduitGeometry.portBit(NetworkConduitGeometry.portId(ForgeDirection.NORTH, 0)),
+            ocNear.getChannel(0).facePortMask);
+        assertEquals("Near-half turn uses crisp 1-octant L-bend in octant 0", 1, ocNear.getChannel(0).octantMask & 0xFF);
+        assertBoxesEqual(
+            nearPreview,
+            NetworkConduitGeometry.buildCableChannelBoxes(
+                ocNear.getChannel(0).facePortMask,
+                ocNear.getChannel(0).octantMask,
+                ocNear.getChannel(0).internalEdgeMask,
+                0));
+        ocNear.disposeAllNodes();
+
+        // 4. Clicking OC machine EAST face at q=0 (octant 0) while looking sideways South -> 2-octant L-bend 0->4 (WEST -> SOUTH)!
+        ItemNetworkCable.CablePlacementPlan ocFarTurn = ItemNetworkCable.resolveNonConduitPlacementPlan(
+            true,
+            10,
+            64,
+            10,
+            ForgeDirection.EAST,
+            1.0,
+            0.25,
+            0.25,
+            -0.55,
+            0.0,
+            0.83,
+            false);
+        assertEquals(ForgeDirection.SOUTH, ocFarTurn.exitDir);
+
+        TileEntityNetworkConduit ocFar = new TileEntityNetworkConduit();
+        List<NetworkConduitGeometry.Box> farPreview = TileEntityNetworkConduit
+            .previewNewConduitAddOrSmartConnectCable(ocFarTurn.primaryDir, ocFarTurn.slotParam, ocFarTurn.exitDir);
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            ocFar.addOrSmartConnectCable(
+                ocFarTurn.primaryDir,
+                ocFarTurn.slotParam,
+                ocFarTurn.exitDir,
+                (byte) 4,
+                true));
+        TileEntityNetworkConduit.CableChannel farCh = ocFar.getChannel(0);
+        assertEquals(
+            NetworkConduitGeometry.portBit(NetworkConduitGeometry.portId(ForgeDirection.WEST, 0))
+                | NetworkConduitGeometry.portBit(NetworkConduitGeometry.portId(ForgeDirection.SOUTH, 0)),
+            farCh.facePortMask);
+        assertEquals((1 << 0) | (1 << 4), farCh.octantMask & 0xFF);
+        assertEquals(
+            NetworkConduitGeometry.internalEdgeBit(NetworkConduitGeometry.internalEdgeId(0, 4)),
+            farCh.internalEdgeMask & 0x0FFF);
+        assertBoxesEqual(
+            farPreview,
+            NetworkConduitGeometry
+                .buildCableChannelBoxes(farCh.facePortMask, farCh.octantMask, farCh.internalEdgeMask, 0));
+        ocFar.disposeAllNodes();
+    }
+
+    @Test
+    public void testNoShiftSideTurnSmartMergingAndShiftParallelIsolation() {
+        // 1. No-Shift perpendicular side click turns/extends cable inside block; second click on new cross-section continues!
+        TileEntityNetworkConduit conduit = new TileEntityNetworkConduit();
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            conduit.addOrSmartConnectCable(ForgeDirection.WEST, 0, ForgeDirection.EAST, (byte) 4, true));
+
+        // Click perpendicular UP face on octant 0 -> extends into octant 2 + edge (0,2) + UP q=0 port!
+        assertTrue(conduit.canSmartTurnOrExtendCableInBlock(0, 0, ForgeDirection.UP, true));
+        List<NetworkConduitGeometry.Box> turnPreview = conduit
+            .previewSmartTurnOrExtendCableInBlock(0, 0, ForgeDirection.UP, true);
+        assertEquals("Extending to free octant previews bridge + hub + arm", 3, turnPreview.size());
+        assertTrue(conduit.smartTurnOrExtendCableInBlock(0, 0, ForgeDirection.UP, true));
+        int upPort0 = NetworkConduitGeometry.portId(ForgeDirection.UP, 0);
+        assertTrue(
+            "New UP q=0 port must now be a cross-section port",
+            (conduit.getChannel(0).facePortMask & NetworkConduitGeometry.portBit(upPort0)) != 0);
+        assertEquals((1 << 0) | (1 << 1) | (1 << 2), conduit.getChannel(0).octantMask & 0xFF);
+
+        // Next block upward extends cleanly straight through from UP q=0 cross-section!
+        TileEntityNetworkConduit above = new TileEntityNetworkConduit();
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            above.addOrSmartConnectCable(ForgeDirection.DOWN, 0, ForgeDirection.UP, (byte) 4, true));
+        conduit.syncDirectConduitNeighborForTest(ForgeDirection.UP, above);
+        assertEquals(
+            "Turned cable must seamlessly connect upward into adjacent block",
+            conduit.getChannel(0)
+                .getNode()
+                .network(),
+            above.getChannel(0)
+                .getNode()
+                .network());
+        conduit.disposeAllNodes();
+        above.disposeAllNodes();
+
+        // 2. Smart Same-Block Merging: approaching WEST<->EAST north-half cable from SOUTH bridges into it (NO dead stub!).
+        TileEntityNetworkConduit mergeTest = new TileEntityNetworkConduit();
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            mergeTest.addOrSmartConnectCable(ForgeDirection.WEST, 0, ForgeDirection.EAST, (byte) 4, true));
+        List<NetworkConduitGeometry.Box> mergePreview = mergeTest
+            .previewAddOrSmartConnectCable(ForgeDirection.SOUTH, 0, ForgeDirection.NORTH, true);
+        assertFalse(mergePreview.isEmpty());
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.MODIFIED_EXISTING,
+            mergeTest.addOrSmartConnectCable(ForgeDirection.SOUTH, 0, ForgeDirection.NORTH, (byte) 1, true));
+        assertEquals("Approaching from SOUTH must merge into existing cable, not spawn a dead stub!", 1,
+            mergeTest.getChannelCount());
+        TileEntityNetworkConduit.CableChannel merged = mergeTest.getChannel(0);
+        assertEquals((1 << 0) | (1 << 1) | (1 << 4), merged.octantMask & 0xFF);
+        int expectedMergeEdges = NetworkConduitGeometry.internalEdgeBit(NetworkConduitGeometry.internalEdgeId(0, 1))
+            | NetworkConduitGeometry.internalEdgeBit(NetworkConduitGeometry.internalEdgeId(0, 4));
+        assertEquals(expectedMergeEdges, merged.internalEdgeMask & 0x0FFF);
+        assertTrue(
+            (merged.facePortMask & NetworkConduitGeometry.portBit(NetworkConduitGeometry.portId(ForgeDirection.SOUTH, 0))) != 0);
+        assertBoxesEqual(
+            mergePreview,
+            NetworkConduitGeometry
+                .buildCableChannelBoxes(merged.facePortMask, merged.octantMask, merged.internalEdgeMask, 0));
+        assertNoInteriorOverlap(mergeTest.collectAllCollisionBoxes());
+        mergeTest.disposeAllNodes();
+
+        // 3. Shift-held (allowMerge = false) keeps parallel / perpendicular lanes strictly isolated!
+        TileEntityNetworkConduit isolated = new TileEntityNetworkConduit();
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            isolated.addOrSmartConnectCable(ForgeDirection.WEST, 0, ForgeDirection.EAST, (byte) 4, true));
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            isolated.addOrSmartConnectCable(ForgeDirection.SOUTH, 0, ForgeDirection.NORTH, (byte) 1, false));
+        assertEquals("allowMerge=false MUST create a separate isolated channel", 2, isolated.getChannelCount());
+        assertNotEquals(
+            "Isolated channels MUST have distinct OC networks",
+            isolated.getChannel(0)
+                .getNode()
+                .network(),
+            isolated.getChannel(1)
+                .getNode()
+                .network());
+        assertNoInteriorOverlap(isolated.collectAllCollisionBoxes());
+        isolated.disposeAllNodes();
+    }
+
+    @Test
+    public void testSameBlockDiagonalCableConnectionAvoidsUnrelatedParallelCable() {
+        // Place stub ch0 in octant 0 (WEST q=0), stub ch1 in diagonally opposite octant 7 (EAST q=3),
+        // and an unrelated straight parallel cable ch2 occupying octants 2 & 3 (WEST q=1 <-> EAST q=1).
+        TileEntityNetworkConduit block = new TileEntityNetworkConduit();
+        assertTrue(block.addJack(ForgeDirection.WEST, 0));
+        assertTrue(block.addJack(ForgeDirection.EAST, 3));
+
+        // Create ch2 first on octants 2 & 3 (WEST q=1 <-> EAST q=1).
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            block.addOrSmartConnectCable(ForgeDirection.WEST, 1, ForgeDirection.EAST, (byte) 10, true));
+        // Create ch0 as 1-octant L-bend in octant 0 (WEST q=0 | NORTH q=0).
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            block.addOrSmartConnectCable(ForgeDirection.WEST, 0, ForgeDirection.NORTH, (byte) 4, false));
+        // Create ch1 as 1-octant L-bend in diagonally opposite octant 7 (EAST q=3 | SOUTH q=3).
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            block.addOrSmartConnectCable(ForgeDirection.EAST, 3, ForgeDirection.SOUTH, (byte) 1, false));
+        assertEquals(3, block.getChannelCount());
+
+        int jackW0 = NetworkConduitGeometry.portId(ForgeDirection.WEST, 0);
+        int jackE3 = NetworkConduitGeometry.portId(ForgeDirection.EAST, 3);
+        Node parallelNodeBefore = block.getChannel(0)
+            .getNode();
+        assertNotEquals(
+            block.getJack(jackW0)
+                .getInnerNode()
+                .network(),
+            block.getJack(jackE3)
+                .getInnerNode()
+                .network());
+
+        // Preview & connect diagonally opposite ch0 (idx 1, oct 0) <-> ch1 (idx 2, oct 7) via BFS!
+        List<NetworkConduitGeometry.Box> pathPreview = block.previewConnectChannelsInSameBlock(1, 2, 0);
+        assertEquals("3-hop diagonal path (0->a->b->7) previews 3 bridges + 2 intermediate hubs", 5,
+            pathPreview.size());
+        assertTrue(block.connectChannelsInSameBlock(1, 2, 0));
+
+        assertEquals("Two diagonal stubs merged into 1 channel, leaving 2 total channels", 2, block.getChannelCount());
+        TileEntityNetworkConduit.CableChannel untouched = block.getChannel(0);
+        TileEntityNetworkConduit.CableChannel bridged = block.getChannel(1);
+
+        assertEquals("Unrelated parallel cable octants (2, 3) MUST remain untouched", (1 << 2) | (1 << 3),
+            untouched.octantMask & 0xFF);
+        assertEquals("Bridged channel must own 4 octants along BFS path", 4,
+            Integer.bitCount(bridged.octantMask & 0xFF));
+        assertEquals("Bridged channel must have 3 path edges", 3, Integer.bitCount(bridged.internalEdgeMask & 0x0FFF));
+        assertEquals("Zero octant overlap between bridged and unrelated cable", 0,
+            (untouched.octantMask & 0xFF) & (bridged.octantMask & 0xFF));
+
+        // Both jacks (WEST q=0 and EAST q=3) now share ONE unified OC network, strictly isolated from ch2!
+        assertEquals(
+            block.getJack(jackW0)
+                .getInnerNode()
+                .network(),
+            block.getJack(jackE3)
+                .getInnerNode()
+                .network());
+        assertEquals(parallelNodeBefore, untouched.getNode());
+        assertNotEquals(
+            "Diagonal BFS routing MUST NEVER short-circuit unrelated parallel cable",
+            bridged.getNode()
+                .network(),
+            untouched.getNode()
+                .network());
+        assertNoInteriorOverlap(block.collectAllCollisionBoxes());
+        block.disposeAllNodes();
+    }
+
+    @Test
+    public void testSingleBlockClosedRingNbtCompatCutToUAndSplit() {
+        TileEntityNetworkConduit conduit = new TileEntityNetworkConduit();
+        // Mount two jacks on opposite corners of the bottom ring plane (y=0: octants 0, 1, 4, 5).
+        assertTrue(conduit.addJack(ForgeDirection.WEST, 0)); // octant 0
+        assertTrue(conduit.addJack(ForgeDirection.EAST, 2)); // octant 5 (y=0, z=1 -> q=2 on EAST)
+        int jack0 = NetworkConduitGeometry.portId(ForgeDirection.WEST, 0);
+        int jack5 = NetworkConduitGeometry.portId(ForgeDirection.EAST, 2);
+
+        // 1. Build closed 4-octant ring {0, 1, 5, 4} inside ONE block!
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            conduit.addOrSmartConnectCable(ForgeDirection.WEST, 0, ForgeDirection.EAST, (byte) 4, true));
+        assertTrue(conduit.smartTurnOrExtendCableInBlock(0, 1, ForgeDirection.SOUTH, true)); // +oct 5, edge (1,5)
+        assertTrue(conduit.smartTurnOrExtendCableInBlock(0, 0, ForgeDirection.SOUTH, true)); // +oct 4, edge (0,4)
+        // Currently a 4-octant U-shape with 3 edges: (0,1), (1,5), (0,4).
+        int e01 = NetworkConduitGeometry.internalEdgeId(0, 1);
+        int e15 = NetworkConduitGeometry.internalEdgeId(1, 5);
+        int e04 = NetworkConduitGeometry.internalEdgeId(0, 4);
+        int e45 = NetworkConduitGeometry.internalEdgeId(4, 5);
+        int uEdges = (1 << e01) | (1 << e15) | (1 << e04);
+        assertEquals(uEdges, conduit.getChannel(0).internalEdgeMask & 0x0FFF);
+
+        // Close the ring via smartTurnOrExtendCableInBlock on octant 4 toward EAST!
+        List<NetworkConduitGeometry.Box> ringClosePreview = conduit
+            .previewSmartTurnOrExtendCableInBlock(0, 4, ForgeDirection.EAST, true);
+        assertEquals(1, ringClosePreview.size());
+        assertBoxesEqual(Collections.singletonList(NetworkConduitGeometry.octantBridgeBox(e45)), ringClosePreview);
+        assertTrue(conduit.smartTurnOrExtendCableInBlock(0, 4, ForgeDirection.EAST, true));
+        // Add EAST q=2 tap so jack5 connects to the ring too.
+        assertTrue(conduit.smartTurnOrExtendCableInBlock(0, 5, ForgeDirection.EAST, true));
+
+        int ringEdges = uEdges | (1 << e45);
+        TileEntityNetworkConduit.CableChannel ring = conduit.getChannel(0);
+        assertEquals((1 << 0) | (1 << 1) | (1 << 4) | (1 << 5), ring.octantMask & 0xFF);
+        assertEquals("Closed 4-octant ring must have all 4 edges set", ringEdges, ring.internalEdgeMask & 0x0FFF);
+
+        // Verify rendering boxes: 4 hubs + 4 bridges + 5 face arms (WEST0, EAST0, SOUTH1, SOUTH0, EAST2) with zero overlap!
+        List<NetworkConduitGeometry.Box> ringBoxes = NetworkConduitGeometry
+            .buildCableChannelBoxes(ring.facePortMask, ring.octantMask, ring.internalEdgeMask, conduit.getJackPortMask());
+        assertEquals(4 + 4 + Integer.bitCount(ring.facePortMask), ringBoxes.size());
+        assertNoInteriorOverlap(conduit.collectAllCollisionBoxes());
+
+        // 2. NBT save/load roundtrip preserves exact internalEdgeMask (4-edge ring AND 3-edge U-shape!).
+        NBTTagCompound ringNbt = new NBTTagCompound();
+        conduit.writeConduitData(ringNbt, true);
+        TileEntityNetworkConduit loadedRing = new TileEntityNetworkConduit();
+        loadedRing.readConduitData(ringNbt, true);
+        assertEquals(ringEdges, loadedRing.getChannel(0).internalEdgeMask & 0x0FFF);
+        loadedRing.disposeAllNodes();
+
+        // 3. Legacy v0.22.0/v0.22.1 NBT (without "edgeMask") upgrades cleanly via defaultInternalEdgesForOctants!
+        NBTTagCompound legacyNbt = new NBTTagCompound();
+        conduit.writeConduitData(legacyNbt, false);
+        legacyNbt.getTagList("channels", 10)
+            .getCompoundTagAt(0)
+            .removeTag("edgeMask");
+        TileEntityNetworkConduit upgraded = new TileEntityNetworkConduit();
+        upgraded.readConduitData(legacyNbt, false);
+        assertEquals(
+            NetworkConduitGeometry.defaultInternalEdgesForOctants(ring.octantMask & 0xFF),
+            upgraded.getChannel(0).internalEdgeMask & 0x0FFF);
+
+        // 4. Raytrace hits exact internal bridge (4, 5) with hitEdgeId == e45!
+        NetworkConduitGeometry.SubPartHit bridgeHit = conduit.raytrace(0.5, 1.0, 0.75, 0.5, 0.0, 0.75);
+        assertNotNull(bridgeHit);
+        assertEquals(NetworkConduitGeometry.PartType.CABLE, bridgeHit.type);
+        assertEquals(0, bridgeHit.index);
+        assertEquals(e45, bridgeHit.hitEdgeId);
+
+        // Wire Cutter preview on bridge (4,5) -> RED CUT on exact bridge box!
+        TileEntityNetworkConduit.WireCutterPreview cutPreview = conduit
+            .previewWireCutterToggleAtHit(0, bridgeHit.hitOctant, bridgeHit.hitEdgeId, ForgeDirection.UP);
+        assertEquals(TileEntityNetworkConduit.WireCutterActionKind.CUT, cutPreview.kind);
+        assertBoxesEqual(Collections.singletonList(NetworkConduitGeometry.octantBridgeBox(e45)), cutPreview.boxes);
+
+        // Cut bridge (4,5) -> opens ring into U-shape while STAYING 1 connected channel!
+        assertEquals(
+            TileEntityNetworkConduit.WireCutterActionKind.CUT,
+            conduit.wireCutterToggleAtHit(0, bridgeHit.hitOctant, bridgeHit.hitEdgeId, ForgeDirection.UP));
+        assertEquals("Cutting 1 edge of a ring opens it into a U-shape (still 1 channel!)", 1,
+            conduit.getChannelCount());
+        assertEquals(uEdges, conduit.getChannel(0).internalEdgeMask & 0x0FFF);
+        assertEquals(
+            4 + 3 + Integer.bitCount(conduit.getChannel(0).facePortMask),
+            NetworkConduitGeometry.buildCableChannelBoxes(
+                conduit.getChannel(0).facePortMask,
+                conduit.getChannel(0).octantMask,
+                conduit.getChannel(0).internalEdgeMask,
+                conduit.getJackPortMask())
+                .size());
+
+        // U-shape NBT roundtrip MUST NOT falsely re-close the ring!
+        NBTTagCompound uNbt = new NBTTagCompound();
+        conduit.writeConduitData(uNbt, false);
+        TileEntityNetworkConduit loadedU = new TileEntityNetworkConduit();
+        loadedU.readConduitData(uNbt, false);
+        assertEquals("U-shape 3-edge mask must survive NBT roundtrip without re-closing!", uEdges,
+            loadedU.getChannel(0).internalEdgeMask & 0x0FFF);
+
+        // Both jacks still share ONE OC network on the U-shape!
+        assertEquals(
+            conduit.getJack(jack0)
+                .getInnerNode()
+                .network(),
+            conduit.getJack(jack5)
+                .getInnerNode()
+                .network());
+
+        // 5. Cut opposite bridge (0,1) -> cleanly SPLITS into 2 isolated CableChannels with distinct OC Nodes!
+        assertEquals(
+            TileEntityNetworkConduit.WireCutterActionKind.CUT,
+            conduit.wireCutterToggleAtHit(0, 0, e01, ForgeDirection.UP));
+        assertEquals("Cutting opposite edge of U-shape MUST split into 2 independent channels", 2,
+            conduit.getChannelCount());
+        TileEntityNetworkConduit.CableChannel splitA = conduit.getChannel(0);
+        TileEntityNetworkConduit.CableChannel splitB = conduit.getChannel(1);
+        assertNotNull(splitA.getNode());
+        assertNotNull(splitB.getNode());
+        assertNotEquals("Split channels MUST have distinct OC Nodes", splitA.getNode(), splitB.getNode());
+        assertNotEquals(
+            "Split channels MUST be in strictly isolated OC networks",
+            splitA.getNode()
+                .network(),
+            splitB.getNode()
+                .network());
+        assertEquals((1 << 0) | (1 << 4), splitA.octantMask & 0xFF);
+        assertEquals((1 << 1) | (1 << 5), splitB.octantMask & 0xFF);
+        assertEquals(1 << e04, splitA.internalEdgeMask & 0x0FFF);
+        assertEquals(1 << e15, splitB.internalEdgeMask & 0x0FFF);
+        assertNotEquals(
+            "Jacks on the two split halves must now be isolated from each other",
+            conduit.getJack(jack0)
+                .getInnerNode()
+                .network(),
+            conduit.getJack(jack5)
+                .getInnerNode()
+                .network());
+        assertNoInteriorOverlap(conduit.collectAllCollisionBoxes());
+        conduit.disposeAllNodes();
+    }
+
+    @Test
+    public void testWireCutterToggleShiftActionsAndLangTextureAssets() throws Exception {
+        // 1. Wire Cutter face-arm cutting, hub-stub preservation, re-connecting, and Shift ring-close/merge!
+        TileEntityNetworkConduit conduit = new TileEntityNetworkConduit();
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            conduit.addOrSmartConnectCable(ForgeDirection.WEST, 0, ForgeDirection.EAST, (byte) 4, true));
+
+        // Resolve effective face: hitting WEST arm from its side still targets WEST for cutting!
+        int westPort0 = NetworkConduitGeometry.portId(ForgeDirection.WEST, 0);
+        assertEquals(
+            ForgeDirection.WEST,
+            ItemWireCutter.resolveEffectiveCutterFace(westPort0, -1, ForgeDirection.UP));
+        assertEquals(ForgeDirection.UP, ItemWireCutter.resolveEffectiveCutterFace(-1, -1, ForgeDirection.UP));
+
+        // Cut EAST arm -> RED preview, prunes empty leaf octant 1 leaving octant 0 with WEST arm.
+        TileEntityNetworkConduit.WireCutterPreview eastCutPrev = conduit
+            .previewWireCutterToggleAtHit(0, 1, -1, ForgeDirection.EAST);
+        assertEquals(TileEntityNetworkConduit.WireCutterActionKind.CUT, eastCutPrev.kind);
+        assertEquals(
+            TileEntityNetworkConduit.WireCutterActionKind.CUT,
+            conduit.wireCutterToggleAtHit(0, 1, -1, ForgeDirection.EAST));
+        assertEquals(1 << 0, conduit.getChannel(0).octantMask & 0xFF);
+
+        // Cut last remaining WEST arm -> leaves a 1-octant hub stub (never deletes the channel!).
+        assertEquals(
+            TileEntityNetworkConduit.WireCutterActionKind.CUT,
+            conduit.wireCutterToggleAtHit(0, 0, -1, ForgeDirection.WEST));
+        assertEquals(1, conduit.getChannelCount());
+        assertEquals(1 << 0, conduit.getChannel(0).octantMask & 0xFF);
+        assertEquals(0, conduit.getChannel(0).facePortMask);
+
+        // Right-click NORTH face of hub 0 -> GREEN preview & connects NORTH arm!
+        TileEntityNetworkConduit.WireCutterPreview northConnPrev = conduit
+            .previewWireCutterToggleAtHit(0, 0, -1, ForgeDirection.NORTH);
+        assertEquals(TileEntityNetworkConduit.WireCutterActionKind.CONNECT, northConnPrev.kind);
+        assertEquals(
+            TileEntityNetworkConduit.WireCutterActionKind.CONNECT,
+            conduit.wireCutterToggleAtHit(0, 0, -1, ForgeDirection.NORTH));
+        assertEquals(
+            NetworkConduitGeometry.portBit(NetworkConduitGeometry.portId(ForgeDirection.NORTH, 0)),
+            conduit.getChannel(0).facePortMask);
+
+        // Build a 4-octant U-shape with Wire Cutter extend clicks, then Shift+Right-Click auto-closes ring!
+        assertEquals(
+            TileEntityNetworkConduit.WireCutterActionKind.CONNECT,
+            conduit.wireCutterToggleAtHit(0, 0, -1, ForgeDirection.EAST)); // +oct 1
+        assertEquals(
+            TileEntityNetworkConduit.WireCutterActionKind.CONNECT,
+            conduit.wireCutterToggleAtHit(0, 1, -1, ForgeDirection.SOUTH)); // +oct 5
+        assertEquals(
+            TileEntityNetworkConduit.WireCutterActionKind.CONNECT,
+            conduit.wireCutterToggleAtHit(0, 0, -1, ForgeDirection.SOUTH)); // +oct 4 -> U-shape!
+        assertEquals(3, Integer.bitCount(conduit.getChannel(0).internalEdgeMask & 0x0FFF));
+
+        TileEntityNetworkConduit.WireCutterPreview shiftRingPrev = conduit
+            .previewWireCutterShiftAction(0, 4, ForgeDirection.EAST);
+        assertEquals(TileEntityNetworkConduit.WireCutterActionKind.CONNECT, shiftRingPrev.kind);
+        assertEquals(
+            TileEntityNetworkConduit.WireCutterActionKind.CONNECT,
+            conduit.wireCutterShiftAction(0, 4, ForgeDirection.EAST));
+        assertEquals("Shift+Right-Click on single U-shape channel MUST auto-close the 4-edge ring!", 4,
+            Integer.bitCount(conduit.getChannel(0).internalEdgeMask & 0x0FFF));
+
+        // Add a second isolated cable on top half (octants 6, 7), then Shift+Right-Click bridges & merges them!
+        assertEquals(
+            TileEntityNetworkConduit.PlacementOutcome.ADDED_NEW,
+            conduit.addOrSmartConnectCable(ForgeDirection.WEST, 3, ForgeDirection.EAST, (byte) 1, false));
+        assertEquals(2, conduit.getChannelCount());
+        TileEntityNetworkConduit.WireCutterPreview shiftMergePrev = conduit
+            .previewWireCutterShiftAction(0, 4, ForgeDirection.UP);
+        assertEquals(TileEntityNetworkConduit.WireCutterActionKind.CONNECT, shiftMergePrev.kind);
+        assertEquals(
+            TileEntityNetworkConduit.WireCutterActionKind.CONNECT,
+            conduit.wireCutterShiftAction(0, 4, ForgeDirection.UP));
+        assertEquals("Shift+Right-Click with 2+ channels MUST bridge & merge nearest sibling!", 1,
+            conduit.getChannelCount());
+        conduit.disposeAllNodes();
+
+        // 2. Verify ItemWireCutter texture & en_US / zh_CN lang key parity!
+        byte[] cutterPng = readAllResourceBytes(ItemWireCutter.class, "/assets/ocriscv/textures/items/wire_cutter.png");
+        assertNotNull("wire_cutter.png texture must exist", cutterPng);
+        assertTrue("wire_cutter.png must be a valid PNG",
+            cutterPng.length > 32 && (cutterPng[0] & 0xFF) == 0x89 && cutterPng[1] == 'P' && cutterPng[2] == 'N'
+                && cutterPng[3] == 'G');
+
+        Set<String> enKeys = loadLangKeys("/assets/ocriscv/lang/en_US.lang");
+        Set<String> zhKeys = loadLangKeys("/assets/ocriscv/lang/zh_CN.lang");
+        assertEquals("en_US.lang and zh_CN.lang MUST have 100% identical key sets", enKeys, zhKeys);
+        assertTrue(enKeys.contains("item.ocriscv.wire_cutter.name"));
+        assertTrue(enKeys.contains("tooltip.ocriscv.wire_cutter"));
+        assertTrue(enKeys.contains("tooltip.ocriscv.wire_cutter.hint"));
+    }
+
+    private static Set<String> loadLangKeys(String resourcePath) throws Exception {
+        byte[] bytes = readAllResourceBytes(ItemWireCutter.class, resourcePath);
+        assertNotNull("Missing lang resource: " + resourcePath, bytes);
+        String text = new String(bytes, StandardCharsets.UTF_8);
+        Set<String> keys = new HashSet<String>();
+        String[] lines = text.split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i].trim();
+            if (line.isEmpty() || line.startsWith("#")) {
+                continue;
+            }
+            int eq = line.indexOf('=');
+            if (eq > 0) {
+                keys.add(line.substring(0, eq));
+            }
+        }
+        return keys;
     }
 
     // =========================================================================

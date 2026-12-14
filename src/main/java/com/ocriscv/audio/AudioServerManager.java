@@ -183,7 +183,7 @@ public final class AudioServerManager {
 
         public final UUID audioNodeUuid;
         public final AudioHostChannel channel;
-        public final SoundCardEnvironment soundCard;
+        public volatile SoundCardEnvironment soundCard;
         public volatile int dimId;
         public volatile double hostX;
         public volatile double hostY;
@@ -268,6 +268,7 @@ public final class AudioServerManager {
         }
         RegisteredAudioHost existing = HOSTS.get(audioNodeUuid);
         if (existing != null && existing.channel == channel) {
+            existing.soundCard = soundCard;
             existing.dimId = dimId;
             existing.hostX = x;
             existing.hostY = y;
@@ -642,8 +643,8 @@ public final class AudioServerManager {
                 continue;
             }
             boolean capturing = host.channel.isCaptureActive();
-            List<TileEntityMicrophone> mics = (host.soundCard != null) ? host.soundCard.findReachableMicrophones()
-                : null;
+            SoundCardEnvironment sc = host.soundCard;
+            List<TileEntityMicrophone> mics = (sc != null) ? sc.findReachableMicrophones() : null;
             if (mics != null) {
                 List<TileEntityMicrophone> activeMics = null;
                 for (int m = 0; m < mics.size(); m++) {
@@ -794,7 +795,8 @@ public final class AudioServerManager {
         AudioHostChannel ch = host.channel;
         boolean playingNow = (ch.isPlaybackActive() && !ch.isPlaybackDtxIdle())
             || (ch.availablePlaybackFrames() > 0 && !ch.isPlaybackDtxIdle());
-        List<TileEntitySpeaker> speakers = (host.soundCard != null) ? host.soundCard.findReachableSpeakers() : null;
+        SoundCardEnvironment sc = host.soundCard;
+        List<TileEntitySpeaker> speakers = (sc != null) ? sc.findReachableSpeakers() : null;
 
         if (speakers != null) {
             for (int i = 0; i < speakers.size(); i++) {

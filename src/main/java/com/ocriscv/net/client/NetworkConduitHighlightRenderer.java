@@ -19,6 +19,8 @@ import org.lwjgl.opengl.GL11;
 import com.ocriscv.OcRiscVMod;
 import com.ocriscv.display.client.AngelicaRenderCompat;
 import com.ocriscv.net.BlockNetworkConduit;
+import com.ocriscv.net.ItemNetworkCable;
+import com.ocriscv.net.ItemWireCutter;
 import com.ocriscv.net.NetworkConduitGeometry;
 import com.ocriscv.net.TileEntityNetworkConduit;
 
@@ -27,9 +29,9 @@ import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
 
 /**
- * Crisp per-sub-part selection highlight and crosshair quadrant placement preview for
- * {@link BlockNetworkConduit}, {@link com.ocriscv.net.ItemNetworkCable}, and
- * {@link com.ocriscv.net.ItemNetworkJack}.
+ * Crisp per-sub-part selection highlight, smart crosshair placement preview, and Wire Cutter
+ * RED (cut) / GREEN (connect) preview for {@link BlockNetworkConduit}, {@link ItemNetworkCable},
+ * {@link com.ocriscv.net.ItemNetworkJack}, and {@link ItemWireCutter}.
  *
  * <p>
  * Uses {@link AngelicaRenderCompat.SavedRenderState} for explicit GL state capture/restore (zero
@@ -86,14 +88,15 @@ public final class NetworkConduitHighlightRenderer {
             }
         }
 
-        // 2. Quadrant placement preview when holding Patch Cable or Network Jack.
+        // 2. Live placement / Wire Cutter preview when holding Patch Cable, Network Jack, or Wire Cutter.
         ItemStack held = event.currentItem;
         if (held == null || event.target.hitVec == null) {
             return;
         }
         boolean holdingCable = (held.getItem() == OcRiscVMod.itemNetworkCable);
         boolean holdingJack = (held.getItem() == OcRiscVMod.itemNetworkJack);
-        if (!holdingCable && !holdingJack) {
+        boolean holdingWireCutter = (held.getItem() == OcRiscVMod.itemWireCutter);
+        if (!holdingCable && !holdingJack && !holdingWireCutter) {
             return;
         }
 
@@ -106,63 +109,120 @@ public final class NetworkConduitHighlightRenderer {
         double hitY = clamp01(event.target.hitVec.yCoord - by);
         double hitZ = clamp01(event.target.hitVec.zCoord - bz);
 
-        int snappedQuadrant = -1;
-        if (holdingCable && clickedConduit != null) {
+        // 2A. Wire Cutter RED (cut/split) / GREEN (connect/ring/merge) wireframe preview.
+        if (holdingWireCutter) {
+            if (clickedConduit == null) {
+                return;
+            }
             NetworkConduitGeometry.PartType hitType = NetworkConduitGeometry.decodePartType(event.target.subHit);
+            if (hitType != NetworkConduitGeometry.PartType.CABLE) {
+                return;
+            }
             int hitIdx = NetworkConduitGeometry.decodePartIndex(event.target.subHit);
             int hitPortId = NetworkConduitGeometry.decodeHitPortId(event.target.subHit);
-            if (hitType == NetworkConduitGeometry.PartType.JACK && hitIdx >= 0
-                && hitIdx < NetworkConduitGeometry.NUM_PORTS) {
-                ForgeDirection jackFace = NetworkConduitGeometry.faceOfPort(hitIdx);
-                if (clickedSide != jackFace && clickedConduit.findChannelForPort(hitIdx) == null
-                    && clickedConduit.canPlugCableIntoJack(hitIdx)) {
-                    List<NetworkConduitGeometry.Box> preview = clickedConduit.previewPlugCableIntoJack(hitIdx);
-                    if (!preview.isEmpty()) {
-                        drawWireframeBoxes(
-                            preview,
-                            bx,
-                            by,
-                            bz,
-                            interpX,
-                            interpY,
-                            interpZ,
-                            0.25F,
-                            0.85F,
-                            1.0F,
-                            0.70F,
-                            2.0F);
-                    }
-                    return;
-                }
-                snappedQuadrant = NetworkConduitGeometry
-                    .snappedQuadrantForSubHit(hitType, hitIdx, hitPortId, clickedSide, hitX, hitY, hitZ);
-            } else if (hitType == NetworkConduitGeometry.PartType.CABLE) {
-                if (player.isSneaking()) {
-                    int hitOct = NetworkConduitGeometry.octantForPoint(hitX, hitY, hitZ);
-                    List<NetworkConduitGeometry.Box> preview = clickedConduit
-                        .previewToggleCableArm(hitIdx, clickedSide, hitOct);
-                    if (!preview.isEmpty()) {
-                        drawWireframeBoxes(
-                            preview,
-                            bx,
-                            by,
-                            bz,
-                            interpX,
-                            interpY,
-                            interpZ,
-                            1.0F,
-                            0.78F,
-                            0.20F,
-                            0.80F,
-                            2.0F);
-                    }
-                    return;
-                }
-                snappedQuadrant = NetworkConduitGeometry
-                    .snappedQuadrantForSubHit(hitType, hitIdx, hitPortId, clickedSide, hitX, hitY, hitZ);
+            int hitOct = NetworkConduitGeometry.decodeHitOctant(event.target.subHit);
+            int hitEdge = NetworkConduitGeometry.decodeHitEdgeId(event.target.subHit);
+            if (hitOct < 0) {
+                hitOct = NetworkConduitGeometry.octantForPoint(hitX, hitY, hitZ);
             }
+
+            TileEntityNetworkConduit.WireCutterPreview preview;
+            if (player.isSneaking()) {
+                double[] look = new double[3];
+                BlockNetworkConduit.computePlayerLookVector(player, look);
+                ForgeDirection lookDir = NetworkConduitGeometry.dominantLookDirection(look[0], look[1], look[2]);
+                preview = clickedConduit.previewWireCutterShiftAction(hitIdx, hitOct, lookDir);
+            } else {
+                ForgeDirection effectiveFace = ItemWireCutter
+                    .resolveEffectiveCutterFace(hitPortId, hitEdge, clickedSide);
+                preview = clickedConduit.previewWireCutterToggleAtHit(hitIdx, hitOct, hitEdge, effectiveFace);
+            }
+            if (preview != null && preview.isValid()) {
+                if (preview.kind == TileEntityNetworkConduit.WireCutterActionKind.CUT) {
+                    drawWireframeBoxes(
+                        preview.boxes,
+                        bx,
+                        by,
+                        bz,
+                        interpX,
+                        interpY,
+                        interpZ,
+                        1.0F,
+                        0.25F,
+                        0.20F,
+                        0.85F,
+                        2.5F);
+                } else {
+                    drawWireframeBoxes(
+                        preview.boxes,
+                        bx,
+                        by,
+                        bz,
+                        interpX,
+                        interpY,
+                        interpZ,
+                        0.20F,
+                        0.95F,
+                        0.45F,
+                        0.85F,
+                        2.5F);
+                }
+            }
+            return;
         }
 
+        // 2B. Patch Cable 1:1 shared placement / turn / ring / merge cyan wireframe preview.
+        if (holdingCable) {
+            NetworkConduitGeometry.SubPartHit existingHit = null;
+            if (clickedConduit != null) {
+                NetworkConduitGeometry.PartType hitType = NetworkConduitGeometry.decodePartType(event.target.subHit);
+                int hitIdx = NetworkConduitGeometry.decodePartIndex(event.target.subHit);
+                int hitPortId = NetworkConduitGeometry.decodeHitPortId(event.target.subHit);
+                int hitOct = NetworkConduitGeometry.decodeHitOctant(event.target.subHit);
+                int hitEdge = NetworkConduitGeometry.decodeHitEdgeId(event.target.subHit);
+                if (hitOct < 0) {
+                    hitOct = (hitType == NetworkConduitGeometry.PartType.JACK && hitIdx >= 0
+                        && hitIdx < NetworkConduitGeometry.NUM_PORTS) ? NetworkConduitGeometry.octantForPort(hitIdx)
+                            : NetworkConduitGeometry.octantForPoint(hitX, hitY, hitZ);
+                }
+                existingHit = new NetworkConduitGeometry.SubPartHit(
+                    hitType,
+                    hitIdx,
+                    hitPortId,
+                    hitOct,
+                    hitEdge,
+                    null,
+                    event.target.sideHit,
+                    hitX,
+                    hitY,
+                    hitZ,
+                    0.0);
+            }
+            ItemNetworkCable.CablePlacementPlan plan = ItemNetworkCable
+                .resolvePlacementPlan(world, player, bx, by, bz, clickedSide, hitX, hitY, hitZ, existingHit);
+            if (!plan.isValid()) {
+                return;
+            }
+            List<NetworkConduitGeometry.Box> preview = ItemNetworkCable.previewPlacementPlan(world, plan);
+            if (!preview.isEmpty()) {
+                drawWireframeBoxes(
+                    preview,
+                    plan.targetX,
+                    plan.targetY,
+                    plan.targetZ,
+                    interpX,
+                    interpY,
+                    interpZ,
+                    0.25F,
+                    0.85F,
+                    1.0F,
+                    0.70F,
+                    2.0F);
+            }
+            return;
+        }
+
+        // 2C. Network Jack quadrant placement green wireframe preview.
         int tx = bx + clickedSide.offsetX;
         int ty = by + clickedSide.offsetY;
         int tz = bz + clickedSide.offsetZ;
@@ -184,34 +244,13 @@ public final class NetworkConduitHighlightRenderer {
         }
 
         ForgeDirection attachFace = clickedSide.getOpposite();
-        int q = (snappedQuadrant >= 0) ? snappedQuadrant
-            : NetworkConduitGeometry.quadrantForFace(attachFace, hitX, hitY, hitZ);
+        int q = NetworkConduitGeometry.quadrantForFace(attachFace, hitX, hitY, hitZ);
         int entryPort = NetworkConduitGeometry.portId(attachFace, q);
-
-        if (holdingJack) {
-            if (destConduit != null && !destConduit.canAddJack(attachFace, q)) {
-                return;
-            }
-            NetworkConduitGeometry.Box jackPreview = NetworkConduitGeometry.jackBox(entryPort);
-            drawWireframeBox(jackPreview, tx, ty, tz, interpX, interpY, interpZ, 0.20F, 0.95F, 0.45F, 0.75F, 2.0F);
-        } else {
-            List<NetworkConduitGeometry.Box> preview;
-            if (destConduit != null) {
-                preview = destConduit.previewAddOrBendCable(attachFace, q);
-                if (preview.isEmpty()) {
-                    return;
-                }
-            } else {
-                int exitPort = NetworkConduitGeometry.oppositePort(entryPort);
-                int o1 = NetworkConduitGeometry.octantForPort(entryPort);
-                int o2 = NetworkConduitGeometry.octantForPort(exitPort);
-                preview = NetworkConduitGeometry.buildCableChannelBoxes(
-                    NetworkConduitGeometry.portBit(entryPort) | NetworkConduitGeometry.portBit(exitPort),
-                    NetworkConduitGeometry.octantBit(o1) | NetworkConduitGeometry.octantBit(o2),
-                    0);
-            }
-            drawWireframeBoxes(preview, tx, ty, tz, interpX, interpY, interpZ, 0.25F, 0.85F, 1.0F, 0.70F, 2.0F);
+        if (destConduit != null && !destConduit.canAddJack(attachFace, q)) {
+            return;
         }
+        NetworkConduitGeometry.Box jackPreview = NetworkConduitGeometry.jackBox(entryPort);
+        drawWireframeBox(jackPreview, tx, ty, tz, interpX, interpY, interpZ, 0.20F, 0.95F, 0.45F, 0.75F, 2.0F);
     }
 
     private void drawWireframeBoxes(List<NetworkConduitGeometry.Box> boxes, int bx, int by, int bz, double interpX,
