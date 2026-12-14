@@ -34,6 +34,12 @@ public final class PhysicalBus implements MemoryBus {
         deviceArray = devices.toArray(new MmioDevice[devices.size()]);
     }
 
+    public synchronized void unregisterDevice(MmioDevice dev) {
+        if (dev != null && devices.remove(dev)) {
+            deviceArray = devices.toArray(new MmioDevice[devices.size()]);
+        }
+    }
+
     public synchronized void clearDevices() {
         devices.clear();
         deviceArray = new MmioDevice[0];

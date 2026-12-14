@@ -60,7 +60,7 @@ import li.cil.oc.api.network.Visibility;
  * their {@link Node} in the network graph (so cables attach anywhere) with {@link Visibility#None}
  * and hold zero pixel arrays.
  */
-public class TileEntityScreenT4 extends TileEntity implements Environment, SidedEnvironment {
+public class TileEntityScreenT4 extends TileEntity implements Environment, SidedEnvironment, IScreenT4Host {
 
     public static final String COMPONENT_NAME = "screen_t4";
 
@@ -228,6 +228,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     /** Dedicated leaf lock guarding Netty-thread vs server-tick concurrent access to player sync/GUI maps. */
     private final Object syncStateLock = new Object();
     private final Set<UUID> guiOpenPlayers = new HashSet<UUID>();
+    private final Set<UUID> remoteTerminalViewers = new HashSet<UUID>();
     private final Set<UUID> activeViewers = new HashSet<UUID>();
     private final Set<UUID> knownSyncedViewers = new HashSet<UUID>();
     private final Map<UUID, PlayerSyncCursor> fullSyncQueues = new HashMap<UUID, PlayerSyncCursor>();
@@ -347,6 +348,47 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
      */
     public boolean isUnloadedOrInvalid() {
         return isInvalid() || chunkUnloaded;
+    }
+
+    @Override
+    public IScreenT4Host resolveHost() {
+        return getOrigin();
+    }
+
+    @Override
+    public boolean isHostInvalidOrUnloaded() {
+        return isUnloadedOrInvalid();
+    }
+
+    @Override
+    public String getDisplayHostTitle() {
+        TileEntityScreenT4 orig = getOrigin();
+        return "T4 (" + orig.xCoord + ", " + orig.yCoord + ", " + orig.zCoord + ")";
+    }
+
+    /**
+     * Tracks a remote networked Smart Terminal viewer on this screen origin so
+     * {@link #hasRemoteNetworkViewers()} keeps {@link ScreenT4Buffer} synced even while an
+     * integrated-server singleplayer host uses {@link ScreenT4DirectSwapchain}.
+     */
+    public void addRemoteTerminalViewer(UUID playerId) {
+        if (playerId == null) {
+            return;
+        }
+        TileEntityScreenT4 orig = getOrigin();
+        synchronized (orig.syncStateLock) {
+            orig.remoteTerminalViewers.add(playerId);
+        }
+    }
+
+    public void removeRemoteTerminalViewer(UUID playerId) {
+        if (playerId == null) {
+            return;
+        }
+        TileEntityScreenT4 orig = getOrigin();
+        synchronized (orig.syncStateLock) {
+            orig.remoteTerminalViewers.remove(playerId);
+        }
     }
 
     public TileEntityScreenT4 getOrigin() {
@@ -1761,8 +1803,15 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
      * Returns whether at least one remote networked player (not bypassed via the same-JVM
      * singleplayer direct swapchain) is currently within live view range of this screen.
      */
+    @Override
     public boolean hasRemoteNetworkViewers() {
-        return getOrigin().remoteNetworkViewersPresent;
+        TileEntityScreenT4 orig = getOrigin();
+        if (orig.remoteNetworkViewersPresent) {
+            return true;
+        }
+        synchronized (orig.syncStateLock) {
+            return !orig.remoteTerminalViewers.isEmpty();
+        }
     }
 
     private void markDirectBufferSyncIfActive() {
@@ -2399,14 +2448,30 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     // Server-side input dispatch (VirtioInput + UART + InputListener + OC signals)
     // -------------------------------------------------------------------------
 
+    @Override
+    public void handleRemoteTerminalControl(EntityPlayerMP player, byte action, int arg0, int arg1) {
+        handlePlayerControl(player, action, arg0, arg1);
+    }
+
+    @Override
+    public void handleRemoteTerminalInput(EntityPlayerMP player, byte eventType, int arg0, int arg1, char typedChar,
+        byte modifiers) {
+        handlePlayerInputInternal(player, eventType, arg0, arg1, typedChar, modifiers, true);
+    }
+
     public void handlePlayerInput(EntityPlayerMP player, byte eventType, int arg0, int arg1, char typedChar,
         byte modifiers) {
+        handlePlayerInputInternal(player, eventType, arg0, arg1, typedChar, modifiers, false);
+    }
+
+    private void handlePlayerInputInternal(EntityPlayerMP player, byte eventType, int arg0, int arg1, char typedChar,
+        byte modifiers, boolean remoteTerminal) {
         if (worldObj == null || worldObj.isRemote || player == null) {
             return;
         }
         TileEntityScreenT4 orig = getOrigin();
         if (orig != this) {
-            orig.handlePlayerInput(player, eventType, arg0, arg1, typedChar, modifiers);
+            orig.handlePlayerInputInternal(player, eventType, arg0, arg1, typedChar, modifiers, remoteTerminal);
             return;
         }
         ScreenT4Buffer buf = ensureBufferAllocated();
@@ -2416,6 +2481,9 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         String playerName = player.getCommandSenderName();
 
         if (eventType == PacketScreenT4Input.TYPE_GUI_OPEN) {
+            if (remoteTerminal) {
+                return;
+            }
             boolean usesStreamV3;
             synchronized (syncStateLock) {
                 guiOpenPlayers.add(playerId);
@@ -2431,11 +2499,13 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             return;
         }
         if (eventType == PacketScreenT4Input.TYPE_GUI_CLOSE) {
-            synchronized (syncStateLock) {
-                guiOpenPlayers.remove(playerId);
-                ScreenT4ClientStream st = clientStreams.get(playerId);
-                if (st != null) {
-                    st.setGuiOpen(false);
+            if (!remoteTerminal) {
+                synchronized (syncStateLock) {
+                    guiOpenPlayers.remove(playerId);
+                    ScreenT4ClientStream st = clientStreams.get(playerId);
+                    if (st != null) {
+                        st.setGuiOpen(false);
+                    }
                 }
             }
             notifyGuiClosedToInputBackends(playerId);
@@ -2457,11 +2527,12 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             int lwjglKey = arg0 & 0xFF;
             int linuxKey = VirtioInputDevice.lwjglToLinuxKey(lwjglKey);
             int mods = modifiers & 0xFF;
-            // Authoritative server gate matching native OC screens: keyboard input requires an
-            // attached OC Keyboard block adjacent to any block of this T4 multiblock screen.
+            // Authoritative server gate matching native OC screens: physical wall-screen keyboard
+            // input requires an attached OC Keyboard block adjacent to any block of this T4
+            // multiblock screen (Smart Terminal provides its own built-in handheld keyboard).
             // Allow key-up releases for keys that were already pressed if the keyboard was removed
             // mid-hold so VM input backends never get stuck.
-            if (!hasKeyboard()) {
+            if (!remoteTerminal && !hasKeyboard()) {
                 if (pressed || (listener == null && virtio == null)) {
                     return;
                 }
@@ -2631,20 +2702,30 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
      * listener is attached, emits a standard OpenComputers {@code "clipboard"} signal for OpenOS
      * Lua / bare-metal guests.
      */
+    @Override
+    public void handleRemoteTerminalClipboard(EntityPlayerMP player, String text, boolean start, boolean end) {
+        handlePlayerClipboardInternal(player, text, start, end, System.nanoTime(), true);
+    }
+
     public void handlePlayerClipboard(EntityPlayerMP player, String text, boolean start, boolean end) {
-        handlePlayerClipboard(player, text, start, end, System.nanoTime());
+        handlePlayerClipboardInternal(player, text, start, end, System.nanoTime(), false);
     }
 
     void handlePlayerClipboard(EntityPlayerMP player, String text, boolean start, boolean end, long nowNanos) {
+        handlePlayerClipboardInternal(player, text, start, end, nowNanos, false);
+    }
+
+    private void handlePlayerClipboardInternal(EntityPlayerMP player, String text, boolean start, boolean end,
+        long nowNanos, boolean remoteTerminal) {
         if (worldObj == null || worldObj.isRemote || player == null || text == null || text.isEmpty()) {
             return;
         }
         TileEntityScreenT4 orig = getOrigin();
         if (orig != this) {
-            orig.handlePlayerClipboard(player, text, start, end, nowNanos);
+            orig.handlePlayerClipboardInternal(player, text, start, end, nowNanos, remoteTerminal);
             return;
         }
-        if (!hasKeyboard()) {
+        if (!remoteTerminal && !hasKeyboard()) {
             return;
         }
         byte[] utf8 = text.getBytes(StandardCharsets.UTF_8);
@@ -3113,6 +3194,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         pendingControls.clear();
         synchronized (syncStateLock) {
             guiOpenPlayers.clear();
+            remoteTerminalViewers.clear();
             activeViewers.clear();
             knownSyncedViewers.clear();
             fullSyncQueues.clear();

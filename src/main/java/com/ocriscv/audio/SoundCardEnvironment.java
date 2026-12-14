@@ -8,6 +8,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 
+import net.minecraft.nbt.NBTTagCompound;
+
+import com.ocriscv.platform.IsaSb16AudioDevice;
+import com.ocriscv.platform.PciAc97AudioDevice;
+import com.ocriscv.platform.PciHdaAudioDevice;
 import com.ocriscv.platform.UsbAudioDevice;
 import com.ocriscv.platform.VirtioSoundDevice;
 
@@ -37,18 +42,51 @@ public class SoundCardEnvironment extends ManagedEnvironment implements DeviceIn
     private static final Map<String, String> DEVICE_INFO = buildDeviceInfo();
 
     private final EnvironmentHost host;
+    private volatile AudioHardwareMode hardwareMode;
     private volatile AudioHostChannel boundChannel;
     private volatile UsbAudioDevice boundUsbAudio;
     private volatile VirtioSoundDevice boundVirtioSound;
+    private volatile PciAc97AudioDevice boundPciAc97;
+    private volatile PciHdaAudioDevice boundPciHda;
+    private volatile IsaSb16AudioDevice boundIsaSb16;
     private volatile UUID cachedNodeUuid;
 
     public SoundCardEnvironment(EnvironmentHost host) {
+        this(host, AudioHardwareMode.AUTO);
+    }
+
+    public SoundCardEnvironment(EnvironmentHost host, AudioHardwareMode hardwareMode) {
         this.host = host;
+        this.hardwareMode = (hardwareMode != null) ? hardwareMode : AudioHardwareMode.AUTO;
         Builder.NodeBuilder builder = Network.newNode(this, Visibility.Network);
         if (builder != null) {
             setNode(
                 builder.withComponent(COMPONENT_NAME)
                     .create());
+        }
+    }
+
+    public AudioHardwareMode getHardwareMode() {
+        return hardwareMode;
+    }
+
+    public void setHardwareMode(AudioHardwareMode mode) {
+        this.hardwareMode = (mode != null) ? mode : AudioHardwareMode.AUTO;
+    }
+
+    @Override
+    public void load(NBTTagCompound nbt) {
+        super.load(nbt);
+        if (nbt != null && nbt.hasKey(ItemSoundCard.NBT_AUDIO_MODE)) {
+            this.hardwareMode = AudioHardwareMode.fromId(nbt.getString(ItemSoundCard.NBT_AUDIO_MODE));
+        }
+    }
+
+    @Override
+    public void save(NBTTagCompound nbt) {
+        super.save(nbt);
+        if (nbt != null) {
+            nbt.setString(ItemSoundCard.NBT_AUDIO_MODE, this.hardwareMode.getId());
         }
     }
 
@@ -68,15 +106,26 @@ public class SoundCardEnvironment extends ManagedEnvironment implements DeviceIn
     }
 
     public void bindRuntimeDevices(AudioHostChannel channel, UsbAudioDevice usbAudio, VirtioSoundDevice virtioSound) {
+        bindRuntimeDevices(channel, usbAudio, virtioSound, null, null, null);
+    }
+
+    public void bindRuntimeDevices(AudioHostChannel channel, UsbAudioDevice usbAudio, VirtioSoundDevice virtioSound,
+        PciAc97AudioDevice pciAc97, PciHdaAudioDevice pciHda, IsaSb16AudioDevice isaSb16) {
         this.boundChannel = channel;
         this.boundUsbAudio = usbAudio;
         this.boundVirtioSound = virtioSound;
+        this.boundPciAc97 = pciAc97;
+        this.boundPciHda = pciHda;
+        this.boundIsaSb16 = isaSb16;
     }
 
     public void unbindRuntimeDevices() {
         this.boundChannel = null;
         this.boundUsbAudio = null;
         this.boundVirtioSound = null;
+        this.boundPciAc97 = null;
+        this.boundPciHda = null;
+        this.boundIsaSb16 = null;
     }
 
     public AudioHostChannel getBoundChannel() {
@@ -89,6 +138,18 @@ public class SoundCardEnvironment extends ManagedEnvironment implements DeviceIn
 
     public VirtioSoundDevice getBoundVirtioSound() {
         return boundVirtioSound;
+    }
+
+    public PciAc97AudioDevice getBoundPciAc97() {
+        return boundPciAc97;
+    }
+
+    public PciHdaAudioDevice getBoundPciHda() {
+        return boundPciHda;
+    }
+
+    public IsaSb16AudioDevice getBoundIsaSb16() {
+        return boundIsaSb16;
     }
 
     /**
@@ -160,7 +221,10 @@ public class SoundCardEnvironment extends ManagedEnvironment implements DeviceIn
 
     private boolean isHardwareReadyInternal() {
         AudioHostChannel ch = this.boundChannel;
-        return ch != null && !ch.isClosed() && (this.boundUsbAudio != null || this.boundVirtioSound != null);
+        return ch != null && !ch.isClosed()
+            && (this.boundUsbAudio != null || this.boundVirtioSound != null || this.boundPciAc97 != null
+                || this.boundPciHda != null
+                || this.boundIsaSb16 != null);
     }
 
     private int resolveActiveSampleRate() {
@@ -173,6 +237,18 @@ public class SoundCardEnvironment extends ManagedEnvironment implements DeviceIn
                 return usb.getCaptureSampleRate();
             }
             return usb.getPlaybackSampleRate();
+        }
+        PciAc97AudioDevice ac97 = this.boundPciAc97;
+        if (ac97 != null) {
+            return ac97.getPlaybackSampleRate();
+        }
+        PciHdaAudioDevice hda = this.boundPciHda;
+        if (hda != null) {
+            return hda.getPlaybackSampleRate();
+        }
+        IsaSb16AudioDevice sb16 = this.boundIsaSb16;
+        if (sb16 != null) {
+            return sb16.getOutputSampleRate();
         }
         return AudioHostChannel.CANONICAL_SAMPLE_RATE;
     }
@@ -255,6 +331,28 @@ public class SoundCardEnvironment extends ManagedEnvironment implements DeviceIn
 
     @Callback(
         direct = true,
+        doc = "function():string -- Returns the configured sound card hardware mode (auto, usb_uac1, virtio_snd, pci_ac97, pci_hda, isa_sb16).")
+    public Object[] getMode(Context context, Arguments args) {
+        return new Object[] { this.hardwareMode.getId() };
+    }
+
+    @Callback(
+        direct = true,
+        doc = "function(mode:string):boolean, string -- Sets the sound card hardware mode (auto, usb_uac1, virtio_snd, pci_ac97, pci_hda, isa_sb16). Reboot the VM to apply.")
+    public Object[] setMode(Context context, Arguments args) {
+        String raw = args.checkString(0);
+        AudioHardwareMode parsed = AudioHardwareMode.parseOrNull(raw);
+        if (parsed == null) {
+            return new Object[] { Boolean.FALSE,
+                "Invalid audio hardware mode '" + raw
+                    + "' (expected: auto, usb_uac1, virtio_snd, pci_ac97, pci_hda, isa_sb16)" };
+        }
+        this.hardwareMode = parsed;
+        return new Object[] { Boolean.TRUE, parsed.getId() };
+    }
+
+    @Callback(
+        direct = true,
         doc = "function():number -- Returns the number of online players currently listening via paired active Headphones/Headset.")
     public Object[] getPairedHeadphoneCount(Context context, Arguments args) {
         return new Object[] { Integer.valueOf(AudioServerManager.getPairedHeadphoneCount(getAudioNodeUuid())) };
@@ -268,11 +366,28 @@ public class SoundCardEnvironment extends ManagedEnvironment implements DeviceIn
         AudioHostChannel ch = this.boundChannel;
         UsbAudioDevice usb = this.boundUsbAudio;
         VirtioSoundDevice vsnd = this.boundVirtioSound;
-        String backend = (usb != null) ? "uac1" : ((vsnd != null) ? "virtio-snd" : "none");
+        PciAc97AudioDevice ac97 = this.boundPciAc97;
+        PciHdaAudioDevice hda = this.boundPciHda;
+        IsaSb16AudioDevice sb16 = this.boundIsaSb16;
+        String backend;
+        if (usb != null) {
+            backend = "uac1";
+        } else if (vsnd != null) {
+            backend = "virtio-snd";
+        } else if (ac97 != null) {
+            backend = "pci-ac97";
+        } else if (hda != null) {
+            backend = "pci-hda";
+        } else if (sb16 != null) {
+            backend = "isa-sb16";
+        } else {
+            backend = "none";
+        }
         UUID nodeUuid = getAudioNodeUuid();
 
         stats.put("ready", Boolean.valueOf(isHardwareReadyInternal()));
         stats.put("backend", backend);
+        stats.put("hardwareMode", this.hardwareMode.getId());
         stats.put("audioNodeUuid", nodeUuid.toString());
         stats.put("playing", Boolean.valueOf(ch != null && ch.isPlaybackActive()));
         stats.put("capturing", Boolean.valueOf(ch != null && ch.isCaptureActive()));

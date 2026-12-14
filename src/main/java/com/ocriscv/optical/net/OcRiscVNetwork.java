@@ -4,6 +4,7 @@ import com.ocriscv.audio.AudioPackets;
 import com.ocriscv.display.ScreenT4Packets;
 import com.ocriscv.storage.net.PacketDataDownloaderAction;
 import com.ocriscv.storage.net.PacketDataDownloaderSync;
+import com.ocriscv.terminal.SmartTerminalPackets;
 
 import cpw.mods.fml.common.network.NetworkRegistry;
 import cpw.mods.fml.common.network.simpleimpl.SimpleNetworkWrapper;
@@ -56,5 +57,6 @@ public final class OcRiscVNetwork {
             PACKET_ID_DATA_DOWNLOADER_SYNC,
             Side.CLIENT);
         AudioPackets.registerMessages(INSTANCE);
+        SmartTerminalPackets.registerMessages(INSTANCE);
     }
 }

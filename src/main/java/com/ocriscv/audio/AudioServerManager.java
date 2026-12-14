@@ -17,6 +17,7 @@ import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.item.ItemStack;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.ChatComponentTranslation;
+import net.minecraft.util.EnumChatFormatting;
 
 import com.ocriscv.OcRiscVConfig;
 
@@ -72,6 +73,7 @@ public final class AudioServerManager {
         public volatile boolean authorizedRoomMic;
         public volatile UUID authorizedHeadsetHostUuid;
         public volatile boolean localDirect;
+        public volatile boolean outOfRangeNotified;
 
         // Per-player rate limiter (<= 60 pkt/s)
         private long rateWindowStartNanos;
@@ -237,10 +239,21 @@ public final class AudioServerManager {
         void onPacket(UUID playerUuid, PacketAudioStream pkt);
     }
 
+    /** Package-private chat capture hook for headless unit tests (always null in production). */
+    interface TestChatSink {
+
+        void onChat(UUID playerUuid, ChatComponentTranslation msg);
+    }
+
     private static volatile TestPacketSink testPacketSink;
+    private static volatile TestChatSink testChatSink;
 
     static void setTestPacketSink(TestPacketSink sink) {
         testPacketSink = sink;
+    }
+
+    static void setTestChatSink(TestChatSink sink) {
+        testChatSink = sink;
     }
 
     private static void sendPacketToPlayer(UUID playerUuid, EntityPlayerMP player, PacketAudioStream pkt) {
@@ -325,6 +338,7 @@ public final class AudioServerManager {
         SESSIONS.clear();
         PENDING_REMOVED_HOSTS.clear();
         testPacketSink = null;
+        testChatSink = null;
         AudioPackets.clearServerTasks();
         AudioLocalBridge.clearAll();
         AudioStreamExecutor.shutdown();
@@ -341,6 +355,92 @@ public final class AudioServerManager {
      */
     public static boolean shouldSuppressSpeakerForPlayer(UUID speakerHostUuid, UUID activeHeadphoneHostUuid) {
         return speakerHostUuid != null && speakerHostUuid.equals(activeHeadphoneHostUuid);
+    }
+
+    /**
+     * Evaluates whether a player holding active paired Headphones/Headset is within the configured
+     * wireless range and same dimension as their paired host (preferring the live registered host
+     * coordinates and falling back to ItemStack NBT coordinates if the host is not currently
+     * registered).
+     */
+    public static boolean isPlayerWithinHeadphoneRange(ItemStack held, int playerDim, double px, double py, double pz,
+        RegisteredAudioHost registeredHost, double maxHpRange) {
+        if (!ItemHeadphones.isActivePlaybackEligible(held) || Double.isNaN(maxHpRange) || maxHpRange <= 0.0D) {
+            return false;
+        }
+        if (registeredHost != null) {
+            if (playerDim != registeredHost.dimId) {
+                return false;
+            }
+            double dx = px - registeredHost.hostX;
+            double dy = py - registeredHost.hostY;
+            double dz = pz - registeredHost.hostZ;
+            return (dx * dx + dy * dy + dz * dz) <= (maxHpRange * maxHpRange);
+        }
+        return ItemHeadphones.isWithinWirelessRange(held, playerDim, px, py, pz, maxHpRange);
+    }
+
+    /**
+     * Evaluates headphone wireless range for one player, managing per-session debounced out-of-range
+     * chat notifications and immediate {@code STREAM_FLAG_SILENCE_END | STREAM_FLAG_HARD_STOP}
+     * emission when crossing out of range or switching dimensions.
+     *
+     * @return the active in-range registered host UUID, or {@code null} if not eligible / out of range
+     */
+    static UUID evaluatePlayerHeadphoneRange(UUID pid, EntityPlayerMP player, PlayerAudioSession session,
+        ItemStack held, int playerDim, double px, double py, double pz, double maxHpRange) {
+        if (!ItemHeadphones.isActivePlaybackEligible(held)) {
+            if (session != null) {
+                session.outOfRangeNotified = false;
+            }
+            return null;
+        }
+        UUID bound = ItemHeadphones.getBoundNodeUuid(held);
+        RegisteredAudioHost host = (bound != null) ? HOSTS.get(bound) : null;
+        if (isPlayerWithinHeadphoneRange(held, playerDim, px, py, pz, host, maxHpRange)) {
+            if (session != null) {
+                session.outOfRangeNotified = false;
+            }
+            return (host != null) ? bound : null;
+        }
+        if (session != null && !session.outOfRangeNotified) {
+            session.outOfRangeNotified = true;
+            ChatComponentTranslation warn = new ChatComponentTranslation(
+                "chat.ocriscv.audio.out_of_range",
+                Integer.valueOf((int) Math.round(maxHpRange)));
+            warn.getChatStyle()
+                .setColor(EnumChatFormatting.GOLD);
+            TestChatSink chatSink = testChatSink;
+            if (chatSink != null) {
+                chatSink.onChat(pid, warn);
+            } else if (player != null) {
+                player.addChatMessage(warn);
+            }
+            if (bound != null && (player != null || testPacketSink != null)) {
+                int epoch = (host != null) ? host.streamEpoch.get() : 0;
+                int seq = (host != null) ? host.playbackSeq.get() : 0;
+                byte hardStopFlags = (byte) (AudioPackets.STREAM_FLAG_SILENCE_END | AudioPackets.STREAM_FLAG_HARD_STOP);
+                sendPacketToPlayer(
+                    pid,
+                    player,
+                    new PacketAudioStream(
+                        bound,
+                        AudioPackets.MODE_HEADPHONES,
+                        0,
+                        0,
+                        0,
+                        0.0f,
+                        0.0f,
+                        epoch,
+                        seq,
+                        AudioPackets.CODEC_PCM,
+                        (byte) 2,
+                        AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                        hardStopFlags,
+                        null));
+            }
+        }
+        return null;
     }
 
     /**
@@ -559,15 +659,23 @@ public final class AudioServerManager {
             sendWildcardSilenceForRemovedHost(removedHostId, players);
         }
 
+        double maxHpRange = OcRiscVConfig.getAudioHeadphoneRangeClamped();
+
         if (HOSTS.isEmpty()) {
-            // Ensure any remaining player capture beacons are turned off cleanly
+            // Ensure any remaining player capture beacons are turned off cleanly & maintain out-of-range state
             for (int i = 0; i < players.size(); i++) {
                 EntityPlayerMP p = players.get(i);
                 if (p == null) {
                     continue;
                 }
-                PlayerAudioSession s = SESSIONS.get(p.getUniqueID());
+                UUID pid = p.getUniqueID();
+                ItemStack held = p.getHeldItem();
+                PlayerAudioSession s = SESSIONS.get(pid);
+                if (s == null && ItemHeadphones.isActivePlaybackEligible(held)) {
+                    s = getOrCreateSession(pid);
+                }
                 if (s != null) {
+                    evaluatePlayerHeadphoneRange(pid, p, s, held, p.dimension, p.posX, p.posY, p.posZ, maxHpRange);
                     s.authorizedHeadsetMic = false;
                     s.authorizedRoomMic = false;
                     s.authorizedHeadsetHostUuid = null;
@@ -578,9 +686,6 @@ public final class AudioServerManager {
         }
 
         // 2. Evaluate strict hand-active headphone & headset boom-mic eligibility for every online player
-        double maxHpRange = OcRiscVConfig.getAudioHeadphoneRangeClamped();
-        double maxHpRangeSq = maxHpRange * maxHpRange;
-
         Map<UUID, UUID> playerActiveHpHost = new HashMap<UUID, UUID>();
         Map<UUID, Boolean> playerActiveHeadsetMic = new HashMap<UUID, Boolean>();
         Map<UUID, EntityPlayerMP> playerById = new HashMap<UUID, EntityPlayerMP>();
@@ -599,22 +704,24 @@ public final class AudioServerManager {
             session.localDirect = isLocalDirectPlayer(p);
 
             ItemStack held = p.getHeldItem();
-            UUID activeHostId = null;
+            UUID activeHostId = evaluatePlayerHeadphoneRange(
+                pid,
+                p,
+                session,
+                held,
+                p.dimension,
+                p.posX,
+                p.posY,
+                p.posZ,
+                maxHpRange);
             boolean headsetMic = false;
-            if (ItemHeadphones.isActivePlaybackEligible(held)) {
-                UUID bound = ItemHeadphones.getBoundNodeUuid(held);
-                RegisteredAudioHost host = (bound != null) ? HOSTS.get(bound) : null;
-                if (host != null && p.dimension == host.dimId) {
-                    double dx = p.posX - host.hostX;
-                    double dy = p.posY - host.hostY;
-                    double dz = p.posZ - host.hostZ;
-                    if ((dx * dx + dy * dy + dz * dz) <= maxHpRangeSq) {
-                        activeHostId = bound;
-                        host.pairedHeadphoneCount.incrementAndGet();
-                        if (ItemHeadphones.isActiveMicCaptureEligible(held)) {
-                            headsetMic = true;
-                        }
-                    }
+            if (activeHostId != null) {
+                RegisteredAudioHost host = HOSTS.get(activeHostId);
+                if (host != null) {
+                    host.pairedHeadphoneCount.incrementAndGet();
+                }
+                if (ItemHeadphones.isActiveMicCaptureEligible(held)) {
+                    headsetMic = true;
                 }
             }
             if (activeHostId != null) {

@@ -6,6 +6,7 @@ import java.util.Map;
 
 import net.minecraft.nbt.NBTTagCompound;
 
+import com.ocriscv.display.IScreenT4Host;
 import com.ocriscv.display.ScreenT4Buffer;
 import com.ocriscv.display.ScreenT4DirectSwapchain;
 import com.ocriscv.display.TileEntityScreenT4;
@@ -2466,11 +2467,23 @@ public final class OcConsoleBridge {
      * band straight into the direct swapchain for zero-latency, tear-free text rendering.
      */
     public boolean flushToScreenT4(TileEntityScreenT4 screenT4, boolean forceFull, boolean consumeDirty) {
-        if (screenT4 == null || screenT4.isUnloadedOrInvalid()) {
+        return flushToScreenT4((IScreenT4Host) screenT4, forceFull, consumeDirty);
+    }
+
+    /**
+     * Renders dirty terminal rows directly into any {@link IScreenT4Host} (physical
+     * {@link TileEntityScreenT4} or Rack-mountable {@code SmartTerminalServer}) using
+     * {@link ScreenT4Buffer#shiftTextPixelsUp(int, int)} + single-lock
+     * {@link ScreenT4Buffer#renderTextCellsBatch}, and when running in singleplayer with a
+     * {@link ScreenT4DirectSwapchain} available, immediately publishes the updated dirty scanline
+     * band straight into the direct swapchain for zero-latency, tear-free text rendering.
+     */
+    public boolean flushToScreenT4(IScreenT4Host screenT4, boolean forceFull, boolean consumeDirty) {
+        if (screenT4 == null || screenT4.isHostInvalidOrUnloaded()) {
             return false;
         }
-        TileEntityScreenT4 orig = screenT4.getOrigin();
-        if (orig == null || orig.isUnloadedOrInvalid()) {
+        IScreenT4Host orig = screenT4.resolveHost();
+        if (orig == null || orig.isHostInvalidOrUnloaded()) {
             return false;
         }
         ScreenT4Buffer target = orig.getBuffer();

@@ -1,5 +1,8 @@
 package com.ocriscv.platform;
 
+import java.util.ArrayList;
+import java.util.List;
+
 import net.minecraft.nbt.NBTTagCompound;
 
 /**
@@ -37,6 +40,21 @@ public final class PciEcamHostBridge implements MmioDevice {
 
     private static final String NBT_SLOT_PREFIX = "pciSlot";
 
+    /**
+     * Fixed legacy I/O port range handler (e.g., ISA Sound Blaster 16 at {@code 0x220..0x22F})
+     * attached to the 64 KiB PCI I/O port window ({@code 0x0300_0000..0x0300_FFFF}).
+     */
+    public interface LegacyIoDevice {
+
+        int getIoBasePort();
+
+        int getIoSize();
+
+        long readIoPort(int offset, int width);
+
+        void writeIoPort(int offset, int width, long value);
+    }
+
     /** PCIe host bridge function {@code 00:00.0}. */
     public static final class HostBridgeFunction extends PciDevice {
 
@@ -56,6 +74,7 @@ public final class PciEcamHostBridge implements MmioDevice {
 
     private final PlicDevice plic;
     private final PciDevice[] slots = new PciDevice[MAX_SLOTS];
+    private final List<LegacyIoDevice> legacyIoDevices = new ArrayList<LegacyIoDevice>();
     private final MmioWindow mmioWindow = new MmioWindow();
     private final IoWindow ioWindow = new IoWindow();
     private long undecodedMmioAccesses;
@@ -80,8 +99,30 @@ public final class PciEcamHostBridge implements MmioDevice {
         return mmioWindow;
     }
 
-    public MmioDevice getIoWindow() {
+    public IoWindow getIoWindow() {
         return ioWindow;
+    }
+
+    /** Attaches a fixed legacy ISA I/O port device into the 64 KiB I/O window. */
+    public synchronized void attachLegacyIoDevice(LegacyIoDevice dev) {
+        if (dev == null) {
+            throw new IllegalArgumentException("dev must not be null");
+        }
+        if (!legacyIoDevices.contains(dev)) {
+            legacyIoDevices.add(dev);
+        }
+    }
+
+    /** Detaches a previously attached fixed legacy ISA I/O port device. */
+    public synchronized void detachLegacyIoDevice(LegacyIoDevice dev) {
+        if (dev != null) {
+            legacyIoDevices.remove(dev);
+        }
+    }
+
+    /** Detaches all fixed legacy ISA I/O port devices. */
+    public synchronized void clearLegacyIoDevices() {
+        legacyIoDevices.clear();
     }
 
     /** Count of accesses to the memory window that no enabled BAR decoded (diagnostics). */
@@ -117,6 +158,20 @@ public final class PciEcamHostBridge implements MmioDevice {
         return (slot >= 0 && slot < MAX_SLOTS) ? slots[slot] : null;
     }
 
+    /** Detaches a single non-host-bridge PCI slot and updates INTx lines. */
+    public synchronized PciDevice detachDevice(int slot) {
+        if (slot <= 0 || slot >= MAX_SLOTS) {
+            return null;
+        }
+        PciDevice prev = slots[slot];
+        if (prev != null) {
+            prev.detach();
+            slots[slot] = null;
+            updateIntx();
+        }
+        return prev;
+    }
+
     /** Detaches every device (except the host bridge) and deasserts all INTx lines. */
     public synchronized void detachAll() {
         for (int i = 1; i < MAX_SLOTS; i++) {
@@ -125,6 +180,7 @@ public final class PciEcamHostBridge implements MmioDevice {
                 slots[i] = null;
             }
         }
+        legacyIoDevices.clear();
         updateIntx();
     }
 
@@ -376,8 +432,112 @@ public final class PciEcamHostBridge implements MmioDevice {
         public void load(NBTTagCompound nbt) {}
     }
 
-    /** {@link MmioDevice} view of the 64 KiB PCI I/O port window (master-abort semantics). */
-    public static final class IoWindow implements MmioDevice {
+    // -------------------------------------------------------------------------
+    // I/O port window BAR + legacy ISA decode
+    // -------------------------------------------------------------------------
+
+    private long ioRead(long port, int width) {
+        PciDevice pciDev = null;
+        int bar = -1;
+        LegacyIoDevice legacyDev = null;
+        int legacyOff = -1;
+        synchronized (this) {
+            for (int s = 0; s < MAX_SLOTS && bar < 0; s++) {
+                PciDevice d = slots[s];
+                if (d != null) {
+                    bar = d.findDecodingIoBar(port, width);
+                    if (bar >= 0) {
+                        pciDev = d;
+                    }
+                }
+            }
+            if (pciDev == null) {
+                for (int i = 0; i < legacyIoDevices.size(); i++) {
+                    LegacyIoDevice ld = legacyIoDevices.get(i);
+                    long base = ld.getIoBasePort() & 0xFFFFL;
+                    long off = port - base;
+                    if (off >= 0L && off + width <= ld.getIoSize()) {
+                        legacyDev = ld;
+                        legacyOff = (int) off;
+                        break;
+                    }
+                }
+            }
+        }
+        if (pciDev != null) {
+            long base = pciDev.getBarAddress(bar);
+            long off = port - base;
+            if (base == PciDevice.BAR_UNASSIGNED || off < 0L || off + width > pciDev.getBarSize(bar)) {
+                return allOnes(width);
+            }
+            return pciDev.readBar(bar, off, width) & allOnes(width);
+        }
+        if (legacyDev != null) {
+            return legacyDev.readIoPort(legacyOff, width) & allOnes(width);
+        }
+        return allOnes(width);
+    }
+
+    private void ioWrite(long port, int width, long value) {
+        PciDevice pciDev = null;
+        int bar = -1;
+        LegacyIoDevice legacyDev = null;
+        int legacyOff = -1;
+        synchronized (this) {
+            for (int s = 0; s < MAX_SLOTS && bar < 0; s++) {
+                PciDevice d = slots[s];
+                if (d != null) {
+                    bar = d.findDecodingIoBar(port, width);
+                    if (bar >= 0) {
+                        pciDev = d;
+                    }
+                }
+            }
+            if (pciDev == null) {
+                for (int i = 0; i < legacyIoDevices.size(); i++) {
+                    LegacyIoDevice ld = legacyIoDevices.get(i);
+                    long base = ld.getIoBasePort() & 0xFFFFL;
+                    long off = port - base;
+                    if (off >= 0L && off + width <= ld.getIoSize()) {
+                        legacyDev = ld;
+                        legacyOff = (int) off;
+                        break;
+                    }
+                }
+            }
+        }
+        if (pciDev != null) {
+            long base = pciDev.getBarAddress(bar);
+            long off = port - base;
+            if (base == PciDevice.BAR_UNASSIGNED || off < 0L || off + width > pciDev.getBarSize(bar)) {
+                return;
+            }
+            pciDev.writeBar(bar, off, width, value & allOnes(width));
+            return;
+        }
+        if (legacyDev != null) {
+            legacyDev.writeIoPort(legacyOff, width, value & allOnes(width));
+        }
+    }
+
+    /**
+     * {@link MmioDevice} view of the 64 KiB PCI I/O port window ({@code 0x0300_0000..0x0300_FFFF}),
+     * decoding attached PCI device I/O BARs (when {@link PciDevice#CMD_IO_SPACE} is enabled) and
+     * fixed legacy ISA I/O port handlers, with master-abort all-ones semantics for undecoded ports.
+     */
+    public final class IoWindow implements MmioDevice {
+
+        public void attachLegacyIoDevice(LegacyIoDevice dev) {
+            PciEcamHostBridge.this.attachLegacyIoDevice(dev);
+        }
+
+        public void detachLegacyIoDevice(LegacyIoDevice dev) {
+            PciEcamHostBridge.this.detachLegacyIoDevice(dev);
+        }
+
+        public void clearLegacyIoDevices() {
+            PciEcamHostBridge.this.clearLegacyIoDevices();
+        }
 
         @Override
         public long getBaseAddress() {
@@ -391,35 +551,43 @@ public final class PciEcamHostBridge implements MmioDevice {
 
         @Override
         public int read8(long offset) {
-            return 0xFF;
+            return (int) ioRead(offset, 1);
         }
 
         @Override
         public int read16(long offset) {
-            return 0xFFFF;
+            return (int) ioRead(offset, 2);
         }
 
         @Override
         public int read32(long offset) {
-            return -1;
+            return (int) ioRead(offset, 4);
         }
 
         @Override
         public long read64(long offset) {
-            return -1L;
+            return ioRead(offset, 8);
         }
 
         @Override
-        public void write8(long offset, int value) {}
+        public void write8(long offset, int value) {
+            ioWrite(offset, 1, value);
+        }
 
         @Override
-        public void write16(long offset, int value) {}
+        public void write16(long offset, int value) {
+            ioWrite(offset, 2, value);
+        }
 
         @Override
-        public void write32(long offset, int value) {}
+        public void write32(long offset, int value) {
+            ioWrite(offset, 4, value);
+        }
 
         @Override
-        public void write64(long offset, long value) {}
+        public void write64(long offset, long value) {
+            ioWrite(offset, 8, value);
+        }
 
         @Override
         public void reset() {}

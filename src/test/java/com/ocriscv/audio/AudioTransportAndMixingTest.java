@@ -8,16 +8,29 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
 
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
+import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.ChatComponentTranslation;
+import net.minecraft.util.ChunkCoordinates;
 import net.minecraft.util.EnumChatFormatting;
+import net.minecraft.util.IChatComponent;
+import net.minecraft.world.World;
+import net.minecraft.world.WorldProvider;
+import net.minecraft.world.chunk.IChunkProvider;
 
 import org.junit.After;
 import org.junit.BeforeClass;
@@ -25,12 +38,19 @@ import org.junit.Test;
 
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.audio.client.AudioClientEngine;
+import com.ocriscv.net.NetworkConduitGeometry;
+import com.ocriscv.net.TileEntityNetworkConduit;
 import com.ocriscv.oc.RiscVAnalyzerHandler;
 import com.ocriscv.oc.RiscVArchitecture;
 
 import cpw.mods.fml.common.registry.GameRegistry;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import li.cil.oc.api.machine.Machine;
+import li.cil.oc.api.machine.MachineHost;
+import li.cil.oc.api.network.EnvironmentHost;
+import li.cil.oc.api.network.Network;
+import li.cil.oc.api.network.Node;
 
 /**
  * Comprehensive verification suite for audio transport, mixing, privacy, anti-DoS, and
@@ -206,6 +226,188 @@ public class AudioTransportAndMixingTest {
         // Null held stack (switching hotbar slot / dropping) immediately halts both
         assertFalse(ItemHeadphones.isActivePlaybackEligible(null));
         assertFalse(ItemHeadphones.isActiveMicCaptureEligible(null));
+    }
+
+    @Test
+    public void testHeadphonesClientRemoteReturnsFalseAndServerPairsConduitAndOfflineHost() throws Exception {
+        ItemHeadphones headphonesItem = new ItemHeadphones(false);
+        assertFalse(
+            "doesSneakBypassUse MUST return false so OC blocks do not swallow Shift+Right-Click",
+            headphonesItem.doesSneakBypassUse(null, 0, 0, 0, null));
+
+        final UUID soundUuid = UUID.fromString("55555555-6666-7777-8888-999999999999");
+        final SoundCardEnvironment soundCard = createMockSoundCard(soundUuid, 12.5D, 65.0D, -30.5D, 0);
+        final Node soundNode = soundCard.node();
+
+        // 1. TileEntityNetworkConduit pairing (CableChannel node linked to SoundCard network!)
+        final Network sharedNet = createMockNetwork(Collections.singletonList(soundNode));
+        final Node conduitChannelNode = createMockNode("conduit-ch-0", null, sharedNet);
+        TileEntityNetworkConduit conduit = new TileEntityNetworkConduit();
+        TileEntityNetworkConduit.CableChannel channel = new TileEntityNetworkConduit.CableChannel(
+            NetworkConduitGeometry.portBit(0),
+            (byte) 1,
+            (byte) 0);
+        setPrivateField(channel, "node", conduitChannelNode);
+        addChannelToConduitForTest(conduit, channel);
+
+        assertTrue("TileEntityNetworkConduit must be a pairable OC target",
+            ItemHeadphones.isPairableOcTarget(conduit));
+        assertEquals(
+            "findSoundCardForTileEntity must discover SoundCard through TileEntityNetworkConduit channels",
+            soundCard,
+            ItemHeadphones.findSoundCardForTileEntity(conduit));
+
+        // Also verify JackPort outer/inner node discovery on a conduit with no cable channels
+        TileEntityNetworkConduit jackConduit = new TileEntityNetworkConduit();
+        TileEntityNetworkConduit.JackPort jack = jackConduit.new JackPort((byte) 0);
+        setPrivateField(jack, "innerNode", conduitChannelNode);
+        setJackOnConduitForTest(jackConduit, 0, jack);
+        assertEquals(
+            "findSoundCardForTileEntity must discover SoundCard through TileEntityNetworkConduit JackPort",
+            soundCard,
+            ItemHeadphones.findSoundCardForTileEntity(jackConduit));
+
+        // 2. Offline MachineHost (machine == null, SoundCardEnvironment held in components() array)
+        OfflineMachineHostTile offlineCase = new OfflineMachineHostTile(soundCard);
+        assertEquals(
+            "findSoundCardForTileEntity must find offline SoundCardEnvironment in powered-off MachineHost",
+            soundCard,
+            ItemHeadphones.findSoundCardForTileEntity(offlineCase));
+
+        // 3. CRITICAL Forge 1.7.10 regression test: onItemUseFirst MUST return false on client
+        //    (world.isRemote == true) so C08PacketPlayerBlockPlacement is sent to server, while
+        //    onItemUse returns true on client to suppress air boom-mic toggle, and server
+        //    onItemUseFirst returns true and binds NBT!
+        World clientWorld = createHeadlessWorld(true, 0, conduit);
+        World serverWorld = createHeadlessWorld(false, 0, conduit);
+        final List<IChatComponent> chatLog = new ArrayList<IChatComponent>();
+        EntityPlayer sneakingPlayer = createMockSneakingPlayer(serverWorld, true, chatLog);
+
+        ItemStack stack = new ItemStack(headphonesItem);
+        assertFalse(
+            "onItemUseFirst MUST return false on client (world.isRemote == true) so click reaches server!",
+            headphonesItem.onItemUseFirst(stack, sneakingPlayer, clientWorld, 12, 65, -30, 1, 0.5f, 0.5f, 0.5f));
+        assertFalse("Client side must not mutate unpaired NBT locally", ItemHeadphones.isPaired(stack));
+        assertTrue(
+            "onItemUse on client must return true for pairable OC target so air toggle is suppressed",
+            headphonesItem.onItemUse(stack, sneakingPlayer, clientWorld, 12, 65, -30, 1, 0.5f, 0.5f, 0.5f));
+
+        assertTrue(
+            "Server onItemUseFirst must intercept and pair cleanly",
+            headphonesItem.onItemUseFirst(stack, sneakingPlayer, serverWorld, 12, 65, -30, 1, 0.5f, 0.5f, 0.5f));
+        assertTrue("Headphones must now be paired after server onItemUseFirst", ItemHeadphones.isPaired(stack));
+        assertEquals(soundUuid, ItemHeadphones.getBoundNodeUuid(stack));
+        assertEquals(12, ItemHeadphones.getBoundX(stack));
+        assertEquals(65, ItemHeadphones.getBoundY(stack));
+        assertEquals(-31, ItemHeadphones.getBoundZ(stack)); // Math.floor(-30.5) == -31
+        assertEquals(1, chatLog.size());
+        assertEquals("chat.ocriscv.audio.paired", ((ChatComponentTranslation) chatLog.get(0)).getKey());
+    }
+
+    @Test
+    public void testHeadphoneWirelessRangeGatingCrossDimCutoffAndDebouncedChat() {
+        ItemHeadphones hpItem = new ItemHeadphones(false);
+        UUID hostId = UUID.randomUUID();
+        UUID playerId = UUID.randomUUID();
+        AudioHostChannel ch = new AudioHostChannel();
+
+        final List<PacketAudioStream> sentPackets = new ArrayList<PacketAudioStream>();
+        final List<ChatComponentTranslation> sentChats = new ArrayList<ChatComponentTranslation>();
+
+        try {
+            AudioServerManager.registerHost(hostId, ch, null, 0, 10.5D, 64.5D, 20.5D);
+            AudioServerManager.setTestPacketSink(new AudioServerManager.TestPacketSink() {
+
+                @Override
+                public void onPacket(UUID pid, PacketAudioStream pkt) {
+                    sentPackets.add(pkt);
+                }
+            });
+            AudioServerManager.setTestChatSink(new AudioServerManager.TestChatSink() {
+
+                @Override
+                public void onChat(UUID pid, ChatComponentTranslation msg) {
+                    sentChats.add(msg);
+                }
+            });
+
+            ItemStack hp = new ItemStack(hpItem);
+            ItemHeadphones.bindToHost(hp, hostId, 0, 10, 64, 20, "(10, 64, 20)");
+            ItemHeadphones.setPowerOn(hp, true);
+
+            double maxRange = 64.0D;
+            // Pure client/common static helper checks
+            assertTrue("Distance 0 must be in range",
+                ItemHeadphones.isWithinWirelessRange(hp, 0, 10.5D, 64.5D, 20.5D, maxRange));
+            assertTrue("Exact boundary 64.0 blocks must be in range",
+                ItemHeadphones.isWithinWirelessRange(hp, 0, 74.5D, 64.5D, 20.5D, maxRange));
+            assertFalse("64.5 blocks (> maxRange) must be out of range",
+                ItemHeadphones.isWithinWirelessRange(hp, 0, 75.0D, 64.5D, 20.5D, maxRange));
+            assertFalse("Different dimension MUST be out of range even at identical XYZ",
+                ItemHeadphones.isWithinWirelessRange(hp, -1, 10.5D, 64.5D, 20.5D, maxRange));
+
+            AudioServerManager.PlayerAudioSession sess = new AudioServerManager.PlayerAudioSession(playerId);
+            try {
+                // 1. Inside range: returns hostId, no warning, no hard-stop
+                assertEquals(
+                    hostId,
+                    AudioServerManager.evaluatePlayerHeadphoneRange(
+                        playerId, null, sess, hp, 0, 74.5D, 64.5D, 20.5D, maxRange));
+                assertFalse(sess.outOfRangeNotified);
+                assertTrue(sentChats.isEmpty());
+                assertTrue(sentPackets.isEmpty());
+
+                // 2. Step beyond 64 blocks: returns null, sends ONE chat warning + ONE HARD_STOP packet
+                assertEquals(
+                    null,
+                    AudioServerManager.evaluatePlayerHeadphoneRange(
+                        playerId, null, sess, hp, 0, 75.5D, 64.5D, 20.5D, maxRange));
+                assertTrue(sess.outOfRangeNotified);
+                assertEquals(1, sentChats.size());
+                assertEquals("chat.ocriscv.audio.out_of_range", sentChats.get(0).getKey());
+                assertEquals(Integer.valueOf(64), sentChats.get(0).getFormatArgs()[0]);
+                assertEquals(1, sentPackets.size());
+                byte flags = sentPackets.get(0).flags;
+                assertTrue((flags & AudioPackets.STREAM_FLAG_SILENCE_END) != 0);
+                assertTrue((flags & AudioPackets.STREAM_FLAG_HARD_STOP) != 0);
+
+                // 3. Still out of range on subsequent tick: debounced (NO spam!)
+                assertEquals(
+                    null,
+                    AudioServerManager.evaluatePlayerHeadphoneRange(
+                        playerId, null, sess, hp, 0, 90.0D, 64.5D, 20.5D, maxRange));
+                assertEquals("Out-of-range warning must be one-shot debounced", 1, sentChats.size());
+                assertEquals(1, sentPackets.size());
+
+                // 4. Return in range -> resets outOfRangeNotified
+                assertEquals(
+                    hostId,
+                    AudioServerManager.evaluatePlayerHeadphoneRange(
+                        playerId, null, sess, hp, 0, 20.5D, 64.5D, 20.5D, maxRange));
+                assertFalse("Returning in range must reset outOfRangeNotified", sess.outOfRangeNotified);
+
+                // 5. Switch dimension (Nether dim -1) -> cuts off & notifies once again
+                assertEquals(
+                    null,
+                    AudioServerManager.evaluatePlayerHeadphoneRange(
+                        playerId, null, sess, hp, -1, 10.5D, 64.5D, 20.5D, maxRange));
+                assertTrue(sess.outOfRangeNotified);
+                assertEquals(2, sentChats.size());
+                assertEquals(2, sentPackets.size());
+
+                // 6. Unequip / power OFF -> resets outOfRangeNotified
+                ItemHeadphones.setPowerOn(hp, false);
+                assertEquals(
+                    null,
+                    AudioServerManager.evaluatePlayerHeadphoneRange(
+                        playerId, null, sess, hp, -1, 10.5D, 64.5D, 20.5D, maxRange));
+                assertFalse("Powering off must reset outOfRangeNotified", sess.outOfRangeNotified);
+            } finally {
+                sess.close();
+            }
+        } finally {
+            ch.close();
+        }
     }
 
     @Test
@@ -631,6 +833,7 @@ public class AudioTransportAndMixingTest {
             "com/ocriscv/audio/AudioStreamExecutor.class",
             "com/ocriscv/audio/AudioStreamExecutor$HostEncoderContext.class",
             "com/ocriscv/audio/AudioServerManager.class",
+            "com/ocriscv/audio/AudioHardwareMode.class",
             "com/ocriscv/audio/ItemSoundCard.class",
             "com/ocriscv/audio/DriverSoundCard.class",
             "com/ocriscv/audio/SoundCardEnvironment.class",
@@ -640,6 +843,9 @@ public class AudioTransportAndMixingTest {
             "com/ocriscv/platform/UsbAudioDevice.class",
             "com/ocriscv/platform/XhciUsbPciDevice.class",
             "com/ocriscv/platform/VirtioSoundDevice.class",
+            "com/ocriscv/platform/PciAc97AudioDevice.class",
+            "com/ocriscv/platform/PciHdaAudioDevice.class",
+            "com/ocriscv/platform/IsaSb16AudioDevice.class",
             "com/ocriscv/oc/RiscVAnalyzerHandler.class",
             "com/ocriscv/CommonProxy.class"
         };
@@ -650,6 +856,7 @@ public class AudioTransportAndMixingTest {
             assertNotNull("Expected compiled class resource on classpath: " + resPath, cpAscii);
             assertFalse(resPath + " MUST NOT reference org/lwjgl/", cpAscii.contains("org/lwjgl/"));
             assertFalse(resPath + " MUST NOT reference javax/sound/", cpAscii.contains("javax/sound/"));
+            assertFalse(resPath + " MUST NOT reference paulscode/", cpAscii.contains("paulscode/"));
             assertFalse(resPath + " MUST NOT reference com/ocriscv/audio/client/",
                 cpAscii.contains("com/ocriscv/audio/client/"));
             assertFalse(resPath + " MUST NOT reference net/minecraft/client/",
@@ -741,5 +948,290 @@ public class AudioTransportAndMixingTest {
         } finally {
             in.close();
         }
+    }
+
+    private static SoundCardEnvironment createMockSoundCard(final UUID uuid, final double hx, final double hy,
+        final double hz, final int dimId) throws Exception {
+        final World hostWorld = createHeadlessWorld(false, dimId, null);
+        EnvironmentHost host = new EnvironmentHost() {
+
+            @Override
+            public World world() {
+                return hostWorld;
+            }
+
+            @Override
+            public double xPosition() {
+                return hx;
+            }
+
+            @Override
+            public double yPosition() {
+                return hy;
+            }
+
+            @Override
+            public double zPosition() {
+                return hz;
+            }
+
+            @Override
+            public void markChanged() {}
+        };
+        SoundCardEnvironment env = new SoundCardEnvironment(host);
+        Node node = createMockNode(uuid.toString(), env, null);
+        setPrivateField(env, "_node", node);
+        return env;
+    }
+
+    private static Network createMockNetwork(final List<Node> nodes) {
+        return (Network) Proxy.newProxyInstance(
+            Network.class.getClassLoader(),
+            new Class<?>[] { Network.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    if ("nodes".equals(method.getName())) {
+                        return nodes;
+                    }
+                    return defaultReturn(method.getReturnType());
+                }
+            });
+    }
+
+    private static Node createMockNode(final String address, final Object host, final Network net) {
+        return (Node) Proxy.newProxyInstance(
+            Node.class.getClassLoader(),
+            new Class<?>[] { Node.class },
+            new InvocationHandler() {
+
+                @Override
+                public Object invoke(Object proxy, Method method, Object[] args) {
+                    String name = method.getName();
+                    if ("address".equals(name)) {
+                        return address;
+                    }
+                    if ("host".equals(name)) {
+                        return host;
+                    }
+                    if ("network".equals(name)) {
+                        return net;
+                    }
+                    return defaultReturn(method.getReturnType());
+                }
+            });
+    }
+
+    private static Object defaultReturn(Class<?> type) {
+        if (type == boolean.class) {
+            return Boolean.FALSE;
+        }
+        if (type == int.class) {
+            return Integer.valueOf(0);
+        }
+        if (type == long.class) {
+            return Long.valueOf(0L);
+        }
+        if (type == double.class) {
+            return Double.valueOf(0.0D);
+        }
+        if (type == float.class) {
+            return Float.valueOf(0.0f);
+        }
+        return null;
+    }
+
+    private static void setPrivateField(Object target, String name, Object value) throws Exception {
+        Field f = null;
+        for (Class<?> c = target.getClass(); c != null && f == null; c = c.getSuperclass()) {
+            try {
+                f = c.getDeclaredField(name);
+            } catch (NoSuchFieldException ignored) {}
+        }
+        if (f == null && "_node".equals(name)) {
+            for (Class<?> c = target.getClass(); c != null && f == null; c = c.getSuperclass()) {
+                try {
+                    f = c.getDeclaredField("node");
+                } catch (NoSuchFieldException ignored) {}
+            }
+        }
+        assertNotNull("Could not locate field " + name + " on " + target.getClass(), f);
+        f.setAccessible(true);
+        f.set(target, value);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void addChannelToConduitForTest(TileEntityNetworkConduit conduit,
+        TileEntityNetworkConduit.CableChannel ch) throws Exception {
+        Field f = TileEntityNetworkConduit.class.getDeclaredField("channels");
+        f.setAccessible(true);
+        List<TileEntityNetworkConduit.CableChannel> list = (List<TileEntityNetworkConduit.CableChannel>) f.get(conduit);
+        list.add(ch);
+    }
+
+    private static void setJackOnConduitForTest(TileEntityNetworkConduit conduit, int portId,
+        TileEntityNetworkConduit.JackPort jp) throws Exception {
+        Field f = TileEntityNetworkConduit.class.getDeclaredField("jacks");
+        f.setAccessible(true);
+        TileEntityNetworkConduit.JackPort[] arr = (TileEntityNetworkConduit.JackPort[]) f.get(conduit);
+        arr[portId] = jp;
+    }
+
+    private static final class OfflineMachineHostTile extends TileEntity implements MachineHost {
+
+        private final Object[] compArr;
+
+        OfflineMachineHostTile(SoundCardEnvironment card) {
+            this.compArr = new Object[] { null, card };
+        }
+
+        public Object[] components() {
+            return compArr;
+        }
+
+        @Override
+        public Machine machine() {
+            return null;
+        }
+
+        @Override
+        public Iterable<ItemStack> internalComponents() {
+            return Collections.emptyList();
+        }
+
+        @Override
+        public int componentSlot(String address) {
+            return -1;
+        }
+
+        @Override
+        public void onMachineConnect(Node node) {}
+
+        @Override
+        public void onMachineDisconnect(Node node) {}
+
+        @Override
+        public World world() {
+            return null;
+        }
+
+        @Override
+        public double xPosition() {
+            return 12.5D;
+        }
+
+        @Override
+        public double yPosition() {
+            return 65.0D;
+        }
+
+        @Override
+        public double zPosition() {
+            return -30.5D;
+        }
+
+        @Override
+        public void markChanged() {}
+    }
+
+    private static final class StubWorld extends World {
+
+        TileEntity tileToReturn;
+
+        private StubWorld() {
+            super(null, null, (WorldProvider) null, null, null);
+        }
+
+        @Override
+        public TileEntity getTileEntity(int x, int y, int z) {
+            return tileToReturn;
+        }
+
+        @Override
+        protected IChunkProvider createChunkProvider() {
+            return null;
+        }
+
+        @Override
+        protected int func_152379_p() {
+            return 0;
+        }
+
+        @Override
+        public Entity getEntityByID(int id) {
+            return null;
+        }
+    }
+
+    private static final class StubSneakPlayer extends EntityPlayer {
+
+        boolean sneaking;
+        List<IChatComponent> chatOut;
+
+        private StubSneakPlayer() {
+            super(null, null);
+        }
+
+        @Override
+        public boolean isSneaking() {
+            return sneaking;
+        }
+
+        @Override
+        public void addChatMessage(IChatComponent component) {
+            if (chatOut != null) {
+                chatOut.add(component);
+            }
+        }
+
+        @Override
+        public boolean canCommandSenderUseCommand(int permLevel, String commandName) {
+            return false;
+        }
+
+        @Override
+        public ChunkCoordinates getPlayerCoordinates() {
+            return new ChunkCoordinates(0, 64, 0);
+        }
+    }
+
+    private static World createHeadlessWorld(boolean isRemote, int dimId, TileEntity tile) throws Exception {
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
+        theUnsafe.setAccessible(true);
+        Object unsafe = theUnsafe.get(null);
+        StubWorld world = (StubWorld) unsafeClass.getMethod("allocateInstance", Class.class)
+            .invoke(unsafe, StubWorld.class);
+        world.isRemote = isRemote;
+        world.tileToReturn = tile;
+        WorldProvider provider = new WorldProvider() {
+
+            @Override
+            public String getDimensionName() {
+                return "PairingTestDim";
+            }
+        };
+        provider.dimensionId = dimId;
+        Field providerField = World.class.getField("provider");
+        long offset = ((Long) unsafeClass.getMethod("objectFieldOffset", Field.class)
+            .invoke(unsafe, providerField)).longValue();
+        unsafeClass.getMethod("putObject", Object.class, long.class, Object.class)
+            .invoke(unsafe, world, Long.valueOf(offset), provider);
+        return world;
+    }
+
+    private static EntityPlayer createMockSneakingPlayer(World world, boolean sneaking, List<IChatComponent> chatOut)
+        throws Exception {
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        Field theUnsafe = unsafeClass.getDeclaredField("theUnsafe");
+        theUnsafe.setAccessible(true);
+        Object unsafe = theUnsafe.get(null);
+        StubSneakPlayer player = (StubSneakPlayer) unsafeClass.getMethod("allocateInstance", Class.class)
+            .invoke(unsafe, StubSneakPlayer.class);
+        player.worldObj = world;
+        player.sneaking = sneaking;
+        player.chatOut = chatOut;
+        return player;
     }
 }

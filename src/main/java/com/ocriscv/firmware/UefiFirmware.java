@@ -416,6 +416,7 @@ public final class UefiFirmware {
     private final boolean fdtOcBridgeEnabled;
     private final boolean fdtVirtioScsiEnabled;
     private final boolean fdtVirtioSoundEnabled;
+    private final boolean fdtIsaSb16Enabled;
     private int fdtBlkCount;
     private boolean fdtVirtioConsoleEnabled;
 
@@ -499,6 +500,7 @@ public final class UefiFirmware {
         this.fdtOcBridgeEnabled = DeviceTreeBuilder.isThreadDefaultOcBridge();
         this.fdtVirtioScsiEnabled = DeviceTreeBuilder.isThreadDefaultVirtioScsi();
         this.fdtVirtioSoundEnabled = DeviceTreeBuilder.isThreadDefaultVirtioSound();
+        this.fdtIsaSb16Enabled = DeviceTreeBuilder.isThreadDefaultIsaSb16();
         this.firmwareBase = alignDown(ramEnd - FIRMWARE_RESERVE_BYTES, UefiConstants.PAGE_SIZE);
         this.stubBase = firmwareBase + STUB_PAGE_OFFSET;
         this.stubEnd = stubBase + (long) MAX_SERVICE_ID * STUB_STRIDE;
@@ -3354,7 +3356,9 @@ public final class UefiFirmware {
         int fbW = (framebuffer != null) ? framebuffer.getWidth() : 0;
         int fbH = (framebuffer != null) ? framebuffer.getHeight() : 0;
         boolean prevSound = DeviceTreeBuilder.isThreadDefaultVirtioSound();
+        boolean prevSb16 = DeviceTreeBuilder.isThreadDefaultIsaSb16();
         DeviceTreeBuilder.setThreadDefaultVirtioSound(fdtVirtioSoundEnabled);
+        DeviceTreeBuilder.setThreadDefaultIsaSb16(fdtIsaSb16Enabled);
         byte[] dtb;
         try {
             dtb = DeviceTreeBuilder.build(
@@ -3376,6 +3380,7 @@ public final class UefiFirmware {
                 fdtVirtioScsiEnabled);
         } finally {
             DeviceTreeBuilder.setThreadDefaultVirtioSound(prevSound);
+            DeviceTreeBuilder.setThreadDefaultIsaSb16(prevSb16);
         }
         long maxFdtBytes = STACK_AREA_OFFSET - FDT_AREA_OFFSET;
         if (dtb.length <= maxFdtBytes) {

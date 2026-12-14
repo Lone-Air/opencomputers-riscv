@@ -108,7 +108,8 @@ public class VirtioSoundDeviceTest {
         assertEquals(0, dev.read32(VirtioSoundDevice.REG_CONFIG_BASE + 8L));
         assertEquals(VirtioSoundDevice.NUM_CONTROLS, dev.read32(VirtioSoundDevice.REG_CONFIG_BASE + 12L));
 
-        // DTB exclusivity: emitted ONLY when virtioSoundEnabled && !pciEcamEnabled
+        // DTB emission: VirtIO-Sound emitted whenever explicitly enabled (both non-PCI and forced PCIe mode),
+        // and omitted in default EDK II AUTO mode when RiscVArchitecture selects UAC 1.0 USB Audio.
         DeviceTreeBuilder.Config nonPciCfg = new DeviceTreeBuilder.Config(RAM_BASE, 64L * 1024L * 1024L)
             .setVirtioSoundEnabled(true)
             .setPciEcamEnabled(false);
@@ -116,12 +117,19 @@ public class VirtioSoundDeviceTest {
         assertTrue("Non-PCI DTB with Sound Card must emit virtio_mmio@10012000",
             nonPciDtb.contains("virtio_mmio@10012000"));
 
-        DeviceTreeBuilder.Config pciCfg = new DeviceTreeBuilder.Config(RAM_BASE, 64L * 1024L * 1024L)
+        DeviceTreeBuilder.Config defaultPciCfg = new DeviceTreeBuilder.Config(RAM_BASE, 64L * 1024L * 1024L)
+            .setVirtioSoundEnabled(false)
+            .setPciEcamEnabled(true);
+        String defaultPciDtb = new String(DeviceTreeBuilder.build(defaultPciCfg), StandardCharsets.ISO_8859_1);
+        assertFalse("Default PCIe DTB must NOT duplicate VirtIO-Sound alongside UAC 1.0 USB Audio",
+            defaultPciDtb.contains("virtio_mmio@10012000"));
+
+        DeviceTreeBuilder.Config forcedPciCfg = new DeviceTreeBuilder.Config(RAM_BASE, 64L * 1024L * 1024L)
             .setVirtioSoundEnabled(true)
             .setPciEcamEnabled(true);
-        String pciDtb = new String(DeviceTreeBuilder.build(pciCfg), StandardCharsets.ISO_8859_1);
-        assertFalse("PCIe DTB must NOT duplicate VirtIO-Sound alongside UAC 1.0 USB Audio",
-            pciDtb.contains("virtio_mmio@10012000"));
+        String forcedPciDtb = new String(DeviceTreeBuilder.build(forcedPciCfg), StandardCharsets.ISO_8859_1);
+        assertTrue("Forced VIRTIO_SND mode in PCIe DTB must emit virtio_mmio@10012000",
+            forcedPciDtb.contains("virtio_mmio@10012000"));
 
         dev.close();
         ch.close();

@@ -34,6 +34,7 @@ public final class DeviceTreeBuilder {
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_OC_BRIDGE = new ThreadLocal<Boolean>();
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_VIRTIO_SCSI = new ThreadLocal<Boolean>();
     private static final ThreadLocal<Boolean> THREAD_DEFAULT_VIRTIO_SOUND = new ThreadLocal<Boolean>();
+    private static final ThreadLocal<Boolean> THREAD_DEFAULT_ISA_SB16 = new ThreadLocal<Boolean>();
     private static final ThreadLocal<DisplayConfig> THREAD_DEFAULT_DISPLAY = new ThreadLocal<DisplayConfig>();
     private static final ThreadLocal<Integer> THREAD_DEFAULT_NUM_HARTS = new ThreadLocal<Integer>();
 
@@ -86,6 +87,7 @@ public final class DeviceTreeBuilder {
         public boolean ocBridgeEnabled;
         public boolean virtioScsiEnabled;
         public boolean virtioSoundEnabled;
+        public boolean isaSb16Enabled;
         /**
          * When {@code true}, emits TianoCore EDK II platform nodes ({@code /flash@20000000},
          * {@code /fw-cfg@10100000}, {@code /soc/rtc@101000}), accurate
@@ -171,6 +173,11 @@ public final class DeviceTreeBuilder {
 
         public Config setVirtioSoundEnabled(boolean enabled) {
             this.virtioSoundEnabled = enabled;
+            return this;
+        }
+
+        public Config setIsaSb16Enabled(boolean enabled) {
+            this.isaSb16Enabled = enabled;
             return this;
         }
 
@@ -332,6 +339,23 @@ public final class DeviceTreeBuilder {
 
     public static boolean isThreadDefaultVirtioSound() {
         return Boolean.TRUE.equals(THREAD_DEFAULT_VIRTIO_SOUND.get());
+    }
+
+    /**
+     * Enables or disables automatic {@link IsaSb16AudioDevice} ({@code 0x1001_3000}, IRQ 21) DTB
+     * emission on the calling thread for legacy {@link #build} overloads. Always reset in a
+     * {@code finally} block.
+     */
+    public static void setThreadDefaultIsaSb16(boolean enabled) {
+        if (enabled) {
+            THREAD_DEFAULT_ISA_SB16.set(Boolean.TRUE);
+        } else {
+            THREAD_DEFAULT_ISA_SB16.remove();
+        }
+    }
+
+    public static boolean isThreadDefaultIsaSb16() {
+        return Boolean.TRUE.equals(THREAD_DEFAULT_ISA_SB16.get());
     }
 
     /**
@@ -559,6 +583,7 @@ public final class DeviceTreeBuilder {
         config.ocBridgeEnabled = ocBridgeEnabled;
         config.virtioScsiEnabled = virtioScsiEnabled;
         config.virtioSoundEnabled = isThreadDefaultVirtioSound();
+        config.isaSb16Enabled = isThreadDefaultIsaSb16();
         config.numHarts = getThreadDefaultNumHarts();
         return build(config);
     }
@@ -884,13 +909,23 @@ public final class DeviceTreeBuilder {
             w.endNode();
         }
 
-        // /soc/virtio_mmio@10012000 (VirtIO-Sound full-duplex audio, PLIC IRQ 20 — non-PCI Sound Card fallback ONLY)
-        if (config.virtioSoundEnabled && !config.pciEcamEnabled) {
+        // /soc/virtio_mmio@10012000 (VirtIO-Sound full-duplex audio, PLIC IRQ 20 — exclusivity controlled by caller)
+        if (config.virtioSoundEnabled) {
             w.beginNode("virtio_mmio@" + Long.toHexString(VirtioSoundDevice.BASE_ADDR));
             w.propString("compatible", "virtio,mmio");
             w.propU64Array("reg", VirtioSoundDevice.BASE_ADDR, VirtioSoundDevice.SIZE);
             w.propU32("interrupt-parent", PHANDLE_PLIC);
             w.propU32("interrupts", VirtioSoundDevice.IRQ_NUM);
+            w.endNode();
+        }
+
+        // /soc/sb16@10013000 (Legacy ISA Sound Blaster 16 DSP 4.05 MMIO + PLIC IRQ 21)
+        if (config.isaSb16Enabled) {
+            w.beginNode("sb16@" + Long.toHexString(IsaSb16AudioDevice.BASE_ADDR));
+            w.propStringList("compatible", "ocriscv,sb16", "creative,sb16");
+            w.propU64Array("reg", IsaSb16AudioDevice.BASE_ADDR, IsaSb16AudioDevice.SIZE);
+            w.propU32("interrupt-parent", PHANDLE_PLIC);
+            w.propU32("interrupts", IsaSb16AudioDevice.IRQ_NUM);
             w.endNode();
         }
 

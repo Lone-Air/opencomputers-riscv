@@ -71,6 +71,6 @@ public class DriverSoundCard extends DriverItem implements HostAware {
         if (host != null && host.world() != null && host.world().isRemote) {
             return null;
         }
-        return new SoundCardEnvironment(host);
+        return new SoundCardEnvironment(host, ItemSoundCard.getHardwareMode(stack));
     }
 }

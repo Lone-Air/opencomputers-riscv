@@ -39,7 +39,7 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
     private volatile boolean turboMode = true;
     private volatile GfxAccelDevice boundAccelerator;
     private volatile VirtioGfxChannelDevice boundChannel;
-    private volatile TileEntityScreenT4 boundScreenT4;
+    private volatile IScreenT4Host boundScreenT4;
 
     public GraphicsAcceleratorEnvironment(EnvironmentHost host) {
         this.host = host;
@@ -73,16 +73,16 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
     }
 
     /**
-     * Dynamically resolves the live multiblock origin of {@link #boundScreenT4}, transparently
-     * following origin shifts and ignoring invalidated TileEntities.
+     * Dynamically resolves the live host of {@link #boundScreenT4}, transparently following
+     * multiblock origin shifts and ignoring invalidated/disposed hosts.
      */
-    private TileEntityScreenT4 resolveLiveScreenT4() {
-        TileEntityScreenT4 screen = this.boundScreenT4;
-        if (screen == null || screen.isUnloadedOrInvalid()) {
+    private IScreenT4Host resolveLiveScreenT4() {
+        IScreenT4Host screen = this.boundScreenT4;
+        if (screen == null || screen.isHostInvalidOrUnloaded()) {
             return null;
         }
-        TileEntityScreenT4 orig = screen.getOrigin();
-        if (orig != null && !orig.isUnloadedOrInvalid()) {
+        IScreenT4Host orig = screen.resolveHost();
+        if (orig != null && !orig.isHostInvalidOrUnloaded()) {
             if (orig != screen) {
                 this.boundScreenT4 = orig;
             }
@@ -92,6 +92,11 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
     }
 
     public TileEntityScreenT4 getBoundScreenT4() {
+        IScreenT4Host resolved = resolveLiveScreenT4();
+        return (resolved instanceof TileEntityScreenT4) ? (TileEntityScreenT4) resolved : null;
+    }
+
+    public IScreenT4Host getBoundScreenT4Host() {
         return resolveLiveScreenT4();
     }
 
@@ -101,14 +106,18 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
         if (accel != null) {
             accel.setTurboMode(enabled);
         }
-        TileEntityScreenT4 screen = resolveLiveScreenT4();
-        if (screen != null && !screen.isUnloadedOrInvalid()) {
+        IScreenT4Host screen = resolveLiveScreenT4();
+        if (screen != null && !screen.isHostInvalidOrUnloaded()) {
             screen.setTurboStreamingEnabled(enabled);
         }
     }
 
     public void bindRuntimeDevices(GfxAccelDevice accel, VirtioGfxChannelDevice channel, TileEntityScreenT4 screenT4) {
-        TileEntityScreenT4 resolvedScreen = (screenT4 != null && !screenT4.isUnloadedOrInvalid()) ? screenT4.getOrigin()
+        bindRuntimeDevices(accel, channel, (IScreenT4Host) screenT4);
+    }
+
+    public void bindRuntimeDevices(GfxAccelDevice accel, VirtioGfxChannelDevice channel, IScreenT4Host screenT4) {
+        IScreenT4Host resolvedScreen = (screenT4 != null && !screenT4.isHostInvalidOrUnloaded()) ? screenT4.resolveHost()
             : null;
         this.boundAccelerator = accel;
         this.boundChannel = channel;
@@ -116,17 +125,17 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
         if (accel != null) {
             accel.setTurboMode(this.turboMode);
         }
-        if (resolvedScreen != null && !resolvedScreen.isUnloadedOrInvalid()) {
+        if (resolvedScreen != null && !resolvedScreen.isHostInvalidOrUnloaded()) {
             resolvedScreen.setTurboStreamingEnabled(this.turboMode);
         }
     }
 
     public void unbindRuntimeDevices() {
-        TileEntityScreenT4 prevScreen = resolveLiveScreenT4();
+        IScreenT4Host prevScreen = resolveLiveScreenT4();
         this.boundAccelerator = null;
         this.boundChannel = null;
         this.boundScreenT4 = null;
-        if (prevScreen != null && !prevScreen.isUnloadedOrInvalid()) {
+        if (prevScreen != null && !prevScreen.isHostInvalidOrUnloaded()) {
             prevScreen.setTurboStreamingEnabled(false);
         }
     }
@@ -159,7 +168,7 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
         Map<String, Object> stats = new LinkedHashMap<String, Object>();
         GfxAccelDevice accel = this.boundAccelerator;
         VirtioGfxChannelDevice chan = this.boundChannel;
-        TileEntityScreenT4 screen = resolveLiveScreenT4();
+        IScreenT4Host screen = resolveLiveScreenT4();
         stats.put("turboMode", Boolean.valueOf(this.turboMode));
         stats.put("active", Boolean.valueOf(accel != null && accel.hasPresentedFrame()));
         stats.put("framesPresented", Long.valueOf(accel != null ? accel.getFrameCount() : 0L));
@@ -170,10 +179,10 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
         stats.put("channelConnected", Boolean.valueOf(chan != null && chan.isGuestPortOpen()));
         stats.put("channelFrames", Long.valueOf(chan != null ? chan.getFramesReceived() : 0L));
         int w = (accel != null) ? accel.getWidth()
-            : ((screen != null && !screen.isUnloadedOrInvalid()) ? screen.getBuffer()
+            : ((screen != null && !screen.isHostInvalidOrUnloaded()) ? screen.getBuffer()
                 .getWidth() : ScreenT4Buffer.DEFAULT_WIDTH);
         int h = (accel != null) ? accel.getHeight()
-            : ((screen != null && !screen.isUnloadedOrInvalid()) ? screen.getBuffer()
+            : ((screen != null && !screen.isHostInvalidOrUnloaded()) ? screen.getBuffer()
                 .getHeight() : ScreenT4Buffer.DEFAULT_HEIGHT);
         stats.put("width", Integer.valueOf(w));
         stats.put("height", Integer.valueOf(h));
@@ -219,8 +228,8 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
         if (accel != null) {
             return new Object[] { Integer.valueOf(accel.getWidth()), Integer.valueOf(accel.getHeight()) };
         }
-        TileEntityScreenT4 screen = resolveLiveScreenT4();
-        if (screen != null && !screen.isUnloadedOrInvalid()) {
+        IScreenT4Host screen = resolveLiveScreenT4();
+        if (screen != null && !screen.isHostInvalidOrUnloaded()) {
             ScreenT4Buffer buf = screen.getBuffer();
             return new Object[] { Integer.valueOf(buf.getWidth()), Integer.valueOf(buf.getHeight()) };
         }

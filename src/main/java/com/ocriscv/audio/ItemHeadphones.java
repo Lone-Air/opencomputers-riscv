@@ -1,5 +1,6 @@
 package com.ocriscv.audio;
 
+import java.lang.reflect.Method;
 import java.util.List;
 import java.util.UUID;
 
@@ -15,6 +16,9 @@ import net.minecraft.util.StatCollector;
 import net.minecraft.world.World;
 import net.minecraftforge.common.util.ForgeDirection;
 
+import com.ocriscv.OcRiscVConfig;
+import com.ocriscv.net.NetworkConduitGeometry;
+import com.ocriscv.net.TileEntityNetworkConduit;
 import com.ocriscv.optical.OcRiscVCreativeTab;
 
 import cpw.mods.fml.relauncher.Side;
@@ -211,6 +215,24 @@ public class ItemHeadphones extends Item {
         return hasBoomMic(heldStack) && isPaired(heldStack) && isPowerOn(heldStack) && isMicOn(heldStack);
     }
 
+    /**
+     * Pure wireless distance &amp; dimension check against the paired Sound Card host coordinates
+     * stored in ItemStack NBT.
+     */
+    public static boolean isWithinWirelessRange(ItemStack stack, int playerDim, double px, double py, double pz,
+        double maxRange) {
+        if (!isPaired(stack) || Double.isNaN(maxRange) || maxRange <= 0.0D) {
+            return false;
+        }
+        if (playerDim != getBoundDim(stack)) {
+            return false;
+        }
+        double dx = px - (getBoundX(stack) + 0.5D);
+        double dy = py - (getBoundY(stack) + 0.5D);
+        double dz = pz - (getBoundZ(stack) + 0.5D);
+        return (dx * dx + dy * dy + dz * dz) <= (maxRange * maxRange);
+    }
+
     public static void bindToHost(ItemStack stack, UUID audioNodeUuid, int dim, int x, int y, int z, String label) {
         if (!isAnyHeadphones(stack) || audioNodeUuid == null) {
             return;
@@ -239,6 +261,13 @@ public class ItemHeadphones extends Item {
     // -------------------------------------------------------------------------
 
     @Override
+    public boolean doesSneakBypassUse(World world, int x, int y, int z, EntityPlayer player) {
+        // Keep Shift+Right-Click from invoking Block.onBlockActivated on OC Case/Rack/Speaker so
+        // server-side onItemUseFirst / onItemUse cleanly performs Headphone/Headset pairing!
+        return false;
+    }
+
+    @Override
     public boolean onItemUseFirst(ItemStack stack, EntityPlayer player, World world, int x, int y, int z, int side,
         float hitX, float hitY, float hitZ) {
         if (player == null || world == null || !player.isSneaking()) {
@@ -248,9 +277,36 @@ public class ItemHeadphones extends Item {
         if (!isPairableOcTarget(te)) {
             return false;
         }
+        // CRITICAL (Forge 1.7.10 PlayerControllerMP): onItemUseFirst MUST return false on the
+        // client (world.isRemote == true), otherwise Forge cancels C08PacketPlayerBlockPlacement
+        // and Shift+Right-Click NEVER reaches the server!
         if (world.isRemote) {
+            return false;
+        }
+        return pairWithTargetOnServer(stack, player, world, x, y, z, te);
+    }
+
+    @Override
+    public boolean onItemUse(ItemStack stack, EntityPlayer player, World world, int x, int y, int z, int side,
+        float hitX, float hitY, float hitZ) {
+        if (player == null || world == null || !player.isSneaking()) {
+            return false;
+        }
+        TileEntity te = world.getTileEntity(x, y, z);
+        if (!isPairableOcTarget(te)) {
+            return false;
+        }
+        if (world.isRemote) {
+            // Packet was already sent to the server after onItemUseFirst returned false; return
+            // true here so the client swings cleanly and does NOT also trigger air onItemRightClick!
             return true;
         }
+        // Fallback if a custom server wrapper bypassed onItemUseFirst
+        return pairWithTargetOnServer(stack, player, world, x, y, z, te);
+    }
+
+    private static boolean pairWithTargetOnServer(ItemStack stack, EntityPlayer player, World world, int x, int y,
+        int z, TileEntity te) {
         SoundCardEnvironment soundCard = findSoundCardForTileEntity(te);
         if (soundCard == null) {
             player.addChatMessage(new ChatComponentTranslation("chat.ocriscv.audio.no_sound_card"));
@@ -272,6 +328,9 @@ public class ItemHeadphones extends Item {
         }
         String label = "(" + hostX + ", " + hostY + ", " + hostZ + ")";
         bindToHost(stack, nodeUuid, hostDim, hostX, hostY, hostZ, label);
+        if (player.inventoryContainer != null) {
+            player.inventoryContainer.detectAndSendChanges();
+        }
         player.addChatMessage(new ChatComponentTranslation("chat.ocriscv.audio.paired", label));
         return true;
     }
@@ -310,33 +369,91 @@ public class ItemHeadphones extends Item {
         return stack;
     }
 
-    private static boolean isPairableOcTarget(TileEntity te) {
+    public static boolean isPairableOcTarget(TileEntity te) {
         return te instanceof Environment || te instanceof SidedEnvironment || te instanceof MachineHost
-            || te instanceof Rack;
+            || te instanceof Rack
+            || te instanceof TileEntitySpeaker
+            || te instanceof TileEntityMicrophone
+            || te instanceof TileEntityNetworkConduit;
     }
 
     /**
      * Resolves a {@link SoundCardEnvironment} ({@code "riscv_audio"}) reachable from a clicked
-     * Computer Case, Server Rack, Speaker, Microphone, or connected OC network block.
+     * Computer Case (running or powered off), Server Rack, Speaker, Microphone, Network Conduit, or
+     * connected OC network block.
      */
     public static SoundCardEnvironment findSoundCardForTileEntity(TileEntity te) {
         if (te == null) {
             return null;
         }
-        // 1. Direct MachineHost (Computer Case)
+        // 1. Direct Speaker / Microphone
+        if (te instanceof TileEntitySpeaker) {
+            SoundCardEnvironment found = findSoundCardInNodeNetwork(((TileEntitySpeaker) te).node());
+            if (found != null) {
+                return found;
+            }
+        }
+        if (te instanceof TileEntityMicrophone) {
+            SoundCardEnvironment found = findSoundCardInNodeNetwork(((TileEntityMicrophone) te).node());
+            if (found != null) {
+                return found;
+            }
+        }
+        // 2. Network Conduit: scan all cable channels and jack outer/inner nodes inside this block
+        if (te instanceof TileEntityNetworkConduit) {
+            TileEntityNetworkConduit conduit = (TileEntityNetworkConduit) te;
+            List<TileEntityNetworkConduit.CableChannel> channels = conduit.getChannels();
+            if (channels != null) {
+                for (int i = 0; i < channels.size(); i++) {
+                    TileEntityNetworkConduit.CableChannel ch = channels.get(i);
+                    if (ch != null) {
+                        SoundCardEnvironment found = findSoundCardInNodeNetwork(ch.getNode());
+                        if (found != null) {
+                            return found;
+                        }
+                    }
+                }
+            }
+            for (int p = 0; p < NetworkConduitGeometry.MAX_JACK_PORTS; p++) {
+                TileEntityNetworkConduit.JackPort jp = conduit.getJack(p);
+                if (jp != null) {
+                    SoundCardEnvironment found = findSoundCardInNodeNetwork(jp.getOuterNode());
+                    if (found != null) {
+                        return found;
+                    }
+                    found = findSoundCardInNodeNetwork(jp.getInnerNode());
+                    if (found != null) {
+                        return found;
+                    }
+                }
+            }
+        }
+        // 3. Direct MachineHost (Computer Case — works even when machine is powered off)
         if (te instanceof MachineHost) {
             Machine m = ((MachineHost) te).machine();
             SoundCardEnvironment found = findSoundCardInNodeNetwork(m != null ? m.node() : null);
             if (found != null) {
                 return found;
             }
+            found = findSoundCardInComponentInventory(te);
+            if (found != null) {
+                return found;
+            }
         }
-        // 2. Server Rack: check each mounted server's machine network
+        // 4. Server Rack: check each mounted server's machine network & offline component inventory
         if (te instanceof Rack) {
             Rack rack = (Rack) te;
             int count = rack.getSizeInventory();
             for (int slot = 0; slot < count; slot++) {
-                RackMountable mountable = rack.getMountable(slot);
+                RackMountable mountable;
+                try {
+                    mountable = rack.getMountable(slot);
+                } catch (IndexOutOfBoundsException ignored) {
+                    break;
+                }
+                if (mountable == null) {
+                    continue;
+                }
                 if (mountable instanceof MachineHost) {
                     Machine m = ((MachineHost) mountable).machine();
                     SoundCardEnvironment found = findSoundCardInNodeNetwork(m != null ? m.node() : null);
@@ -350,16 +467,20 @@ public class ItemHeadphones extends Item {
                         return found;
                     }
                 }
+                SoundCardEnvironment found = findSoundCardInComponentInventory(mountable);
+                if (found != null) {
+                    return found;
+                }
             }
         }
-        // 3. Direct Environment (Speaker, Microphone, Cable, Adapter, etc.)
+        // 5. Direct Environment (Cable, Adapter, Switch, etc.)
         if (te instanceof Environment) {
             SoundCardEnvironment found = findSoundCardInNodeNetwork(((Environment) te).node());
             if (found != null) {
                 return found;
             }
         }
-        // 4. SidedEnvironment (try all 6 faces)
+        // 6. SidedEnvironment (try all 6 faces)
         if (te instanceof SidedEnvironment) {
             SidedEnvironment sided = (SidedEnvironment) te;
             for (int i = 0; i < ForgeDirection.VALID_DIRECTIONS.length; i++) {
@@ -369,6 +490,122 @@ public class ItemHeadphones extends Item {
                     return found;
                 }
             }
+        }
+        // 7. Generic offline ComponentInventory fallback
+        return findSoundCardInComponentInventory(te);
+    }
+
+    /**
+     * Reflectively inspects an OC {@code ComponentInventory} (e.g., powered-off Computer Case or
+     * Rack Server) via {@code components()} or {@code installedComponents()} so pairing works even
+     * when the machine is turned off and its card node is not currently joined to an active machine
+     * network.
+     */
+    private static SoundCardEnvironment findSoundCardInComponentInventory(Object container) {
+        if (container == null) {
+            return null;
+        }
+        if (container instanceof SoundCardEnvironment) {
+            return (SoundCardEnvironment) container;
+        }
+        // Check ComponentInventory.components() -> Option<ManagedEnvironment>[] or Object[] / Iterable
+        SoundCardEnvironment found = inspectComponentMethod(container, "components");
+        if (found != null) {
+            return found;
+        }
+        // Check Case.installedComponents() -> scala.collection.Iterable<ManagedEnvironment> / Iterable
+        return inspectComponentMethod(container, "installedComponents");
+    }
+
+    private static SoundCardEnvironment inspectComponentMethod(Object container, String methodName) {
+        try {
+            Method m = container.getClass()
+                .getMethod(methodName);
+            Object res = m.invoke(container);
+            return extractSoundCardFromCollection(res);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static SoundCardEnvironment extractSoundCardFromCollection(Object obj) {
+        if (obj == null) {
+            return null;
+        }
+        if (obj instanceof Object[]) {
+            Object[] arr = (Object[]) obj;
+            for (int i = 0; i < arr.length; i++) {
+                SoundCardEnvironment found = unwrapSoundCardCandidate(arr[i]);
+                if (found != null) {
+                    return found;
+                }
+            }
+            return null;
+        }
+        if (obj instanceof Iterable<?>) {
+            for (Object item : (Iterable<?>) obj) {
+                SoundCardEnvironment found = unwrapSoundCardCandidate(item);
+                if (found != null) {
+                    return found;
+                }
+            }
+            return null;
+        }
+        // Support Scala Iterable (has iterator() returning object with hasNext() and next())
+        try {
+            Method iterMethod = obj.getClass()
+                .getMethod("iterator");
+            Object iter = iterMethod.invoke(obj);
+            if (iter != null) {
+                Method hasNext = iter.getClass()
+                    .getMethod("hasNext");
+                Method next = iter.getClass()
+                    .getMethod("next");
+                int guard = 0;
+                while (guard++ < 256 && Boolean.TRUE.equals(hasNext.invoke(iter))) {
+                    SoundCardEnvironment found = unwrapSoundCardCandidate(next.invoke(iter));
+                    if (found != null) {
+                        return found;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private static SoundCardEnvironment unwrapSoundCardCandidate(Object candidate) {
+        if (candidate == null) {
+            return null;
+        }
+        Object inner = candidate;
+        if (!(inner instanceof SoundCardEnvironment) && !(inner instanceof Environment)) {
+            // Unwrap scala.Option (isDefined/get) or java.util.Optional (isPresent/get)
+            try {
+                Class<?> cls = inner.getClass();
+                Method check = null;
+                try {
+                    check = cls.getMethod("isDefined");
+                } catch (NoSuchMethodException ignored) {
+                    try {
+                        check = cls.getMethod("isPresent");
+                    } catch (NoSuchMethodException ignored2) {}
+                }
+                if (check != null) {
+                    if (!Boolean.TRUE.equals(check.invoke(inner))) {
+                        return null;
+                    }
+                    Method get = cls.getMethod("get");
+                    inner = get.invoke(inner);
+                }
+            } catch (Throwable ignored) {
+                return null;
+            }
+        }
+        if (inner instanceof SoundCardEnvironment) {
+            return (SoundCardEnvironment) inner;
+        }
+        if (inner instanceof Environment) {
+            return findSoundCardInNodeNetwork(((Environment) inner).node());
         }
         return null;
     }
@@ -451,6 +688,12 @@ public class ItemHeadphones extends Item {
         } else {
             tooltip.add(EnumChatFormatting.YELLOW + StatCollector.translateToLocal("tooltip.ocriscv.audio.unpaired"));
         }
+
+        int maxRange = OcRiscVConfig.getAudioHeadphoneRangeClamped();
+        tooltip.add(
+            EnumChatFormatting.GRAY + StatCollector.translateToLocalFormatted(
+                "tooltip.ocriscv.audio.range",
+                Integer.valueOf(maxRange)));
 
         String hintKey = hasMic ? "tooltip.ocriscv.headset.hint" : "tooltip.ocriscv.headphones.hint";
         if (StatCollector.canTranslate(hintKey)) {

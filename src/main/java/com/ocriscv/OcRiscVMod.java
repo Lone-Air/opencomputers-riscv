@@ -70,6 +70,11 @@ import com.ocriscv.storage.RamTier;
 import com.ocriscv.storage.ServerDiskRegistry;
 import com.ocriscv.storage.TileEntityDataDownloader;
 import com.ocriscv.storage.TileEntityDataEraser;
+import com.ocriscv.terminal.DriverSmartTerminalServer;
+import com.ocriscv.terminal.ItemSmartTerminal;
+import com.ocriscv.terminal.ItemSmartTerminalServer;
+import com.ocriscv.terminal.SmartTerminalManager;
+import com.ocriscv.terminal.SmartTerminalPackets;
 
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Mod;
@@ -142,6 +147,8 @@ public class OcRiscVMod {
     public static ItemSoundCard itemSoundCard;
     public static ItemHeadphones itemHeadphones;
     public static ItemHeadphones itemHeadset;
+    public static ItemSmartTerminal itemSmartTerminal;
+    public static ItemSmartTerminalServer itemSmartTerminalServer;
 
     private static boolean dataEraserPacketsRegistered;
 
@@ -310,6 +317,12 @@ public class OcRiscVMod {
 
         itemHeadset = new ItemHeadphones(true);
         GameRegistry.registerItem(itemHeadset, ItemHeadphones.REGISTRY_NAME_HEADSET);
+
+        itemSmartTerminal = new ItemSmartTerminal();
+        GameRegistry.registerItem(itemSmartTerminal, ItemSmartTerminal.REGISTRY_NAME);
+
+        itemSmartTerminalServer = new ItemSmartTerminalServer();
+        GameRegistry.registerItem(itemSmartTerminalServer, ItemSmartTerminalServer.REGISTRY_NAME);
     }
 
     @Mod.EventHandler
@@ -323,8 +336,9 @@ public class OcRiscVMod {
         Driver.add(new DriverGraphicsAccelerator(itemGraphicsAccelerator));
         Driver.add(new DriverOcBridgeCard(itemOcBridgeCard));
         Driver.add(new DriverSoundCard(itemSoundCard));
+        Driver.add(new DriverSmartTerminalServer(itemSmartTerminalServer));
         LOG.info(
-            "Registered OpenComputers Large HDD, Large Memory, Graphics Accelerator, OC Bridge, and Sound Card drivers");
+            "Registered OpenComputers Large HDD, Large Memory, Graphics Accelerator, OC Bridge, Sound Card, and Smart Terminal Server drivers");
 
         MinecraftForge.EVENT_BUS.register(new RiscVAnalyzerHandler());
         LOG.info("Registered OpenComputers Analyzer RISC-V diagnostics handler");
@@ -357,6 +371,7 @@ public class OcRiscVMod {
         ScreenT4LocalBridge.clearAll();
         AudioLocalBridge.clearAll();
         AudioServerManager.clearAll();
+        SmartTerminalManager.clearAll();
         TileEntityNetworkConduit.clearPendingInits();
         RiscVArchitecture.clearPendingDetachEndpoints();
         RiscVArchitecture.endAutosaveCooperativeYield();
@@ -388,6 +403,7 @@ public class OcRiscVMod {
         ScreenT4StreamExecutor.shutdown();
         AudioLocalBridge.clearAll();
         AudioServerManager.clearAll();
+        SmartTerminalManager.clearAll();
         TileEntityNetworkConduit.clearPendingInits();
         RiscVArchitecture.clearPendingDetachEndpoints();
         RiscVArchitecture.endAutosaveCooperativeYield();
@@ -446,9 +462,10 @@ public class OcRiscVMod {
                 if (!isServerStopping() && tick > 0 && (tick % MC_AUTOSAVE_INTERVAL_TICKS) == 0) {
                     RiscVArchitecture.beginAutosaveCooperativeYield(AUTOSAVE_YIELD_MAX_NANOS);
                 }
-                // Drain Netty-marshalled T4 screen control/input/sync packets strictly on the
+                // Drain Netty-marshalled T4 screen & Smart Terminal packets strictly on the
                 // Minecraft server tick thread before display sync and World.updateEntities().
                 ScreenT4Packets.drainServerTasks();
+                SmartTerminalPackets.drainServerTasks();
                 // Sync T4 framebuffer/GPU/2D-accel displays BEFORE World.updateEntities() runs
                 // TileEntityScreenT4.updateEntity(), eliminating 50 ms (1-tick) frame lag!
                 RiscVArchitecture.syncAllT4DisplaysOnServerThread();
@@ -468,6 +485,7 @@ public class OcRiscVMod {
                 RiscVArchitecture.drainAllOcBridgesOnServerThread();
                 RiscVArchitecture.drainAllVmNetEndpointsOnServerThread();
                 AudioServerManager.tickServer();
+                SmartTerminalManager.tickServer();
                 TileEntityNetworkConduit.drainPendingInits();
                 RiscVArchitecture.syncAllScsiStorageOnServerThread();
                 RiscVArchitecture.flushAllUefiNvramOnServerThread(false);
@@ -1075,6 +1093,43 @@ public class OcRiscVMod {
             new ItemStack(itemHeadset),
             new ItemStack(itemHeadphones),
             new ItemStack(blockMicrophone));
+
+        // Handheld Wireless Smart Terminal & Rack-Mountable Smart Terminal Server
+        Object wlanCard = ocOrFallback("wlanCard2", ocOrFallback("wlanCard1", net.minecraft.init.Items.ender_pearl));
+        Object ocKeyboard = ocOrFallback("keyboard", Blocks.stone_button);
+        GameRegistry.addShapedRecipe(
+            new ItemStack(itemSmartTerminalServer),
+            "IWI",
+            "CSC",
+            "IKI",
+            'I',
+            net.minecraft.init.Items.iron_ingot,
+            'W',
+            wlanCard,
+            'C',
+            chip3,
+            'S',
+            new ItemStack(blockScreenT4),
+            'K',
+            ocKeyboard);
+
+        GameRegistry.addShapedRecipe(
+            new ItemStack(itemSmartTerminal),
+            "GWG",
+            "CSC",
+            "PKP",
+            'G',
+            net.minecraft.init.Items.gold_ingot,
+            'W',
+            wlanCard,
+            'C',
+            chip2,
+            'S',
+            new ItemStack(blockScreenT4),
+            'P',
+            Blocks.glass_pane,
+            'K',
+            ocKeyboard);
     }
 
     private static Object ocOrFallback(String ocItemName, Object fallback) {

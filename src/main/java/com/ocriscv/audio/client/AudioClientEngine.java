@@ -24,6 +24,7 @@ import java.util.concurrent.locks.LockSupport;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.audio.SoundCategory;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.item.ItemStack;
 import net.minecraftforge.client.event.sound.SoundLoadEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.world.WorldEvent;
@@ -537,10 +538,19 @@ public final class AudioClientEngine {
         }
 
         // Strict local client check: if player stopped holding an active paired Headphones/Headset,
-        // halt headphone playback immediately (<= 8 ms).
+        // or walked outside the configured wireless distance / into another dimension, halt
+        // headphone playback immediately (<= 8 ms).
         UUID heldActiveHost = null;
-        if (ItemHeadphones.isActivePlaybackEligible(player.getHeldItem())) {
-            heldActiveHost = ItemHeadphones.getBoundNodeUuid(player.getHeldItem());
+        ItemStack held = player.getHeldItem();
+        if (ItemHeadphones.isActivePlaybackEligible(held)
+            && ItemHeadphones.isWithinWirelessRange(
+                held,
+                player.dimension,
+                player.posX,
+                player.posY,
+                player.posZ,
+                OcRiscVConfig.getAudioHeadphoneRangeClamped())) {
+            heldActiveHost = ItemHeadphones.getBoundNodeUuid(held);
         }
 
         Object threadSync = getPaulscodeThreadSync();

@@ -120,6 +120,7 @@ public final class ScreenT4Buffer {
     private int[] pixels;
     private long[] dirtyTiles;
     private long[] streamDirtyTiles;
+    private long[] terminalDirtyTiles;
     private long[] refinedPendingTiles;
     private long[] sentTileHashes;
     private boolean[] sentTileHashValid;
@@ -163,6 +164,7 @@ public final class ScreenT4Buffer {
         int words = Math.max(1, (this.totalTiles + 63) >>> 6);
         this.dirtyTiles = new long[words];
         this.streamDirtyTiles = new long[words];
+        this.terminalDirtyTiles = new long[words];
         this.refinedPendingTiles = new long[words];
         this.sentTileHashes = new long[this.totalTiles];
         this.sentTileHashValid = new boolean[this.totalTiles];
@@ -397,6 +399,7 @@ public final class ScreenT4Buffer {
         long mask = 1L << (idx & 63);
         dirtyTiles[idx >>> 6] |= mask;
         streamDirtyTiles[idx >>> 6] |= mask;
+        terminalDirtyTiles[idx >>> 6] |= mask;
         int py0 = tileY * TILE_SIZE;
         expandDirtyBandLocked(py0, py0 + TILE_SIZE);
     }
@@ -416,6 +419,7 @@ public final class ScreenT4Buffer {
                 long mask = 1L << (idx & 63);
                 dirtyTiles[idx >>> 6] |= mask;
                 streamDirtyTiles[idx >>> 6] |= mask;
+                terminalDirtyTiles[idx >>> 6] |= mask;
             }
         }
         expandDirtyBandLocked(y0, y1);
@@ -426,12 +430,14 @@ public final class ScreenT4Buffer {
         for (int i = 0; i < fullWords; i++) {
             dirtyTiles[i] = -1L;
             streamDirtyTiles[i] = -1L;
+            terminalDirtyTiles[i] = -1L;
         }
         int rem = totalTiles & 63;
         if (rem > 0 && fullWords < dirtyTiles.length) {
             long mask = (1L << rem) - 1L;
             dirtyTiles[fullWords] = mask;
             streamDirtyTiles[fullWords] = mask;
+            terminalDirtyTiles[fullWords] = mask;
         }
         dirtyMinY = 0;
         dirtyMaxY = height - 1;
@@ -594,6 +600,34 @@ public final class ScreenT4Buffer {
                 : new long[streamDirtyTiles.length];
             System.arraycopy(streamDirtyTiles, 0, out, 0, streamDirtyTiles.length);
             Arrays.fill(streamDirtyTiles, 0L);
+            return out;
+        }
+    }
+
+    /**
+     * Atomically copies and clears the independent Smart Terminal dirty-tile bitset so wireless
+     * Smart Terminal sessions observe every newly dirtied tile without competing against physical
+     * in-world {@link TileEntityScreenT4} stream viewers.
+     *
+     * @return a newly allocated or resized array containing the drained dirty tile bitset, or
+     *         {@code null} if no tiles were dirtied since the last drain.
+     */
+    public long[] drainTerminalDirtyBits(long[] reuse) {
+        synchronized (lock) {
+            boolean any = false;
+            for (int i = 0; i < terminalDirtyTiles.length; i++) {
+                if (terminalDirtyTiles[i] != 0L) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) {
+                return null;
+            }
+            long[] out = (reuse != null && reuse.length == terminalDirtyTiles.length) ? reuse
+                : new long[terminalDirtyTiles.length];
+            System.arraycopy(terminalDirtyTiles, 0, out, 0, terminalDirtyTiles.length);
+            Arrays.fill(terminalDirtyTiles, 0L);
             return out;
         }
     }

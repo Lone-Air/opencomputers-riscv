@@ -42,6 +42,7 @@ import net.minecraft.world.gen.ChunkProviderServer;
 
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
+import com.ocriscv.audio.AudioHardwareMode;
 import com.ocriscv.audio.AudioHostChannel;
 import com.ocriscv.audio.AudioServerManager;
 import com.ocriscv.audio.SoundCardEnvironment;
@@ -54,6 +55,7 @@ import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.RiscVCpu;
 import com.ocriscv.cpu.TrapException;
 import com.ocriscv.display.GraphicsAcceleratorEnvironment;
+import com.ocriscv.display.IScreenT4Host;
 import com.ocriscv.display.PacketScreenT4Clipboard;
 import com.ocriscv.display.PacketScreenT4Input;
 import com.ocriscv.display.ScreenT4Buffer;
@@ -79,11 +81,14 @@ import com.ocriscv.platform.Edk2FirmwareAssets;
 import com.ocriscv.platform.FramebufferDevice;
 import com.ocriscv.platform.GfxAccelDevice;
 import com.ocriscv.platform.GoldfishRtcDevice;
+import com.ocriscv.platform.IsaSb16AudioDevice;
 import com.ocriscv.platform.OcFloppyBlockBackend;
 import com.ocriscv.platform.OpticalScsiMediaBackend;
 import com.ocriscv.platform.PFlashCfi01Device;
-import com.ocriscv.platform.PhysicalBus;
+import com.ocriscv.platform.PciAc97AudioDevice;
 import com.ocriscv.platform.PciEcamHostBridge;
+import com.ocriscv.platform.PciHdaAudioDevice;
+import com.ocriscv.platform.PhysicalBus;
 import com.ocriscv.platform.PlicDevice;
 import com.ocriscv.platform.QemuFwCfgMmioDevice;
 import com.ocriscv.platform.SbiHandler;
@@ -1223,6 +1228,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private volatile AudioHostChannel audioHostChannel;
     private volatile UsbAudioDevice usbAudioDevice;
     private volatile VirtioSoundDevice virtioSoundDevice;
+    private volatile PciAc97AudioDevice pciAc97AudioDevice;
+    private volatile PciHdaAudioDevice pciHdaAudioDevice;
+    private volatile IsaSb16AudioDevice isaSb16AudioDevice;
+    private volatile AudioHardwareMode activeAudioHardwareMode = AudioHardwareMode.AUTO;
     private volatile SoundCardEnvironment attachedSoundCardEnv;
     private volatile UUID registeredAudioHostUuid;
     /** Maximum hart-0 WFI park duration (~1 ms) while virtual audio playback or capture is active. */
@@ -1235,7 +1244,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private static final long FB_DIRECT_PUBLISH_MIN_INTERVAL_NANOS = 16_000_000L;
     private static final long TEXT_DIRECT_PUBLISH_MIN_INTERVAL_NANOS = 16_000_000L;
 
-    private volatile TileEntityScreenT4 attachedScreenT4;
+    private volatile IScreenT4Host attachedScreenT4;
     private volatile ScreenT4DirectSwapchain activeDirectSwapchain;
     private volatile int activeDirectBackend;
     private volatile long lastFbDirectPublishNanos;
@@ -1653,24 +1662,48 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     public AudioDiagnostics getAudioDiagnostics() {
         UsbAudioDevice usb = this.usbAudioDevice;
         VirtioSoundDevice vsnd = this.virtioSoundDevice;
+        PciAc97AudioDevice ac97 = this.pciAc97AudioDevice;
+        PciHdaAudioDevice hda = this.pciHdaAudioDevice;
+        IsaSb16AudioDevice sb16 = this.isaSb16AudioDevice;
         AudioHostChannel ch = this.audioHostChannel;
         SoundCardEnvironment env = this.attachedSoundCardEnv;
         if (env == null && hasSoundCardComponent()) {
             env = findSoundCardEnvironment();
         }
-        if (usb == null && vsnd == null && env == null) {
+        if (usb == null && vsnd == null && ac97 == null && hda == null && sb16 == null && env == null) {
             return null;
+        }
+        AudioHardwareMode configuredMode = (env != null) ? env.getHardwareMode() : this.activeAudioHardwareMode;
+        if (configuredMode == null) {
+            configuredMode = AudioHardwareMode.AUTO;
         }
         String backend;
         boolean ready;
         if (usb != null) {
             backend = "UAC 1.0 (USB Port 3)";
             ready = true;
+        } else if (ac97 != null) {
+            backend = "PCI Intel AC'97 (Slot 11)";
+            ready = true;
+        } else if (hda != null) {
+            backend = "PCI Intel HDA (Slot 11)";
+            ready = true;
+        } else if (sb16 != null) {
+            backend = (this.pciHost != null) ? "ISA SB16 (0x220 / MMIO)" : "ISA SB16 (MMIO IRQ 21)";
+            ready = true;
         } else if (vsnd != null) {
-            backend = "VirtIO-Sound (MMIO)";
+            if (configuredMode == AudioHardwareMode.PCI_AC97 || configuredMode == AudioHardwareMode.PCI_HDA) {
+                backend = "VirtIO-Sound (MMIO; " + configuredMode.getShortLabel() + " requires EDK II)";
+            } else {
+                backend = "VirtIO-Sound (MMIO)";
+            }
             ready = true;
         } else {
-            backend = "Reboot required for VirtIO-Sound";
+            if (configuredMode == AudioHardwareMode.AUTO || configuredMode == AudioHardwareMode.VIRTIO_SND) {
+                backend = "Reboot required for VirtIO-Sound";
+            } else {
+                backend = "Reboot required for " + configuredMode.getShortLabel();
+            }
             ready = false;
         }
         boolean pb = ch != null && !ch.isClosed()
@@ -1770,13 +1803,41 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return virtioSoundDevice;
     }
 
+    public PciAc97AudioDevice getPciAc97AudioDevice() {
+        return pciAc97AudioDevice;
+    }
+
+    public PciHdaAudioDevice getPciHdaAudioDevice() {
+        return pciHdaAudioDevice;
+    }
+
+    public IsaSb16AudioDevice getIsaSb16AudioDevice() {
+        return isaSb16AudioDevice;
+    }
+
+    public AudioHardwareMode getActiveAudioHardwareMode() {
+        return activeAudioHardwareMode;
+    }
+
     public boolean hasSoundCardAudio() {
-        return audioHostChannel != null && (usbAudioDevice != null || virtioSoundDevice != null);
+        return audioHostChannel != null && (usbAudioDevice != null || virtioSoundDevice != null
+            || pciAc97AudioDevice != null
+            || pciHdaAudioDevice != null
+            || isaSb16AudioDevice != null);
     }
 
     public TileEntityScreenT4 getAttachedScreenT4() {
-        TileEntityScreenT4 cur = attachedScreenT4;
-        return (cur != null) ? cur.getOrigin() : null;
+        IScreenT4Host cur = attachedScreenT4;
+        if (cur == null) {
+            return null;
+        }
+        IScreenT4Host resolved = cur.resolveHost();
+        return (resolved instanceof TileEntityScreenT4) ? (TileEntityScreenT4) resolved : null;
+    }
+
+    public IScreenT4Host getAttachedScreenT4Host() {
+        IScreenT4Host cur = attachedScreenT4;
+        return (cur != null) ? cur.resolveHost() : null;
     }
 
     protected OcInternetAccessPolicy createInternetAccessPolicy() {
@@ -3045,6 +3106,18 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (vsnd != null) {
             vsnd.poll();
         }
+        PciAc97AudioDevice ac97 = this.pciAc97AudioDevice;
+        if (ac97 != null) {
+            ac97.poll();
+        }
+        PciHdaAudioDevice hda = this.pciHdaAudioDevice;
+        if (hda != null) {
+            hda.poll();
+        }
+        IsaSb16AudioDevice sb16 = this.isaSb16AudioDevice;
+        if (sb16 != null) {
+            sb16.poll();
+        }
         if (goldfishRtc != null) {
             goldfishRtc.tick();
         }
@@ -3064,7 +3137,19 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return true;
         }
         VirtioSoundDevice vsnd = this.virtioSoundDevice;
-        return vsnd != null && vsnd.hasPendingTransfers();
+        if (vsnd != null && vsnd.hasPendingTransfers()) {
+            return true;
+        }
+        PciAc97AudioDevice ac97 = this.pciAc97AudioDevice;
+        if (ac97 != null && ac97.hasActiveStreams()) {
+            return true;
+        }
+        PciHdaAudioDevice hda = this.pciHdaAudioDevice;
+        if (hda != null && hda.hasActiveStreams()) {
+            return true;
+        }
+        IsaSb16AudioDevice sb16 = this.isaSb16AudioDevice;
+        return sb16 != null && sb16.hasActiveStreams();
     }
 
     private long capWfiParkNanosForAudio(int hartId, long parkNanos) {
@@ -3084,6 +3169,20 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             || findFirstComponentOfType(GraphicsAcceleratorEnvironment.COMPONENT_NAME) != null;
     }
 
+    /**
+     * Returns {@code true} iff an OpenComputers {@code "keyboard"} component is reachable on this
+     * machine's network (e.g., physical OC Keyboard or virtual keyboard provided by a
+     * {@code SmartTerminalServer}) OR the currently attached Tier 4 display host reports
+     * {@link IScreenT4Host#hasKeyboard()}.
+     */
+    public boolean hasKeyboardComponent() {
+        if (findFirstComponentOfType("keyboard") != null) {
+            return true;
+        }
+        IScreenT4Host host = resolveAttachedScreenT4();
+        return host != null && host.hasKeyboard();
+    }
+
     private boolean hasT4DisplayDevices() {
         return this.framebuffer != null || this.virtioInput != null
             || this.virtioInputPointer != null
@@ -3091,18 +3190,21 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             || (this.gfxAccel != null && this.gfxAccel.isHardwareEnabled());
     }
 
-    private TileEntityScreenT4 findRawScreenT4() {
+    private IScreenT4Host findRawScreenT4() {
         List<String> addrs = findComponentsOfType(TileEntityScreenT4.COMPONENT_NAME);
         for (int i = 0; i < addrs.size(); i++) {
             Component comp = findVisibleComponent(addrs.get(i));
-            if (comp != null && comp.host() instanceof TileEntityScreenT4) {
-                return ((TileEntityScreenT4) comp.host()).getOrigin();
+            if (comp != null && comp.host() instanceof IScreenT4Host) {
+                IScreenT4Host host = ((IScreenT4Host) comp.host()).resolveHost();
+                if (host != null && !host.isHostInvalidOrUnloaded()) {
+                    return host;
+                }
             }
         }
         return null;
     }
 
-    private TileEntityScreenT4 findAttachedScreenT4() {
+    private IScreenT4Host findAttachedScreenT4() {
         if (!hasAnyGpuForT4()) {
             return null;
         }
@@ -3118,7 +3220,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
-    private void refreshDirectSwapchainBinding(TileEntityScreenT4 screenT4, int backend) {
+    private void refreshDirectSwapchainBinding(IScreenT4Host screenT4, int backend) {
         if (screenT4 == null || backend == DIRECT_BACKEND_NONE) {
             deactivateActiveDirectSwapchain();
             return;
@@ -3194,9 +3296,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private void suspendScreenT4OutputForMissingGpu() {
         clearPendingPasteQueues(false);
         deactivateActiveDirectSwapchain();
-        TileEntityScreenT4 prev = this.attachedScreenT4;
+        IScreenT4Host prev = this.attachedScreenT4;
         if (prev != null) {
-            TileEntityScreenT4 orig = prev.isUnloadedOrInvalid() ? prev : prev.getOrigin();
+            IScreenT4Host orig = prev.isHostInvalidOrUnloaded() ? prev : prev.resolveHost();
             orig.deactivateDirectSwapchain();
             orig.setInputListener(null);
             orig.setTurboStreamingEnabled(false);
@@ -3209,7 +3311,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             this.attachedScreenT4 = null;
         } else if (hasT4DisplayDevices()) {
             // Snapshot restored onto a case with no GPU: blank any unowned attached T4 screen.
-            TileEntityScreenT4 raw = findRawScreenT4();
+            IScreenT4Host raw = findRawScreenT4();
             if (raw != null && raw.getInputListener() == null) {
                 raw.setTurboStreamingEnabled(false);
                 raw.getBuffer()
@@ -3225,20 +3327,19 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     /**
-     * Dynamically resolves the live multiblock origin of {@link #attachedScreenT4}, transparently
-     * re-binding listeners when adding a block left/below shifts origin or when the old origin
-     * block is broken while the rest of the multiblock survives.
+     * Dynamically resolves the live host of {@link #attachedScreenT4}, transparently re-binding
+     * listeners when multiblock origin shifts or when a host unloads while another survives.
      */
-    private TileEntityScreenT4 resolveAttachedScreenT4() {
+    private IScreenT4Host resolveAttachedScreenT4() {
         if (!hasAnyGpuForT4()) {
             return null;
         }
-        TileEntityScreenT4 cur = this.attachedScreenT4;
+        IScreenT4Host cur = this.attachedScreenT4;
         if (cur == null) {
             return null;
         }
-        if (cur.isUnloadedOrInvalid()) {
-            TileEntityScreenT4 rebound = findAttachedScreenT4();
+        if (cur.isHostInvalidOrUnloaded()) {
+            IScreenT4Host rebound = findAttachedScreenT4();
             if (rebound != null) {
                 bindScreenT4Listener(rebound);
                 return rebound;
@@ -3247,8 +3348,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             this.pendingScreenT4Bind = true;
             return null;
         }
-        TileEntityScreenT4 orig = cur.getOrigin();
-        if (orig != cur && orig != null && !orig.isUnloadedOrInvalid()) {
+        IScreenT4Host orig = cur.resolveHost();
+        if (orig != cur && orig != null && !orig.isHostInvalidOrUnloaded()) {
             bindScreenT4Listener(orig);
             return orig;
         }
@@ -3462,7 +3563,39 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         VirtioSoundDevice prevVsnd = this.virtioSoundDevice;
         this.virtioSoundDevice = null;
         if (prevVsnd != null) {
+            if (physicalBus != null) {
+                physicalBus.unregisterDevice(prevVsnd);
+            }
             prevVsnd.close();
+        }
+        PciEcamHostBridge bridge = this.pciHost;
+        PciAc97AudioDevice prevAc97 = this.pciAc97AudioDevice;
+        this.pciAc97AudioDevice = null;
+        if (prevAc97 != null) {
+            if (bridge != null && bridge.getDevice(PciAc97AudioDevice.DEFAULT_PCI_SLOT) == prevAc97) {
+                bridge.detachDevice(PciAc97AudioDevice.DEFAULT_PCI_SLOT);
+            }
+            prevAc97.close();
+        }
+        PciHdaAudioDevice prevHda = this.pciHdaAudioDevice;
+        this.pciHdaAudioDevice = null;
+        if (prevHda != null) {
+            if (bridge != null && bridge.getDevice(PciHdaAudioDevice.DEFAULT_PCI_SLOT) == prevHda) {
+                bridge.detachDevice(PciHdaAudioDevice.DEFAULT_PCI_SLOT);
+            }
+            prevHda.close();
+        }
+        IsaSb16AudioDevice prevSb16 = this.isaSb16AudioDevice;
+        this.isaSb16AudioDevice = null;
+        if (prevSb16 != null) {
+            if (bridge != null) {
+                bridge.getIoWindow()
+                    .detachLegacyIoDevice(prevSb16);
+            }
+            if (physicalBus != null) {
+                physicalBus.unregisterDevice(prevSb16);
+            }
+            prevSb16.close();
         }
         AudioHostChannel prevCh = this.audioHostChannel;
         this.audioHostChannel = null;
@@ -3489,28 +3622,95 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return;
         }
         if (!scannedHasSoundCard) {
+            this.activeAudioHardwareMode = AudioHardwareMode.AUTO;
             return;
         }
         AudioHostChannel ch = new AudioHostChannel();
         this.audioHostChannel = ch;
         this.attachedSoundCardEnv = scannedSoundCardEnv;
 
+        AudioHardwareMode requestedMode = (scannedSoundCardEnv != null) ? scannedSoundCardEnv.getHardwareMode()
+            : AudioHardwareMode.AUTO;
+        if (requestedMode == null) {
+            requestedMode = AudioHardwareMode.AUTO;
+        }
+        this.activeAudioHardwareMode = requestedMode;
+
         XhciUsbPciDevice xhci = this.xhciUsb;
-        if (this.pciHost != null && xhci != null) {
-            // EDK II / PCIe mode: UAC 1.0 USB Audio on xHCI Port 3 (ZERO VirtIO-Sound duplicate!)
-            UsbAudioDevice usb = new UsbAudioDevice(ch);
-            this.usbAudioDevice = usb;
-            this.virtioSoundDevice = null;
-            xhci.attachAudioDevice(usb, emitUsbEventNow);
-        } else {
-            // Non-PCI direct-boot / built-in UEFI Linux mode: VirtIO-Sound MMIO fallback
-            VirtioSoundDevice vsnd = new VirtioSoundDevice(cpu.getRam(), plic, ch);
-            this.virtioSoundDevice = vsnd;
-            this.usbAudioDevice = null;
-            physicalBus.registerDevice(vsnd);
+        PciEcamHostBridge bridge = this.pciHost;
+        switch (requestedMode) {
+            case USB_UAC1:
+                if (bridge != null && xhci != null) {
+                    UsbAudioDevice usb = new UsbAudioDevice(ch);
+                    this.usbAudioDevice = usb;
+                    xhci.attachAudioDevice(usb, emitUsbEventNow);
+                } else {
+                    VirtioSoundDevice vsnd = new VirtioSoundDevice(cpu.getRam(), plic, ch);
+                    this.virtioSoundDevice = vsnd;
+                    physicalBus.registerDevice(vsnd);
+                }
+                break;
+            case VIRTIO_SND: {
+                VirtioSoundDevice vsnd = new VirtioSoundDevice(cpu.getRam(), plic, ch);
+                this.virtioSoundDevice = vsnd;
+                physicalBus.registerDevice(vsnd);
+                break;
+            }
+            case PCI_AC97:
+                if (bridge != null) {
+                    PciAc97AudioDevice ac97 = new PciAc97AudioDevice(cpu.getRam(), ch);
+                    bridge.attachDevice(PciAc97AudioDevice.DEFAULT_PCI_SLOT, ac97);
+                    this.pciAc97AudioDevice = ac97;
+                } else {
+                    VirtioSoundDevice vsnd = new VirtioSoundDevice(cpu.getRam(), plic, ch);
+                    this.virtioSoundDevice = vsnd;
+                    physicalBus.registerDevice(vsnd);
+                }
+                break;
+            case PCI_HDA:
+                if (bridge != null) {
+                    PciHdaAudioDevice hda = new PciHdaAudioDevice(cpu.getRam(), ch);
+                    bridge.attachDevice(PciHdaAudioDevice.DEFAULT_PCI_SLOT, hda);
+                    this.pciHdaAudioDevice = hda;
+                } else {
+                    VirtioSoundDevice vsnd = new VirtioSoundDevice(cpu.getRam(), plic, ch);
+                    this.virtioSoundDevice = vsnd;
+                    physicalBus.registerDevice(vsnd);
+                }
+                break;
+            case ISA_SB16: {
+                IsaSb16AudioDevice sb16 = new IsaSb16AudioDevice(cpu.getRam(), plic, ch);
+                this.isaSb16AudioDevice = sb16;
+                physicalBus.registerDevice(sb16);
+                if (bridge != null) {
+                    bridge.getIoWindow()
+                        .attachLegacyIoDevice(sb16);
+                }
+                break;
+            }
+            case AUTO:
+            default:
+                if (bridge != null && xhci != null) {
+                    // EDK II / PCIe mode default: UAC 1.0 USB Audio on xHCI Port 3 (ZERO VirtIO-Sound duplicate!)
+                    UsbAudioDevice usb = new UsbAudioDevice(ch);
+                    this.usbAudioDevice = usb;
+                    xhci.attachAudioDevice(usb, emitUsbEventNow);
+                } else {
+                    // Non-PCI direct-boot / built-in UEFI Linux mode default: VirtIO-Sound MMIO
+                    VirtioSoundDevice vsnd = new VirtioSoundDevice(cpu.getRam(), plic, ch);
+                    this.virtioSoundDevice = vsnd;
+                    physicalBus.registerDevice(vsnd);
+                }
+                break;
         }
         if (scannedSoundCardEnv != null) {
-            scannedSoundCardEnv.bindRuntimeDevices(ch, this.usbAudioDevice, this.virtioSoundDevice);
+            scannedSoundCardEnv.bindRuntimeDevices(
+                ch,
+                this.usbAudioDevice,
+                this.virtioSoundDevice,
+                this.pciAc97AudioDevice,
+                this.pciHdaAudioDevice,
+                this.isaSb16AudioDevice);
         }
         registerAudioHostWithServerManager(ch, scannedSoundCardEnv, scannedAudioHostLocation);
     }
@@ -3658,9 +3858,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return null;
     }
 
-    private void attachGraphicsAcceleratorIfPresent(TileEntityScreenT4 screenT4) {
+    private void attachGraphicsAcceleratorIfPresent(IScreenT4Host screenT4) {
         detachGraphicsAccelerator();
-        TileEntityScreenT4 orig = (screenT4 != null && !screenT4.isUnloadedOrInvalid()) ? screenT4.getOrigin() : null;
+        IScreenT4Host orig = (screenT4 != null && !screenT4.isHostInvalidOrUnloaded()) ? screenT4.resolveHost() : null;
         if (cpu == null || physicalBus == null || plic == null) {
             if (orig != null) {
                 orig.setTurboStreamingEnabled(false);
@@ -3709,9 +3909,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private void detachScreenT4Display(boolean clearBuffer) {
         clearPendingPasteQueues(false);
         deactivateActiveDirectSwapchain();
-        TileEntityScreenT4 prev = this.attachedScreenT4;
+        IScreenT4Host prev = this.attachedScreenT4;
         if (prev != null) {
-            TileEntityScreenT4 orig = prev.isUnloadedOrInvalid() ? prev : prev.getOrigin();
+            IScreenT4Host orig = prev.isHostInvalidOrUnloaded() ? prev : prev.resolveHost();
             orig.deactivateDirectSwapchain();
             orig.setInputListener(null);
             orig.setTurboStreamingEnabled(false);
@@ -3742,12 +3942,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         this.pendingScreenT4Bind = false;
     }
 
-    private void attachScreenT4Display(TileEntityScreenT4 screen) {
+    private void attachScreenT4Display(IScreenT4Host screen) {
         detachScreenT4Display(screen == null);
         if (screen == null || !hasAnyGpuForT4() || cpu == null || physicalBus == null || plic == null) {
             return;
         }
-        TileEntityScreenT4 orig = screen.getOrigin();
+        IScreenT4Host orig = screen.resolveHost();
         ScreenT4Buffer buf = orig.getBuffer();
         FramebufferDevice fb = new FramebufferDevice(buf.getWidth(), buf.getHeight());
         if (this.nativeSession != null && this.nativeSession.isOpen()) {
@@ -4376,10 +4576,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return value;
     }
 
-    private void bindScreenT4Listener(TileEntityScreenT4 screen) {
-        TileEntityScreenT4 orig = (screen != null) ? screen.getOrigin() : null;
-        TileEntityScreenT4 prev = this.attachedScreenT4;
-        if (prev != null && prev != orig && !prev.isUnloadedOrInvalid() && prev.getOrigin() != orig) {
+    private void bindScreenT4Listener(IScreenT4Host screen) {
+        IScreenT4Host orig = (screen != null) ? screen.resolveHost() : null;
+        IScreenT4Host prev = this.attachedScreenT4;
+        if (prev != null && prev != orig && !prev.isHostInvalidOrUnloaded() && prev.resolveHost() != orig) {
             prev.deactivateDirectSwapchain();
             prev.setInputListener(null);
             prev.setTurboStreamingEnabled(false);
@@ -4426,8 +4626,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             // to this VM — zero broadcast on shared OC cables!).
             VirtioOcBridgeDevice ocBridge = virtioOcBridge;
             if (ocBridge != null && !normalizedLf.isEmpty()) {
-                TileEntityScreenT4 t4 = attachedScreenT4;
-                TileEntityScreenT4 origT4 = (t4 != null) ? t4.getOrigin() : null;
+                IScreenT4Host t4 = attachedScreenT4;
+                IScreenT4Host origT4 = (t4 != null) ? t4.resolveHost() : null;
                 String screenAddr = (origT4 != null && origT4.node() != null && origT4.node().address() != null)
                     ? origT4.node().address()
                     : "";
@@ -4620,7 +4820,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (!hasT4DisplayDevices() && !this.pendingScreenT4Bind) {
             return;
         }
-        TileEntityScreenT4 screen = findRawScreenT4();
+        IScreenT4Host screen = findRawScreenT4();
         if (screen == null) {
             if (!hasT4DisplayDevices()) {
                 this.pendingScreenT4Bind = false;
@@ -5911,8 +6111,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
         } else if (backend == DIRECT_BACKEND_TEXT) {
             OcConsoleBridge bridge = this.consoleBridge;
-            TileEntityScreenT4 screenT4 = this.attachedScreenT4;
-            if (bridge != null && screenT4 != null && !screenT4.isUnloadedOrInvalid()
+            IScreenT4Host screenT4 = this.attachedScreenT4;
+            if (bridge != null && screenT4 != null && !screenT4.isHostInvalidOrUnloaded()
                 && bridge.hasDirtyRows()
                 && (nowNanos - this.lastTextDirectPublishNanos) >= TEXT_DIRECT_PUBLISH_MIN_INTERVAL_NANOS) {
                 if (bridge.flushToScreenT4(screenT4, false, !this.cachedHasClassicDisplay)) {
@@ -5923,8 +6123,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private void flushT4BufferBeforeSnapshot() {
-        TileEntityScreenT4 screenT4 = this.attachedScreenT4;
-        if (screenT4 == null || screenT4.isUnloadedOrInvalid()) {
+        IScreenT4Host screenT4 = this.attachedScreenT4;
+        if (screenT4 == null || screenT4.isHostInvalidOrUnloaded()) {
             return;
         }
         ScreenT4Buffer t4Buf = screenT4.getBuffer();
@@ -6188,15 +6388,15 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return false;
         }
         if (this.attachedScreenT4 != null) {
-            TileEntityScreenT4 liveRaw = findRawScreenT4();
-            TileEntityScreenT4 curOrig = this.attachedScreenT4.isUnloadedOrInvalid() ? this.attachedScreenT4
-                : this.attachedScreenT4.getOrigin();
-            if (liveRaw == null || liveRaw.getOrigin() != curOrig) {
+            IScreenT4Host liveRaw = findRawScreenT4();
+            IScreenT4Host curOrig = this.attachedScreenT4.isHostInvalidOrUnloaded() ? this.attachedScreenT4
+                : this.attachedScreenT4.resolveHost();
+            if (liveRaw == null || liveRaw.resolveHost() != curOrig) {
                 // Full server-thread T4 screen disconnect/swap cleanup (never executed on vCPU worker thread).
                 clearPendingPasteQueues(false);
                 deactivateActiveDirectSwapchain();
-                TileEntityScreenT4 prev = this.attachedScreenT4;
-                TileEntityScreenT4 orig = prev.isUnloadedOrInvalid() ? prev : prev.getOrigin();
+                IScreenT4Host prev = this.attachedScreenT4;
+                IScreenT4Host orig = prev.isHostInvalidOrUnloaded() ? prev : prev.resolveHost();
                 orig.deactivateDirectSwapchain();
                 orig.setInputListener(null);
                 orig.setTurboStreamingEnabled(false);
@@ -6218,7 +6418,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (this.pendingScreenT4Bind && this.attachedScreenT4 == null) {
             bindScreenT4IfPresent();
         }
-        TileEntityScreenT4 screenT4 = resolveAttachedScreenT4();
+        IScreenT4Host screenT4 = resolveAttachedScreenT4();
         if (this.pendingConsoleResolutionSync) {
             syncLiveConsoleResolutionOnServerThread(screenT4);
         }
@@ -6450,7 +6650,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         // redundant second T4 sync on Phase.END. Standalone unit tests (serverTickConsoleFlushActive=false)
         // continue syncing here directly.
         boolean flushedAny = serverTickConsoleFlushActive ? false : syncT4DisplayInternal(bridge, hasClassicDisplay);
-        TileEntityScreenT4 screenT4 = resolveAttachedScreenT4();
+        IScreenT4Host screenT4 = resolveAttachedScreenT4();
 
         // 2. Clear stale classic GPU/Screen binding when GPU or classic screen is hot-removed.
         if (gpuAddr == null || (screenAddr == null && bridge.getBoundScreenAddress() != null)) {
@@ -6543,8 +6743,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         clearPendingPasteQueues(false);
         deactivateActiveDirectSwapchain();
-        TileEntityScreenT4 prevT4 = this.attachedScreenT4;
-        if (prevT4 != null && !prevT4.isUnloadedOrInvalid()) {
+        IScreenT4Host prevT4 = this.attachedScreenT4;
+        if (prevT4 != null && !prevT4.isHostInvalidOrUnloaded()) {
             prevT4.deactivateDirectSwapchain();
         }
         flushVirtioBlocks(true);
@@ -6729,13 +6929,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (sourceAddr == null || sourceAddr.isEmpty()) {
             return false;
         }
-        TileEntityScreenT4 t4 = this.attachedScreenT4;
+        IScreenT4Host t4 = this.attachedScreenT4;
         if (t4 != null) {
             Node n = t4.node();
             if (n != null && sourceAddr.equals(n.address())) {
                 return true;
             }
-            TileEntityScreenT4 orig = t4.getOrigin();
+            IScreenT4Host orig = t4.resolveHost();
             if (orig != null && orig != t4) {
                 Node origNode = orig.node();
                 if (origNode != null && sourceAddr.equals(origNode.address())) {
@@ -6803,12 +7003,12 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return fallback;
     }
 
-    private void syncLiveConsoleResolutionOnServerThread(TileEntityScreenT4 probedScreenT4) {
+    private void syncLiveConsoleResolutionOnServerThread(IScreenT4Host probedScreenT4) {
         OcConsoleBridge bridge = this.consoleBridge;
         if (bridge == null || machine == null) {
             return;
         }
-        TileEntityScreenT4 activeT4 = hasAnyGpuForT4() ? probedScreenT4 : null;
+        IScreenT4Host activeT4 = hasAnyGpuForT4() ? probedScreenT4 : null;
         String gpuAddr = findFirstComponentOfType("gpu");
         String screenAddr = (gpuAddr != null) ? findFirstComponentOfType("screen") : null;
         boolean syncedFromClassicGpu = false;
@@ -6818,7 +7018,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             syncedFromClassicGpu = bridge.syncResolutionFromGpu(machine, gpuAddr, null);
         }
         if (!syncedFromClassicGpu && activeT4 != null) {
-            ScreenT4Buffer t4Buf = activeT4.getOrigin()
+            ScreenT4Buffer t4Buf = activeT4.resolveHost()
                 .getBuffer();
             bridge.resize(t4Buf.getTextColumns(), t4Buf.getTextRows());
         }
@@ -7355,7 +7555,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private LinuxScanResult performLinuxBootScan(String eepromAddr, String eepromCmdline, boolean forceEdk2) {
         // Probe attached Tier 4 TrueColor Screen ("screen_t4") on the synchronized server thread
         // (strictly gated on an OC "gpu" or "riscv_gpu" being connected to this machine).
-        TileEntityScreenT4 probedScreenT4 = hasAnyGpuForT4() ? findAttachedScreenT4() : null;
+        IScreenT4Host probedScreenT4 = hasAnyGpuForT4() ? findAttachedScreenT4() : null;
 
         // Synchronize live OC GPU/Screen (or T4 Screen 8x16 text grid) resolution before UEFI/Linux boots
         // so UEFI ConOut QueryMode and the initial console grid match the real display immediately.
@@ -9730,7 +9930,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private void activateEdk2Boot(List<VirtioBlockDevice.BlockBackend> newBackends,
         List<VmSnapshotStore.BlockSlotMeta> newMetas, List<InitialScsiTarget> newScsiTargets,
-        OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4, boolean resetNvram,
+        OcInternetAccessPolicy netPolicy, IScreenT4Host screenT4, boolean resetNvram,
         boolean scannedHasSoundCard, SoundCardEnvironment scannedSoundCardEnv,
         AudioHostLocation scannedAudioHostLocation) throws IOException {
         long ramSize = cpu.getRam()
@@ -9770,7 +9970,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         attachVirtioScsiController(newScsiTargets);
         deleteExistingSnapshotForMachine();
         attachVirtioNetIfAllowed(netPolicy);
-        TileEntityScreenT4 gatedScreenT4 = hasAnyGpuForT4() ? screenT4 : null;
+        IScreenT4Host gatedScreenT4 = hasAnyGpuForT4() ? screenT4 : null;
         attachScreenT4Display(gatedScreenT4);
         attachGraphicsAcceleratorIfPresent(gatedScreenT4);
         attachOcBridgeIfPresent();
@@ -9789,7 +9989,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         virtioConsoleLastTx = false;
         wireConsoleAndUart();
 
-        TileEntityScreenT4 activeT4 = this.attachedScreenT4;
+        IScreenT4Host activeT4 = this.attachedScreenT4;
         int t4Mode = (activeT4 != null) ? activeT4.getBuffer()
             .getDisplayMode() : ScreenT4Buffer.MODE_AUTO;
         boolean exposeVirtioGpu = (this.virtioGpu != null) && (t4Mode != ScreenT4Buffer.MODE_TEXT);
@@ -9864,7 +10064,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             .setGfxAccelEnabled(this.gfxAccel != null)
             .setOcBridgeEnabled(this.virtioOcBridge != null)
             .setVirtioScsiEnabled(this.virtioScsi != null)
-            .setVirtioSoundEnabled(this.virtioSoundDevice != null && this.pciHost == null);
+            .setVirtioSoundEnabled(this.virtioSoundDevice != null)
+            .setIsaSb16Enabled(this.isaSb16AudioDevice != null);
         if (this.framebuffer != null) {
             dtbCfg.setFramebuffer(
                 this.framebuffer.getBaseAddress(),
@@ -9924,7 +10125,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private void activateUefiBoot(UefiFirmware.BootCandidate candidate, List<UefiFirmware.DriveDescriptor> drives,
         List<VirtioBlockDevice.BlockBackend> newBackends, List<VmSnapshotStore.BlockSlotMeta> newMetas,
-        List<InitialScsiTarget> newScsiTargets, OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4,
+        List<InitialScsiTarget> newScsiTargets, OcInternetAccessPolicy netPolicy, IScreenT4Host screenT4,
         boolean scannedHasSoundCard, SoundCardEnvironment scannedSoundCardEnv,
         AudioHostLocation scannedAudioHostLocation) {
         stopAndJoinAllHartThreads();
@@ -9943,7 +10144,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         attachVirtioScsiController(newScsiTargets);
         deleteExistingSnapshotForMachine();
         attachVirtioNetIfAllowed(netPolicy);
-        TileEntityScreenT4 gatedScreenT4 = hasAnyGpuForT4() ? screenT4 : null;
+        IScreenT4Host gatedScreenT4 = hasAnyGpuForT4() ? screenT4 : null;
         attachScreenT4Display(gatedScreenT4);
         attachGraphicsAcceleratorIfPresent(gatedScreenT4);
         attachOcBridgeIfPresent();
@@ -9963,7 +10164,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         boolean netBannerEnabled = (this.virtioNet != null && this.virtioNet.isLinkUp());
         byte[] netMac = (this.virtioNet != null) ? this.virtioNet.getMacAddress() : null;
         boolean inputEnabled = (this.virtioInput != null || this.virtioInputPointer != null);
-        TileEntityScreenT4 activeT4 = this.attachedScreenT4;
+        IScreenT4Host activeT4 = this.attachedScreenT4;
         int t4Mode = (activeT4 != null) ? activeT4.getBuffer()
             .getDisplayMode() : ScreenT4Buffer.MODE_AUTO;
         boolean exposeGop = (this.framebuffer != null) && (t4Mode != ScreenT4Buffer.MODE_TEXT);
@@ -9974,6 +10175,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         DeviceTreeBuilder.setThreadDefaultOcBridge(this.virtioOcBridge != null);
         DeviceTreeBuilder.setThreadDefaultVirtioScsi(this.virtioScsi != null);
         DeviceTreeBuilder.setThreadDefaultVirtioSound(this.virtioSoundDevice != null);
+        DeviceTreeBuilder.setThreadDefaultIsaSb16(this.isaSb16AudioDevice != null);
         try {
             this.uefiFirmware = UefiFirmware.boot(
                 candidate,
@@ -9991,6 +10193,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 this.virtioGpu != null,
                 exposeGop);
         } finally {
+            DeviceTreeBuilder.setThreadDefaultIsaSb16(false);
             DeviceTreeBuilder.setThreadDefaultVirtioSound(false);
             DeviceTreeBuilder.setThreadDefaultVirtioScsi(false);
             DeviceTreeBuilder.setThreadDefaultOcBridge(false);
@@ -10019,13 +10222,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private void activateLinuxBoot(LinuxBootLoader.BootConfig cfg, List<VirtioBlockDevice.BlockBackend> newBackends,
         List<VmSnapshotStore.BlockSlotMeta> newMetas, List<InitialScsiTarget> newScsiTargets,
-        OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4) {
+        OcInternetAccessPolicy netPolicy, IScreenT4Host screenT4) {
         activateLinuxBoot(cfg, newBackends, newMetas, newScsiTargets, netPolicy, screenT4, false, false, null, null);
     }
 
     private void activateLinuxBoot(LinuxBootLoader.BootConfig cfg, List<VirtioBlockDevice.BlockBackend> newBackends,
         List<VmSnapshotStore.BlockSlotMeta> newMetas, List<InitialScsiTarget> newScsiTargets,
-        OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4, boolean useScannedAudio,
+        OcInternetAccessPolicy netPolicy, IScreenT4Host screenT4, boolean useScannedAudio,
         boolean scannedHasSoundCard, SoundCardEnvironment scannedSoundCardEnv,
         AudioHostLocation scannedAudioHostLocation) {
         stopAndJoinAllHartThreads();
@@ -10045,7 +10248,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         attachVirtioScsiController(newScsiTargets);
         deleteExistingSnapshotForMachine();
         attachVirtioNetIfAllowed(netPolicy);
-        TileEntityScreenT4 gatedScreenT4 = hasAnyGpuForT4() ? screenT4 : null;
+        IScreenT4Host gatedScreenT4 = hasAnyGpuForT4() ? screenT4 : null;
         attachScreenT4Display(gatedScreenT4);
         attachGraphicsAcceleratorIfPresent(gatedScreenT4);
         attachOcBridgeIfPresent();
@@ -10073,6 +10276,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         DeviceTreeBuilder.setThreadDefaultOcBridge(this.virtioOcBridge != null);
         DeviceTreeBuilder.setThreadDefaultVirtioScsi(this.virtioScsi != null);
         DeviceTreeBuilder.setThreadDefaultVirtioSound(this.virtioSoundDevice != null);
+        DeviceTreeBuilder.setThreadDefaultIsaSb16(this.isaSb16AudioDevice != null);
         boolean inputEnabled = (this.virtioInput != null || this.virtioInputPointer != null);
         if (this.framebuffer != null || inputEnabled || this.virtioGpu != null) {
             long fbBase = (this.framebuffer != null) ? this.framebuffer.getBaseAddress() : 0L;
@@ -10084,6 +10288,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             LinuxBootLoader.loadLinux(cfg, cpu);
         } finally {
             DeviceTreeBuilder.clearThreadDefaultDisplay();
+            DeviceTreeBuilder.setThreadDefaultIsaSb16(false);
             DeviceTreeBuilder.setThreadDefaultVirtioSound(false);
             DeviceTreeBuilder.setThreadDefaultVirtioScsi(false);
             DeviceTreeBuilder.setThreadDefaultOcBridge(false);
@@ -10324,17 +10529,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         boolean wantAudio = hasSoundCardComponent();
         XhciUsbPciDevice xhci = this.xhciUsb;
         SoundCardEnvironment currentSoundEnv = wantAudio ? findSoundCardEnvironment() : null;
-        boolean usbAudioMismatch = (xhci != null && (this.usbAudioDevice != null) != wantAudio);
+        boolean hasNonUsbAudio = (this.virtioSoundDevice != null || this.pciAc97AudioDevice != null
+            || this.pciHdaAudioDevice != null
+            || this.isaSb16AudioDevice != null);
+        AudioHardwareMode cardMode = (currentSoundEnv != null && currentSoundEnv.getHardwareMode() != null)
+            ? currentSoundEnv.getHardwareMode()
+            : AudioHardwareMode.AUTO;
+        boolean allowUsbHotplug = !hasNonUsbAudio && xhci != null
+            && (this.usbAudioDevice != null || cardMode == AudioHardwareMode.AUTO
+                || cardMode == AudioHardwareMode.USB_UAC1);
+        boolean usbAudioMismatch = allowUsbHotplug && ((this.usbAudioDevice != null) != wantAudio);
         boolean soundEnvMismatch = hasSoundCardAudio() && (currentSoundEnv != this.attachedSoundCardEnv);
         UUID regAudioUuid = this.registeredAudioHostUuid;
         boolean soundHostNeedsSync = hasSoundCardAudio() && wantAudio
             && (regAudioUuid == null || AudioServerManager.getHost(regAudioUuid) == null
                 || (currentSoundEnv != null && !regAudioUuid.equals(currentSoundEnv.getAudioNodeUuid())));
-        boolean virtioAudioRemoved = (xhci == null && this.virtioSoundDevice != null && !wantAudio
+        boolean nonUsbAudioRemoved = (hasNonUsbAudio && !wantAudio
             && (this.attachedSoundCardEnv != null || regAudioUuid != null));
 
         if (!this.peripheralSyncDirty && !bridgeMismatch && !gfxMismatch && !usbAudioMismatch && !soundEnvMismatch
-            && !soundHostNeedsSync && !virtioAudioRemoved) {
+            && !soundHostNeedsSync && !nonUsbAudioRemoved) {
             return;
         }
         this.peripheralSyncDirty = false;
@@ -10368,7 +10582,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         if (gfx != null && gfxCh != null) {
             if (gfx.isHardwareEnabled() != wantGfx || gfxCh.isPortAvailable() != wantGfx) {
-                TileEntityScreenT4 orig = resolveAttachedScreenT4();
+                IScreenT4Host orig = resolveAttachedScreenT4();
                 if (wantGfx) {
                     int w = (orig != null) ? orig.getBuffer()
                         .getWidth() : ((framebuffer != null) ? framebuffer.getWidth() : ScreenT4Buffer.DEFAULT_WIDTH);
@@ -10409,12 +10623,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
 
         // Dynamic Sound Card ("riscv_audio") live hot-plug / hot-unplug / swap (strictly MC server thread!)
-        if (xhci != null) {
+        if (allowUsbHotplug) {
             if (wantAudio && this.usbAudioDevice == null) {
                 AudioHostChannel ch = new AudioHostChannel();
                 UsbAudioDevice usb = new UsbAudioDevice(ch);
                 this.audioHostChannel = ch;
                 this.usbAudioDevice = usb;
+                this.activeAudioHardwareMode = cardMode;
                 // emitEventNow=false: defer xHCI Event Ring DMA + INTx safely to hart 0 pollVirtioNet()!
                 xhci.attachAudioDevice(usb, false);
                 this.attachedSoundCardEnv = currentSoundEnv;
@@ -10446,7 +10661,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     registerAudioHostWithServerManager(this.audioHostChannel, currentSoundEnv);
                 }
             }
-        } else if (this.virtioSoundDevice != null) {
+        } else if (hasNonUsbAudio) {
             if (!wantAudio) {
                 UUID prevUuid = this.registeredAudioHostUuid;
                 this.registeredAudioHostUuid = null;
@@ -10471,7 +10686,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     }
                     this.attachedSoundCardEnv = currentSoundEnv;
                     if (currentSoundEnv != null) {
-                        currentSoundEnv.bindRuntimeDevices(this.audioHostChannel, null, this.virtioSoundDevice);
+                        currentSoundEnv.bindRuntimeDevices(
+                            this.audioHostChannel,
+                            null,
+                            this.virtioSoundDevice,
+                            this.pciAc97AudioDevice,
+                            this.pciHdaAudioDevice,
+                            this.isaSb16AudioDevice);
                     }
                     registerAudioHostWithServerManager(this.audioHostChannel, currentSoundEnv);
                 }
@@ -12801,6 +13022,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             virtioOcBridge.save(bridgeTag);
             meta.setTag("ocBridge", bridgeTag);
         }
+        if (this.activeAudioHardwareMode != null) {
+            meta.setString(VmSnapshotStore.NBT_AUDIO_MODE, this.activeAudioHardwareMode.getId());
+        }
         VirtioSoundDevice vsndSnap = this.virtioSoundDevice;
         if (vsndSnap != null) {
             meta.setBoolean(VmSnapshotStore.NBT_HAS_VIRTIO_SOUND, true);
@@ -12810,6 +13034,27 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         if (this.usbAudioDevice != null) {
             meta.setBoolean(VmSnapshotStore.NBT_HAS_USB_AUDIO, true);
+        }
+        PciAc97AudioDevice ac97Snap = this.pciAc97AudioDevice;
+        if (ac97Snap != null) {
+            meta.setBoolean(VmSnapshotStore.NBT_HAS_PCI_AC97, true);
+            NBTTagCompound ac97Tag = new NBTTagCompound();
+            ac97Snap.saveState(ac97Tag);
+            meta.setTag(VmSnapshotStore.NBT_PCI_AC97, ac97Tag);
+        }
+        PciHdaAudioDevice hdaSnap = this.pciHdaAudioDevice;
+        if (hdaSnap != null) {
+            meta.setBoolean(VmSnapshotStore.NBT_HAS_PCI_HDA, true);
+            NBTTagCompound hdaTag = new NBTTagCompound();
+            hdaSnap.saveState(hdaTag);
+            meta.setTag(VmSnapshotStore.NBT_PCI_HDA, hdaTag);
+        }
+        IsaSb16AudioDevice sb16Snap = this.isaSb16AudioDevice;
+        if (sb16Snap != null) {
+            meta.setBoolean(VmSnapshotStore.NBT_HAS_ISA_SB16, true);
+            NBTTagCompound sb16Tag = new NBTTagCompound();
+            sb16Snap.save(sb16Tag);
+            meta.setTag(VmSnapshotStore.NBT_ISA_SB16, sb16Tag);
         }
         if (uefiFirmware != null && uefiFirmware.isBootServicesExited()) {
             NBTTagCompound uefiTag = new NBTTagCompound();
@@ -13949,6 +14194,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     physicalBus.registerDevice(dev);
                 }
             }
+            this.activeAudioHardwareMode = meta.hasKey(VmSnapshotStore.NBT_AUDIO_MODE)
+                ? AudioHardwareMode.fromId(meta.getString(VmSnapshotStore.NBT_AUDIO_MODE))
+                : AudioHardwareMode.AUTO;
             if (restorePci) {
                 PciEcamHostBridge bridge = attachPciHostWithBlocks(restoredPciCores);
                 for (int i = 0; i < restoredPciCores.size(); i++) {
@@ -13974,6 +14222,41 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         }
                         xhci.loadState(xhciTag);
                     }
+                }
+                if (this.audioHostChannel == null
+                    && (meta.getBoolean(VmSnapshotStore.NBT_HAS_PCI_AC97)
+                        || meta.hasKey(VmSnapshotStore.NBT_PCI_AC97))) {
+                    AudioHostChannel ch = new AudioHostChannel();
+                    PciAc97AudioDevice ac97 = new PciAc97AudioDevice(cpu.getRam(), ch);
+                    bridge.attachDevice(PciAc97AudioDevice.DEFAULT_PCI_SLOT, ac97);
+                    if (meta.hasKey(VmSnapshotStore.NBT_PCI_AC97)) {
+                        ac97.loadState(meta.getCompoundTag(VmSnapshotStore.NBT_PCI_AC97));
+                    }
+                    this.audioHostChannel = ch;
+                    this.pciAc97AudioDevice = ac97;
+                    SoundCardEnvironment env = findSoundCardEnvironment();
+                    this.attachedSoundCardEnv = env;
+                    if (env != null) {
+                        env.bindRuntimeDevices(ch, null, null, ac97, null, null);
+                    }
+                    registerAudioHostWithServerManager(ch, env);
+                } else if (this.audioHostChannel == null
+                    && (meta.getBoolean(VmSnapshotStore.NBT_HAS_PCI_HDA)
+                        || meta.hasKey(VmSnapshotStore.NBT_PCI_HDA))) {
+                    AudioHostChannel ch = new AudioHostChannel();
+                    PciHdaAudioDevice hda = new PciHdaAudioDevice(cpu.getRam(), ch);
+                    bridge.attachDevice(PciHdaAudioDevice.DEFAULT_PCI_SLOT, hda);
+                    if (meta.hasKey(VmSnapshotStore.NBT_PCI_HDA)) {
+                        hda.loadState(meta.getCompoundTag(VmSnapshotStore.NBT_PCI_HDA));
+                    }
+                    this.audioHostChannel = ch;
+                    this.pciHdaAudioDevice = hda;
+                    SoundCardEnvironment env = findSoundCardEnvironment();
+                    this.attachedSoundCardEnv = env;
+                    if (env != null) {
+                        env.bindRuntimeDevices(ch, null, null, null, hda, null);
+                    }
+                    registerAudioHostWithServerManager(ch, env);
                 }
                 bridge.load(meta.getCompoundTag(VmSnapshotStore.NBT_PCI_ECAM));
             }
@@ -14133,7 +14416,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     env.bindRuntimeDevice(this.virtioOcBridge);
                 }
             }
-            if (!restorePci
+            if (this.audioHostChannel == null
                 && (meta.getBoolean(VmSnapshotStore.NBT_HAS_VIRTIO_SOUND)
                     || meta.hasKey(VmSnapshotStore.NBT_VIRTIO_SOUND))) {
                 AudioHostChannel ch = new AudioHostChannel();
@@ -14148,6 +14431,28 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 this.attachedSoundCardEnv = env;
                 if (env != null) {
                     env.bindRuntimeDevices(ch, null, vsnd);
+                }
+                registerAudioHostWithServerManager(ch, env);
+            }
+            if (this.audioHostChannel == null
+                && (meta.getBoolean(VmSnapshotStore.NBT_HAS_ISA_SB16)
+                    || meta.hasKey(VmSnapshotStore.NBT_ISA_SB16))) {
+                AudioHostChannel ch = new AudioHostChannel();
+                IsaSb16AudioDevice sb16 = new IsaSb16AudioDevice(cpu.getRam(), plic, ch);
+                if (meta.hasKey(VmSnapshotStore.NBT_ISA_SB16)) {
+                    sb16.load(meta.getCompoundTag(VmSnapshotStore.NBT_ISA_SB16));
+                }
+                this.audioHostChannel = ch;
+                this.isaSb16AudioDevice = sb16;
+                physicalBus.registerDevice(sb16);
+                if (this.pciHost != null) {
+                    this.pciHost.getIoWindow()
+                        .attachLegacyIoDevice(sb16);
+                }
+                SoundCardEnvironment env = findSoundCardEnvironment();
+                this.attachedSoundCardEnv = env;
+                if (env != null) {
+                    env.bindRuntimeDevices(ch, null, null, null, null, sb16);
                 }
                 registerAudioHostWithServerManager(ch, env);
             }
@@ -14277,6 +14582,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 DeviceTreeBuilder.setThreadDefaultOcBridge(this.virtioOcBridge != null);
                 DeviceTreeBuilder.setThreadDefaultVirtioScsi(this.virtioScsi != null);
                 DeviceTreeBuilder.setThreadDefaultVirtioSound(this.virtioSoundDevice != null);
+                DeviceTreeBuilder.setThreadDefaultIsaSb16(this.isaSb16AudioDevice != null);
                 try {
                     this.uefiFirmware = UefiFirmware.restoreRuntimeState(
                         meta.getCompoundTag("uefiRuntime"),
@@ -14290,6 +14596,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         this.virtioInput != null || this.virtioInputPointer != null,
                         this.virtioGpu != null);
                 } finally {
+                    DeviceTreeBuilder.setThreadDefaultIsaSb16(false);
                     DeviceTreeBuilder.setThreadDefaultVirtioSound(false);
                     DeviceTreeBuilder.setThreadDefaultVirtioScsi(false);
                     DeviceTreeBuilder.setThreadDefaultOcBridge(false);
@@ -15152,7 +15459,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         final String eepromCmdline;
         final String eepromDataCmdline;
         final OcInternetAccessPolicy activeNetPolicy;
-        final TileEntityScreenT4 screenT4;
+        final IScreenT4Host screenT4;
         final boolean soundCardPresent;
         final SoundCardEnvironment soundCardEnv;
         final AudioHostLocation audioHostLocation;
@@ -15162,7 +15469,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         DeferredBootScanPlan(List<OpticalDriveSpec> opticalDrives, List<File> opticalIsoFiles,
             List<DiskDriveSpec> diskDrives, List<BootFsView> fsViews, String tmpAddr,
             List<UnmanagedDriveSpec> unmanagedDrives, String eepromCmdline, String eepromDataCmdline,
-            OcInternetAccessPolicy activeNetPolicy, TileEntityScreenT4 screenT4, boolean soundCardPresent,
+            OcInternetAccessPolicy activeNetPolicy, IScreenT4Host screenT4, boolean soundCardPresent,
             SoundCardEnvironment soundCardEnv, AudioHostLocation audioHostLocation, boolean forceEdk2,
             boolean resetEdk2Nvram) {
             this.opticalDrives = opticalDrives;
@@ -15195,7 +15502,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         final List<VmSnapshotStore.BlockSlotMeta> blockMetas;
         final List<InitialScsiTarget> scsiTargets;
         final OcInternetAccessPolicy netPolicy;
-        final TileEntityScreenT4 screenT4;
+        final IScreenT4Host screenT4;
         final boolean soundCardPresent;
         final SoundCardEnvironment soundCardEnv;
         final AudioHostLocation audioHostLocation;
@@ -15205,7 +15512,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         private LinuxScanResult(DeferredBootScanPlan deferredPlan, UefiFirmware.BootCandidate uefiCandidate,
             List<UefiFirmware.DriveDescriptor> drives, byte[] kernelBytes, byte[] initrdBytes, String cmdline,
             List<VirtioBlockDevice.BlockBackend> backends, List<VmSnapshotStore.BlockSlotMeta> blockMetas,
-            List<InitialScsiTarget> scsiTargets, OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4,
+            List<InitialScsiTarget> scsiTargets, OcInternetAccessPolicy netPolicy, IScreenT4Host screenT4,
             boolean soundCardPresent, SoundCardEnvironment soundCardEnv, AudioHostLocation audioHostLocation,
             boolean edk2Boot, boolean resetEdk2Nvram) {
             this.deferredPlan = deferredPlan;
@@ -15248,7 +15555,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         static LinuxScanResult edk2(List<VirtioBlockDevice.BlockBackend> backends,
             List<VmSnapshotStore.BlockSlotMeta> blockMetas, List<InitialScsiTarget> scsiTargets,
-            OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4, boolean soundCardPresent,
+            OcInternetAccessPolicy netPolicy, IScreenT4Host screenT4, boolean soundCardPresent,
             SoundCardEnvironment soundCardEnv, AudioHostLocation audioHostLocation, boolean resetEdk2Nvram) {
             return new LinuxScanResult(
                 null,
@@ -15271,7 +15578,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         static LinuxScanResult uefi(UefiFirmware.BootCandidate candidate, List<UefiFirmware.DriveDescriptor> drives,
             List<VirtioBlockDevice.BlockBackend> backends, List<VmSnapshotStore.BlockSlotMeta> blockMetas,
-            List<InitialScsiTarget> scsiTargets, OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4,
+            List<InitialScsiTarget> scsiTargets, OcInternetAccessPolicy netPolicy, IScreenT4Host screenT4,
             boolean soundCardPresent, SoundCardEnvironment soundCardEnv, AudioHostLocation audioHostLocation) {
             return new LinuxScanResult(
                 null,
@@ -15294,7 +15601,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         static LinuxScanResult direct(byte[] kernelBytes, byte[] initrdBytes, String cmdline,
             List<VirtioBlockDevice.BlockBackend> backends, List<VmSnapshotStore.BlockSlotMeta> blockMetas,
-            List<InitialScsiTarget> scsiTargets, OcInternetAccessPolicy netPolicy, TileEntityScreenT4 screenT4,
+            List<InitialScsiTarget> scsiTargets, OcInternetAccessPolicy netPolicy, IScreenT4Host screenT4,
             boolean soundCardPresent, SoundCardEnvironment soundCardEnv, AudioHostLocation audioHostLocation) {
             return new LinuxScanResult(
                 null,

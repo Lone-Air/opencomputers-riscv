@@ -43,6 +43,7 @@ import com.ocriscv.cpu.NativeExecutionSession;
 import com.ocriscv.cpu.NativeLoader;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.cpu.RiscVCpu;
+import com.ocriscv.display.IScreenT4Host;
 import com.ocriscv.display.ScreenT4Buffer;
 import com.ocriscv.display.ScreenT4DirectSwapchain;
 import com.ocriscv.display.TileEntityScreenT4;
@@ -1190,7 +1191,7 @@ public class MttcgSmpTest {
                 .writeBytes(codeBase, idleAsm.toBytes(), 0, idleAsm.toBytes().length);
 
             // Attach T4 framebuffer & direct listeners via reflection or package helper
-            Method attachT4 = RiscVArchitecture.class.getDeclaredMethod("attachScreenT4Display", TileEntityScreenT4.class);
+            Method attachT4 = RiscVArchitecture.class.getDeclaredMethod("attachScreenT4Display", IScreenT4Host.class);
             attachT4.setAccessible(true);
             attachT4.invoke(arch, singleplayerScreen);
             configureSModeLinuxHart0(arch, codeBase);

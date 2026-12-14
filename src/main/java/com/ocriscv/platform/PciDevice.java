@@ -64,6 +64,7 @@ public abstract class PciDevice {
     private final byte[] wmask = new byte[CONFIG_SPACE_SIZE];
     private final byte[] resetImage = new byte[CONFIG_SPACE_SIZE];
     private final int[] barSizes = new int[NUM_BARS];
+    private final boolean[] barIsIo = new boolean[NUM_BARS];
 
     private PciEcamHostBridge host;
     private int slot = -1;
@@ -101,9 +102,31 @@ public abstract class PciDevice {
             throw new IllegalArgumentException("BAR size must be a power of two >= 16: " + size);
         }
         barSizes[index] = size;
+        barIsIo[index] = false;
         int off = REG_BAR0 + index * 4;
         putLe32(wmask, off, ~(size - 1) & ~0xF);
         putLe32(config, off, 0);
+    }
+
+    /**
+     * Declares BAR {@code bar} as a 32-bit PCI I/O space BAR of {@code size} bytes (power of two,
+     * {@code 4..65536}). Sets bit 0 ({@code I/O Space Indicator}) read-only in the BAR register;
+     * accesses are decoded through {@link PciEcamHostBridge.IoWindow} when {@link #CMD_IO_SPACE}
+     * is set in PCI Command. Must be called from the subclass constructor.
+     */
+    protected final void registerIoBar(int bar, int size) {
+        checkNotFrozen();
+        if (bar < 0 || bar >= NUM_BARS) {
+            throw new IllegalArgumentException("BAR index out of range: " + bar);
+        }
+        if (size < 4 || size > 65536 || Integer.bitCount(size) != 1) {
+            throw new IllegalArgumentException("I/O BAR size must be a power of two in 4..65536: " + size);
+        }
+        barSizes[bar] = size;
+        barIsIo[bar] = true;
+        int off = REG_BAR0 + bar * 4;
+        putLe32(wmask, off, ~(size - 1) & ~0x3);
+        putLe32(config, off, 0x1);
     }
 
     /** Writes a read-only byte into the config space template (constructor-time only). */
@@ -186,16 +209,27 @@ public abstract class PciDevice {
         return (index >= 0 && index < NUM_BARS) ? barSizes[index] : 0;
     }
 
+    public final boolean isIoBar(int index) {
+        return index >= 0 && index < NUM_BARS && barIsIo[index];
+    }
+
     /** Returns the currently programmed BAR base address (may be 0 or the sizing mask). */
     public final synchronized long getBarAddress(int index) {
         if (index < 0 || index >= NUM_BARS || barSizes[index] == 0) {
             return BAR_UNASSIGNED;
+        }
+        if (barIsIo[index]) {
+            return getLe32(config, REG_BAR0 + index * 4) & 0xFFFF_FFFCL;
         }
         return getLe32(config, REG_BAR0 + index * 4) & 0xFFFF_FFF0L;
     }
 
     public final synchronized boolean isMemoryDecodeEnabled() {
         return (getLe16(config, REG_COMMAND) & CMD_MEM_SPACE) != 0;
+    }
+
+    public final synchronized boolean isIoDecodeEnabled() {
+        return (getLe16(config, REG_COMMAND) & CMD_IO_SPACE) != 0;
     }
 
     public final synchronized boolean isIntxAsserted() {
@@ -281,7 +315,7 @@ public abstract class PciDevice {
     // -------------------------------------------------------------------------
 
     /**
-     * Returns the BAR index decoding absolute bus address {@code addr} for an access of
+     * Returns the Memory BAR index decoding absolute bus address {@code addr} for an access of
      * {@code width} bytes, or {@code -1}.
      */
     final synchronized int findDecodingBar(long addr, int width) {
@@ -290,7 +324,7 @@ public abstract class PciDevice {
         }
         for (int i = 0; i < NUM_BARS; i++) {
             int size = barSizes[i];
-            if (size == 0) {
+            if (size == 0 || barIsIo[i]) {
                 continue;
             }
             long base = getLe32(config, REG_BAR0 + i * 4) & 0xFFFF_FFF0L;
@@ -298,6 +332,31 @@ public abstract class PciDevice {
                 continue;
             }
             long off = addr - base;
+            if (off >= 0L && off + width <= size) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * Returns the I/O BAR index decoding I/O port {@code port} ({@code 0x0000..0xFFFF}) for an
+     * access of {@code width} bytes when {@link #CMD_IO_SPACE} is enabled, or {@code -1}.
+     */
+    final synchronized int findDecodingIoBar(long port, int width) {
+        if ((getLe16(config, REG_COMMAND) & CMD_IO_SPACE) == 0) {
+            return -1;
+        }
+        for (int i = 0; i < NUM_BARS; i++) {
+            int size = barSizes[i];
+            if (size == 0 || !barIsIo[i]) {
+                continue;
+            }
+            long base = getLe32(config, REG_BAR0 + i * 4) & 0xFFFF_FFFCL;
+            if (base == 0L) {
+                continue;
+            }
+            long off = port - base;
             if (off >= 0L && off + width <= size) {
                 return i;
             }
@@ -324,6 +383,11 @@ public abstract class PciDevice {
             } else {
                 putLe16(config, REG_COMMAND, 0);
                 Arrays.fill(config, REG_BAR0, REG_BAR0 + NUM_BARS * 4, (byte) 0);
+                for (int i = 0; i < NUM_BARS; i++) {
+                    if (barIsIo[i]) {
+                        putLe32(config, REG_BAR0 + i * 4, 0x1);
+                    }
+                }
                 config[REG_INTERRUPT_LINE] = 0;
             }
             h = host;

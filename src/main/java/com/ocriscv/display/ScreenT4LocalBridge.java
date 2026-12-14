@@ -1,5 +1,6 @@
 package com.ocriscv.display;
 
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -51,6 +52,7 @@ public final class ScreenT4LocalBridge {
     }
 
     private static final ConcurrentHashMap<ScreenKey, ScreenT4DirectSwapchain> SWAPCHAINS = new ConcurrentHashMap<ScreenKey, ScreenT4DirectSwapchain>();
+    private static final ConcurrentHashMap<UUID, ScreenT4DirectSwapchain> TERMINAL_SWAPCHAINS = new ConcurrentHashMap<UUID, ScreenT4DirectSwapchain>();
 
     private ScreenT4LocalBridge() {}
 
@@ -76,6 +78,33 @@ public final class ScreenT4LocalBridge {
         }
     }
 
+    public static ScreenT4DirectSwapchain getOrCreateByUuid(UUID id) {
+        if (id == null) {
+            return null;
+        }
+        ScreenT4DirectSwapchain existing = TERMINAL_SWAPCHAINS.get(id);
+        if (existing != null) {
+            return existing;
+        }
+        ScreenT4DirectSwapchain created = new ScreenT4DirectSwapchain();
+        ScreenT4DirectSwapchain race = TERMINAL_SWAPCHAINS.putIfAbsent(id, created);
+        return (race != null) ? race : created;
+    }
+
+    public static ScreenT4DirectSwapchain getByUuid(UUID id) {
+        return (id != null) ? TERMINAL_SWAPCHAINS.get(id) : null;
+    }
+
+    public static void removeByUuid(UUID id) {
+        if (id == null) {
+            return;
+        }
+        ScreenT4DirectSwapchain removed = TERMINAL_SWAPCHAINS.remove(id);
+        if (removed != null) {
+            removed.deactivate();
+        }
+    }
+
     public static void clearAll() {
         for (ScreenT4DirectSwapchain swapchain : SWAPCHAINS.values()) {
             if (swapchain != null) {
@@ -83,9 +112,15 @@ public final class ScreenT4LocalBridge {
             }
         }
         SWAPCHAINS.clear();
+        for (ScreenT4DirectSwapchain swapchain : TERMINAL_SWAPCHAINS.values()) {
+            if (swapchain != null) {
+                swapchain.deactivate();
+            }
+        }
+        TERMINAL_SWAPCHAINS.clear();
     }
 
     public static int size() {
-        return SWAPCHAINS.size();
+        return SWAPCHAINS.size() + TERMINAL_SWAPCHAINS.size();
     }
 }

@@ -115,6 +115,13 @@ public final class AudioClientMicCapture {
 
         ItemStack held = player.getHeldItem();
         boolean headsetConsent = ItemHeadphones.isActiveMicCaptureEligible(held)
+            && ItemHeadphones.isWithinWirelessRange(
+                held,
+                player.dimension,
+                player.posX,
+                player.posY,
+                player.posZ,
+                OcRiscVConfig.getAudioHeadphoneRangeClamped())
             && ((ctrl & AudioPackets.CTRL_FLAG_HEADSET_CAPTURE) != 0);
         boolean roomConsent = roomMicArmed && ((ctrl & AudioPackets.CTRL_FLAG_ROOM_CAPTURE) != 0);
 

@@ -114,6 +114,14 @@ public final class VmSnapshotStore {
     public static final String NBT_HAS_USB_AUDIO = "hasUsbAudio";
     public static final String NBT_HAS_VIRTIO_SOUND = "hasVirtioSound";
     public static final String NBT_VIRTIO_SOUND = "virtioSound";
+    /** Optional v0.23.0+ Selectable Audio Hardware Mode snapshot keys (backward-compatible with v0.22.x snapshots). */
+    public static final String NBT_AUDIO_MODE = "audioMode";
+    public static final String NBT_HAS_PCI_AC97 = "hasPciAc97";
+    public static final String NBT_PCI_AC97 = "pciAc97";
+    public static final String NBT_HAS_PCI_HDA = "hasPciHda";
+    public static final String NBT_PCI_HDA = "pciHda";
+    public static final String NBT_HAS_ISA_SB16 = "hasIsaSb16";
+    public static final String NBT_ISA_SB16 = "isaSb16";
     /** Multi-hart MTTCG SMP snapshot v3 metadata keys (backward-compatible with v2 single-hart snapshots). */
     public static final String NBT_SNAPSHOT_FORMAT_VERSION = "snapshotFormatVersion";
     public static final int SNAPSHOT_META_VERSION_V2 = 2;

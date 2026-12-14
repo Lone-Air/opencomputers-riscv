@@ -83,6 +83,9 @@ public final class OcRiscVConfig {
     public static final int DEFAULT_AUDIO_HEADPHONE_RANGE = 64;
     public static final int MIN_AUDIO_HEADPHONE_RANGE = 8;
     public static final int MAX_AUDIO_HEADPHONE_RANGE = 256;
+    public static final int DEFAULT_SMART_TERMINAL_RANGE = 64;
+    public static final int MIN_SMART_TERMINAL_RANGE = 8;
+    public static final int MAX_SMART_TERMINAL_RANGE = 256;
     public static final int DEFAULT_AUDIO_OPUS_STEREO_BITRATE_KBPS = 96;
     public static final int DEFAULT_AUDIO_OPUS_MONO_BITRATE_KBPS = 64;
     public static final int MIN_AUDIO_OPUS_BITRATE_KBPS = 16;
@@ -145,6 +148,7 @@ public final class OcRiscVConfig {
     public static int maxLanPacketsPerTick = DEFAULT_MAX_LAN_PACKETS_PER_TICK;
     public static int maxLanBroadcastPerSec = DEFAULT_MAX_LAN_BROADCAST_PER_SEC;
     public static int audioHeadphoneRange = DEFAULT_AUDIO_HEADPHONE_RANGE;
+    public static int smartTerminalRange = DEFAULT_SMART_TERMINAL_RANGE;
     public static int audioOpusStereoBitrateKbps = DEFAULT_AUDIO_OPUS_STEREO_BITRATE_KBPS;
     public static int audioOpusMonoBitrateKbps = DEFAULT_AUDIO_OPUS_MONO_BITRATE_KBPS;
     public static boolean audioForceNetworkCodecInSingleplayer = false;
@@ -271,6 +275,10 @@ public final class OcRiscVConfig {
 
     public static int getAudioHeadphoneRangeClamped() {
         return Math.max(MIN_AUDIO_HEADPHONE_RANGE, Math.min(MAX_AUDIO_HEADPHONE_RANGE, audioHeadphoneRange));
+    }
+
+    public static int getSmartTerminalRangeClamped() {
+        return Math.max(MIN_SMART_TERMINAL_RANGE, Math.min(MAX_SMART_TERMINAL_RANGE, smartTerminalRange));
     }
 
     public static int getAudioOpusStereoBitrateBps() {
@@ -552,6 +560,14 @@ public final class OcRiscVConfig {
             MIN_AUDIO_HEADPHONE_RANGE,
             MAX_AUDIO_HEADPHONE_RANGE,
             "Maximum wireless distance in blocks for private stereo Headphones and Boom-Mic Headset playback/capture (8..256, default: 64).");
+
+        smartTerminalRange = cfg.getInt(
+            "smartTerminalRange",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_SMART_TERMINAL_RANGE,
+            MIN_SMART_TERMINAL_RANGE,
+            MAX_SMART_TERMINAL_RANGE,
+            "Default wireless distance in blocks for handheld Smart Terminal connections to Smart Terminal Servers and Tier 4 Screens (8..256, default: 64).");
 
         audioOpusStereoBitrateKbps = cfg.getInt(
             "audioOpusStereoBitrateKbps",

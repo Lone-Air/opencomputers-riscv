@@ -22,6 +22,9 @@ import com.ocriscv.optical.net.PacketDiscMakerSync;
 import com.ocriscv.storage.TileEntityDataDownloader;
 import com.ocriscv.storage.gui.GuiDataDownloader;
 import com.ocriscv.storage.net.PacketDataDownloaderSync;
+import com.ocriscv.terminal.PacketSmartTerminalFrame;
+import com.ocriscv.terminal.PacketSmartTerminalOpen;
+import com.ocriscv.terminal.client.SmartTerminalClientHandler;
 
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
@@ -43,6 +46,7 @@ public class ClientProxy extends CommonProxy {
         AudioClientEngine.register();
         AudioClientKeyHandler.register();
         AudioHudOverlay.register();
+        SmartTerminalClientHandler.register();
     }
 
     @Override
@@ -117,5 +121,15 @@ public class ClientProxy extends CommonProxy {
     @Override
     public void handleAudioMicControlPacket(PacketAudioMicControl packet) {
         AudioClientMicCapture.handleMicControlPacket(packet);
+    }
+
+    @Override
+    public void handleSmartTerminalOpen(PacketSmartTerminalOpen packet) {
+        SmartTerminalClientHandler.handleOpenPacket(packet);
+    }
+
+    @Override
+    public void handleSmartTerminalFrame(PacketSmartTerminalFrame packet) {
+        SmartTerminalClientHandler.handleFramePacket(packet);
     }
 }

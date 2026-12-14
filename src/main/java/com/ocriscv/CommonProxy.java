@@ -12,6 +12,8 @@ import com.ocriscv.optical.TileEntityOpticalDiscMaker;
 import com.ocriscv.optical.net.PacketDiscMakerSync;
 import com.ocriscv.storage.TileEntityDataDownloader;
 import com.ocriscv.storage.net.PacketDataDownloaderSync;
+import com.ocriscv.terminal.PacketSmartTerminalFrame;
+import com.ocriscv.terminal.PacketSmartTerminalOpen;
 
 /**
  * Common (dedicated-server-safe) Forge sided proxy for OpenComputers RISC-V.
@@ -114,6 +116,16 @@ public class CommonProxy {
 
     /** Handles an incoming S-&gt;C {@link PacketAudioMicControl} beacon on the client (no-op on dedicated servers). */
     public void handleAudioMicControlPacket(PacketAudioMicControl packet) {
+        // No-op on dedicated server.
+    }
+
+    /** Handles an incoming S-&gt;C {@link PacketSmartTerminalOpen} packet on the client (no-op on dedicated servers). */
+    public void handleSmartTerminalOpen(PacketSmartTerminalOpen packet) {
+        // No-op on dedicated server.
+    }
+
+    /** Handles an incoming S-&gt;C {@link PacketSmartTerminalFrame} packet on the client (no-op on dedicated servers). */
+    public void handleSmartTerminalFrame(PacketSmartTerminalFrame packet) {
         // No-op on dedicated server.
     }
 }
