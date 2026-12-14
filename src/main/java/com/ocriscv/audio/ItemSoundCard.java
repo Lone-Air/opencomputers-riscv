@@ -13,6 +13,9 @@ import net.minecraft.world.World;
 
 import com.ocriscv.optical.OcRiscVCreativeTab;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
+
 /**
  * Craftable OpenComputers Tier 2 Sound Card ({@code ocriscv:card_sound}).
  *
@@ -107,6 +110,7 @@ public class ItemSoundCard extends Item {
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void addInformation(ItemStack stack, EntityPlayer player, List tooltip, boolean advanced) {
         tooltip.add(EnumChatFormatting.GRAY + "Slot: " + EnumChatFormatting.YELLOW + "Card (Tier 2)");

@@ -92,6 +92,14 @@ public final class OcRiscVConfig {
     public static final int MAX_AUDIO_OPUS_BITRATE_KBPS = 256;
     public static final boolean DEFAULT_ENABLE_CUSTOM_RECIPES = true;
 
+    public static final boolean DEFAULT_ENABLE_AUTO_REGION_COMPACTION = true;
+    public static final int DEFAULT_REGION_COMPACTION_MIN_DEAD_MIB = 8;
+    public static final int MIN_REGION_COMPACTION_MIN_DEAD_MIB = 1;
+    public static final int MAX_REGION_COMPACTION_MIN_DEAD_MIB = 1024;
+    public static final int DEFAULT_REGION_COMPACTION_MIN_DEAD_PERCENT = 50;
+    public static final int MIN_REGION_COMPACTION_MIN_DEAD_PERCENT = 10;
+    public static final int MAX_REGION_COMPACTION_MIN_DEAD_PERCENT = 99;
+
     private static final int DEFAULT_INSTRUCTIONS_PER_TICK_SLICE = 50000;
     private static final int DEFAULT_MIN_RAM_BYTES = 64 * 1024;
     private static final int DEFAULT_MAX_VALUE_HANDLES = 256;
@@ -154,6 +162,9 @@ public final class OcRiscVConfig {
     public static int audioOpusMonoBitrateKbps = DEFAULT_AUDIO_OPUS_MONO_BITRATE_KBPS;
     public static boolean audioForceNetworkCodecInSingleplayer = false;
     public static boolean enableCustomRecipes = DEFAULT_ENABLE_CUSTOM_RECIPES;
+    public static boolean enableAutoRegionCompaction = DEFAULT_ENABLE_AUTO_REGION_COMPACTION;
+    public static int regionCompactionMinDeadMiB = DEFAULT_REGION_COMPACTION_MIN_DEAD_MIB;
+    public static int regionCompactionMinDeadPercent = DEFAULT_REGION_COMPACTION_MIN_DEAD_PERCENT;
 
     private OcRiscVConfig() {}
 
@@ -293,6 +304,18 @@ public final class OcRiscVConfig {
         int kbps = Math
             .max(MIN_AUDIO_OPUS_BITRATE_KBPS, Math.min(MAX_AUDIO_OPUS_BITRATE_KBPS, audioOpusMonoBitrateKbps));
         return kbps * 1000;
+    }
+
+    public static int getRegionCompactionMinDeadMiBClamped() {
+        return Math.max(
+            MIN_REGION_COMPACTION_MIN_DEAD_MIB,
+            Math.min(MAX_REGION_COMPACTION_MIN_DEAD_MIB, regionCompactionMinDeadMiB));
+    }
+
+    public static int getRegionCompactionMinDeadPercentClamped() {
+        return Math.max(
+            MIN_REGION_COMPACTION_MIN_DEAD_PERCENT,
+            Math.min(MAX_REGION_COMPACTION_MIN_DEAD_PERCENT, regionCompactionMinDeadPercent));
     }
 
     /**
@@ -598,6 +621,28 @@ public final class OcRiscVConfig {
             Configuration.CATEGORY_GENERAL,
             DEFAULT_ENABLE_CUSTOM_RECIPES,
             "If true, loads crafting recipes from config/ocriscv/recipes.json (auto-generating the file with all default recipes on first launch). If false, registers built-in default recipes directly.");
+
+        enableAutoRegionCompaction = cfg.getBoolean(
+            "enableAutoRegionCompaction",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_ENABLE_AUTO_REGION_COMPACTION,
+            "If true, automatically compacts bloated Anvil .mca region files (e.g. leftover dead trailing sectors from legacy oversized chunks) safely on server startup (before world load) and server stop.");
+
+        regionCompactionMinDeadMiB = cfg.getInt(
+            "regionCompactionMinDeadMiB",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_REGION_COMPACTION_MIN_DEAD_MIB,
+            MIN_REGION_COMPACTION_MIN_DEAD_MIB,
+            MAX_REGION_COMPACTION_MIN_DEAD_MIB,
+            "Minimum reclaimable dead bytes (in MiB) in an Anvil .mca region file before automatic compaction runs (1..1024, default: 8).");
+
+        regionCompactionMinDeadPercent = cfg.getInt(
+            "regionCompactionMinDeadPercent",
+            Configuration.CATEGORY_GENERAL,
+            DEFAULT_REGION_COMPACTION_MIN_DEAD_PERCENT,
+            MIN_REGION_COMPACTION_MIN_DEAD_PERCENT,
+            MAX_REGION_COMPACTION_MIN_DEAD_PERCENT,
+            "Minimum percentage of dead/unreferenced space in an Anvil .mca region file before automatic compaction runs (10..99, default: 50).");
 
         boolean migrated = false;
         if (readConfigVersion < CURRENT_CONFIG_VERSION) {

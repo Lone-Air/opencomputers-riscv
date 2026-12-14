@@ -145,6 +145,7 @@ public class BlockMicrophone extends BlockContainer {
         }
 
         @Override
+        @SideOnly(Side.CLIENT)
         @SuppressWarnings({ "rawtypes", "unchecked" })
         public void addInformation(ItemStack stack, EntityPlayer player, List tooltip, boolean advanced) {
             String key = "tooltip.ocriscv.microphone";

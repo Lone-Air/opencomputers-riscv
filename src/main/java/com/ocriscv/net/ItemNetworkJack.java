@@ -15,6 +15,9 @@ import net.minecraftforge.common.util.ForgeDirection;
 import com.ocriscv.OcRiscVMod;
 import com.ocriscv.optical.OcRiscVCreativeTab;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
+
 /**
  * Craftable Network Jack ({@code ocriscv:network_jack}) item for mounting up to 24 independent
  * component-isolating RJ45 network jacks (4 per face x 6 faces) inside a single
@@ -126,6 +129,7 @@ public class ItemNetworkJack extends Item {
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void addInformation(ItemStack stack, EntityPlayer player, List tooltip, boolean advanced) {
         String desc = StatCollector.translateToLocal("tooltip.ocriscv.network_jack");

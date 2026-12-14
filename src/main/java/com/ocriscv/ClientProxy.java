@@ -2,7 +2,11 @@ package com.ocriscv;
 
 import java.util.List;
 
+import net.minecraft.client.Minecraft;
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.integrated.IntegratedServer;
+import net.minecraftforge.common.util.ForgeDirection;
 
 import com.ocriscv.audio.PacketAudioMicControl;
 import com.ocriscv.audio.PacketAudioStream;
@@ -19,6 +23,7 @@ import com.ocriscv.optical.TileEntityOpticalDiscMaker;
 import com.ocriscv.optical.gui.GuiOpticalBurner;
 import com.ocriscv.optical.gui.GuiOpticalDiscMaker;
 import com.ocriscv.optical.net.PacketDiscMakerSync;
+import com.ocriscv.optical.net.PacketIsoListSync;
 import com.ocriscv.storage.TileEntityDataDownloader;
 import com.ocriscv.storage.gui.GuiDataDownloader;
 import com.ocriscv.storage.net.PacketDataDownloaderSync;
@@ -28,6 +33,7 @@ import com.ocriscv.terminal.client.SmartTerminalClientHandler;
 
 import cpw.mods.fml.relauncher.Side;
 import cpw.mods.fml.relauncher.SideOnly;
+import li.cil.oc.api.network.SidedEnvironment;
 
 /**
  * Client-only Forge sided proxy registering {@code TileEntityScreenT4Renderer}, client world-unload
@@ -57,6 +63,11 @@ public class ClientProxy extends CommonProxy {
     @Override
     public Object createOpticalBurnerGui(EntityPlayer player, TileEntityOpticalBurner burner) {
         return new GuiOpticalBurner(player.inventory, burner);
+    }
+
+    @Override
+    public void handleIsoListSync(int x, int y, int z, List<PacketIsoListSync.IsoInfo> isos, String status) {
+        GuiOpticalBurner.handleIsoListSync(x, y, z, isos, status);
     }
 
     @Override
@@ -131,5 +142,32 @@ public class ClientProxy extends CommonProxy {
     @Override
     public void handleSmartTerminalFrame(PacketSmartTerminalFrame packet) {
         SmartTerminalClientHandler.handleFramePacket(packet);
+    }
+
+    @Override
+    @SideOnly(Side.CLIENT)
+    public boolean canSidedEnvironmentConnect(SidedEnvironment sided, ForgeDirection side, boolean isRemote) {
+        if (sided == null || side == null) {
+            return false;
+        }
+        if (!isRemote) {
+            return sided.sidedNode(side) != null;
+        }
+        return sided.canConnect(side);
+    }
+
+    @Override
+    @SideOnly(Side.CLIENT)
+    public boolean isSingleplayerGamePaused() {
+        try {
+            MinecraftServer srv = MinecraftServer.getServer();
+            if (!(srv instanceof IntegratedServer) || ((IntegratedServer) srv).getPublic()) {
+                return false;
+            }
+            Minecraft mc = Minecraft.getMinecraft();
+            return mc != null && mc.isSingleplayer() && mc.isGamePaused();
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 }

@@ -16,6 +16,9 @@ import net.minecraftforge.common.util.ForgeDirection;
 import com.ocriscv.OcRiscVMod;
 import com.ocriscv.optical.OcRiscVCreativeTab;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
+
 /**
  * Craftable Patch Cable ({@code ocriscv:network_cable}) item for placing smart crosshair-directed
  * multi-lane network cables, same-block turns, merges, and 1-block rings inside
@@ -530,6 +533,7 @@ public class ItemNetworkCable extends Item {
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void addInformation(ItemStack stack, EntityPlayer player, List tooltip, boolean advanced) {
         String desc = StatCollector.translateToLocal("tooltip.ocriscv.network_cable");

@@ -3,6 +3,7 @@ package com.ocriscv;
 import java.util.List;
 
 import net.minecraft.entity.player.EntityPlayer;
+import net.minecraftforge.common.util.ForgeDirection;
 
 import com.ocriscv.audio.PacketAudioMicControl;
 import com.ocriscv.audio.PacketAudioStream;
@@ -10,10 +11,13 @@ import com.ocriscv.display.TileEntityScreenT4;
 import com.ocriscv.optical.TileEntityOpticalBurner;
 import com.ocriscv.optical.TileEntityOpticalDiscMaker;
 import com.ocriscv.optical.net.PacketDiscMakerSync;
+import com.ocriscv.optical.net.PacketIsoListSync;
 import com.ocriscv.storage.TileEntityDataDownloader;
 import com.ocriscv.storage.net.PacketDataDownloaderSync;
 import com.ocriscv.terminal.PacketSmartTerminalFrame;
 import com.ocriscv.terminal.PacketSmartTerminalOpen;
+
+import li.cil.oc.api.network.SidedEnvironment;
 
 /**
  * Common (dedicated-server-safe) Forge sided proxy for OpenComputers RISC-V.
@@ -46,6 +50,13 @@ public class CommonProxy {
      */
     public Object createOpticalBurnerGui(EntityPlayer player, TileEntityOpticalBurner burner) {
         return null;
+    }
+
+    /**
+     * Applies a received {@link PacketIsoListSync} on the client (no-op on dedicated servers).
+     */
+    public void handleIsoListSync(int x, int y, int z, List<PacketIsoListSync.IsoInfo> isos, String status) {
+        // No-op on dedicated server.
     }
 
     /**
@@ -127,5 +138,50 @@ public class CommonProxy {
     /** Handles an incoming S-&gt;C {@link PacketSmartTerminalFrame} packet on the client (no-op on dedicated servers). */
     public void handleSmartTerminalFrame(PacketSmartTerminalFrame packet) {
         // No-op on dedicated server.
+    }
+
+    /**
+     * Checks whether {@code sided} can connect on {@code side}. On dedicated servers this exclusively checks
+     * {@link SidedEnvironment#sidedNode(ForgeDirection)} so server bytecode never references client-only
+     * {@code SidedEnvironment.canConnect(ForgeDirection)}.
+     */
+    public boolean canSidedEnvironmentConnect(SidedEnvironment sided, ForgeDirection side, boolean isRemote) {
+        return sided != null && side != null && sided.sidedNode(side) != null;
+    }
+
+    /**
+     * Static null-safe entry point delegating to {@link #canSidedEnvironmentConnect(SidedEnvironment, ForgeDirection, boolean)}
+     * through {@link OcRiscVMod#proxy}, falling back to {@code sided.sidedNode(side) != null} when the proxy is
+     * {@code null} (e.g., headless unit tests).
+     */
+    public static boolean canSidedEnvironmentConnectSafe(SidedEnvironment sided, ForgeDirection side,
+        boolean isRemote) {
+        if (sided == null || side == null) {
+            return false;
+        }
+        CommonProxy proxy = OcRiscVMod.proxy;
+        if (proxy != null) {
+            return proxy.canSidedEnvironmentConnect(sided, side, isRemote);
+        }
+        return sided.sidedNode(side) != null;
+    }
+
+    /**
+     * Returns whether an integrated singleplayer game is currently paused (always {@code false} on
+     * dedicated servers). Strictly lock-free so decoupled background vCPU hart daemon threads can
+     * poll pause state without ever acquiring OpenComputers {@code Machine} monitors.
+     */
+    public boolean isSingleplayerGamePaused() {
+        return false;
+    }
+
+    /**
+     * Static null-safe entry point delegating to {@link #isSingleplayerGamePaused()} through
+     * {@link OcRiscVMod#proxy}, returning {@code false} when the proxy is {@code null} (e.g.,
+     * headless unit tests).
+     */
+    public static boolean isSingleplayerGamePausedSafe() {
+        CommonProxy proxy = OcRiscVMod.proxy;
+        return proxy != null && proxy.isSingleplayerGamePaused();
     }
 }

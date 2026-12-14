@@ -24,6 +24,7 @@ import net.minecraft.nbt.NBTTagList;
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.cpu.RamMemory;
 import com.ocriscv.oc.OcValueCodec;
+import com.ocriscv.oc.RiscVArchitecture;
 
 import li.cil.oc.api.machine.Arguments;
 import li.cil.oc.api.machine.Callback;
@@ -61,14 +62,15 @@ import li.cil.oc.api.network.Node;
  * <ul>
  * <li>Worker-thread immediate path: {@code PING}, {@code COMPUTER_INFO},
  * {@code COMPONENT_LIST/TYPE/SLOT/METHODS/DOC}, {@code SIGNAL_PULL} (when queued),
- * {@code SIGNAL_PUSH}, {@code SIGNAL_SUBSCRIBE}, {@code VALUE_METHODS/DOC/DISPOSE}, and
- * {@code COMPONENT_INVOKE}/{@code VALUE_INVOKE} when {@code cb.direct() == true} (falling through
- * cleanly to the server-thread queue on {@link LimitReachedException}).</li>
+ * {@code SIGNAL_SUBSCRIBE}, {@code VALUE_METHODS/DOC/DISPOSE}, and
+ * {@code COMPONENT_INVOKE}/{@code VALUE_INVOKE} when {@code cb.direct() == true} (using a strictly
+ * lock-free {@link Context} and falling through cleanly to the server-thread queue on
+ * {@link LimitReachedException}).</li>
  * <li>Server-thread async queue (bounded cap 32): indirect calls ({@code cb.direct() == false}),
  * {@link LimitReachedException} retries, {@code VALUE_CALL}/{@code VALUE_APPLY}/
- * {@code VALUE_UNAPPLY}, {@code COMPUTER_BEEP}, and {@code COMPUTER_POWER} are drained on
- * {@code ServerTickEvent.Phase.END} (up to 16 calls or 2.0 ms wall time per tick) using a
- * non-locking {@link Context} whose {@code pause()} is a no-op, writing framed responses into the
+ * {@code VALUE_UNAPPLY}, {@code SIGNAL_PUSH}, {@code COMPUTER_BEEP}, and {@code COMPUTER_POWER} are
+ * drained on {@code ServerTickEvent.Phase.END} (up to 16 calls or 2.0 ms wall time per tick) using
+ * a non-locking {@link Context} whose {@code pause()} is a no-op, writing framed responses into the
  * RX ring and asserting PLIC IRQ 14.</li>
  * </ul>
  *
@@ -338,7 +340,8 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
             VALUE_UNAPPLY,
             BEEP_TONE,
             BEEP_PATTERN,
-            POWER
+            POWER,
+            SIGNAL_PUSH
         }
 
         final Kind kind;
@@ -501,9 +504,27 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 null,
                 reboot);
         }
+
+        static PendingServerCall signalPush(int reqId, long sessionGen, String signalName, Object[] sigArgs) {
+            return new PendingServerCall(
+                Kind.SIGNAL_PUSH,
+                OP_SIGNAL_PUSH,
+                reqId,
+                sessionGen,
+                null,
+                null,
+                signalName,
+                sigArgs,
+                (short) 0,
+                (short) 0,
+                null,
+                false);
+        }
     }
 
     private final BridgeHost host;
+    private volatile boolean cachedMachineRunning = true;
+    private volatile boolean cachedMachinePaused;
 
     // Incremental stream parser state (never held across RPC execution)
     private final Object parserLock = new Object();
@@ -654,11 +675,23 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         }
     }
 
+    /**
+     * Updates the lock-free cached {@link Machine#isRunning()} / {@link Machine#isPaused()} state
+     * read by off-thread direct {@link BridgeContext} callbacks without ever acquiring
+     * {@code synchronized(machine.state)}. Must only be called from non-hart threads.
+     */
+    public void setCachedMachineState(boolean running, boolean paused) {
+        this.cachedMachineRunning = running;
+        this.cachedMachinePaused = paused;
+    }
+
     private void disposeValueQuietly(Value val, Machine machine) {
         if (val == null) {
             return;
         }
-        Context ctx = (machine != null) ? new BridgeContext(machine, false) : null;
+        Context ctx = (machine != null)
+            ? new BridgeContext(machine, false, RiscVArchitecture.isCurrentThreadHartDaemon(), this)
+            : null;
         try {
             val.dispose(ctx);
         } catch (Throwable ignored) {}
@@ -1104,7 +1137,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                 handleSignalPull(reqId, curGen, args);
                 return;
             case OP_SIGNAL_PUSH:
-                handleSignalPush(reqId, curGen, machine, args);
+                handleSignalPush(reqId, curGen, args);
                 return;
             case OP_SIGNAL_SUBSCRIBE:
                 handleSignalSubscribe(reqId, curGen, args);
@@ -1338,7 +1371,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
 
             if (cb.direct()) {
                 try {
-                    Object[] result = invokeValueMethod(machine, entry.value, method, invokeArgs, true, true);
+                    Object[] result = invokeValueMethod(machine, entry.value, method, invokeArgs, true, true, true);
                     directCalls.incrementAndGet();
                     sendOkInvokeReply(sessionGen, OP_VALUE_INVOKE, reqId, result);
                     return;
@@ -1537,7 +1570,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         }
     }
 
-    private void handleSignalPush(int reqId, long sessionGen, Machine machine, Object[] args) {
+    private void handleSignalPush(int reqId, long sessionGen, Object[] args) {
         if (args.length < 1 || !(args[0] instanceof String) || ((String) args[0]).isEmpty()) {
             errorsTotal.incrementAndGet();
             sendErrorReply(sessionGen, OP_SIGNAL_PUSH, reqId, "expected non-empty signal name");
@@ -1545,13 +1578,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         }
         String name = (String) args[0];
         Object[] sigArgs = normalizeForOcArguments(extractTupleArg(args, 1));
-        boolean ok = machine.signal(name, sigArgs);
-        if (ok) {
-            sendOkReply(sessionGen, OP_SIGNAL_PUSH, reqId);
-        } else {
-            errorsTotal.incrementAndGet();
-            sendErrorReply(sessionGen, OP_SIGNAL_PUSH, reqId, "signal queue full");
-        }
+        enqueueServerCall(PendingServerCall.signalPush(reqId, sessionGen, name, sigArgs));
     }
 
     private void handleSignalSubscribe(int reqId, long sessionGen, Object[] args) {
@@ -1843,6 +1870,39 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                     executed++;
                     break;
 
+                case SIGNAL_PUSH:
+                    try {
+                        boolean ok = machine.signal(call.method, call.args);
+                        if (ok) {
+                            serverThreadCalls.incrementAndGet();
+                            if (sendOkReplyWithFlush(call.sessionGen, OP_SIGNAL_PUSH, call.reqId, flushRxNow)) {
+                                emitted++;
+                            }
+                        } else {
+                            errorsTotal.incrementAndGet();
+                            if (sendErrorReply(
+                                call.sessionGen,
+                                OP_SIGNAL_PUSH,
+                                call.reqId,
+                                "signal queue full",
+                                flushRxNow)) {
+                                emitted++;
+                            }
+                        }
+                    } catch (Throwable t) {
+                        errorsTotal.incrementAndGet();
+                        if (sendErrorReply(
+                            call.sessionGen,
+                            OP_SIGNAL_PUSH,
+                            call.reqId,
+                            errorMessage(t),
+                            flushRxNow)) {
+                            emitted++;
+                        }
+                    }
+                    executed++;
+                    break;
+
                 case COMPONENT_INVOKE:
                     try {
                         Object[] res = invokeComponentOnServer(machine, call.address, call.method, call.args, true);
@@ -1925,7 +1985,8 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                             call.method,
                             call.args,
                             false,
-                            true);
+                            true,
+                            false);
                         serverThreadCalls.incrementAndGet();
                         if (sendOkInvokeReply(call.sessionGen, OP_VALUE_INVOKE, call.reqId, res, flushRxNow)) {
                             emitted++;
@@ -1947,6 +2008,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                                         call.valueEntry.value,
                                         call.method,
                                         call.args,
+                                        false,
                                         false,
                                         false);
                                     serverThreadCalls.incrementAndGet();
@@ -2003,7 +2065,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                     }
                     try {
                         Object[] raw = call.valueEntry.value
-                            .call(new BridgeContext(machine, true), createOcArguments(call.args));
+                            .call(new BridgeContext(machine, true, false, this), createOcArguments(call.args));
                         Object[] converted = (raw != null) ? convertWithOcRegistry(raw) : new Object[0];
                         serverThreadCalls.incrementAndGet();
                         if (sendOkInvokeReply(call.sessionGen, OP_VALUE_CALL, call.reqId, converted, flushRxNow)) {
@@ -2020,8 +2082,9 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                                 deferredNextTick.add(call);
                             } else {
                                 try {
-                                    Object[] raw = call.valueEntry.value
-                                        .call(new BridgeContext(machine, false), createOcArguments(call.args));
+                                    Object[] raw = call.valueEntry.value.call(
+                                        new BridgeContext(machine, false, false, this),
+                                        createOcArguments(call.args));
                                     Object[] converted = (raw != null) ? convertWithOcRegistry(raw) : new Object[0];
                                     serverThreadCalls.incrementAndGet();
                                     if (sendOkInvokeReply(
@@ -2077,7 +2140,7 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                     }
                     try {
                         Object raw = call.valueEntry.value
-                            .apply(new BridgeContext(machine, true), createOcArguments(call.args));
+                            .apply(new BridgeContext(machine, true, false, this), createOcArguments(call.args));
                         Object converted = convertSingleWithOcRegistry(raw);
                         serverThreadCalls.incrementAndGet();
                         if (sendOkReplyWithFlush(call.sessionGen, OP_VALUE_APPLY, call.reqId, flushRxNow, converted)) {
@@ -2094,8 +2157,9 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                                 deferredNextTick.add(call);
                             } else {
                                 try {
-                                    Object raw = call.valueEntry.value
-                                        .apply(new BridgeContext(machine, false), createOcArguments(call.args));
+                                    Object raw = call.valueEntry.value.apply(
+                                        new BridgeContext(machine, false, false, this),
+                                        createOcArguments(call.args));
                                     Object converted = convertSingleWithOcRegistry(raw);
                                     serverThreadCalls.incrementAndGet();
                                     if (sendOkReplyWithFlush(
@@ -2150,7 +2214,8 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                         break;
                     }
                     try {
-                        call.valueEntry.value.unapply(new BridgeContext(machine, true), createOcArguments(call.args));
+                        call.valueEntry.value
+                            .unapply(new BridgeContext(machine, true, false, this), createOcArguments(call.args));
                         serverThreadCalls.incrementAndGet();
                         if (sendOkReplyWithFlush(call.sessionGen, OP_VALUE_UNAPPLY, call.reqId, flushRxNow)) {
                             emitted++;
@@ -2166,8 +2231,9 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
                                 deferredNextTick.add(call);
                             } else {
                                 try {
-                                    call.valueEntry.value
-                                        .unapply(new BridgeContext(machine, false), createOcArguments(call.args));
+                                    call.valueEntry.value.unapply(
+                                        new BridgeContext(machine, false, false, this),
+                                        createOcArguments(call.args));
                                     serverThreadCalls.incrementAndGet();
                                     if (sendOkReplyWithFlush(
                                         call.sessionGen,
@@ -2516,13 +2582,29 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         return comp != null && !Proxy.isProxyClass(comp.getClass());
     }
 
+    private static boolean isMachineLockingTarget(Object target) {
+        return target instanceof Machine || target instanceof MachineHost || target instanceof Context;
+    }
+
     private Object[] invokeComponentDirect(Machine machine, Component comp, String addr, String method, Callback cb,
         Object[] args) throws Exception {
         if (isDirectInvocableComponent(comp)) {
-            BridgeContext ctx = new BridgeContext(machine, true);
+            if (RiscVArchitecture.isCurrentThreadHartDaemon()
+                && (comp == machine.node() || isMachineLockingTarget(comp.host()))) {
+                // Concrete Machine/MachineHost @Callback(direct = true) methods (e.g. Machine.isRunning(),
+                // Microcontroller.isRunning(), RobotProxy.isRunning()) lock synchronized(machine.state)
+                // directly, bypassing BridgeContext. Defer cleanly to the Minecraft server thread to avoid
+                // AB-BA deadlock with Machine.close()/save().
+                throw new LimitReachedException();
+            }
+            BridgeContext ctx = new BridgeContext(machine, true, true, this);
             int limit = Math.max(1, cb.limit());
             ctx.consumeCallBudget(1.0 / (double) limit);
             return comp.invoke(method, ctx, args);
+        }
+        if (RiscVArchitecture.isCurrentThreadHartDaemon()) {
+            // Never call machine.invoke() from a decoupled hart daemon thread; defer cleanly to server thread.
+            throw new LimitReachedException();
         }
         return machine.invoke(addr, method, args);
     }
@@ -2531,20 +2613,28 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         boolean enforceCallBudget) throws Exception {
         Component comp = host.findVisibleComponent(addr);
         if (isDirectInvocableComponent(comp)) {
-            return comp.invoke(method, new BridgeContext(machine, enforceCallBudget), args);
+            return comp.invoke(method, new BridgeContext(machine, enforceCallBudget, false, this), args);
         }
         if (enforceCallBudget || comp == null) {
             return machine.invoke(addr, method, args);
         }
-        return comp.invoke(method, new BridgeContext(machine, false), args);
+        return comp.invoke(method, new BridgeContext(machine, false, false, this), args);
     }
 
     private Object[] invokeValueMethod(Machine machine, Value val, String method, Object[] args,
-        boolean consumeDirectBudget, boolean enforceCallBudget) throws Exception {
-        BridgeContext ctx = new BridgeContext(machine, enforceCallBudget);
+        boolean consumeDirectBudget, boolean enforceCallBudget, boolean directOffThread) throws Exception {
+        if (directOffThread && RiscVArchitecture.isCurrentThreadHartDaemon() && isMachineLockingTarget(val)) {
+            // Defensive: never directly invoke a Value backed by a Machine/MachineHost/Context on a hart daemon thread.
+            throw new LimitReachedException();
+        }
+        BridgeContext ctx = new BridgeContext(machine, enforceCallBudget, directOffThread, this);
         Object[] directRes = tryInvokeValueCallback(val, method, ctx, args, consumeDirectBudget);
         if (directRes != VALUE_CALLBACK_UNHANDLED) {
             return directRes;
+        }
+        if (directOffThread && RiscVArchitecture.isCurrentThreadHartDaemon()) {
+            // Never fall back to machine.invoke() from a decoupled hart daemon thread; defer cleanly to server thread.
+            throw new LimitReachedException();
         }
         return machine.invoke(val, method, args);
     }
@@ -2717,14 +2807,27 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
         return null;
     }
 
+    @SuppressWarnings("unchecked")
+    private static <T extends Throwable> RuntimeException sneakyThrow(Throwable t) throws T {
+        throw (T) t;
+    }
+
     private static final class BridgeContext implements Context {
 
         private final Machine machine;
         private final boolean enforceCallBudget;
+        private final boolean directOffThread;
+        private final VirtioOcBridgeDevice owner;
 
         BridgeContext(Machine machine, boolean enforceCallBudget) {
+            this(machine, enforceCallBudget, false, null);
+        }
+
+        BridgeContext(Machine machine, boolean enforceCallBudget, boolean directOffThread, VirtioOcBridgeDevice owner) {
             this.machine = machine;
             this.enforceCallBudget = enforceCallBudget;
+            this.directOffThread = directOffThread;
+            this.owner = owner;
         }
 
         @Override
@@ -2739,16 +2842,25 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
 
         @Override
         public boolean isRunning() {
+            if (directOffThread) {
+                return owner == null || owner.cachedMachineRunning;
+            }
             return machine.isRunning();
         }
 
         @Override
         public boolean isPaused() {
+            if (directOffThread) {
+                return owner != null && owner.cachedMachinePaused;
+            }
             return machine.isPaused();
         }
 
         @Override
         public boolean start() {
+            if (directOffThread) {
+                throw sneakyThrow(new LimitReachedException());
+            }
             return machine.start();
         }
 
@@ -2759,6 +2871,9 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
 
         @Override
         public boolean stop() {
+            if (directOffThread) {
+                throw sneakyThrow(new LimitReachedException());
+            }
             return machine.stop();
         }
 
@@ -2771,6 +2886,9 @@ public final class VirtioOcBridgeDevice extends VirtioMultiportConsoleBase imple
 
         @Override
         public boolean signal(String name, Object... args) {
+            if (directOffThread) {
+                throw sneakyThrow(new LimitReachedException());
+            }
             return machine.signal(name, args);
         }
     }

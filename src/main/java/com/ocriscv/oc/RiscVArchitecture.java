@@ -26,6 +26,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.locks.LockSupport;
@@ -42,6 +43,7 @@ import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.IChunkProvider;
 import net.minecraft.world.gen.ChunkProviderServer;
 
+import com.ocriscv.CommonProxy;
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
 import com.ocriscv.audio.AudioHardwareMode;
@@ -579,6 +581,57 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return false;
         }
         return true;
+    }
+
+    private static final ThreadLocal<RiscVArchitecture> CURRENT_HART_ARCH = new ThreadLocal<RiscVArchitecture>();
+
+    /**
+     * Returns {@code true} when the calling thread is executing inside any decoupled
+     * {@code oc-riscv-hart-*} background vCPU daemon loop.
+     */
+    public static boolean isCurrentThreadHartDaemon() {
+        return CURRENT_HART_ARCH.get() != null;
+    }
+
+    private boolean isOnOwnHartDaemonThread() {
+        return CURRENT_HART_ARCH.get() == this;
+    }
+
+    /**
+     * High-priority server-tick pre-check invoked before {@code World.updateEntities()} (START)
+     * and before OpenComputers's {@code EventHandler.onServerTick(Phase.END)} (END). Refreshes
+     * lock-free cached {@code isRunning()}/{@code isPaused()} flags on non-hart threads and
+     * immediately asserts a non-blocking stop hint for any VM whose OpenComputers {@link Machine}
+     * has entered {@code Stopping}/{@code Stopped} so background harts exit BEFORE
+     * {@code Machine.close()} executes under {@code synchronized(machine) -> synchronized(state)}.
+     */
+    public static void preTickActiveArchitecturesOnServerThread() {
+        List<RiscVArchitecture> snapshot;
+        synchronized (ACTIVE_ARCHITECTURES) {
+            expungeStaleArchitecturesLocked();
+            if (ACTIVE_ARCHITECTURES.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<RiscVArchitecture>(ACTIVE_ARCHITECTURES.values());
+        }
+        for (int i = 0; i < snapshot.size(); i++) {
+            RiscVArchitecture arch = snapshot.get(i);
+            if (arch == null) {
+                continue;
+            }
+            Machine m = arch.machine;
+            if (m == null) {
+                continue;
+            }
+            try {
+                boolean explicitlyStopped = isMachineExplicitlyStopped(m);
+                boolean paused = safeMachineIsPaused(m);
+                arch.setCachedMachineState(!explicitlyStopped, paused);
+                if (explicitlyStopped) {
+                    arch.signalStopNonBlocking();
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     /**
@@ -1123,7 +1176,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private static final AtomicInteger NEXT_VM_INSTANCE_ID = new AtomicInteger(1);
     private static final long WFI_MAX_PARK_NANOS = 2_000_000L;
-    private static final long HART_JOIN_TIMEOUT_MILLIS = 5000L;
+    private static final long HART_JOIN_SOFT_TIMEOUT_MILLIS = 200L;
+    private static final long HART_JOIN_HARD_TIMEOUT_MILLIS = 1000L;
+    private static final long HART_PAUSE_TIMEOUT_MILLIS = 1000L;
     private static final long DECOUPLED_HART0_CHUNK_DEADLINE_NANOS = 16_000_000L;
     private static final long DECOUPLED_HART0_AUDIO_CHUNK_DEADLINE_NANOS = 3_000_000L;
     private static final long DECOUPLED_SECONDARY_CHUNK_DEADLINE_NANOS = 20_000_000L;
@@ -1136,8 +1191,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private final AtomicIntegerArray hartAtSafepoint = new AtomicIntegerArray(NativeCpuBridge.MAX_HARTS);
     private final Object hartLifecycleLock = new Object();
     private final Object safepointMonitor = new Object();
+    private volatile AtomicBoolean activeHartStopToken = new AtomicBoolean(false);
     private volatile boolean stopAllHartsRequested;
     private volatile boolean pauseAllHartsRequested;
+    private volatile boolean cachedMachinePaused;
+    private volatile boolean cachedMachineRunning = true;
     private int pauseNestingDepth;
     private Thread pauseOwnerThread;
     private boolean backgroundShutdownInProgress;
@@ -2189,6 +2247,66 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     /**
+     * Updates the lock-free cached {@link Machine#isPaused()} state read by decoupled background
+     * hart threads (never call from a hart thread).
+     */
+    public void setCachedMachinePaused(boolean paused) {
+        this.cachedMachinePaused = paused;
+        VirtioOcBridgeDevice bridge = this.virtioOcBridge;
+        if (bridge != null) {
+            bridge.setCachedMachineState(this.cachedMachineRunning, paused);
+        }
+    }
+
+    /** Returns the lock-free cached {@link Machine#isPaused()} flag. */
+    public boolean isCachedMachinePaused() {
+        return this.cachedMachinePaused;
+    }
+
+    /**
+     * Updates both lock-free cached {@link Machine#isRunning()} and {@link Machine#isPaused()}
+     * states on non-hart threads, propagating to {@link VirtioOcBridgeDevice} when attached.
+     */
+    public void setCachedMachineState(boolean running, boolean paused) {
+        this.cachedMachineRunning = running;
+        this.cachedMachinePaused = paused;
+        VirtioOcBridgeDevice bridge = this.virtioOcBridge;
+        if (bridge != null) {
+            bridge.setCachedMachineState(running, paused);
+        }
+    }
+
+    /**
+     * Non-blocking early stop hint signaling all decoupled hart daemon threads to exit immediately
+     * without joining or waiting. Safe to call from high-priority server ticks as soon as
+     * OpenComputers marks the {@link Machine} {@code Stopping}/{@code Stopped}.
+     */
+    public void signalStopNonBlocking() {
+        AtomicBoolean token = this.activeHartStopToken;
+        if (token != null) {
+            token.set(true);
+        }
+        this.stopAllHartsRequested = true;
+        NativeExecutionSession session = this.nativeSession;
+        int count = Math.min(this.numHarts, this.hartThreads.length);
+        if (session != null && session.isOpen()) {
+            for (int h = 0; h < count; h++) {
+                session.setHartAsyncFlags(h, NativeCpuBridge.EXIT_FLAG_STOP);
+            }
+        }
+        for (int h = 0; h < this.hartThreads.length; h++) {
+            Thread t = this.hartThreads[h];
+            if (t != null) {
+                LockSupport.unpark(t);
+            }
+        }
+        synchronized (safepointMonitor) {
+            pauseAllHartsRequested = false;
+            safepointMonitor.notifyAll();
+        }
+    }
+
+    /**
      * Cooperatively pauses all active background vCPU hart daemon threads at a clean safepoint
      * (reentrant). Used by snapshot save, teardown, and diagnostics inspection.
      */
@@ -2223,7 +2341,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (!needWait) {
             return;
         }
-        long deadlineNanos = System.nanoTime() + (HART_JOIN_TIMEOUT_MILLIS * 1_000_000L);
+        long deadlineNanos = System.nanoTime() + (HART_PAUSE_TIMEOUT_MILLIS * 1_000_000L);
         synchronized (safepointMonitor) {
             while (System.nanoTime() < deadlineNanos) {
                 boolean allPaused = true;
@@ -2276,9 +2394,68 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
+    private static boolean waitForHartsToExit(Thread[] toJoin, Thread self, long deadlineNanos) {
+        if (toJoin == null) {
+            return true;
+        }
+        for (int h = 0; h < toJoin.length; h++) {
+            Thread t = toJoin[h];
+            if (t == null || t == self || !t.isAlive()) {
+                continue;
+            }
+            long remNanos = deadlineNanos - System.nanoTime();
+            if (remNanos <= 0L) {
+                break;
+            }
+            long remMs = remNanos / 1_000_000L;
+            int remSubNs = (int) (remNanos % 1_000_000L);
+            try {
+                t.join(remMs, remSubNs);
+            } catch (InterruptedException e) {
+                Thread.currentThread()
+                    .interrupt();
+                break;
+            }
+        }
+        for (int h = 0; h < toJoin.length; h++) {
+            Thread t = toJoin[h];
+            if (t != null && t != self && t.isAlive()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String formatThreadStackTrace(Thread t) {
+        if (t == null) {
+            return "<null>";
+        }
+        StackTraceElement[] st = t.getStackTrace();
+        StringBuilder sb = new StringBuilder(256);
+        sb.append(t.getName())
+            .append(" [state=")
+            .append(t.getState())
+            .append(']');
+        int limit = Math.min(st.length, 16);
+        for (int i = 0; i < limit; i++) {
+            sb.append("\n    at ")
+                .append(st[i]);
+        }
+        if (st.length > limit) {
+            sb.append("\n    ... ")
+                .append(st.length - limit)
+                .append(" more");
+        }
+        return sb.toString();
+    }
+
     private void stopAndJoinAllHartThreads() {
         Thread[] toJoin;
         synchronized (hartLifecycleLock) {
+            AtomicBoolean token = this.activeHartStopToken;
+            if (token != null) {
+                token.set(true);
+            }
             stopAllHartsRequested = true;
             synchronized (safepointMonitor) {
                 pauseAllHartsRequested = false;
@@ -2297,41 +2474,94 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
         }
         Thread self = Thread.currentThread();
-        for (int h = 0; h < toJoin.length; h++) {
-            Thread t = toJoin[h];
-            if (t != null && t != self && t.isAlive()) {
-                try {
-                    t.join(HART_JOIN_TIMEOUT_MILLIS);
-                } catch (InterruptedException e) {
-                    Thread.currentThread()
-                        .interrupt();
+        long startNanos = System.nanoTime();
+        long softDeadlineNanos = startNanos + (HART_JOIN_SOFT_TIMEOUT_MILLIS * 1_000_000L);
+        long hardDeadlineNanos = startNanos + (HART_JOIN_HARD_TIMEOUT_MILLIS * 1_000_000L);
+        boolean allExited = waitForHartsToExit(toJoin, self, softDeadlineNanos);
+        if (!allExited) {
+            NativeExecutionSession session = this.nativeSession;
+            for (int h = 0; h < toJoin.length; h++) {
+                Thread t = toJoin[h];
+                if (t != null && t != self && t.isAlive()) {
+                    if (session != null && session.isOpen() && h < numHarts) {
+                        session.setHartAsyncFlags(h, NativeCpuBridge.EXIT_FLAG_STOP);
+                    }
+                    OcRiscVMod.LOG.warn(
+                        "RISC-V VM {} hart {} did not exit within {} ms; interrupting & re-unparking:\n{}",
+                        Integer.valueOf(vmInstanceId),
+                        Integer.valueOf(h),
+                        Long.valueOf(HART_JOIN_SOFT_TIMEOUT_MILLIS),
+                        formatThreadStackTrace(t));
+                    LockSupport.unpark(t);
+                    t.interrupt();
                 }
             }
+            allExited = waitForHartsToExit(toJoin, self, hardDeadlineNanos);
         }
         synchronized (hartLifecycleLock) {
-            NativeExecutionSession session = this.nativeSession;
+            boolean anyStillAlive = false;
             for (int h = 0; h < hartThreads.length; h++) {
-                if (hartThreads[h] == toJoin[h] && (toJoin[h] == null || !toJoin[h].isAlive())) {
+                Thread t = toJoin[h];
+                if (hartThreads[h] == t && (t == null || !t.isAlive())) {
                     hartThreads[h] = null;
                     hartAtSafepoint.set(h, 0);
-                }
-                if (session != null && session.isOpen() && h < numHarts) {
-                    session.clearHartAsyncFlags(h, NativeCpuBridge.EXIT_FLAG_STOP | NativeCpuBridge.EXIT_FLAG_PAUSE);
+                } else if (t != null && t != self && t.isAlive()) {
+                    anyStillAlive = true;
+                    OcRiscVMod.LOG.error(
+                        "RISC-V VM {} hart {} still alive after {} ms hard stop deadline; keeping STOP flags asserted:\n{}",
+                        Integer.valueOf(vmInstanceId),
+                        Integer.valueOf(h),
+                        Long.valueOf(HART_JOIN_HARD_TIMEOUT_MILLIS),
+                        formatThreadStackTrace(t));
                 }
             }
-            stopAllHartsRequested = false;
-            synchronized (safepointMonitor) {
-                pauseAllHartsRequested = false;
+            // NEVER clear stopAllHartsRequested / activeHartStopToken / EXIT_FLAG_STOP here while
+            // stopping (and especially never while any old hart thread is still alive). Stop flags
+            // are only reset when starting a fresh run after confirming zero live old harts.
+            if (!anyStillAlive) {
+                synchronized (safepointMonitor) {
+                    pauseAllHartsRequested = false;
+                }
+                pauseNestingDepth = 0;
+                pauseOwnerThread = null;
+                backgroundShutdownInProgress = false;
+                pendingBackgroundResult = null;
             }
-            pauseNestingDepth = 0;
-            pauseOwnerThread = null;
-            backgroundShutdownInProgress = false;
-            pendingBackgroundResult = null;
         }
     }
 
+    private boolean resetHartStopStateIfNoLiveHartsLocked() {
+        for (int h = 0; h < hartThreads.length; h++) {
+            Thread t = hartThreads[h];
+            if (t != null) {
+                if (t.isAlive()) {
+                    return false;
+                }
+                hartThreads[h] = null;
+                hartAtSafepoint.set(h, 0);
+            }
+        }
+        this.activeHartStopToken = new AtomicBoolean(false);
+        this.stopAllHartsRequested = false;
+        NativeExecutionSession session = this.nativeSession;
+        if (session != null && session.isOpen()) {
+            for (int h = 0; h < numHarts; h++) {
+                session.clearHartAsyncFlags(h, NativeCpuBridge.EXIT_FLAG_STOP | NativeCpuBridge.EXIT_FLAG_PAUSE);
+            }
+        }
+        synchronized (safepointMonitor) {
+            pauseAllHartsRequested = false;
+        }
+        pauseNestingDepth = 0;
+        pauseOwnerThread = null;
+        backgroundShutdownInProgress = false;
+        pendingBackgroundResult = null;
+        return true;
+    }
+
     private void ensureHartThreadStartedLocked(final int hartId) {
-        if (hartId < 0 || hartId >= numHarts || stopAllHartsRequested) {
+        final AtomicBoolean stopToken = this.activeHartStopToken;
+        if (hartId < 0 || hartId >= numHarts || stopAllHartsRequested || stopToken == null || stopToken.get()) {
             return;
         }
         Thread existing = hartThreads[hartId];
@@ -2343,7 +2573,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
             @Override
             public void run() {
-                runHartDaemonLoop(hartId);
+                runHartDaemonLoop(hartId, stopToken);
             }
         }, "oc-riscv-hart-" + vmInstanceId + "-" + hartId);
         worker.setDaemon(true);
@@ -2353,8 +2583,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private void ensureActiveHartThreadsStarted() {
         synchronized (hartLifecycleLock) {
-            if (stopAllHartsRequested) {
-                return;
+            AtomicBoolean token = this.activeHartStopToken;
+            if (stopAllHartsRequested || token == null || token.get()) {
+                if (!resetHartStopStateIfNoLiveHartsLocked()) {
+                    return;
+                }
             }
             ensureHartThreadStartedLocked(0);
             for (int h = 1; h < numHarts; h++) {
@@ -2370,7 +2603,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return;
         }
         synchronized (hartLifecycleLock) {
-            if (stopAllHartsRequested) {
+            AtomicBoolean token = this.activeHartStopToken;
+            if (stopAllHartsRequested || token == null || token.get()) {
                 return;
             }
             for (int h = 1; h < numHarts; h++) {
@@ -2381,14 +2615,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
-    private void checkHartSafepoint(int hartId) {
-        if (!pauseAllHartsRequested || stopAllHartsRequested) {
+    private void checkHartSafepoint(int hartId, AtomicBoolean stopToken) {
+        if (!pauseAllHartsRequested || stopAllHartsRequested || (stopToken != null && stopToken.get())) {
             return;
         }
-        parkHartSafely(hartId, 0L);
+        parkHartSafely(hartId, 0L, stopToken);
     }
 
-    private void parkHartSafely(int hartId, long parkNanos) {
+    private void parkHartSafely(int hartId, long parkNanos, AtomicBoolean stopToken) {
         synchronized (safepointMonitor) {
             hartAtSafepoint.set(hartId, 1);
             if (pauseAllHartsRequested) {
@@ -2396,10 +2630,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
         }
         try {
-            if (parkNanos > 0L && !stopAllHartsRequested && !pauseAllHartsRequested) {
+            boolean stopped = stopAllHartsRequested || (stopToken != null && stopToken.get());
+            if (parkNanos > 0L && !stopped && !pauseAllHartsRequested) {
                 LockSupport.parkNanos(parkNanos);
             }
-            while (pauseAllHartsRequested && !stopAllHartsRequested) {
+            while (pauseAllHartsRequested && !stopAllHartsRequested && (stopToken == null || !stopToken.get())) {
                 NativeExecutionSession s = this.nativeSession;
                 if (s != null && s.isOpen()) {
                     s.pollHartAsyncSelf(hartId);
@@ -2408,7 +2643,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
         } finally {
             synchronized (safepointMonitor) {
-                while (pauseAllHartsRequested && !stopAllHartsRequested) {
+                while (pauseAllHartsRequested && !stopAllHartsRequested && (stopToken == null || !stopToken.get())) {
                     safepointMonitor.notifyAll();
                     try {
                         safepointMonitor.wait(1L);
@@ -2564,27 +2799,35 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     }
                 }
                 try {
+                    AtomicBoolean stopToken = activeHartStopToken;
                     session.pollHartAsyncSelf(callingHart);
-                    if (clint != null) {
-                        clint.refreshHartIrqs(callingHart);
+                    ClintDevice clintSusp = clint;
+                    if (clintSusp != null) {
+                        clintSusp.refreshHartIrqs(callingHart);
                     }
-                    if (!session.hasHartPendingWakeupIrq(callingHart) && !stopAllHartsRequested) {
-                        long parkNanos = (clint != null) ? clint.nextDeadlineNanos(callingHart, WFI_MAX_PARK_NANOS)
+                    if (!session.hasHartPendingWakeupIrq(callingHart) && !stopAllHartsRequested
+                        && (stopToken == null || !stopToken.get())) {
+                        long parkNanos = (clintSusp != null) ? clintSusp.nextDeadlineNanos(callingHart, WFI_MAX_PARK_NANOS)
                             : WFI_MAX_PARK_NANOS;
                         parkNanos = capWfiParkNanosForAudio(callingHart, parkNanos);
                         if (parkNanos > 0L) {
-                            parkHartSafely(callingHart, parkNanos);
+                            parkHartSafely(callingHart, parkNanos, stopToken);
                         }
-                        session.pollHartAsyncSelf(callingHart);
-                        if (clint != null) {
-                            clint.refreshHartIrqs(callingHart);
+                        if (!stopAllHartsRequested && (stopToken == null || !stopToken.get()) && session.isOpen()) {
+                            session.pollHartAsyncSelf(callingHart);
+                            ClintDevice clintWake = clint;
+                            if (clintWake != null) {
+                                clintWake.refreshHartIrqs(callingHart);
+                            }
                         }
                     }
                 } finally {
                     synchronized (hartLifecycleLock) {
                         if (hartStates[callingHart] == NativeCpuBridge.HART_STATE_SUSPENDED) {
                             hartStates[callingHart] = NativeCpuBridge.HART_STATE_STARTED;
-                            session.setHartState(callingHart, NativeCpuBridge.HART_STATE_STARTED);
+                            if (session.isOpen()) {
+                                session.setHartState(callingHart, NativeCpuBridge.HART_STATE_STARTED);
+                            }
                         }
                     }
                 }
@@ -2663,9 +2906,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 return SbiHandler.SBI_SUCCESS;
             }
             // Cooperative deadlock-free wait: continuously service our own inbound RFENCEs/SMCs
-            // while waiting for target harts to acknowledge!
+            // while waiting for target harts to acknowledge, and honor pauseAllHartsRequested
+            // safepoints cleanly so pauseAllHarts() can never spin-wait on an RFENCE!
+            AtomicBoolean stopToken = activeHartStopToken;
             int spins = 0;
-            while (!stopAllHartsRequested && session.isOpen()) {
+            while (!stopAllHartsRequested && (stopToken == null || !stopToken.get()) && session.isOpen()) {
                 session.pollHartAsyncSelf(callingHart);
                 boolean allAcked = true;
                 for (int h = 0; h < count; h++) {
@@ -2690,6 +2935,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 }
                 if (allAcked) {
                     break;
+                }
+                if (pauseAllHartsRequested && !stopAllHartsRequested && (stopToken == null || !stopToken.get())) {
+                    checkHartSafepoint(callingHart, stopToken);
+                    spins = 0;
+                    continue;
                 }
                 spins++;
                 if (spins < 64) {
@@ -5533,6 +5783,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private void closeVirtioScsi() {
+        closeVirtioScsi(true);
+    }
+
+    private void closeVirtioScsi(boolean syncDiskClose) {
         XhciUsbPciDevice xhci = this.xhciUsb;
         synchronized (diskAttachmentLock) {
             if (xhci != null) {
@@ -5548,8 +5802,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             List<VirtioBlockDevice.BlockBackend> detached = scsi.detachAllBackends();
             for (int i = 0; i < detached.size(); i++) {
                 VirtioBlockDevice.BlockBackend b = detached.get(i);
-                flushBackend(b, true);
-                closeBackendQuietly(b);
+                closeBackendQuietly(b, syncDiskClose);
             }
         }
         synchronized (diskAttachmentLock) {
@@ -5596,12 +5849,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private void closeVirtioBlocks() {
-        closeVirtioBlocks(false);
+        closeVirtioBlocks(false, true);
     }
 
     private void closeVirtioBlocks(boolean onServerThread) {
+        closeVirtioBlocks(onServerThread, true);
+    }
+
+    private void closeVirtioBlocks(boolean onServerThread, boolean syncDiskClose) {
         closeVirtioNet(onServerThread);
-        closeVirtioScsi();
+        closeVirtioScsi(syncDiskClose);
         List<VirtioBlockDevice> toClose;
         synchronized (diskAttachmentLock) {
             toClose = new ArrayList<VirtioBlockDevice>(virtioBlocks);
@@ -5609,10 +5866,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         for (int i = 0; i < toClose.size(); i++) {
             VirtioBlockDevice dev = toClose.get(i);
             if (dev != null && dev.getBackend() != null) {
-                try {
-                    dev.getBackend()
-                        .close();
-                } catch (IOException ignored) {}
+                closeBackendQuietly(dev.getBackend(), syncDiskClose);
             }
         }
         synchronized (diskAttachmentLock) {
@@ -5639,6 +5893,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
         disposeAllValues();
         initPlatform(new RamMemory(RamMemory.RAM_BASE, memoryBytes));
+        synchronized (hartLifecycleLock) {
+            resetHartStopStateIfNoLiveHartsLocked();
+        }
+        setCachedMachineState(true, false);
         registerActiveArchitecture(this.machine, this);
         this.initialized = false;
         this.pendingSync = null;
@@ -5655,10 +5913,17 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     @Override
     public void close() {
         stopAndJoinAllHartThreads();
+        setCachedMachineState(false, false);
         clearPendingPasteQueues(true);
         unregisterActiveArchitecture(this.machine, this);
-        // Ensure any dirty virtual disk buffers and UEFI NVRAM are synchronously persisted before teardown.
-        flushVirtioBlocks(true);
+        boolean syncDiskClose = OcRiscVMod.isServerStopping() || this.pendingUnloadSnapshot
+            || this.snapshotWrittenThisLifecycle;
+        // On server shutdown / world unload / snapshot save, perform synchronous disk fsync;
+        // on user power-button stop, write dirty .svhd chunks to OS page cache and hand off
+        // blocking FD.sync() + raf.close() to the background disk flusher daemon (with reopen coordination).
+        if (syncDiskClose) {
+            flushVirtioBlocks(true);
+        }
         flushUefiNvram(true);
         detachScreenT4Display(
             !(pendingUnloadSnapshot || snapshotWrittenThisLifecycle || OcRiscVMod.isServerStopping()));
@@ -5666,7 +5931,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         closeNativeSession();
         detachOcBridge();
         detachAudioDevices(false);
-        closeVirtioBlocks(true);
+        closeVirtioBlocks(true, syncDiskClose);
         disposeAllValues();
         resetTelemetry();
         updateExecutionModeState(ExecutionMode.JAVA_INTERPRETER, "machine closed");
@@ -5791,6 +6056,15 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 case VALUE_INVOKE:
                     pendingSync.result = machine.invoke(pendingSync.value, pendingSync.method, pendingSync.args);
                     break;
+                case PUSH_SIGNAL:
+                    pendingSync.result = new Object[] {
+                        Boolean.valueOf(machine.signal(pendingSync.address, pendingSync.args)) };
+                    break;
+                case VALUE_DISPOSE:
+                    if (pendingSync.value != null) {
+                        pendingSync.value.dispose(machine);
+                    }
+                    break;
                 default:
                     pendingSync.error = new IllegalStateException("Unknown sync call kind");
                     break;
@@ -5850,9 +6124,30 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     if (completed.sleepAfterFlush) {
                         return new ExecutionResult.Sleep(1);
                     }
+                } else if (completed.kind == PendingSync.Kind.PUSH_SIGNAL) {
+                    boolean queued = (completed.error == null && completed.result != null
+                        && completed.result.length > 0
+                        && Boolean.TRUE.equals(completed.result[0]));
+                    cpu.setReg(RiscVCpu.REG_A0, queued ? SyscallNumbers.ERR_OK : SyscallNumbers.ERR_QUEUE_FULL);
+                    cpu.advancePcAfterEcall();
+                    NativeExecutionSession s = this.nativeSession;
+                    if (s != null && s.isOpen()) {
+                        s.pushHartCpuRegsToNative(0, cpu);
+                    }
+                } else if (completed.kind == PendingSync.Kind.VALUE_DISPOSE) {
+                    cpu.setReg(RiscVCpu.REG_A0, SyscallNumbers.ERR_OK);
+                    cpu.advancePcAfterEcall();
+                    NativeExecutionSession s = this.nativeSession;
+                    if (s != null && s.isOpen()) {
+                        s.pushHartCpuRegsToNative(0, cpu);
+                    }
                 } else {
                     finishInvokeResult(completed.result, completed.error, completed.outPtr, completed.outCap);
                     cpu.advancePcAfterEcall();
+                    NativeExecutionSession s = this.nativeSession;
+                    if (s != null && s.isOpen()) {
+                        s.pushHartCpuRegsToNative(0, cpu);
+                    }
                 }
             }
         }
@@ -5979,6 +6274,18 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return new ExecutionResult.Sleep(0);
     }
 
+    private static boolean isMachineExplicitlyStopped(Machine m) {
+        if (m == null) {
+            return false;
+        }
+        try {
+            return !m.isRunning();
+        } catch (NullPointerException ignored) {
+            // Minimal headless mock Proxy without isRunning() handler throws NPE on null unbox.
+            return false;
+        }
+    }
+
     private static boolean safeMachineIsRunning(Machine m) {
         if (m == null) {
             return false;
@@ -6045,8 +6352,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private ExecutionResult runNativeMModeSlice() {
-        if (isAutosaveYieldActive()) {
+        if (isAutosaveYieldActive() || isMachineExplicitlyStopped(machine)) {
             return new ExecutionResult.Sleep(0);
+        }
+        if (stopAllHartsRequested || (activeHartStopToken != null && activeHartStopToken.get())) {
+            synchronized (hartLifecycleLock) {
+                resetHartStopStateIfNoLiveHartsLocked();
+            }
         }
         boolean unlimited = OcRiscVConfig.unlimitedExecutionSpeed;
         long remaining = unlimited ? Long.MAX_VALUE : Math.max(1000L, (long) OcRiscVConfig.instructionsPerTickSlice);
@@ -6155,8 +6467,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 return finishLinuxShutdown(earlySyscon == SysconDevice.ACTION_REBOOT);
             }
         }
-        if (isAutosaveYieldActive()) {
+        if (isAutosaveYieldActive() || isMachineExplicitlyStopped(machine)) {
             return new ExecutionResult.Sleep(0);
+        }
+        if (stopAllHartsRequested || (activeHartStopToken != null && activeHartStopToken.get())) {
+            synchronized (hartLifecycleLock) {
+                resetHartStopStateIfNoLiveHartsLocked();
+            }
         }
         if (nativeSession != null && nativeSession.isOpen()) {
             return runNativeLinuxSlice();
@@ -6303,6 +6620,16 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private ExecutionResult coordinateDecoupledLinuxHarts() {
+        Machine m = this.machine;
+        if (m != null) {
+            boolean explicitlyStopped = isMachineExplicitlyStopped(m);
+            boolean paused = safeMachineIsPaused(m);
+            setCachedMachineState(!explicitlyStopped, paused);
+            if (explicitlyStopped) {
+                signalStopNonBlocking();
+                return new ExecutionResult.Sleep(1);
+            }
+        }
         if (pendingVirtioNetState != null && virtioNet == null) {
             tryRestorePendingVirtioNet(false);
         }
@@ -6320,16 +6647,20 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 return finishLinuxShutdown(earlySyscon == SysconDevice.ACTION_REBOOT);
             }
         }
+        if (!serverTickConsoleFlushActive) {
+            flushPendingConsoleOnServerThread();
+        }
         ensureActiveHartThreadsStarted();
         return new ExecutionResult.Sleep(1);
     }
 
-    private void runHartDaemonLoop(final int hartId) {
+    private void runHartDaemonLoop(final int hartId, final AtomicBoolean stopToken) {
         final NativeExecutionSession.YieldCheck yieldCheck = new NativeExecutionSession.YieldCheck() {
 
             @Override
             public boolean shouldYield() {
-                if (stopAllHartsRequested || pauseAllHartsRequested || isQuiescingForShutdownOrUnload()) {
+                if (stopToken.get() || stopAllHartsRequested || pauseAllHartsRequested
+                    || isQuiescingForShutdownOrUnload()) {
                     return true;
                 }
                 if (hartId == 0 && (pendingVirtioInputFlush || isAutosaveYieldActive())) {
@@ -6340,41 +6671,141 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
         };
 
-        while (!stopAllHartsRequested) {
-            checkHartSafepoint(hartId);
-            if (stopAllHartsRequested) {
-                break;
-            }
-            NativeExecutionSession session = this.nativeSession;
-            RiscVCpu hartCpu = getHartCpu(hartId);
-            if (!this.linuxMode || session == null || !session.isOpen() || hartCpu == null) {
-                break;
-            }
-            int st;
-            synchronized (hartLifecycleLock) {
-                st = hartStates[hartId];
-            }
-            if (st != NativeCpuBridge.HART_STATE_STARTED) {
-                parkHartSafely(hartId, 5_000_000L);
-                continue;
-            }
-            if (isQuiescingForShutdownOrUnload() || isAutosaveYieldActive()
-                || this.pendingBackgroundResult != null
-                || safeMachineIsPaused(this.machine)) {
-                session.pollHartAsyncSelf(hartId);
-                parkHartSafely(hartId, 2_000_000L);
-                continue;
-            }
-
-            if (hartId == 0) {
-                if (pendingVirtioNetState != null && virtioNet == null) {
-                    tryRestorePendingVirtioNet(false);
+        CURRENT_HART_ARCH.set(this);
+        try {
+            while (!stopToken.get() && !stopAllHartsRequested) {
+                checkHartSafepoint(hartId, stopToken);
+                if (stopToken.get() || stopAllHartsRequested) {
+                    break;
                 }
-                SysconDevice sc = this.syscon;
-                if (sc != null) {
-                    int act = sc.getRequestedAction();
+                NativeExecutionSession session = this.nativeSession;
+                RiscVCpu hartCpu = getHartCpu(hartId);
+                PhysicalBus busLocal = this.physicalBus;
+                if (!this.linuxMode || session == null || !session.isOpen() || hartCpu == null || busLocal == null) {
+                    break;
+                }
+                int st;
+                synchronized (hartLifecycleLock) {
+                    st = hartStates[hartId];
+                }
+                // Re-check stop flags IMMEDIATELY after releasing hartLifecycleLock (prevents RC1 race).
+                if (stopToken.get() || stopAllHartsRequested || !session.isOpen()) {
+                    break;
+                }
+                if (st != NativeCpuBridge.HART_STATE_STARTED) {
+                    parkHartSafely(hartId, 5_000_000L, stopToken);
+                    continue;
+                }
+                // Strictly lock-free pause check (ZERO synchronized(machine) / synchronized(machine.state) on hart threads).
+                if (isQuiescingForShutdownOrUnload() || isAutosaveYieldActive()
+                    || this.pendingBackgroundResult != null
+                    || this.cachedMachinePaused
+                    || CommonProxy.isSingleplayerGamePausedSafe()) {
+                    session.pollHartAsyncSelf(hartId);
+                    parkHartSafely(hartId, 2_000_000L, stopToken);
+                    continue;
+                }
+
+                if (hartId == 0) {
+                    if (pendingVirtioNetState != null && virtioNet == null) {
+                        tryRestorePendingVirtioNet(false);
+                    }
+                    SysconDevice sc = this.syscon;
+                    if (sc != null) {
+                        int act = sc.getRequestedAction();
+                        if (act != SysconDevice.ACTION_NONE) {
+                            sc.clearRequestedAction();
+                            ExecutionResult shutRes = finishLinuxShutdown(act == SysconDevice.ACTION_REBOOT);
+                            if (shutRes != null) {
+                                this.pendingBackgroundResult = shutRes;
+                            }
+                            continue;
+                        }
+                    }
+                    long nowStart = System.nanoTime();
+                    ClintDevice clintPre = this.clint;
+                    if (clintPre != null) {
+                        clintPre.reconcileWallClock(nowStart, 0L, 0L, hartCpu.getCsrs());
+                    }
+                    drainLinuxSignals();
+                    pollVirtioNet();
+                    drainUartToConsole();
+                    publishDirectDisplayIfDue(nowStart);
+                } else {
+                    session.pollHartAsyncSelf(hartId);
+                }
+
+                if (stopToken.get() || stopAllHartsRequested || !session.isOpen()) {
+                    break;
+                }
+                busLocal = this.physicalBus;
+                ClintDevice clintLocal = this.clint;
+                PlicDevice plicLocal = this.plic;
+                SysconDevice sysconLocal = this.syscon;
+                if (busLocal == null) {
+                    break;
+                }
+
+                long sliceStartNanos = System.nanoTime();
+                long syncNanosStart = SparseDiskBlockBackend.getThreadDiskSyncNanos();
+                long chunkBudgetNanos;
+                if (hartId == 0) {
+                    chunkBudgetNanos = isAudioStreamingActively()
+                        ? DECOUPLED_HART0_AUDIO_CHUNK_DEADLINE_NANOS
+                        : DECOUPLED_HART0_CHUNK_DEADLINE_NANOS;
+                } else {
+                    chunkBudgetNanos = DECOUPLED_SECONDARY_CHUNK_DEADLINE_NANOS;
+                }
+                long chunkDeadline = sliceStartNanos + chunkBudgetNanos;
+                int maxChunk = session.isJitActive() ? NATIVE_JIT_CHUNK_INSNS : NATIVE_CHUNK_INSNS;
+                if (!OcRiscVConfig.unlimitedExecutionSpeed) {
+                    long cfgLimit = Math.max(10_000L, (long) OcRiscVConfig.linuxInstructionsPerTickSlice);
+                    maxChunk = (int) Math.min((long) maxChunk, cfgLimit);
+                }
+
+                NativeExecutionSession.SliceResult res;
+                try {
+                    res = session.runHartBatch(
+                        hartId,
+                        hartCpu,
+                        busLocal,
+                        clintLocal,
+                        plicLocal,
+                        sysconLocal,
+                        maxChunk,
+                        NativeCpuBridge.CLINT_TICKS_WALLCLOCK,
+                        chunkDeadline,
+                        yieldCheck,
+                        false);
+                } catch (IllegalStateException closed) {
+                    break;
+                }
+
+                // Exit immediately on stop BEFORE any post-slice telemetry/IO/signal/SBI/ECALL/WFI work (RC4).
+                if (stopToken.get() || stopAllHartsRequested || !session.isOpen()) {
+                    break;
+                }
+
+                long afterNanos = System.nanoTime();
+                if (hartId == 0) {
+                    if (res.stepsExecuted >= ACTIVE_SLICE_MIN_STEPS || res.exitCode == NativeCpuBridge.EXIT_BUDGET) {
+                        recordSliceTelemetry(
+                            res.stepsExecuted,
+                            sliceStartNanos,
+                            afterNanos,
+                            SparseDiskBlockBackend.getThreadDiskSyncNanos() - syncNanosStart);
+                    } else if (res.stepsExecuted > 0) {
+                        recordSecondaryHartSteps(res.stepsExecuted);
+                    }
+                } else if (res.stepsExecuted > 0) {
+                    recordSecondaryHartSteps(res.stepsExecuted);
+                }
+
+                SysconDevice scAfter = this.syscon;
+                if (scAfter != null) {
+                    int act = scAfter.getRequestedAction();
                     if (act != SysconDevice.ACTION_NONE) {
-                        sc.clearRequestedAction();
+                        scAfter.clearRequestedAction();
                         ExecutionResult shutRes = finishLinuxShutdown(act == SysconDevice.ACTION_REBOOT);
                         if (shutRes != null) {
                             this.pendingBackgroundResult = shutRes;
@@ -6382,219 +6813,164 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                         continue;
                     }
                 }
-                long nowStart = System.nanoTime();
-                if (clint != null) {
-                    clint.reconcileWallClock(nowStart, 0L, 0L, hartCpu.getCsrs());
-                }
-                drainLinuxSignals();
-                pollVirtioNet();
-                drainUartToConsole();
-                publishDirectDisplayIfDue(nowStart);
-            } else {
-                session.pollHartAsyncSelf(hartId);
-            }
 
-            long sliceStartNanos = System.nanoTime();
-            long syncNanosStart = SparseDiskBlockBackend.getThreadDiskSyncNanos();
-            long chunkBudgetNanos;
-            if (hartId == 0) {
-                chunkBudgetNanos = isAudioStreamingActively()
-                    ? DECOUPLED_HART0_AUDIO_CHUNK_DEADLINE_NANOS
-                    : DECOUPLED_HART0_CHUNK_DEADLINE_NANOS;
-            } else {
-                chunkBudgetNanos = DECOUPLED_SECONDARY_CHUNK_DEADLINE_NANOS;
-            }
-            long chunkDeadline = sliceStartNanos + chunkBudgetNanos;
-            int maxChunk = session.isJitActive() ? NATIVE_JIT_CHUNK_INSNS : NATIVE_CHUNK_INSNS;
-            if (!OcRiscVConfig.unlimitedExecutionSpeed) {
-                long cfgLimit = Math.max(10_000L, (long) OcRiscVConfig.linuxInstructionsPerTickSlice);
-                maxChunk = (int) Math.min((long) maxChunk, cfgLimit);
-            }
-
-            NativeExecutionSession.SliceResult res;
-            try {
-                res = session.runHartBatch(
-                    hartId,
-                    hartCpu,
-                    physicalBus,
-                    clint,
-                    plic,
-                    syscon,
-                    maxChunk,
-                    NativeCpuBridge.CLINT_TICKS_WALLCLOCK,
-                    chunkDeadline,
-                    yieldCheck,
-                    false);
-            } catch (IllegalStateException closed) {
-                break;
-            }
-
-            long afterNanos = System.nanoTime();
-            if (hartId == 0) {
-                if (res.stepsExecuted >= ACTIVE_SLICE_MIN_STEPS || res.exitCode == NativeCpuBridge.EXIT_BUDGET) {
-                    recordSliceTelemetry(
-                        res.stepsExecuted,
-                        sliceStartNanos,
-                        afterNanos,
-                        SparseDiskBlockBackend.getThreadDiskSyncNanos() - syncNanosStart);
-                } else if (res.stepsExecuted > 0) {
-                    recordSecondaryHartSteps(res.stepsExecuted);
-                }
-            } else if (res.stepsExecuted > 0) {
-                recordSecondaryHartSteps(res.stepsExecuted);
-            }
-
-            SysconDevice scAfter = this.syscon;
-            if (scAfter != null) {
-                int act = scAfter.getRequestedAction();
-                if (act != SysconDevice.ACTION_NONE) {
-                    scAfter.clearRequestedAction();
-                    ExecutionResult shutRes = finishLinuxShutdown(act == SysconDevice.ACTION_REBOOT);
-                    if (shutRes != null) {
-                        this.pendingBackgroundResult = shutRes;
+                switch (res.exitCode) {
+                    case NativeCpuBridge.EXIT_BUDGET: {
+                        if (hartId == 0) {
+                            drainUartToConsole();
+                            publishDirectDisplayIfDue(afterNanos);
+                        }
+                        break;
                     }
-                    continue;
-                }
-            }
-
-            switch (res.exitCode) {
-                case NativeCpuBridge.EXIT_BUDGET: {
-                    if (hartId == 0) {
-                        drainUartToConsole();
-                        publishDirectDisplayIfDue(afterNanos);
-                    }
-                    break;
-                }
-                case NativeCpuBridge.EXIT_SBI_ECALL: {
-                    if (hartId == 0) {
-                        updateEdk2OsTransition();
-                    }
-                    if (hartId == 0 && uefiFirmware != null && uefiFirmware.isStubPc(hartCpu.getPc())) {
-                        boolean wasEbs = uefiFirmware.isBootServicesExited();
-                        UefiFirmware.Action uefiAct = invokeUefiHandleEcall(uefiFirmware, hartCpu);
-                        if (uefiAct == UefiFirmware.Action.SHUTDOWN
-                            || uefiAct == UefiFirmware.Action.IMAGE_EXITED) {
+                    case NativeCpuBridge.EXIT_SBI_ECALL: {
+                        if (hartId == 0) {
+                            updateEdk2OsTransition();
+                        }
+                        UefiFirmware fw = this.uefiFirmware;
+                        if (hartId == 0 && fw != null && fw.isStubPc(hartCpu.getPc())) {
+                            boolean wasEbs = fw.isBootServicesExited();
+                            UefiFirmware.Action uefiAct = invokeUefiHandleEcall(fw, hartCpu);
+                            if (uefiAct == UefiFirmware.Action.SHUTDOWN
+                                || uefiAct == UefiFirmware.Action.IMAGE_EXITED) {
+                                ExecutionResult shutRes = finishLinuxShutdown(false);
+                                if (shutRes != null) {
+                                    this.pendingBackgroundResult = shutRes;
+                                }
+                                break;
+                            }
+                            if (uefiAct == UefiFirmware.Action.REBOOT) {
+                                ExecutionResult shutRes = finishLinuxShutdown(true);
+                                if (shutRes != null) {
+                                    this.pendingBackgroundResult = shutRes;
+                                }
+                                break;
+                            }
+                            if (uefiAct == UefiFirmware.Action.YIELD_WFI) {
+                                drainUartToConsole();
+                                pollVirtioNet();
+                                publishDirectDisplayIfDue(System.nanoTime());
+                                if (session.isOpen()) {
+                                    session.pushHartCpuRegsToNative(0, hartCpu);
+                                }
+                                ClintDevice clintUefi = this.clint;
+                                long parkNs = (clintUefi != null) ? clintUefi.nextDeadlineNanos(0, WFI_MAX_PARK_NANOS)
+                                    : WFI_MAX_PARK_NANOS;
+                                if (parkNs > 0L && !stopToken.get() && !stopAllHartsRequested) {
+                                    parkHartSafely(0, parkNs, stopToken);
+                                }
+                                break;
+                            }
+                            if (session.isOpen()) {
+                                if (!wasEbs && fw.isBootServicesExited()) {
+                                    session.pushHartStateToNative(0, hartCpu);
+                                } else {
+                                    session.pushHartCpuRegsToNative(0, hartCpu);
+                                }
+                            }
+                            break;
+                        }
+                        SbiHandler sbi = this.sbiHandler;
+                        if (sbi == null) {
+                            break;
+                        }
+                        SbiHandler.Action sbiAction = sbi.handle(hartId, hartCpu, session);
+                        if (stopToken.get() || stopAllHartsRequested || !session.isOpen()) {
+                            break;
+                        }
+                        if (sbiAction == SbiHandler.Action.SHUTDOWN) {
                             ExecutionResult shutRes = finishLinuxShutdown(false);
                             if (shutRes != null) {
                                 this.pendingBackgroundResult = shutRes;
                             }
                             break;
                         }
-                        if (uefiAct == UefiFirmware.Action.REBOOT) {
+                        if (sbiAction == SbiHandler.Action.REBOOT) {
                             ExecutionResult shutRes = finishLinuxShutdown(true);
                             if (shutRes != null) {
                                 this.pendingBackgroundResult = shutRes;
                             }
                             break;
                         }
-                        if (uefiAct == UefiFirmware.Action.YIELD_WFI) {
+                        if (sbiAction == SbiHandler.Action.HART_STOP) {
+                            break;
+                        }
+                        if (session.isOpen()) {
+                            session.pushHartCpuRegsToNative(hartId, hartCpu);
+                        }
+                        if (hartId == 0) {
                             drainUartToConsole();
-                            pollVirtioNet();
                             publishDirectDisplayIfDue(System.nanoTime());
-                            if (!serverTickConsoleFlushActive) {
-                                flushPendingConsoleOnServerThread();
+                        }
+                        break;
+                    }
+                    case NativeCpuBridge.EXIT_ECALL: {
+                        if (hartId == 0) {
+                            ExecutionResult yieldResult = handleEcall();
+                            if (yieldResult != null) {
+                                this.pendingBackgroundResult = yieldResult;
+                                break;
                             }
                             if (session.isOpen()) {
                                 session.pushHartCpuRegsToNative(0, hartCpu);
                             }
-                            long parkNs = (clint != null) ? clint.nextDeadlineNanos(0, WFI_MAX_PARK_NANOS)
+                        }
+                        break;
+                    }
+                    case NativeCpuBridge.EXIT_WFI: {
+                        if (hartId == 0) {
+                            drainLinuxSignals();
+                            drainUartToConsole();
+                            pollVirtioNet();
+                            publishDirectDisplayIfDue(System.nanoTime());
+                        }
+                        if (stopToken.get() || stopAllHartsRequested || !session.isOpen()) {
+                            break;
+                        }
+                        session.pollHartAsyncSelf(hartId);
+                        ClintDevice clintWfi = this.clint;
+                        if (clintWfi != null) {
+                            clintWfi.refreshHartIrqs(hartId);
+                        }
+                        if (!session.hasHartPendingWakeupIrq(hartId) && !stopToken.get()
+                            && !stopAllHartsRequested
+                            && !pauseAllHartsRequested
+                            && !(hartId == 0 && pendingVirtioInputFlush)) {
+                            long parkNanos = (clintWfi != null) ? clintWfi.nextDeadlineNanos(hartId, WFI_MAX_PARK_NANOS)
                                 : WFI_MAX_PARK_NANOS;
-                            if (parkNs > 0L) {
-                                parkHartSafely(0, parkNs);
-                            }
-                            break;
-                        }
-                        if (session.isOpen()) {
-                            if (!wasEbs && uefiFirmware.isBootServicesExited()) {
-                                session.pushHartStateToNative(0, hartCpu);
-                            } else {
-                                session.pushHartCpuRegsToNative(0, hartCpu);
-                            }
-                        }
-                        break;
-                    }
-                    SbiHandler.Action sbiAction = sbiHandler.handle(hartId, hartCpu, session);
-                    if (sbiAction == SbiHandler.Action.SHUTDOWN) {
-                        ExecutionResult shutRes = finishLinuxShutdown(false);
-                        if (shutRes != null) {
-                            this.pendingBackgroundResult = shutRes;
-                        }
-                        break;
-                    }
-                    if (sbiAction == SbiHandler.Action.REBOOT) {
-                        ExecutionResult shutRes = finishLinuxShutdown(true);
-                        if (shutRes != null) {
-                            this.pendingBackgroundResult = shutRes;
-                        }
-                        break;
-                    }
-                    if (sbiAction == SbiHandler.Action.HART_STOP) {
-                        break;
-                    }
-                    if (session.isOpen()) {
-                        session.pushHartCpuRegsToNative(hartId, hartCpu);
-                    }
-                    if (hartId == 0) {
-                        drainUartToConsole();
-                        publishDirectDisplayIfDue(System.nanoTime());
-                    }
-                    break;
-                }
-                case NativeCpuBridge.EXIT_ECALL: {
-                    if (hartId == 0) {
-                        ExecutionResult yieldResult = handleEcall();
-                        if (yieldResult != null) {
-                            this.pendingBackgroundResult = yieldResult;
-                            break;
-                        }
-                        if (session.isOpen()) {
-                            session.pushHartCpuRegsToNative(0, hartCpu);
-                        }
-                    }
-                    break;
-                }
-                case NativeCpuBridge.EXIT_WFI: {
-                    if (hartId == 0) {
-                        drainLinuxSignals();
-                        drainUartToConsole();
-                        pollVirtioNet();
-                        publishDirectDisplayIfDue(System.nanoTime());
-                        if (!serverTickConsoleFlushActive) {
-                            flushPendingConsoleOnServerThread();
-                        }
-                    }
-                    session.pollHartAsyncSelf(hartId);
-                    if (clint != null) {
-                        clint.refreshHartIrqs(hartId);
-                    }
-                    if (!session.hasHartPendingWakeupIrq(hartId) && !stopAllHartsRequested
-                        && !pauseAllHartsRequested
-                        && !(hartId == 0 && pendingVirtioInputFlush)) {
-                        long parkNanos = (clint != null) ? clint.nextDeadlineNanos(hartId, WFI_MAX_PARK_NANOS)
-                            : WFI_MAX_PARK_NANOS;
-                        parkNanos = capWfiParkNanosForAudio(hartId, parkNanos);
-                        if (parkNanos > 0L) {
-                            parkHartSafely(hartId, parkNanos);
-                            session.pollHartAsyncSelf(hartId);
-                            if (clint != null) {
-                                clint.refreshHartIrqs(hartId);
+                            parkNanos = capWfiParkNanosForAudio(hartId, parkNanos);
+                            if (parkNanos > 0L) {
+                                parkHartSafely(hartId, parkNanos, stopToken);
+                                if (stopToken.get() || stopAllHartsRequested || !session.isOpen()) {
+                                    break;
+                                }
+                                session.pollHartAsyncSelf(hartId);
+                                ClintDevice clintWake = this.clint;
+                                if (clintWake != null) {
+                                    clintWake.refreshHartIrqs(hartId);
+                                }
                             }
                         }
+                        break;
                     }
-                    break;
-                }
-                case NativeCpuBridge.EXIT_UNHANDLED_TRAP: {
-                    if (hartId == 0) {
-                        drainUartToConsole();
+                    case NativeCpuBridge.EXIT_UNHANDLED_TRAP: {
+                        if (hartId == 0) {
+                            drainUartToConsole();
+                        }
+                        this.pendingBackgroundResult = unhandledTrapError(hartId);
+                        break;
                     }
-                    this.pendingBackgroundResult = unhandledTrapError(hartId);
-                    break;
+                    default:
+                        this.pendingBackgroundResult = new ExecutionResult.Error(
+                            "Unexpected native CPU exit code on hart " + hartId + ": " + res.exitCode);
+                        break;
                 }
-                default:
-                    this.pendingBackgroundResult = new ExecutionResult.Error(
-                        "Unexpected native CPU exit code on hart " + hartId + ": " + res.exitCode);
-                    break;
             }
+        } catch (IllegalStateException closed) {
+            if (!stopToken.get() && !stopAllHartsRequested) {
+                throw closed;
+            }
+        } finally {
+            CURRENT_HART_ARCH.remove();
         }
     }
 
@@ -7276,6 +7652,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     return null;
                 }
                 backgroundShutdownInProgress = true;
+                AtomicBoolean token = this.activeHartStopToken;
+                if (token != null) {
+                    token.set(true);
+                }
                 stopAllHartsRequested = true;
                 synchronized (safepointMonitor) {
                     pauseAllHartsRequested = false;
@@ -7300,16 +7680,17 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (!calledFromHartThread) {
             stopAndJoinAllHartThreads();
         } else if (peerHartsToJoin != null) {
-            for (int h = 0; h < peerHartsToJoin.length; h++) {
-                Thread t = peerHartsToJoin[h];
-                if (t != null && t != self && t.isAlive()) {
-                    try {
-                        t.join(HART_JOIN_TIMEOUT_MILLIS);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread()
-                            .interrupt();
+            long softDeadlineNanos = System.nanoTime() + (HART_JOIN_SOFT_TIMEOUT_MILLIS * 1_000_000L);
+            long hardDeadlineNanos = System.nanoTime() + (HART_JOIN_HARD_TIMEOUT_MILLIS * 1_000_000L);
+            if (!waitForHartsToExit(peerHartsToJoin, self, softDeadlineNanos)) {
+                for (int h = 0; h < peerHartsToJoin.length; h++) {
+                    Thread t = peerHartsToJoin[h];
+                    if (t != null && t != self && t.isAlive()) {
+                        LockSupport.unpark(t);
+                        t.interrupt();
                     }
                 }
+                waitForHartsToExit(peerHartsToJoin, self, hardDeadlineNanos);
             }
         }
         clearPendingPasteQueues(false);
@@ -7555,12 +7936,23 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return false;
         }
         if (boundScreen != null && !boundScreen.isEmpty()) {
+            boolean onHartThread = isOnOwnHartDaemonThread();
             if (this.boundScreenKeyboardsDirty || !boundScreen.equals(this.boundClassicScreenForKeyboards)) {
-                refreshBoundScreenKeyboards(boundScreen);
+                if (onHartThread) {
+                    // Never invoke screen.getKeyboards() / machine.invoke() from a hart thread (RC2);
+                    // mark dirty for server-thread refresh on the next tick.
+                    this.boundScreenKeyboardsDirty = true;
+                } else {
+                    refreshBoundScreenKeyboards(boundScreen);
+                }
             }
             if (this.boundScreenKeyboardsKnown) {
                 if (sourceAddr != null && this.boundScreenKeyboards.contains(sourceAddr)) {
                     return true;
+                }
+                if (onHartThread) {
+                    this.boundScreenKeyboardsDirty = true;
+                    return false;
                 }
                 // Refresh once if an unrecognized keyboard fires (e.g. player just placed a keyboard on the screen).
                 long nowWorldTime = (machine != null) ? machine.worldTime() : 0L;
@@ -10623,6 +11015,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     + " MiB). Install a 64 MB+ Memory module.");
         }
         stopAndJoinAllHartThreads();
+        synchronized (hartLifecycleLock) {
+            resetHartStopStateIfNoLiveHartsLocked();
+        }
         clearPendingPasteQueues(false);
         detachEdk2Devices(false);
         this.uefiFirmware = null;
@@ -10810,6 +11205,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         boolean scannedHasSoundCard, SoundCardEnvironment scannedSoundCardEnv,
         AudioHostLocation scannedAudioHostLocation) {
         stopAndJoinAllHartThreads();
+        synchronized (hartLifecycleLock) {
+            resetHartStopStateIfNoLiveHartsLocked();
+        }
         clearPendingPasteQueues(false);
         detachEdk2Devices(false);
         if (newBackends != null) {
@@ -10913,6 +11311,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         boolean scannedHasSoundCard, SoundCardEnvironment scannedSoundCardEnv,
         AudioHostLocation scannedAudioHostLocation) {
         stopAndJoinAllHartThreads();
+        synchronized (hartLifecycleLock) {
+            resetHartStopStateIfNoLiveHartsLocked();
+        }
         clearPendingPasteQueues(false);
         detachEdk2Devices(false);
         this.uefiFirmware = null;
@@ -12665,9 +13066,17 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private static void closeBackendQuietly(VirtioBlockDevice.BlockBackend b) {
+        closeBackendQuietly(b, true);
+    }
+
+    private static void closeBackendQuietly(VirtioBlockDevice.BlockBackend b, boolean syncDiskClose) {
         if (b != null) {
             try {
-                b.close();
+                if (!syncDiskClose && b instanceof SparseDiskBlockBackend) {
+                    ((SparseDiskBlockBackend) b).closeAsync();
+                } else {
+                    b.close();
+                }
             } catch (IOException ignored) {}
         }
     }
@@ -12828,9 +13237,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return handlePullSignal(a0, a1, a2);
         }
         if (sysno == SyscallNumbers.SYS_PUSH_SIGNAL) {
-            handlePushSignal(a0, a1, a2, a3);
-            cpu.advancePcAfterEcall();
-            return null;
+            return handlePushSignal(a0, a1, a2, a3);
         }
         if (sysno == SyscallNumbers.SYS_COMPONENT_LIST) {
             handleComponentList(a0, a1, a2, a3, a4);
@@ -12881,6 +13288,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             Value removed = valueHandles.remove((int) a0);
             if (removed == null) {
                 cpu.setReg(RiscVCpu.REG_A0, SyscallNumbers.ERR_INVALID_HANDLE);
+            } else if (isOnOwnHartDaemonThread()) {
+                this.pendingSync = PendingSync.valueDispose(removed);
+                return new ExecutionResult.SynchronizedCall();
             } else {
                 try {
                     removed.dispose(machine);
@@ -13034,20 +13444,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
-    private void handlePushSignal(long namePtr, long nameLen, long argsPtr, long argsLen) {
+    private ExecutionResult handlePushSignal(long namePtr, long nameLen, long argsPtr, long argsLen) {
         try {
             String name = readGuestString(namePtr, nameLen);
             Object[] args;
             if (argsLen > 0L) {
                 if (argsLen > MAX_INVOKE_ARGS_LEN) {
                     cpu.setReg(RiscVCpu.REG_A0, SyscallNumbers.ERR_INVALID_ARG);
-                    return;
+                    cpu.advancePcAfterEcall();
+                    return null;
                 }
                 byte[] argBytes = cpu.getRam()
                     .readBytes(argsPtr, (int) argsLen);
                 args = OcValueCodec.normalizeForOcArguments(OcValueCodec.decodeTuple(argBytes, this));
             } else {
                 args = new Object[0];
+            }
+            if (isOnOwnHartDaemonThread()) {
+                // Never call machine.signal() -> synchronized(machine.state) from a hart daemon thread (RC2).
+                this.pendingSync = PendingSync.pushSignal(name, args);
+                return new ExecutionResult.SynchronizedCall();
             }
             boolean queued = machine.signal(name, args);
             cpu.setReg(RiscVCpu.REG_A0, queued ? SyscallNumbers.ERR_OK : SyscallNumbers.ERR_QUEUE_FULL);
@@ -13056,6 +13472,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         } catch (IllegalArgumentException e) {
             cpu.setReg(RiscVCpu.REG_A0, SyscallNumbers.ERR_INVALID_ARG);
         }
+        cpu.advancePcAfterEcall();
+        return null;
     }
 
     private void handleComponentList(long filterPtr, long filterLen, long exactFlag, long outPtr, long outCap) {
@@ -13236,7 +13654,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 return null;
             }
 
-            if (cb.direct()) {
+            if (cb.direct() && !isOnOwnHartDaemonThread()) {
                 try {
                     Object[] result = machine.invoke(addr, method, args);
                     finishInvokeResult(result, null, outPtr, outCap);
@@ -13301,7 +13719,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 return null;
             }
 
-            if (cb.direct()) {
+            if (cb.direct() && !isOnOwnHartDaemonThread()) {
                 try {
                     Object[] result = machine.invoke(val, method, args);
                     finishInvokeResult(result, null, outPtr, outCap);
@@ -14124,6 +14542,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     private void resetToColdBootState(NBTTagCompound optionalConsoleSource) {
         stopAndJoinAllHartThreads();
+        synchronized (hartLifecycleLock) {
+            resetHartStopStateIfNoLiveHartsLocked();
+        }
         clearPendingPasteQueues(false);
         detachEdk2Devices(false);
         closeVirtioBlocks();
@@ -14189,6 +14610,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
     boolean tryRestorePendingExternalSnapshot(final boolean finalAttempt) {
         stopAndJoinAllHartThreads();
+        synchronized (hartLifecycleLock) {
+            resetHartStopStateIfNoLiveHartsLocked();
+        }
         final PendingExternalSnapshot pending = this.pendingExternalSnapshot;
         if (pending == null || cpu == null) {
             return false;
@@ -15531,7 +15955,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         tag.setInteger("memoryBytes", (int) Math.min(memoryBytes, (long) Integer.MAX_VALUE));
         tag.setLong("memoryBytesLong", memoryBytes);
 
-        if (allocatedRamBytes > (long) MAX_INLINE_NBT_RAM_BYTES || (linuxMode && hasExternalDevices)) {
+        if (allocatedRamBytes > (long) MAX_INLINE_NBT_RAM_BYTES || ((linuxMode || edk2Mode) && hasExternalDevices)) {
             // Large guest RAM or Linux VMs with external VirtIO/UEFI devices must NEVER dump RAM
             // inline into chunk NBT during 45-second autosaves (preventing 3-27s server freezes,
             // 500 MiB+ GC spikes, and broken partial restores without VirtIO disks). Persistent OS
@@ -15625,6 +16049,10 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     @Override
     public void load(NBTTagCompound nbt) {
         stopAndJoinAllHartThreads();
+        synchronized (hartLifecycleLock) {
+            resetHartStopStateIfNoLiveHartsLocked();
+        }
+        setCachedMachineState(true, false);
         clearPendingPasteQueues(false);
         if (!nbt.hasKey(NBT_ROOT)) {
             return;
@@ -16328,7 +16756,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             RESTORE_SNAPSHOT,
             FLUSH_CONSOLE,
             COMPONENT_INVOKE,
-            VALUE_INVOKE
+            VALUE_INVOKE,
+            PUSH_SIGNAL,
+            VALUE_DISPOSE
         }
 
         final Kind kind;
@@ -16506,6 +16936,42 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 args,
                 outPtr,
                 outCap,
+                false,
+                false,
+                false,
+                false,
+                false);
+        }
+
+        static PendingSync pushSignal(String signalName, Object[] args) {
+            return new PendingSync(
+                Kind.PUSH_SIGNAL,
+                signalName,
+                null,
+                null,
+                null,
+                null,
+                args,
+                0L,
+                0L,
+                false,
+                false,
+                false,
+                false,
+                false);
+        }
+
+        static PendingSync valueDispose(Value val) {
+            return new PendingSync(
+                Kind.VALUE_DISPOSE,
+                null,
+                null,
+                null,
+                val,
+                null,
+                null,
+                0L,
+                0L,
                 false,
                 false,
                 false,

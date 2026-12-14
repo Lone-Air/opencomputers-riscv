@@ -47,6 +47,8 @@ import com.ocriscv.storage.disk.VirtualDiskImageFactory;
 import com.ocriscv.storage.disk.VirtualDiskImageReader;
 import com.ocriscv.storage.net.PacketDataDownloaderSync;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
 import li.cil.oc.api.Network;
 import li.cil.oc.api.detail.Builder;
 import li.cil.oc.api.machine.Arguments;
@@ -1436,6 +1438,7 @@ public class TileEntityDataDownloader extends TileEntity implements Environment,
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     public void onDataPacket(NetworkManager net, S35PacketUpdateTileEntity pkt) {
         NBTTagCompound tag = pkt.func_148857_g();
         if (tag == null) {

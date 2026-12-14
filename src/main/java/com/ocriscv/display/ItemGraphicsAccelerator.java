@@ -10,6 +10,9 @@ import net.minecraft.util.StatCollector;
 
 import com.ocriscv.optical.OcRiscVCreativeTab;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
+
 /**
  * Craftable OpenComputers Tier 3 Graphics Accelerator Card ({@code ocriscv:card_gfx_accel}).
  *
@@ -37,6 +40,7 @@ public class ItemGraphicsAccelerator extends Item {
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void addInformation(ItemStack stack, EntityPlayer player, List tooltip, boolean advanced) {
         tooltip.add(EnumChatFormatting.GRAY + "Slot: " + EnumChatFormatting.GOLD + "Card (Tier 3)");

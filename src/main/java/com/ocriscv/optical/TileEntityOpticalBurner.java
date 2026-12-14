@@ -22,6 +22,8 @@ import com.ocriscv.oc.RiscVArchitecture;
 import com.ocriscv.platform.OpticalScsiMediaBackend;
 import com.ocriscv.platform.VirtioOcBridgeDevice;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
 import li.cil.oc.api.FileSystem;
 import li.cil.oc.api.Network;
 import li.cil.oc.api.detail.Builder;
@@ -1063,6 +1065,7 @@ public class TileEntityOpticalBurner extends TileEntity implements Environment, 
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     public void onDataPacket(NetworkManager net, S35PacketUpdateTileEntity pkt) {
         NBTTagCompound tag = pkt.func_148857_g();
         boolean newLoaded = tag.getBoolean(NBT_LOADED);

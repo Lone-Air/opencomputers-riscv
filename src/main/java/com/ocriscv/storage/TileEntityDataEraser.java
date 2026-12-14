@@ -31,6 +31,8 @@ import net.minecraftforge.common.DimensionManager;
 import com.ocriscv.OcRiscVMod;
 import com.ocriscv.oc.RiscVArchitecture;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
 import li.cil.oc.api.Items;
 import li.cil.oc.api.Network;
 import li.cil.oc.api.detail.Builder;
@@ -1562,6 +1564,7 @@ public class TileEntityDataEraser extends TileEntity implements Environment, ISi
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     public void onDataPacket(NetworkManager net, S35PacketUpdateTileEntity pkt) {
         NBTTagCompound tag = pkt.func_148857_g();
         if (tag == null) {

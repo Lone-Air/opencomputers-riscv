@@ -24,6 +24,8 @@ import com.ocriscv.optical.OpticalDiscMakerRecipes.IngredientRequirement;
 import com.ocriscv.optical.OpticalDiscMakerRecipes.Mode;
 import com.ocriscv.optical.OpticalDiscMakerRecipes.RecipeSpec;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
 import li.cil.oc.api.Network;
 import li.cil.oc.api.detail.Builder;
 import li.cil.oc.api.machine.Arguments;
@@ -800,6 +802,7 @@ public class TileEntityOpticalDiscMaker extends TileEntity implements Environmen
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     public void onDataPacket(NetworkManager net, S35PacketUpdateTileEntity pkt) {
         NBTTagCompound tag = pkt.func_148857_g();
         boolean active = tag.getBoolean(NBT_ACTIVE);

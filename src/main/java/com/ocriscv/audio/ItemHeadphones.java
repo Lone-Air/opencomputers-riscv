@@ -937,6 +937,7 @@ public class ItemHeadphones extends ItemArmor implements ISpecialArmor, IBauble 
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void addInformation(ItemStack stack, EntityPlayer player, List tooltip, boolean advanced) {
         boolean power = isPowerOn(stack);

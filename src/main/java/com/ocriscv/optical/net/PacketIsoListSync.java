@@ -4,15 +4,14 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
+import com.ocriscv.OcRiscVMod;
 import com.ocriscv.optical.ServerIsoRegistry;
-import com.ocriscv.optical.gui.GuiOpticalBurner;
 
 import cpw.mods.fml.common.network.ByteBufUtils;
 import cpw.mods.fml.common.network.simpleimpl.IMessage;
 import cpw.mods.fml.common.network.simpleimpl.IMessageHandler;
 import cpw.mods.fml.common.network.simpleimpl.MessageContext;
 import cpw.mods.fml.relauncher.Side;
-import cpw.mods.fml.relauncher.SideOnly;
 import io.netty.buffer.ByteBuf;
 
 /**
@@ -116,15 +115,10 @@ public class PacketIsoListSync implements IMessage {
 
         @Override
         public IMessage onMessage(PacketIsoListSync message, MessageContext ctx) {
-            if (ctx.side == Side.CLIENT) {
-                handleClient(message);
+            if (ctx.side == Side.CLIENT && OcRiscVMod.proxy != null) {
+                OcRiscVMod.proxy.handleIsoListSync(message.x, message.y, message.z, message.isos, message.status);
             }
             return null;
-        }
-
-        @SideOnly(Side.CLIENT)
-        private static void handleClient(PacketIsoListSync message) {
-            GuiOpticalBurner.handleIsoListSync(message.x, message.y, message.z, message.isos, message.status);
         }
     }
 }

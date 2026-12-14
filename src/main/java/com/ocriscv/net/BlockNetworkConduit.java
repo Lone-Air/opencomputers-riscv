@@ -257,6 +257,7 @@ public class BlockNetworkConduit extends BlockContainer {
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     public AxisAlignedBB getSelectedBoundingBoxFromPool(World world, int x, int y, int z) {
         TileEntity te = (world != null) ? world.getTileEntity(x, y, z) : null;
         if (te instanceof TileEntityNetworkConduit) {

@@ -149,6 +149,21 @@ public final class NativeExecutionSession implements AutoCloseable {
 
     @Override
     public void close() {
+        // Fast-path safety net: unconditionally assert RV_EXIT_FLAG_STOP on every hart BEFORE
+        // waiting on writeLock() so any hart inside runHartSlice() exits within microseconds.
+        handleGuard.lock.readLock()
+            .lock();
+        try {
+            long h = handleGuard.handle;
+            if (h != 0L) {
+                for (int hart = 0; hart < numHarts; hart++) {
+                    NativeCpuBridge.setHartAsyncFlags(h, hart, NativeCpuBridge.EXIT_FLAG_STOP);
+                }
+            }
+        } finally {
+            handleGuard.lock.readLock()
+                .unlock();
+        }
         handleGuard.lock.writeLock()
             .lock();
         try {
@@ -1130,14 +1145,14 @@ public final class NativeExecutionSession implements AutoCloseable {
         SysconDevice syscon, int maxSteps, long ticksPer256Insns, long deadlineNanos, YieldCheck yieldCheck,
         boolean pullOnBudgetExit) {
         validateHartId(hartId);
+        if (!isOpen()) {
+            throw new IllegalStateException("NativeExecutionSession is closed");
+        }
         if (cpu == null) {
             throw new IllegalArgumentException("cpu must not be null");
         }
         if (bus == null) {
             throw new IllegalArgumentException("bus must not be null");
-        }
-        if (!isOpen()) {
-            throw new IllegalStateException("NativeExecutionSession is closed");
         }
         if (maxSteps <= 0) {
             return new SliceResult(NativeCpuBridge.EXIT_BUDGET, 0, 0L, 0L);
@@ -1309,7 +1324,7 @@ public final class NativeExecutionSession implements AutoCloseable {
                     break;
                 }
 
-                if (atomicMipMode && (getHartAsyncFlags(hartId)
+                if ((getHartAsyncFlags(hartId)
                     & (NativeCpuBridge.EXIT_FLAG_PAUSE | NativeCpuBridge.EXIT_FLAG_STOP)) != 0) {
                     finalExitCode = NativeCpuBridge.EXIT_BUDGET;
                     break;

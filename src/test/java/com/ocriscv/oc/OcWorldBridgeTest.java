@@ -314,9 +314,11 @@ public class OcWorldBridgeTest {
         assertEquals(Boolean.TRUE, fx.readReply(21, VirtioOcBridgeDevice.OP_COMPUTER_POWER)[0]);
         assertEquals(Boolean.TRUE, fx.lastPowerReboot.get());
 
-        // 0x21 SIGNAL_PUSH & 0x20 SIGNAL_PULL (non-blocking & async waiting)
-        Object[] pushRes = fx
-            .rpc(VirtioOcBridgeDevice.OP_SIGNAL_PUSH, 22, "custom_sig", new Object[] { "hello", Integer.valueOf(99) });
+        // 0x21 SIGNAL_PUSH (queued to server thread to avoid synchronized(machine.state) on hart thread) & 0x20 SIGNAL_PULL
+        fx.sendReq(VirtioOcBridgeDevice.OP_SIGNAL_PUSH, 22, "custom_sig", new Object[] { "hello", Integer.valueOf(99) });
+        assertEquals(1, fx.dev.getPendingServerCallCount());
+        assertEquals(1, fx.dev.drainServerThreadCalls());
+        Object[] pushRes = fx.readReply(22, VirtioOcBridgeDevice.OP_SIGNAL_PUSH);
         assertEquals(Boolean.TRUE, pushRes[0]);
         assertEquals(1, fx.pushedSignals.size());
         assertEquals(

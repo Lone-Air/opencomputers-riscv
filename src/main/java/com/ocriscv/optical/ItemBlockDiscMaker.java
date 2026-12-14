@@ -9,6 +9,9 @@ import net.minecraft.item.ItemStack;
 import net.minecraft.util.EnumChatFormatting;
 import net.minecraft.util.StatCollector;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
+
 /**
  * Custom {@link ItemBlock} for {@link BlockOpticalDiscMaker} displaying localized usage tooltips
  * in player inventories and NEI. Strictly dedicated-server safe (zero client/LWJGL imports).
@@ -20,6 +23,7 @@ public class ItemBlockDiscMaker extends ItemBlock {
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void addInformation(ItemStack stack, EntityPlayer player, List tooltip, boolean advanced) {
         String descKey = "tooltip.ocriscv.disc_maker";

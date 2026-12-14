@@ -14,6 +14,9 @@ import net.minecraftforge.common.util.ForgeDirection;
 import com.ocriscv.OcRiscVMod;
 import com.ocriscv.optical.OcRiscVCreativeTab;
 
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
+
 /**
  * Precision Wire Cutter ({@code ocriscv:wire_cutter}) tool for cutting, splitting, connecting,
  * merging, and forming/opening same-block rings on {@link BlockNetworkConduit} patch cables.
@@ -132,6 +135,7 @@ public class ItemWireCutter extends Item {
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public void addInformation(ItemStack stack, EntityPlayer player, List tooltip, boolean advanced) {
         String desc = StatCollector.translateToLocal("tooltip.ocriscv.wire_cutter");

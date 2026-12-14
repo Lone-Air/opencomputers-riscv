@@ -28,6 +28,7 @@ import net.minecraft.util.AxisAlignedBB;
 import net.minecraft.world.World;
 import net.minecraftforge.common.util.ForgeDirection;
 
+import com.ocriscv.CommonProxy;
 import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.OcRiscVMod;
 import com.ocriscv.oc.OcConsoleBridge;
@@ -675,7 +676,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
      * {@code Keyboard.hasNodeOnSide()} on both server and client without hard-depending on OC
      * internal Scala classes).
      */
-    static boolean isAttachedOcKeyboard(TileEntity te, ForgeDirection sideOnKeyboard) {
+    public static boolean isAttachedOcKeyboard(TileEntity te, ForgeDirection sideOnKeyboard) {
         if (te == null || te.isInvalid() || sideOnKeyboard == null || sideOnKeyboard == ForgeDirection.UNKNOWN) {
             return false;
         }
@@ -692,7 +693,9 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         if (!isOcKeyboardClass && !isKeyboardComponent) {
             return false;
         }
-        if (te instanceof SidedEnvironment && !((SidedEnvironment) te).canConnect(sideOnKeyboard)) {
+        boolean isRemote = te.getWorldObj() != null && te.getWorldObj().isRemote;
+        if (te instanceof SidedEnvironment
+            && !CommonProxy.canSidedEnvironmentConnectSafe((SidedEnvironment) te, sideOnKeyboard, isRemote)) {
             return false;
         }
         return true;
@@ -3218,7 +3221,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
 
     @Override
     public Node sidedNode(ForgeDirection side) {
-        if (canConnect(side)) {
+        if (canConnectStandardSide(side)) {
             return screenNode;
         }
         // Match native OC Screen.sidedNode: allow a keyboard mounted directly on the front face
@@ -3232,12 +3235,17 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         return null;
     }
 
-    @Override
-    public boolean canConnect(ForgeDirection side) {
+    private boolean canConnectStandardSide(ForgeDirection side) {
         if (side == null || side == ForgeDirection.UNKNOWN) {
             return true;
         }
         return side != getFrontDirection();
+    }
+
+    @Override
+    @SideOnly(Side.CLIENT)
+    public boolean canConnect(ForgeDirection side) {
+        return canConnectStandardSide(side);
     }
 
     @Override
@@ -3375,6 +3383,7 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     public void onDataPacket(NetworkManager net, S35PacketUpdateTileEntity pkt) {
         NBTTagCompound tag = pkt.func_148857_g();
         int prevMeta = getOrientationMeta();

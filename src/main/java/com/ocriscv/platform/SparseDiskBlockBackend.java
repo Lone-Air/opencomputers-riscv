@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -78,9 +79,108 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
         return THREAD_SYNC_NANOS.get()[0];
     }
 
-    /** Flushes all pending coalesced background syncs synchronously (e.g., on server stop). */
+    /** Flushes all pending coalesced background syncs and async closes synchronously (e.g., on server stop). */
     public static void flushAllCoalescedSyncs() {
         CoalescedSyncScheduler.flushAllNow();
+        awaitAllPendingAsyncCloses();
+    }
+
+    private static final Object PENDING_CLOSE_LOCK = new Object();
+    private static final Map<String, PendingAsyncClose> PENDING_ASYNC_CLOSES = new HashMap<String, PendingAsyncClose>();
+
+    private static final class PendingAsyncClose {
+
+        final String fileKey;
+        final SparseDiskBlockBackend backend;
+        boolean completed;
+
+        PendingAsyncClose(String fileKey, SparseDiskBlockBackend backend) {
+            this.fileKey = fileKey;
+            this.backend = backend;
+        }
+    }
+
+    private static String canonicalFileKey(File file) {
+        if (file == null) {
+            return "";
+        }
+        try {
+            return file.getCanonicalFile()
+                .getPath();
+        } catch (IOException e) {
+            return file.getAbsoluteFile()
+                .getPath();
+        }
+    }
+
+    /**
+     * Waits for (and cooperatively completes) any in-flight asynchronous close on {@code file} so
+     * immediately reopening the same {@code .svhd} image on rapid power-off -&gt; power-on reboot
+     * is 100% race-free and never hits Windows NTFS file-lock conflicts.
+     */
+    public static void awaitPendingAsyncClose(File file) {
+        if (file == null) {
+            return;
+        }
+        String key = canonicalFileKey(file);
+        PendingAsyncClose entry;
+        synchronized (PENDING_CLOSE_LOCK) {
+            entry = PENDING_ASYNC_CLOSES.get(key);
+        }
+        if (entry == null) {
+            return;
+        }
+        entry.backend.finishAsyncClose(entry);
+        synchronized (PENDING_CLOSE_LOCK) {
+            while (!entry.completed) {
+                try {
+                    PENDING_CLOSE_LOCK.wait(5L);
+                } catch (InterruptedException e) {
+                    Thread.currentThread()
+                        .interrupt();
+                    break;
+                }
+            }
+        }
+    }
+
+    /** Waits for and synchronously completes all currently pending async closes. */
+    public static void awaitAllPendingAsyncCloses() {
+        List<PendingAsyncClose> snapshot;
+        synchronized (PENDING_CLOSE_LOCK) {
+            if (PENDING_ASYNC_CLOSES.isEmpty()) {
+                return;
+            }
+            snapshot = new ArrayList<PendingAsyncClose>(PENDING_ASYNC_CLOSES.values());
+        }
+        for (int i = 0; i < snapshot.size(); i++) {
+            PendingAsyncClose entry = snapshot.get(i);
+            entry.backend.finishAsyncClose(entry);
+            synchronized (PENDING_CLOSE_LOCK) {
+                while (!entry.completed) {
+                    try {
+                        PENDING_CLOSE_LOCK.wait(5L);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread()
+                            .interrupt();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    private static void completePendingAsyncClose(PendingAsyncClose entry) {
+        if (entry == null) {
+            return;
+        }
+        synchronized (PENDING_CLOSE_LOCK) {
+            entry.completed = true;
+            if (PENDING_ASYNC_CLOSES.get(entry.fileKey) == entry) {
+                PENDING_ASYNC_CLOSES.remove(entry.fileKey);
+            }
+            PENDING_CLOSE_LOCK.notifyAll();
+        }
     }
 
     private static final class CachedChunk {
@@ -113,6 +213,7 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
         private static final Object LOCK = new Object();
         private static final Set<SparseDiskBlockBackend> PENDING = Collections
             .newSetFromMap(new IdentityHashMap<SparseDiskBlockBackend, Boolean>());
+        private static final Deque<PendingAsyncClose> PENDING_CLOSES = new ArrayDeque<PendingAsyncClose>();
         private static Thread workerThread;
 
         private CoalescedSyncScheduler() {}
@@ -125,6 +226,15 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
             }
         }
 
+        static void scheduleAsyncClose(PendingAsyncClose closeEntry) {
+            synchronized (LOCK) {
+                PENDING.remove(closeEntry.backend);
+                PENDING_CLOSES.addLast(closeEntry);
+                ensureWorkerStartedLocked();
+                LOCK.notifyAll();
+            }
+        }
+
         static void cancel(SparseDiskBlockBackend backend) {
             synchronized (LOCK) {
                 PENDING.remove(backend);
@@ -132,17 +242,29 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
         }
 
         static void flushAllNow() {
-            List<SparseDiskBlockBackend> snapshot;
+            List<PendingAsyncClose> closeSnapshot = null;
+            List<SparseDiskBlockBackend> syncSnapshot = null;
             synchronized (LOCK) {
-                if (PENDING.isEmpty()) {
-                    return;
+                if (!PENDING_CLOSES.isEmpty()) {
+                    closeSnapshot = new ArrayList<PendingAsyncClose>(PENDING_CLOSES);
+                    PENDING_CLOSES.clear();
                 }
-                snapshot = new ArrayList<SparseDiskBlockBackend>(PENDING);
-                PENDING.clear();
+                if (!PENDING.isEmpty()) {
+                    syncSnapshot = new ArrayList<SparseDiskBlockBackend>(PENDING);
+                    PENDING.clear();
+                }
             }
-            for (int i = 0; i < snapshot.size(); i++) {
-                snapshot.get(i)
-                    .performScheduledCoalescedSync();
+            if (closeSnapshot != null) {
+                for (int i = 0; i < closeSnapshot.size(); i++) {
+                    PendingAsyncClose entry = closeSnapshot.get(i);
+                    entry.backend.finishAsyncClose(entry);
+                }
+            }
+            if (syncSnapshot != null) {
+                for (int i = 0; i < syncSnapshot.size(); i++) {
+                    syncSnapshot.get(i)
+                        .performScheduledCoalescedSync();
+                }
             }
         }
 
@@ -164,33 +286,51 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
 
         private static void runLoop() {
             while (true) {
-                List<SparseDiskBlockBackend> batch;
+                List<PendingAsyncClose> closeBatch = null;
+                List<SparseDiskBlockBackend> syncBatch = null;
                 synchronized (LOCK) {
-                    while (PENDING.isEmpty()) {
+                    while (PENDING.isEmpty() && PENDING_CLOSES.isEmpty()) {
                         try {
                             LOCK.wait();
                         } catch (InterruptedException ignored) {}
                     }
-                    // Coalesce burst flushes within COALESCED_SYNC_INTERVAL_MS into a single FD.sync().
-                    long deadline = System.currentTimeMillis() + COALESCED_SYNC_INTERVAL_MS;
-                    while (!PENDING.isEmpty()) {
-                        long remaining = deadline - System.currentTimeMillis();
-                        if (remaining <= 0L) {
-                            break;
+                    if (!PENDING_CLOSES.isEmpty()) {
+                        closeBatch = new ArrayList<PendingAsyncClose>(PENDING_CLOSES);
+                        PENDING_CLOSES.clear();
+                    } else {
+                        // Coalesce burst flushes within COALESCED_SYNC_INTERVAL_MS into a single FD.sync(),
+                        // waking immediately if an async close arrives!
+                        long deadline = System.currentTimeMillis() + COALESCED_SYNC_INTERVAL_MS;
+                        while (!PENDING.isEmpty() && PENDING_CLOSES.isEmpty()) {
+                            long remaining = deadline - System.currentTimeMillis();
+                            if (remaining <= 0L) {
+                                break;
+                            }
+                            try {
+                                LOCK.wait(remaining);
+                            } catch (InterruptedException ignored) {}
                         }
-                        try {
-                            LOCK.wait(remaining);
-                        } catch (InterruptedException ignored) {}
+                        if (!PENDING_CLOSES.isEmpty()) {
+                            closeBatch = new ArrayList<PendingAsyncClose>(PENDING_CLOSES);
+                            PENDING_CLOSES.clear();
+                        }
+                        if (!PENDING.isEmpty()) {
+                            syncBatch = new ArrayList<SparseDiskBlockBackend>(PENDING);
+                            PENDING.clear();
+                        }
                     }
-                    if (PENDING.isEmpty()) {
-                        continue;
-                    }
-                    batch = new ArrayList<SparseDiskBlockBackend>(PENDING);
-                    PENDING.clear();
                 }
-                for (int i = 0; i < batch.size(); i++) {
-                    batch.get(i)
-                        .performScheduledCoalescedSync();
+                if (closeBatch != null) {
+                    for (int i = 0; i < closeBatch.size(); i++) {
+                        PendingAsyncClose entry = closeBatch.get(i);
+                        entry.backend.finishAsyncClose(entry);
+                    }
+                }
+                if (syncBatch != null) {
+                    for (int i = 0; i < syncBatch.size(); i++) {
+                        syncBatch.get(i)
+                            .performScheduledCoalescedSync();
+                    }
                 }
             }
         }
@@ -230,6 +370,8 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
     private long cacheMissCount;
     private volatile String flushModeOverride;
     private boolean closed;
+    private boolean rafClosed;
+    private PendingAsyncClose pendingAsyncClose;
 
     /**
      * Opens an existing {@code .svhd} sparse disk image or creates and initializes a new one with
@@ -253,6 +395,8 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
         if (file == null) {
             throw new IllegalArgumentException("file must not be null");
         }
+        // Coordinate with any in-flight background closeAsync() on the same canonical .svhd file.
+        awaitPendingAsyncClose(file);
         this.file = file;
         this.readOnly = readOnly;
         this.maxCacheChunks = Math.max(1, maxCacheChunks);
@@ -720,36 +864,136 @@ public final class SparseDiskBlockBackend implements VirtioBlockDevice.BlockBack
         }
     }
 
+    /**
+     * Non-blocking close for user power-button stops on the Minecraft Server Main Thread:
+     * writes all dirty cached chunks into the OS page cache immediately, marks this backend closed,
+     * registers a per-canonical-file pending-close barrier, and hands off blocking {@code FD.sync()}
+     * + {@code raf.close()} to the background {@code ocriscv-disk-flusher} daemon. Any immediate
+     * reopen of the same {@code .svhd} file awaits completion automatically.
+     */
+    public void closeAsync() throws IOException {
+        CoalescedSyncScheduler.cancel(this);
+        PendingAsyncClose entry;
+        IOException writeErr = null;
+        synchronized (this) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            try {
+                if (!readOnly) {
+                    writeBackAllDirtyChunksLocked();
+                }
+            } catch (IOException ioe) {
+                writeErr = ioe;
+            } finally {
+                chunkCache.clear();
+            }
+            entry = new PendingAsyncClose(canonicalFileKey(this.file), this);
+            this.pendingAsyncClose = entry;
+        }
+        PendingAsyncClose previous;
+        synchronized (PENDING_CLOSE_LOCK) {
+            previous = PENDING_ASYNC_CLOSES.get(entry.fileKey);
+        }
+        if (previous != null && previous != entry) {
+            previous.backend.finishAsyncClose(previous);
+        }
+        synchronized (PENDING_CLOSE_LOCK) {
+            PENDING_ASYNC_CLOSES.put(entry.fileKey, entry);
+        }
+        CoalescedSyncScheduler.scheduleAsyncClose(entry);
+        if (writeErr != null) {
+            throw writeErr;
+        }
+    }
+
+    private void finishAsyncClose(PendingAsyncClose entry) {
+        try {
+            synchronized (fdSyncLock) {
+                boolean needSync;
+                synchronized (this) {
+                    if (rafClosed) {
+                        return;
+                    }
+                    needSync = !readOnly && (dirty || syncedGeneration != writeGeneration);
+                }
+                try {
+                    if (needSync) {
+                        try {
+                            raf.getFD()
+                                .sync();
+                            synchronized (this) {
+                                syncCount++;
+                                syncedGeneration = writeGeneration;
+                                dirty = false;
+                            }
+                        } catch (IOException ignored) {}
+                    }
+                } finally {
+                    synchronized (this) {
+                        if (!rafClosed) {
+                            rafClosed = true;
+                            try {
+                                raf.close();
+                            } catch (IOException ignored) {}
+                        }
+                    }
+                }
+            }
+        } finally {
+            completePendingAsyncClose(entry);
+        }
+    }
+
     @Override
     public void close() throws IOException {
         CoalescedSyncScheduler.cancel(this);
+        PendingAsyncClose asyncEntry = null;
+        synchronized (this) {
+            if (closed) {
+                asyncEntry = this.pendingAsyncClose;
+            }
+        }
+        if (asyncEntry != null) {
+            finishAsyncClose(asyncEntry);
+            return;
+        }
         synchronized (fdSyncLock) {
             synchronized (this) {
                 if (closed) {
-                    return;
-                }
-                closed = true;
-                try {
-                    if (!readOnly) {
-                        writeBackAllDirtyChunksLocked();
-                        if (dirty || syncedGeneration != writeGeneration) {
-                            long t0 = System.nanoTime();
-                            raf.getFD()
-                                .sync();
-                            long elapsed = System.nanoTime() - t0;
-                            if (elapsed > 0L) {
-                                THREAD_SYNC_NANOS.get()[0] += elapsed;
+                    asyncEntry = this.pendingAsyncClose;
+                } else {
+                    closed = true;
+                    try {
+                        if (!readOnly) {
+                            writeBackAllDirtyChunksLocked();
+                            if (dirty || syncedGeneration != writeGeneration) {
+                                long t0 = System.nanoTime();
+                                raf.getFD()
+                                    .sync();
+                                long elapsed = System.nanoTime() - t0;
+                                if (elapsed > 0L) {
+                                    THREAD_SYNC_NANOS.get()[0] += elapsed;
+                                }
+                                syncCount++;
+                                syncedGeneration = writeGeneration;
+                                dirty = false;
                             }
-                            syncCount++;
-                            syncedGeneration = writeGeneration;
-                            dirty = false;
+                        }
+                    } finally {
+                        chunkCache.clear();
+                        if (!rafClosed) {
+                            rafClosed = true;
+                            raf.close();
                         }
                     }
-                } finally {
-                    chunkCache.clear();
-                    raf.close();
+                    return;
                 }
             }
+        }
+        if (asyncEntry != null) {
+            finishAsyncClose(asyncEntry);
         }
     }
 

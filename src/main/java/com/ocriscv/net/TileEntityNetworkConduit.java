@@ -17,6 +17,10 @@ import net.minecraft.world.World;
 import net.minecraftforge.common.util.Constants;
 import net.minecraftforge.common.util.ForgeDirection;
 
+import com.ocriscv.CommonProxy;
+
+import cpw.mods.fml.relauncher.Side;
+import cpw.mods.fml.relauncher.SideOnly;
 import li.cil.oc.api.API;
 import li.cil.oc.api.Network;
 import li.cil.oc.api.network.Environment;
@@ -762,6 +766,7 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     public boolean canConnect(ForgeDirection side) {
         if (side == null || side == ForgeDirection.UNKNOWN) {
             return false;
@@ -801,11 +806,7 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
             return false;
         }
         if (te instanceof SidedEnvironment) {
-            SidedEnvironment sided = (SidedEnvironment) te;
-            if (!world.isRemote && sided.sidedNode(sideOnNeighbor) != null) {
-                return true;
-            }
-            return sided.canConnect(sideOnNeighbor);
+            return CommonProxy.canSidedEnvironmentConnectSafe((SidedEnvironment) te, sideOnNeighbor, world.isRemote);
         }
         if (te instanceof Environment) {
             if (!world.isRemote) {
@@ -2996,6 +2997,7 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
     }
 
     @Override
+    @SideOnly(Side.CLIENT)
     public void onDataPacket(NetworkManager net, S35PacketUpdateTileEntity pkt) {
         if (pkt != null && pkt.func_148857_g() != null) {
             readConduitData(pkt.func_148857_g(), false);

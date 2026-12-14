@@ -1,6 +1,7 @@
 package com.ocriscv;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
@@ -9,7 +10,12 @@ import java.util.concurrent.Callable;
 import net.minecraft.item.ItemStack;
 import net.minecraft.network.NetworkSystem;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.world.WorldServer;
 import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.storage.RegionFileCache;
+import net.minecraft.world.storage.ISaveFormat;
+import net.minecraft.world.storage.SaveFormatOld;
+import net.minecraft.world.storage.ThreadedFileIOBase;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.world.ChunkEvent;
 import net.minecraftforge.event.world.WorldEvent;
@@ -57,6 +63,7 @@ import com.ocriscv.optical.gui.OcRiscVGuiHandler;
 import com.ocriscv.optical.net.OcRiscVNetwork;
 import com.ocriscv.platform.SparseDiskBlockBackend;
 import com.ocriscv.recipe.OcRiscVRecipeRegistry;
+import com.ocriscv.storage.AnvilRegionCompactor;
 import com.ocriscv.storage.BlockDataDownloader;
 import com.ocriscv.storage.BlockDataEraser;
 import com.ocriscv.storage.DriverLargeHdd;
@@ -153,6 +160,8 @@ public class OcRiscVMod {
 
     private static volatile boolean serverStopping;
     private static volatile Boolean minecraftServerTerminatingOverrideForTest;
+    private static volatile File activeWorldSaveDir;
+    private static volatile boolean serverReachedStarting;
 
     /**
      * Returns {@code true} while the Minecraft server is shutting down (between
@@ -371,6 +380,8 @@ public class OcRiscVMod {
     @Mod.EventHandler
     public void onServerAboutToStart(FMLServerAboutToStartEvent event) {
         serverStopping = false;
+        serverReachedStarting = false;
+        activeWorldSaveDir = null;
         ScreenT4LocalBridge.clearAll();
         AudioLocalBridge.clearAll();
         AudioServerManager.clearAll();
@@ -378,11 +389,19 @@ public class OcRiscVMod {
         TileEntityNetworkConduit.clearPendingInits();
         RiscVArchitecture.clearPendingDetachEndpoints();
         RiscVArchitecture.endAutosaveCooperativeYield();
+        if (event != null) {
+            File worldDir = resolveWorldDirectoryReadOnly(event.getServer());
+            drainAnvilIoAndCompactWorldRegions(worldDir, "server startup");
+        }
     }
 
     @Mod.EventHandler
     public void onServerStarting(FMLServerStartingEvent event) {
         serverStopping = false;
+        if (event != null) {
+            activeWorldSaveDir = resolveLoadedWorldDirectory(event.getServer());
+        }
+        serverReachedStarting = true;
         RiscVArchitecture.endAutosaveCooperativeYield();
         TileEntityDataDownloader.cleanupOrphanedTempFiles();
     }
@@ -400,6 +419,10 @@ public class OcRiscVMod {
     @Mod.EventHandler
     public void onServerStopped(FMLServerStoppedEvent event) {
         serverStopping = false;
+        File stoppedWorldDir = activeWorldSaveDir;
+        boolean reachedStarting = serverReachedStarting;
+        activeWorldSaveDir = null;
+        serverReachedStarting = false;
         TileEntityDataDownloader.shutdownAllDownloads();
         ScreenT4LocalBridge.clearAll();
         ScreenT4Packets.clearServerTasks();
@@ -412,6 +435,67 @@ public class OcRiscVMod {
         RiscVArchitecture.endAutosaveCooperativeYield();
         RiscVArchitecture.flushAllUefiNvramOnServerThread(true);
         SparseDiskBlockBackend.flushAllCoalescedSyncs();
+        if (reachedStarting && stoppedWorldDir != null) {
+            drainAnvilIoAndCompactWorldRegions(stoppedWorldDir, "server shutdown");
+        }
+    }
+
+    private static File resolveWorldDirectoryReadOnly(MinecraftServer server) {
+        if (server == null) {
+            return null;
+        }
+        try {
+            ISaveFormat fmt = server.getActiveAnvilConverter();
+            String folderName = server.getFolderName();
+            if (fmt instanceof SaveFormatOld && folderName != null && !folderName.isEmpty()) {
+                File savesDir = ((SaveFormatOld) fmt).savesDirectory;
+                if (savesDir != null) {
+                    return new File(savesDir, folderName);
+                }
+            }
+        } catch (Throwable t) {
+            LOG.warn("Unable to resolve world save directory prior to startup compaction", t);
+        }
+        return null;
+    }
+
+    private static File resolveLoadedWorldDirectory(MinecraftServer server) {
+        if (server == null || server.worldServers == null || server.worldServers.length == 0) {
+            return null;
+        }
+        try {
+            WorldServer overworld = server.worldServers[0];
+            if (overworld != null && overworld.getSaveHandler() != null) {
+                return overworld.getSaveHandler()
+                    .getWorldDirectory();
+            }
+        } catch (Throwable t) {
+            LOG.warn("Unable to resolve active world save directory during server starting", t);
+        }
+        return null;
+    }
+
+    private static void drainAnvilIoAndCompactWorldRegions(File worldDir, String phase) {
+        if (!OcRiscVConfig.enableAutoRegionCompaction || worldDir == null) {
+            return;
+        }
+        try {
+            if (!worldDir.isDirectory() || !new File(worldDir, "level.dat").isFile()) {
+                return;
+            }
+            try {
+                ThreadedFileIOBase.threadedIOInstance.waitForFinish();
+            } catch (InterruptedException ie) {
+                Thread.currentThread()
+                    .interrupt();
+                LOG.warn("Interrupted while draining ThreadedFileIOBase before {} region compaction; skipping", phase);
+                return;
+            }
+            RegionFileCache.clearRegionFileReferences();
+            AnvilRegionCompactor.compactWorldRegions(worldDir);
+        } catch (Throwable t) {
+            LOG.warn("Automatic Anvil region compaction failed during {} (non-fatal)", phase, t);
+        }
     }
 
     /**
@@ -454,6 +538,20 @@ public class OcRiscVMod {
 
         private static final int MC_AUTOSAVE_INTERVAL_TICKS = 900;
         private static final long AUTOSAVE_YIELD_MAX_NANOS = 500_000_000L;
+
+        /**
+         * High-priority tick pre-check running before {@code World.updateEntities()} (START) and
+         * before OpenComputers's {@code NORMAL}-priority {@code EventHandler.onServerTick(Phase.END)}
+         * so decoupled vCPU harts receive a non-blocking stop hint and refresh cached pause state
+         * BEFORE {@code Machine.close()} executes under {@code synchronized(machine) -> synchronized(state)}.
+         */
+        @SubscribeEvent(priority = EventPriority.HIGH)
+        public void onServerTickHighPriority(TickEvent.ServerTickEvent event) {
+            if (event == null) {
+                return;
+            }
+            RiscVArchitecture.preTickActiveArchitecturesOnServerThread();
+        }
 
         @SubscribeEvent
         public void onServerTick(TickEvent.ServerTickEvent event) {
