@@ -957,6 +957,119 @@ public final class FramebufferDevice implements MmioDevice {
         }
     }
 
+    /**
+     * Non-destructive multi-target fan-out variant of
+     * {@link #syncDirtyTilesTo(ScreenT4Buffer, boolean)}. Drains native VRAM and producer dirty
+     * tile bits once, commits into every non-null target (honoring per-target full catch-up without
+     * forcing full repaints on already-synced targets), and notifies the direct present listener
+     * once at the end.
+     */
+    public int syncDirtyTilesTo(ScreenT4Buffer[] targets, boolean[] forceFullPerTarget) {
+        if (targets == null || targets.length == 0) {
+            return 0;
+        }
+        boolean hasAnyTarget = false;
+        boolean anyForceFull = false;
+        for (int i = 0; i < targets.length; i++) {
+            if (targets[i] != null) {
+                hasAnyTarget = true;
+                if (forceFullPerTarget != null && i < forceFullPerTarget.length && forceFullPerTarget[i]) {
+                    anyForceFull = true;
+                }
+            }
+        }
+        if (!hasAnyTarget) {
+            return 0;
+        }
+        synchronized (resizeLock) {
+            NativeExecutionSession session = this.nativeSession;
+            if (session != null && session.isOpen()) {
+                drainNativeVramLocked(session);
+            }
+            int w = this.width;
+            int h = this.height;
+            int tx = this.tilesX;
+            int ty = this.tilesY;
+            int total = this.totalTiles;
+            int[] src = this.pixels;
+            AtomicLongArray bits = this.dirtyTileBits;
+            int wordCount = bits.length();
+            if (syncDirtyScratch.length < wordCount) {
+                syncDirtyScratch = new long[wordCount];
+            }
+
+            boolean anyProducerDirty = false;
+            int dirtyMinTy = Integer.MAX_VALUE;
+            int dirtyMaxTy = -1;
+            for (int i = 0; i < wordCount; i++) {
+                long word = bits.getAndSet(i, 0L);
+                syncDirtyScratch[i] = word;
+                if (word != 0L) {
+                    anyProducerDirty = true;
+                    if (!anyForceFull) {
+                        int firstTile = (i << 6) + Long.numberOfTrailingZeros(word);
+                        int lastTile = (i << 6) + (63 - Long.numberOfLeadingZeros(word));
+                        if (firstTile < total) {
+                            int firstRow = firstTile / tx;
+                            if (firstRow < dirtyMinTy) {
+                                dirtyMinTy = firstRow;
+                            }
+                        }
+                        int clampedLast = Math.min(total - 1, lastTile);
+                        if (clampedLast >= 0) {
+                            int lastRow = clampedLast / tx;
+                            if (lastRow > dirtyMaxTy) {
+                                dirtyMaxTy = lastRow;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!anyProducerDirty && !anyForceFull) {
+                return 0;
+            }
+            this.directPublishDirty = false;
+
+            int maxCopied = 0;
+            for (int i = 0; i < targets.length; i++) {
+                ScreenT4Buffer target = targets[i];
+                if (target == null) {
+                    continue;
+                }
+                boolean targetForce = (forceFullPerTarget != null && i < forceFullPerTarget.length)
+                    && forceFullPerTarget[i];
+                if (!targetForce && !anyProducerDirty) {
+                    continue;
+                }
+                int copied;
+                if (target.getWidth() != w || target.getHeight() != h) {
+                    target.blitScaledXrgb32(src, w, h, 0, 0, w, h);
+                    copied = total;
+                } else {
+                    copied = target.commitTilesFromXrgb32Bits(src, w, h, syncDirtyScratch, tx, ty, targetForce);
+                }
+                if (copied > maxCopied) {
+                    maxCopied = copied;
+                }
+            }
+
+            PresentListener listener = this.presentListener;
+            if (listener != null) {
+                int dirtyMinY;
+                int dirtyMaxY;
+                if (anyForceFull || dirtyMinTy > dirtyMaxTy) {
+                    dirtyMinY = 0;
+                    dirtyMaxY = h - 1;
+                } else {
+                    dirtyMinY = Math.max(0, dirtyMinTy * TILE_SIZE);
+                    dirtyMaxY = Math.min(h - 1, (dirtyMaxTy + 1) * TILE_SIZE - 1);
+                }
+                listener.onFramePresented(src, w, h, dirtyMinY, dirtyMaxY);
+            }
+            return maxCopied;
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Reset & NBT persistence
     // -------------------------------------------------------------------------

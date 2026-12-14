@@ -1109,6 +1109,68 @@ public final class GfxAccelDevice implements MmioDevice {
         return copied;
     }
 
+    /**
+     * Non-destructive multi-target fan-out variant of {@link #syncDirtyTo(ScreenT4Buffer, boolean)}.
+     * Prepares the composited front buffer once, commits dirty tiles (or full catch-up for targets
+     * with {@code forceFullPerTarget[i] == true}) into every non-null target, and clears producer
+     * dirty tracking once at the end so primary and mirrored displays stay 100% in sync without
+     * starving secondary targets or forcing full-frame repaints on already-synced targets.
+     */
+    public synchronized int syncDirtyTo(ScreenT4Buffer[] targets, boolean[] forceFullPerTarget) {
+        if (targets == null || targets.length == 0 || !hasPresentedFrame) {
+            return 0;
+        }
+        boolean producerDirty = frontFullDirty || hasFrontDirtyTiles();
+        boolean anyForceFull = false;
+        if (forceFullPerTarget != null) {
+            int limit = Math.min(targets.length, forceFullPerTarget.length);
+            for (int i = 0; i < limit; i++) {
+                if (targets[i] != null && forceFullPerTarget[i]) {
+                    anyForceFull = true;
+                    break;
+                }
+            }
+        }
+        if (!producerDirty && !anyForceFull) {
+            return 0;
+        }
+
+        int[] src = prepareFrontOutputLocked();
+        int maxCopied = 0;
+        boolean syncedAny = false;
+        for (int i = 0; i < targets.length; i++) {
+            ScreenT4Buffer target = targets[i];
+            if (target == null) {
+                continue;
+            }
+            boolean targetForce = (forceFullPerTarget != null && i < forceFullPerTarget.length)
+                && forceFullPerTarget[i];
+            boolean doFull = targetForce || frontFullDirty;
+            if (!doFull && !producerDirty) {
+                continue;
+            }
+            syncedAny = true;
+            int copied;
+            int dstW = target.getWidth();
+            int dstH = target.getHeight();
+            if (dstW != width || dstH != height) {
+                target.blitScaledXrgb32(src, width, height, 0, 0, width, height);
+                copied = target.getTotalTiles();
+            } else {
+                copied = target
+                    .commitTilesFromXrgb32Bits(src, width, height, frontDirtyTiles, tilesX, tilesY, doFull);
+            }
+            if (copied > maxCopied) {
+                maxCopied = copied;
+            }
+        }
+        if (syncedAny && producerDirty) {
+            Arrays.fill(frontDirtyTiles, 0L);
+            frontFullDirty = false;
+        }
+        return maxCopied;
+    }
+
     private void compositeCursorOntoBuffer(int[] dst, int dstW, int dstH, int originX, int originY, int curDrawX,
         int curDrawY) {
         int[] cur = this.cursorPixels;

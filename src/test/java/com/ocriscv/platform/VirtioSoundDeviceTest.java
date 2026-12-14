@@ -234,6 +234,8 @@ public class VirtioSoundDeviceTest {
         assertEquals((short) (5000 + (rxFrames - 1) * 3), (short) ram.read16(RX_PCM_BUF + (long) (rxFrames - 1) * 2L));
 
         // 5. Snapshot save/load roundtrip preserves active streams, queue indices, AND in-flight pending TX
+        // Advance clock by 10 ms to match completion of step 3's 480-frame (10 ms) playback period.
+        now[0] += 10_000_000L;
         ram.write32(TX_PCM_BUF, VirtioSoundDevice.STREAM_PLAYBACK);
         writeDesc(ram, TX_DESC, 0, TX_PCM_BUF, 4 + 480 * 4, VirtioSoundDevice.VRING_DESC_F_NEXT, 1);
         writeDesc(ram, TX_DESC, 1, TX_ST_BUF, 8, VirtioSoundDevice.VRING_DESC_F_WRITE, 0);

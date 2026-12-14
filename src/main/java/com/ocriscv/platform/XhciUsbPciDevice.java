@@ -3587,11 +3587,16 @@ public final class XhciUsbPciDevice extends PciDevice {
             return false;
         }
         boolean isIn = (ep.epType == EP_TYPE_ISOCH_IN);
+        long maxIdleLag = (long) MAX_ISOCH_CATCHUP_FRAMES * ISOCH_FRAME_NANOS;
         if (!advancePastLinksLocked(ep)) {
-            ep.isochNextDueNanos = 0L;
+            // Keep active 1 ms frame deadline intact across brief sub-ms guest ISR refill gaps;
+            // only clear back to 0L after prolonged idle > MAX_ISOCH_CATCHUP_FRAMES (50 ms).
+            if (ep.isochNextDueNanos != 0L && (nowNanos - ep.isochNextDueNanos) > maxIdleLag) {
+                ep.isochNextDueNanos = 0L;
+            }
             return false;
         }
-        if (ep.isochNextDueNanos == 0L) {
+        if (ep.isochNextDueNanos == 0L || (nowNanos - ep.isochNextDueNanos) > maxIdleLag) {
             ep.isochNextDueNanos = nowNanos;
         }
 
@@ -3605,7 +3610,9 @@ public final class XhciUsbPciDevice extends PciDevice {
         while (ep.state == EP_RUNNING && framesProcessed < burstCap && noopGuard < MAX_RING_STEPS
             && nowNanos >= ep.isochNextDueNanos) {
             if (!advancePastLinksLocked(ep)) {
-                ep.isochNextDueNanos = 0L;
+                if (ep.isochNextDueNanos != 0L && (nowNanos - ep.isochNextDueNanos) > maxIdleLag) {
+                    ep.isochNextDueNanos = 0L;
+                }
                 break;
             }
             long firstAddr = ep.dequeueAddr;
@@ -3631,13 +3638,20 @@ public final class XhciUsbPciDevice extends PciDevice {
                 continue;
             }
 
-            // Honor SIA=0 explicit 11-bit FrameID scheduling (xHCI 1.0 §4.11.2.3).
+            // Honor SIA=0 explicit 11-bit FrameID scheduling (xHCI 1.0 §4.11.2.3), aligning to exact
+            // MFINDEX 1 ms frame boundaries instead of drifting up to 0.99 ms past nowNanos.
             if (firstType == TRB_ISOCH && (firstCtrl & TRB_ISOCH_SIA) == 0) {
                 int targetFrame = (firstCtrl >>> 20) & 0x7FF;
-                int curFrame = (computeMfindexLocked() >>> 3) & 0x7FF;
+                long elapsed = nowNanos - runStartNanos;
+                if (elapsed < 0L) {
+                    elapsed = 0L;
+                }
+                mfindexCounter = (int) ((elapsed / MICROFRAME_NANOS) & 0x3FFFL);
+                long totalFrames = elapsed / ISOCH_FRAME_NANOS;
+                int curFrame = (int) (totalFrames & 0x7FFL);
                 int delta = ((targetFrame - curFrame + 1024) & 0x7FF) - 1024;
                 if (delta > 0 && delta < 512) {
-                    ep.isochNextDueNanos = nowNanos + ISOCH_FRAME_NANOS;
+                    ep.isochNextDueNanos = runStartNanos + (totalFrames + (long) delta) * ISOCH_FRAME_NANOS;
                     break;
                 }
             }

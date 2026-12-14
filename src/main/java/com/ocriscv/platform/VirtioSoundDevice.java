@@ -152,6 +152,7 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
 
     private static final int MAX_XFER_BYTES = 256 * 1024;
     private static final int MAX_PENDING_XFERS = 64;
+    private static final long MAX_PACE_LAG_NANOS = 100_000_000L;
 
     private static final XhciUsbPciDevice.NanoClock SYSTEM_CLOCK = new XhciUsbPciDevice.NanoClock() {
 
@@ -430,7 +431,9 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
     public synchronized void close() {
         closed = true;
         streams[STREAM_PLAYBACK].state = STATE_IDLE;
+        streams[STREAM_PLAYBACK].nextDueNanos = 0L;
         streams[STREAM_CAPTURE].state = STATE_IDLE;
+        streams[STREAM_CAPTURE].nextDueNanos = 0L;
         pendingTx.clear();
         pendingRx.clear();
         syncChannelStreamStateLocked();
@@ -803,7 +806,7 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
                     return le32Bytes(VIRTIO_SND_S_BAD_MSG);
                 }
                 streams[sid].state = STATE_RUNNING;
-                streams[sid].nextDueNanos = nanoClock.nanoTime();
+                streams[sid].nextDueNanos = 0L;
                 syncChannelStreamStateLocked();
                 return le32Bytes(VIRTIO_SND_S_OK);
             }
@@ -1056,15 +1059,20 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
     }
 
     private boolean drainDueTxLocked(long nowNanos) {
-        if (pendingTx.isEmpty()) {
-            return false;
-        }
         StreamState s = streams[STREAM_PLAYBACK];
-        VirtQueue q = queues[QUEUE_TX];
         if (s.state != STATE_RUNNING) {
             return false;
         }
-        if (s.nextDueNanos == 0L) {
+        if (pendingTx.isEmpty()) {
+            // Keep active period deadline intact across sub-period ISR refill gaps so 1-period-in-flight
+            // streams run at exact 1.000x real-time; only clear after prolonged idle > 100 ms.
+            if (s.nextDueNanos != 0L && (nowNanos - s.nextDueNanos) > MAX_PACE_LAG_NANOS) {
+                s.nextDueNanos = 0L;
+            }
+            return false;
+        }
+        VirtQueue q = queues[QUEUE_TX];
+        if (s.nextDueNanos == 0L || (nowNanos - s.nextDueNanos) > MAX_PACE_LAG_NANOS) {
             s.nextDueNanos = nowNanos;
         }
         boolean completedAny = false;
@@ -1085,24 +1093,26 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
             completedAny = true;
             s.nextDueNanos += computeDurationNanos(xfer.pcmByteLen, s.sampleRate, s.channels);
         }
-        if (pendingTx.isEmpty()) {
-            s.nextDueNanos = 0L;
-        } else if (nowNanos - s.nextDueNanos > 100_000_000L) {
+        if (!pendingTx.isEmpty() && (nowNanos - s.nextDueNanos) > MAX_PACE_LAG_NANOS) {
             s.nextDueNanos = nowNanos;
         }
         return completedAny;
     }
 
     private boolean drainDueRxLocked(long nowNanos) {
-        if (pendingRx.isEmpty()) {
-            return false;
-        }
         StreamState s = streams[STREAM_CAPTURE];
-        VirtQueue q = queues[QUEUE_RX];
         if (s.state != STATE_RUNNING) {
             return false;
         }
-        if (s.nextDueNanos == 0L) {
+        if (pendingRx.isEmpty()) {
+            // Keep active capture deadline intact across sub-period refill gaps; clear only after > 100 ms idle.
+            if (s.nextDueNanos != 0L && (nowNanos - s.nextDueNanos) > MAX_PACE_LAG_NANOS) {
+                s.nextDueNanos = 0L;
+            }
+            return false;
+        }
+        VirtQueue q = queues[QUEUE_RX];
+        if (s.nextDueNanos == 0L || (nowNanos - s.nextDueNanos) > MAX_PACE_LAG_NANOS) {
             s.nextDueNanos = nowNanos;
         }
         boolean completedAny = false;
@@ -1128,9 +1138,7 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
             completedAny = true;
             s.nextDueNanos += computeDurationNanos(xfer.pcmByteLen, s.sampleRate, s.channels);
         }
-        if (pendingRx.isEmpty()) {
-            s.nextDueNanos = 0L;
-        } else if (nowNanos - s.nextDueNanos > 100_000_000L) {
+        if (!pendingRx.isEmpty() && (nowNanos - s.nextDueNanos) > MAX_PACE_LAG_NANOS) {
             s.nextDueNanos = nowNanos;
         }
         return completedAny;
@@ -1173,7 +1181,7 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
         int bytesPerFrame = Math.max(2, channels * 2);
         long frames = Math.max(1L, pcmByteLen / bytesPerFrame);
         long rate = Math.max(8000L, sampleRate);
-        return (frames * 1_000_000_000L) / rate;
+        return (frames * 1_000_000_000L + (rate >>> 1)) / rate;
     }
 
     private void syncChannelStreamStateLocked() {

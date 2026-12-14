@@ -178,6 +178,18 @@ public final class PciAc97AudioDevice extends PciDevice implements Closeable {
             return (cr & CR_RPBM) != 0 && (sr & SR_DCH) == 0;
         }
 
+        /**
+         * Returns {@code true} while the guest stream is logically active (including a momentary
+         * {@code civ == lvi} BDL tail wait with {@code CR_RPBM=1} and no fault) so
+         * {@link AudioHostChannel} does not reset its resampler state on transient BDL underruns.
+         */
+        boolean isStreamActiveForChannel() {
+            if ((cr & CR_RPBM) == 0 || (sr & SR_FIFOE) != 0 || bdbar == 0L) {
+                return false;
+            }
+            return (sr & SR_DCH) == 0 || (sr & SR_CELV) != 0;
+        }
+
         boolean hasActiveIrq() {
             return ((sr & SR_BCIS) != 0 && (cr & CR_IOCE) != 0)
                 || ((sr & SR_LVBCI) != 0 && (cr & CR_LVBIE) != 0)
@@ -631,8 +643,9 @@ public final class PciAc97AudioDevice extends PciDevice implements Closeable {
         if (ch == null || ch.isClosed()) {
             return;
         }
-        boolean pb = !closed && engines[ENGINE_PO].isRunning();
-        boolean cap = !closed && (engines[ENGINE_PI].isRunning() || engines[ENGINE_MC].isRunning());
+        boolean pb = !closed && engines[ENGINE_PO].isStreamActiveForChannel();
+        boolean cap = !closed
+            && (engines[ENGINE_PI].isStreamActiveForChannel() || engines[ENGINE_MC].isStreamActiveForChannel());
         ch.setStreamActive(pb, cap);
     }
 
@@ -799,7 +812,6 @@ public final class PciAc97AudioDevice extends PciDevice implements Closeable {
         if (e.civ == e.lvi) {
             e.sr |= SR_LVBCI | SR_CELV | SR_DCH;
             e.descriptorLoaded = false;
-            syncChannelStreamStateLocked();
             irqDirty = true;
         } else {
             e.civ = (e.civ + 1) & 0x1F;

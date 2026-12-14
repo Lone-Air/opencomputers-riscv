@@ -1,7 +1,10 @@
 package com.ocriscv.oc;
 
+import java.lang.ref.WeakReference;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Map;
 
 import net.minecraft.nbt.NBTTagCompound;
@@ -182,6 +185,8 @@ public final class OcConsoleBridge {
     private int[][] bgColors;
     private boolean[] dirtyRows;
     private int pendingFullScrollUp;
+    private long totalFullScrollUpCount;
+    private long scrollEpoch;
     private long gridGeneration;
 
     // Reusable server-thread snapshot buffers (owned exclusively under flushLock).
@@ -191,6 +196,7 @@ public final class OcConsoleBridge {
     private int[][] snapFgColors;
     private int[][] snapBgColors;
     private boolean[] snapDirtyRows;
+    private boolean[] snapBaseDirtyRows;
     private final StringBuilder snapRunBuf = new StringBuilder(DEFAULT_WIDTH);
 
     private int cursorX;
@@ -278,16 +284,32 @@ public final class OcConsoleBridge {
     private boolean prevRenderedCursorVisible;
     private volatile long lastFlushWorldTime = Long.MIN_VALUE;
 
+    private static final int MAX_T4_TARGET_STATES = 16;
+
+    /** Per-target Tier 4 TrueColor flush state (guarded exclusively by {@link #flushLock}). */
+    private static final class T4TargetState {
+
+        final WeakReference<ScreenT4Buffer> targetRef;
+        int lastWidth = -1;
+        int lastHeight = -1;
+        int lastBufResGen = -1;
+        long lastGridGen = -1L;
+        long lastScrollEpoch = -1L;
+        long lastScrollCount;
+        int prevCursorX = -1;
+        int prevCursorY = -1;
+        boolean prevCursorVisible;
+
+        T4TargetState(ScreenT4Buffer target) {
+            this.targetRef = new WeakReference<ScreenT4Buffer>(target);
+        }
+    }
+
     // Tier 4 TrueColor Screen flush tracking (guarded by flushLock).
-    private ScreenT4Buffer t4LastTarget;
-    private int t4LastWidth = -1;
-    private int t4LastHeight = -1;
-    private int t4LastBufResGen = -1;
-    private long t4LastGridGen = -1L;
-    private int t4PrevCursorX = -1;
-    private int t4PrevCursorY = -1;
-    private boolean t4PrevCursorVisible;
-    private final int[] t4DirtyBandScratch = new int[2];
+    private final List<T4TargetState> t4TargetStates = new ArrayList<T4TargetState>(4);
+    private final ScreenT4Buffer[] t4SingleTargetScratch = new ScreenT4Buffer[1];
+    private final ScreenT4DirectSwapchain[] t4SingleDirectScratch = new ScreenT4DirectSwapchain[1];
+    private final boolean[] t4SingleForceScratch = new boolean[1];
     private final int[] t4BatchBandScratch = new int[2];
 
     public OcConsoleBridge() {
@@ -313,6 +335,7 @@ public final class OcConsoleBridge {
         this.bgColors = new int[h][w];
         this.dirtyRows = new boolean[h];
         this.pendingFullScrollUp = 0;
+        this.scrollEpoch++;
         this.scrollTop = 0;
         this.scrollBottom = h - 1;
         this.gridGeneration++;
@@ -371,6 +394,7 @@ public final class OcConsoleBridge {
         this.cursorVisible = true;
         this.bellPending = false;
         this.pendingFullScrollUp = 0;
+        this.scrollEpoch++;
         this.gridGeneration++;
         resetParserState();
         for (int y = 0; y < height; y++) {
@@ -750,6 +774,7 @@ public final class OcConsoleBridge {
 
     private void markAllDirtyLocked() {
         pendingFullScrollUp = 0;
+        scrollEpoch++;
         Arrays.fill(dirtyRows, true);
     }
 
@@ -2082,8 +2107,10 @@ public final class OcConsoleBridge {
             }
             if (pendingFullScrollUp + shift < height) {
                 pendingFullScrollUp += shift;
+                totalFullScrollUpCount += shift;
             } else {
                 pendingFullScrollUp = 0;
+                scrollEpoch++;
                 Arrays.fill(dirtyRows, true);
             }
             return;
@@ -2092,6 +2119,7 @@ public final class OcConsoleBridge {
         // Partial scroll region: cancel pending full-screen copy fast-path to keep GPU state exact.
         if (pendingFullScrollUp > 0) {
             pendingFullScrollUp = 0;
+            scrollEpoch++;
             Arrays.fill(dirtyRows, true);
         }
         for (int step = 0; step < shift; step++) {
@@ -2121,6 +2149,7 @@ public final class OcConsoleBridge {
         }
         if (pendingFullScrollUp > 0) {
             pendingFullScrollUp = 0;
+            scrollEpoch++;
             Arrays.fill(dirtyRows, true);
         }
         int regionHeight = bottom - top + 1;
@@ -2164,6 +2193,7 @@ public final class OcConsoleBridge {
             clearRowRange(cursorY, 0, Math.min(width, cursorX + 1), fg, bg);
         } else if (mode == 2 || mode == 3) {
             pendingFullScrollUp = 0;
+            scrollEpoch++;
             for (int y = 0; y < height; y++) {
                 clearRow(y, fg, bg);
             }
@@ -2249,6 +2279,7 @@ public final class OcConsoleBridge {
         snapFgColors = new int[h][w];
         snapBgColors = new int[h][w];
         snapDirtyRows = new boolean[h];
+        snapBaseDirtyRows = new boolean[h];
     }
 
     /**
@@ -2459,6 +2490,28 @@ public final class OcConsoleBridge {
         }
     }
 
+    private T4TargetState getOrCreateT4TargetStateLocked(ScreenT4Buffer target) {
+        T4TargetState matched = null;
+        for (int i = t4TargetStates.size() - 1; i >= 0; i--) {
+            T4TargetState st = t4TargetStates.get(i);
+            ScreenT4Buffer ref = st.targetRef.get();
+            if (ref == null) {
+                t4TargetStates.remove(i);
+            } else if (ref == target) {
+                matched = st;
+            }
+        }
+        if (matched != null) {
+            return matched;
+        }
+        if (t4TargetStates.size() >= MAX_T4_TARGET_STATES) {
+            t4TargetStates.remove(0);
+        }
+        T4TargetState created = new T4TargetState(target);
+        t4TargetStates.add(created);
+        return created;
+    }
+
     /**
      * Renders dirty terminal rows directly into a {@link TileEntityScreenT4}'s buffer using
      * {@link ScreenT4Buffer#shiftTextPixelsUp(int, int)} + single-lock
@@ -2491,22 +2544,91 @@ public final class OcConsoleBridge {
             return false;
         }
         synchronized (flushLock) {
-            boolean rendered = flushToScreenT4Locked(target, forceFull, consumeDirty, t4DirtyBandScratch);
-            ScreenT4DirectSwapchain direct = orig.getDirectSwapchain();
-            if (direct != null) {
-                if (rendered) {
-                    int minY = t4DirtyBandScratch[0];
-                    int maxY = t4DirtyBandScratch[1];
-                    if (minY < 0 || maxY < minY) {
-                        minY = 0;
-                        maxY = target.getHeight() - 1;
-                    }
-                    target.publishToDirectSwapchain(direct, minY, maxY);
-                } else if (!direct.isActive()) {
-                    target.publishToDirectSwapchain(direct, 0, target.getHeight() - 1);
-                }
+            t4SingleTargetScratch[0] = target;
+            t4SingleDirectScratch[0] = orig.getDirectSwapchain();
+            t4SingleForceScratch[0] = forceFull;
+            try {
+                return flushToScreenT4TargetsLocked(
+                    t4SingleTargetScratch,
+                    t4SingleDirectScratch,
+                    1,
+                    forceFull,
+                    t4SingleForceScratch,
+                    consumeDirty);
+            } finally {
+                t4SingleTargetScratch[0] = null;
+                t4SingleDirectScratch[0] = null;
             }
-            return rendered;
+        }
+    }
+
+    /**
+     * Renders dirty terminal rows into all live {@link IScreenT4Host} targets (primary + mirrored
+     * {@code SmartTerminalServer}s) with ONE {@code gridLock} snapshot and per-buffer fast-scroll /
+     * cursor tracking, clearing {@code dirtyRows} and {@code pendingFullScrollUp} once at the end
+     * only when {@code consumeDirty} is {@code true}.
+     *
+     * @param hosts            live Tier 4 display hosts to update
+     * @param forceFullAll     forces a complete repaint on every host
+     * @param forceFullPerHost optional per-host force-full flags aligned to {@code hosts}
+     * @param consumeDirty     when {@code true}, clears {@code dirtyRows}/{@code pendingFullScrollUp}
+     *                         once after snapshotting (set {@code false} when an OC GPU flush follows)
+     * @return {@code true} if at least one host rendered updated rows
+     */
+    public boolean flushToScreenT4Hosts(List<IScreenT4Host> hosts, boolean forceFullAll, boolean[] forceFullPerHost,
+        boolean consumeDirty) {
+        if (hosts == null || hosts.isEmpty()) {
+            return false;
+        }
+        int hostCount = hosts.size();
+        if (hostCount == 1) {
+            boolean force = forceFullAll || (forceFullPerHost != null && forceFullPerHost.length > 0
+                && forceFullPerHost[0]);
+            return flushToScreenT4(hosts.get(0), force, consumeDirty);
+        }
+        synchronized (flushLock) {
+            ScreenT4Buffer[] targets = new ScreenT4Buffer[hostCount];
+            ScreenT4DirectSwapchain[] directs = new ScreenT4DirectSwapchain[hostCount];
+            boolean[] forces = new boolean[hostCount];
+            int count = 0;
+            for (int i = 0; i < hostCount; i++) {
+                IScreenT4Host h = hosts.get(i);
+                if (h == null || h.isHostInvalidOrUnloaded()) {
+                    continue;
+                }
+                IScreenT4Host orig = h.resolveHost();
+                if (orig == null || orig.isHostInvalidOrUnloaded()) {
+                    continue;
+                }
+                ScreenT4Buffer buf = orig.getBuffer();
+                if (buf == null) {
+                    continue;
+                }
+                boolean hostForce = forceFullAll || (forceFullPerHost != null && i < forceFullPerHost.length
+                    && forceFullPerHost[i]);
+                int dupIdx = -1;
+                for (int j = 0; j < count; j++) {
+                    if (targets[j] == buf) {
+                        dupIdx = j;
+                        break;
+                    }
+                }
+                if (dupIdx >= 0) {
+                    forces[dupIdx] |= hostForce;
+                    if (directs[dupIdx] == null) {
+                        directs[dupIdx] = orig.getDirectSwapchain();
+                    }
+                    continue;
+                }
+                targets[count] = buf;
+                directs[count] = orig.getDirectSwapchain();
+                forces[count] = hostForce;
+                count++;
+            }
+            if (count == 0) {
+                return false;
+            }
+            return flushToScreenT4TargetsLocked(targets, directs, count, forceFullAll, forces, consumeDirty);
         }
     }
 
@@ -2527,63 +2649,121 @@ public final class OcConsoleBridge {
             return false;
         }
         synchronized (flushLock) {
-            return flushToScreenT4Locked(target, forceFull, consumeDirty, t4DirtyBandScratch);
+            t4SingleTargetScratch[0] = target;
+            t4SingleDirectScratch[0] = null;
+            t4SingleForceScratch[0] = forceFull;
+            try {
+                return flushToScreenT4TargetsLocked(
+                    t4SingleTargetScratch,
+                    t4SingleDirectScratch,
+                    1,
+                    forceFull,
+                    t4SingleForceScratch,
+                    consumeDirty);
+            } finally {
+                t4SingleTargetScratch[0] = null;
+                t4SingleDirectScratch[0] = null;
+            }
         }
     }
 
-    private boolean flushToScreenT4Locked(ScreenT4Buffer target, boolean forceFull, boolean consumeDirty,
-        int[] outDirtyBand2) {
+    private boolean flushToScreenT4TargetsLocked(ScreenT4Buffer[] targets, ScreenT4DirectSwapchain[] directs, int count,
+        boolean forceFullAll, boolean[] forceFullPerTarget, boolean consumeDirty) {
+        if (count <= 0) {
+            return false;
+        }
+        T4TargetState[] states = new T4TargetState[count];
+        int[] bufResGens = new int[count];
+        int[] targetTextCols = new int[count];
+        int[] targetTextRows = new int[count];
+        for (int i = 0; i < count; i++) {
+            ScreenT4Buffer target = targets[i];
+            states[i] = getOrCreateT4TargetStateLocked(target);
+            bufResGens[i] = target.getResolutionGeneration();
+            targetTextCols[i] = target.getTextColumns();
+            targetTextRows[i] = target.getTextRows();
+        }
+
         final int w;
         final int h;
         final long snapGen;
+        final long snapScrollEpoch;
+        final long snapScrollCount;
         final int curX;
         final int curY;
         final boolean drawCur;
-        final int snapScroll;
-        final boolean canFastScroll;
-        final boolean needClearMargins;
-        final int bufResGen = target.getResolutionGeneration();
-        boolean anyRowToPaint = false;
+
+        final int[] targetScrollDelta = new int[count];
+        final boolean[] canFastScroll = new boolean[count];
+        final boolean[] needFull = new boolean[count];
+        final boolean[] needClearMargins = new boolean[count];
+        final boolean[] cursorMoved = new boolean[count];
+        final int[] effectiveRows = new int[count];
+        final int[] shiftedPrevCurY = new int[count];
+        boolean anyTargetNeedsWork = false;
 
         synchronized (gridLock) {
             w = this.width;
             h = this.height;
             snapGen = this.gridGeneration;
+            snapScrollEpoch = this.scrollEpoch;
+            snapScrollCount = this.totalFullScrollUpCount;
             curX = this.cursorX;
             curY = this.cursorY;
             drawCur = this.renderCursor && this.cursorVisible;
-            snapScroll = this.pendingFullScrollUp;
 
-            boolean sameGeometry = !forceFull && (t4LastTarget == target)
-                && (t4LastWidth == w)
-                && (t4LastHeight == h)
-                && (t4LastBufResGen == bufResGen)
-                && (t4LastGridGen == snapGen);
-
-            // Fast-scroll only when the entire screen fits cleanly in the target text rows and
-            // scroll delta is strictly inside (0, min(h, target.getTextRows())).
-            int effectiveRows = Math.min(h, target.getTextRows());
-            canFastScroll = sameGeometry && snapScroll > 0 && snapScroll < effectiveRows && h <= target.getTextRows();
-            boolean needFull = !sameGeometry || (snapScroll > 0 && !canFastScroll);
-            needClearMargins = !sameGeometry;
-
-            boolean cursorMoved = (drawCur != t4PrevCursorVisible)
-                || (drawCur && (curX != t4PrevCursorX || curY != t4PrevCursorY));
-
-            int shiftedPrevCurY = (canFastScroll && t4PrevCursorVisible) ? (t4PrevCursorY - snapScroll) : -1;
+            for (int i = 0; i < count; i++) {
+                T4TargetState st = states[i];
+                boolean targetForce = forceFullAll || (forceFullPerTarget != null && i < forceFullPerTarget.length
+                    && forceFullPerTarget[i]);
+                boolean sameGeometry = !targetForce && (st.lastWidth == w)
+                    && (st.lastHeight == h)
+                    && (st.lastBufResGen == bufResGens[i])
+                    && (st.lastGridGen == snapGen);
+                int effRows = Math.min(h, targetTextRows[i]);
+                effectiveRows[i] = effRows;
+                boolean scrollEpochChanged = (st.lastScrollEpoch != snapScrollEpoch);
+                long rawScrollDelta = (!scrollEpochChanged) ? (snapScrollCount - st.lastScrollCount) : -1L;
+                int deltaScroll = 0;
+                if (sameGeometry && !scrollEpochChanged && rawScrollDelta > 0L && rawScrollDelta < effRows
+                    && h <= targetTextRows[i]) {
+                    deltaScroll = (int) rawScrollDelta;
+                }
+                targetScrollDelta[i] = deltaScroll;
+                boolean fastScroll = (deltaScroll > 0);
+                boolean scrollOverflow = (!scrollEpochChanged && rawScrollDelta > 0L && !fastScroll);
+                canFastScroll[i] = fastScroll;
+                needFull[i] = !sameGeometry || scrollEpochChanged || scrollOverflow;
+                needClearMargins[i] = !sameGeometry;
+                cursorMoved[i] = (drawCur != st.prevCursorVisible)
+                    || (drawCur && (curX != st.prevCursorX || curY != st.prevCursorY));
+                shiftedPrevCurY[i] = (fastScroll && st.prevCursorVisible) ? (st.prevCursorY - deltaScroll) : -1;
+                if (fastScroll || needFull[i]) {
+                    anyTargetNeedsWork = true;
+                }
+            }
 
             ensureSnapshotCapacity(w, h);
             for (int y = 0; y < h; y++) {
-                boolean scrolledInRow = canFastScroll && (y >= effectiveRows - snapScroll);
-                boolean cursorRow = (cursorMoved && (y == curY || y == t4PrevCursorY))
-                    || (canFastScroll && (y == curY || y == shiftedPrevCurY));
-                boolean paintRow = needFull || scrolledInRow || dirtyRows[y] || cursorRow;
-                snapDirtyRows[y] = paintRow;
-                if (paintRow) {
+                boolean baseDirty = dirtyRows[y];
+                snapBaseDirtyRows[y] = baseDirty;
+                boolean rowNeeded = baseDirty;
+                if (!rowNeeded) {
+                    for (int i = 0; i < count; i++) {
+                        boolean scrolledInRow = canFastScroll[i] && (y >= effectiveRows[i] - targetScrollDelta[i]);
+                        boolean cursorRow = (cursorMoved[i] && (y == curY || y == states[i].prevCursorY))
+                            || (canFastScroll[i] && (y == curY || y == shiftedPrevCurY[i]));
+                        if (needFull[i] || scrolledInRow || cursorRow) {
+                            rowNeeded = true;
+                            break;
+                        }
+                    }
+                }
+                if (rowNeeded) {
                     System.arraycopy(cells[y], 0, snapCells[y], 0, w);
                     System.arraycopy(fgColors[y], 0, snapFgColors[y], 0, w);
                     System.arraycopy(bgColors[y], 0, snapBgColors[y], 0, w);
-                    anyRowToPaint = true;
+                    anyTargetNeedsWork = true;
                 }
                 if (consumeDirty) {
                     dirtyRows[y] = false;
@@ -2597,70 +2777,96 @@ public final class OcConsoleBridge {
             }
         }
 
-        if (!anyRowToPaint && !canFastScroll) {
-            if (outDirtyBand2 != null && outDirtyBand2.length >= 2) {
-                outDirtyBand2[0] = -1;
-                outDirtyBand2[1] = -1;
+        boolean renderedAny = false;
+        for (int i = 0; i < count; i++) {
+            ScreenT4Buffer target = targets[i];
+            ScreenT4DirectSwapchain direct = (directs != null && i < directs.length) ? directs[i] : null;
+            T4TargetState st = states[i];
+
+            boolean targetAnyRow = false;
+            if (anyTargetNeedsWork) {
+                for (int y = 0; y < h; y++) {
+                    boolean scrolledInRow = canFastScroll[i] && (y >= effectiveRows[i] - targetScrollDelta[i]);
+                    boolean cursorRow = (cursorMoved[i] && (y == curY || y == st.prevCursorY))
+                        || (canFastScroll[i] && (y == curY || y == shiftedPrevCurY[i]));
+                    boolean paintRow = needFull[i] || scrolledInRow || snapBaseDirtyRows[y] || cursorRow;
+                    snapDirtyRows[y] = paintRow;
+                    if (paintRow) {
+                        targetAnyRow = true;
+                    }
+                }
             }
-            return false;
+
+            if (!targetAnyRow && !canFastScroll[i]) {
+                if (direct != null && !direct.isActive()) {
+                    target.publishToDirectSwapchain(direct, 0, target.getHeight() - 1);
+                }
+                continue;
+            }
+
+            int effCols = Math.min(w, targetTextCols[i]);
+            int effRows = effectiveRows[i];
+            int minDirtyY = Integer.MAX_VALUE;
+            int maxDirtyY = -1;
+
+            if (canFastScroll[i]) {
+                if (target.shiftTextPixelsUp(targetScrollDelta[i], DEFAULT_BG)) {
+                    minDirtyY = 0;
+                    maxDirtyY = Math.max(0, effRows * 16 - 1);
+                }
+            }
+
+            target.renderTextCellsBatch(
+                snapCells,
+                snapFgColors,
+                snapBgColors,
+                snapDirtyRows,
+                effCols,
+                effRows,
+                drawCur,
+                curX,
+                curY,
+                needClearMargins[i],
+                DEFAULT_BG,
+                t4BatchBandScratch);
+            if (t4BatchBandScratch[0] >= 0 && t4BatchBandScratch[1] >= t4BatchBandScratch[0]) {
+                if (t4BatchBandScratch[0] < minDirtyY) {
+                    minDirtyY = t4BatchBandScratch[0];
+                }
+                if (t4BatchBandScratch[1] > maxDirtyY) {
+                    maxDirtyY = t4BatchBandScratch[1];
+                }
+            }
+            for (int y = 0; y < h; y++) {
+                snapDirtyRows[y] = false;
+            }
+
+            st.lastWidth = w;
+            st.lastHeight = h;
+            st.lastBufResGen = bufResGens[i];
+            st.lastGridGen = snapGen;
+            st.lastScrollEpoch = snapScrollEpoch;
+            st.lastScrollCount = snapScrollCount;
+            st.prevCursorX = curX;
+            st.prevCursorY = curY;
+            st.prevCursorVisible = drawCur;
+            renderedAny = true;
+
+            if (direct != null) {
+                int pubMinY;
+                int pubMaxY;
+                if (minDirtyY <= maxDirtyY) {
+                    pubMinY = minDirtyY;
+                    pubMaxY = maxDirtyY;
+                } else {
+                    pubMinY = 0;
+                    pubMaxY = target.getHeight() - 1;
+                }
+                target.publishToDirectSwapchain(direct, pubMinY, pubMaxY);
+            }
         }
 
-        int effCols = Math.min(w, target.getTextColumns());
-        int effRows = Math.min(h, target.getTextRows());
-        int minDirtyY = Integer.MAX_VALUE;
-        int maxDirtyY = -1;
-
-        if (canFastScroll) {
-            if (target.shiftTextPixelsUp(snapScroll, DEFAULT_BG)) {
-                minDirtyY = 0;
-                maxDirtyY = Math.max(0, effRows * 16 - 1);
-            }
-        }
-
-        target.renderTextCellsBatch(
-            snapCells,
-            snapFgColors,
-            snapBgColors,
-            snapDirtyRows,
-            effCols,
-            effRows,
-            drawCur,
-            curX,
-            curY,
-            needClearMargins,
-            DEFAULT_BG,
-            t4BatchBandScratch);
-        if (t4BatchBandScratch[0] >= 0 && t4BatchBandScratch[1] >= t4BatchBandScratch[0]) {
-            if (t4BatchBandScratch[0] < minDirtyY) {
-                minDirtyY = t4BatchBandScratch[0];
-            }
-            if (t4BatchBandScratch[1] > maxDirtyY) {
-                maxDirtyY = t4BatchBandScratch[1];
-            }
-        }
-        for (int y = 0; y < effRows; y++) {
-            snapDirtyRows[y] = false;
-        }
-
-        if (outDirtyBand2 != null && outDirtyBand2.length >= 2) {
-            if (minDirtyY <= maxDirtyY) {
-                outDirtyBand2[0] = minDirtyY;
-                outDirtyBand2[1] = maxDirtyY;
-            } else {
-                outDirtyBand2[0] = -1;
-                outDirtyBand2[1] = -1;
-            }
-        }
-
-        t4LastTarget = target;
-        t4LastWidth = w;
-        t4LastHeight = h;
-        t4LastBufResGen = bufResGen;
-        t4LastGridGen = snapGen;
-        t4PrevCursorX = curX;
-        t4PrevCursorY = curY;
-        t4PrevCursorVisible = drawCur;
-        return true;
+        return renderedAny;
     }
 
     /**

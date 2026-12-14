@@ -7,7 +7,6 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.IntBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -72,9 +71,10 @@ import cpw.mods.fml.relauncher.SideOnly;
  * {@code AL_ROLLOFF_FACTOR = 0.0f} with smooth {@code (1 - t)^2} Java distance attenuation.</li>
  * <li><b>Headphones / Headset:</b> Full {@code AL_FORMAT_STEREO16},
  * {@code AL_SOURCE_RELATIVE = AL_TRUE}, {@code AL_POSITION = (0, 0, 0)}.</li>
- * <li><b>Source Pool Cap:</b> Dedicated 8 ms daemon pump thread, 16 queued 20 ms buffers per
- * stream, capped at 12 total OpenAL sources (slot 0 reserved for Headphones, up to 11 nearest
- * Speakers) so Paulscode never starves.</li>
+ * <li><b>Source Pool Cap:</b> Dedicated 8 ms daemon pump thread, 24 queued 20 ms buffers per
+ * stream (480 ms pool) with re-prebuffering on underrun, smooth micro-pitch drift tracking, and
+ * capped at 12 total OpenAL sources (slot 0 reserved for Headphones, up to 11 nearest Speakers) so
+ * Paulscode never starves.</li>
  * </ul>
  */
 @SideOnly(Side.CLIENT)
@@ -82,16 +82,14 @@ public final class AudioClientEngine {
 
     public static final int MAX_OPENAL_SOURCES = 12;
     public static final int MAX_SPEAKER_SOURCES = MAX_OPENAL_SOURCES - 1; // 11 (slot 0 reserved for Headphones)
-    public static final int BUFFERS_PER_STREAM = 16;
-    public static final int FRAME_SAMPLES = AudioHostChannel.PACKET_FRAME_SAMPLES; // 960 (20 ms @ 48 kHz)
+    public static final int BUFFERS_PER_STREAM = AudioPlaybackBufferController.BUFFERS_PER_STREAM; // 24 (480 ms)
+    public static final int FRAME_SAMPLES = AudioPlaybackBufferController.FRAME_SAMPLES; // 960 (20 ms @ 48 kHz)
     public static final float SPEAKER_REF_DIST = 2.0f;
 
     private static final long PUMP_INTERVAL_NANOS = 8_000_000L; // 8 ms
-    private static final long STREAM_IDLE_TIMEOUT_NANOS = 750_000_000L; // 750 ms
+    private static final long STREAM_IDLE_TIMEOUT_NANOS = 1_250_000_000L; // 1.25 s (> 1.0 s host idle timeout)
     private static final long DRAIN_TIMEOUT_NANOS = 600_000_000L; // 600 ms bounded tail drain
-    private static final int PREBUFFER_FRAMES_LOCAL = 2; // 40 ms
-    private static final int PREBUFFER_FRAMES_REMOTE = 3; // 60 ms
-    private static final int MAX_QUEUED_BUFFERS = 10; // 200 ms adaptive overrun cap
+    private static final int MAX_QUEUED_BUFFERS = AudioPlaybackBufferController.MAX_QUEUED_BUFFERS; // 16 (320 ms)
 
     /** Safe non-zero context handle fallback when AL.isCreated() is true but native pointer cannot be inspected. */
     public static final long CONTEXT_HANDLE_FALLBACK = 1L;
@@ -396,14 +394,15 @@ public final class AudioClientEngine {
         }
 
         if (isSilenceEnd) {
-            // Graceful DTX / end-of-playback: mark stream draining so queued tail frames finish playing cleanly!
+            // Graceful DTX / end-of-playback: mark stream draining and sync lastSeq so resuming
+            // within the 600 ms drain window never injects a spurious PLC/silence frame!
             long nowNanos = System.nanoTime();
             if (isHeadphones) {
-                markStreamsDrainingMatching(hostUuid, true, nowNanos);
+                markStreamsDrainingMatching(hostUuid, true, nowNanos, pkt.epoch, pkt.seq);
             } else {
                 ClientStream existing = STREAMS.get(key);
                 if (existing != null) {
-                    existing.markDraining(nowNanos);
+                    existing.markDraining(nowNanos, pkt.epoch, pkt.seq);
                 }
             }
             return;
@@ -444,29 +443,47 @@ public final class AudioClientEngine {
     }
 
     private static void stopAllStreamsLocked(boolean safeDeleteOpenAl) {
-        Object threadSync = getPaulscodeThreadSync();
-        if (threadSync != null) {
-            synchronized (threadSync) {
-                stopAllStreamsUnderAlLocks(safeDeleteOpenAl);
-            }
-        } else {
-            stopAllStreamsUnderAlLocks(safeDeleteOpenAl);
-        }
-    }
-
-    private static void stopAllStreamsUnderAlLocks(boolean safeDeleteOpenAl) {
-        long curCtxHandle = safeDeleteOpenAl ? probeCurrentOpenAlContextHandleLocked() : 0L;
-        boolean alOk = (curCtxHandle != 0L);
-        int reloadEpoch = CONTEXT_RELOAD_EPOCH.get();
+        List<ClientStream> toDispose = new ArrayList<ClientStream>();
         ClientStream queued;
         while ((queued = DISPOSE_QUEUE.poll()) != null) {
-            queued.dispose(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, queued));
+            toDispose.add(queued);
         }
         for (Iterator<Map.Entry<String, ClientStream>> it = STREAMS.entrySet().iterator(); it.hasNext();) {
             Map.Entry<String, ClientStream> entry = it.next();
             it.remove();
-            ClientStream s = entry.getValue();
-            s.dispose(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, s));
+            toDispose.add(entry.getValue());
+        }
+        if (toDispose.isEmpty()) {
+            return;
+        }
+        if (safeDeleteOpenAl) {
+            Object threadSync = getPaulscodeThreadSync();
+            if (threadSync != null) {
+                synchronized (threadSync) {
+                    disposeOpenAlHandlesUnderThreadSync(toDispose);
+                }
+            } else {
+                disposeOpenAlHandlesUnderThreadSync(toDispose);
+            }
+        } else {
+            for (int i = 0; i < toDispose.size(); i++) {
+                toDispose.get(i)
+                    .disposeOpenAlOnly(false);
+            }
+        }
+        for (int i = 0; i < toDispose.size(); i++) {
+            toDispose.get(i)
+                .disposeNonOpenAl();
+        }
+    }
+
+    private static void disposeOpenAlHandlesUnderThreadSync(List<ClientStream> toDispose) {
+        long curCtxHandle = probeCurrentOpenAlContextHandleLocked();
+        boolean alOk = (curCtxHandle != 0L);
+        int reloadEpoch = CONTEXT_RELOAD_EPOCH.get();
+        for (int i = 0; i < toDispose.size(); i++) {
+            ClientStream s = toDispose.get(i);
+            s.disposeOpenAlOnly(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, s));
         }
     }
 
@@ -503,6 +520,24 @@ public final class AudioClientEngine {
         stopAllStreams(false);
     }
 
+    /** Test helper: returns number of PLC / silence concealment frames injected on the identified stream. */
+    public static long getStreamPlcFramesForTest(UUID hostUuid, byte mode, int spkX, int spkY, int spkZ) {
+        if (hostUuid == null) {
+            return 0L;
+        }
+        ClientStream s = STREAMS.get(buildStreamKey(hostUuid, mode, (byte) 0, spkX, spkY, spkZ));
+        return (s != null) ? s.getPlcFramesInjected() : 0L;
+    }
+
+    /** Test helper: returns number of PCM frames currently buffered in the identified stream's ring queue. */
+    public static int getStreamBufferedFramesForTest(UUID hostUuid, byte mode, int spkX, int spkY, int spkZ) {
+        if (hostUuid == null) {
+            return 0;
+        }
+        ClientStream s = STREAMS.get(buildStreamKey(hostUuid, mode, (byte) 0, spkX, spkY, spkZ));
+        return (s != null) ? s.pcmQueue.availableFrames() : 0;
+    }
+
     private static boolean isSafeToDeleteAl(boolean alOk, long curCtxHandle, int reloadEpoch, ClientStream s) {
         return alOk && s != null
             && isSameContextHandle(s.boundContextHandle, s.boundReloadEpoch, curCtxHandle, reloadEpoch);
@@ -520,10 +555,11 @@ public final class AudioClientEngine {
         }
     }
 
-    private static void markStreamsDrainingMatching(UUID hostUuid, boolean headphoneMode, long nowNanos) {
+    private static void markStreamsDrainingMatching(UUID hostUuid, boolean headphoneMode, long nowNanos, int epoch,
+        int seq) {
         for (ClientStream s : STREAMS.values()) {
             if (s.headphoneMode == headphoneMode && hostUuid.equals(s.hostUuid)) {
-                s.markDraining(nowNanos);
+                s.markDraining(nowNanos, epoch, seq);
             }
         }
     }
@@ -575,29 +611,13 @@ public final class AudioClientEngine {
             heldActiveHost = ItemHeadphones.getBoundNodeUuid(activeHp);
         }
 
-        Object threadSync = getPaulscodeThreadSync();
-        if (threadSync != null) {
-            synchronized (threadSync) {
-                pumpAllStreamsUnderAlLocks(mc, player, heldActiveHost, maxHpRange);
-            }
-        } else {
-            pumpAllStreamsUnderAlLocks(mc, player, heldActiveHost, maxHpRange);
-        }
-    }
-
-    private static void pumpAllStreamsUnderAlLocks(Minecraft mc, EntityPlayer player, UUID heldActiveHost,
-        double maxHpRange) {
-        long curCtxHandle = probeCurrentOpenAlContextHandleLocked();
-        boolean alOk = (curCtxHandle != 0L);
-        int reloadEpoch = CONTEXT_RELOAD_EPOCH.get();
-
-        // Reclaim OpenAL sources/buffers and native Opus decoders for streams removed by HARD_STOP / close
-        ClientStream toDispose;
-        while ((toDispose = DISPOSE_QUEUE.poll()) != null) {
-            toDispose.dispose(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, toDispose));
-        }
-        if (STREAMS.isEmpty()) {
-            return;
+        // Phase 1 (OUTSIDE Paulscode THREAD_SYNC): prune expired streams, sort nearest speakers,
+        // drain zero-copy AudioLocalBridge downlinks, and compute MC volume levels so Paulscode
+        // .ogg loading or background music streaming never stalls ring draining or PCM buffering!
+        List<ClientStream> toDispose = new ArrayList<ClientStream>();
+        ClientStream queuedDispose;
+        while ((queuedDispose = DISPOSE_QUEUE.poll()) != null) {
+            toDispose.add(queuedDispose);
         }
 
         long nowNanos = System.nanoTime();
@@ -605,9 +625,10 @@ public final class AudioClientEngine {
         double py = player.posY + player.getEyeHeight();
         double pz = player.posZ;
 
-        // Gather live streams, prune timed-out/closed/unheld streams
         ClientStream activeHeadphone = null;
         List<ClientStream> activeSpeakers = new ArrayList<ClientStream>();
+        List<ClientStream> toStopAlOnly = new ArrayList<ClientStream>();
+
         for (Iterator<Map.Entry<String, ClientStream>> it = STREAMS.entrySet().iterator(); it.hasNext();) {
             ClientStream s = it.next()
                 .getValue();
@@ -629,7 +650,7 @@ public final class AudioClientEngine {
             }
             if (expired) {
                 it.remove();
-                s.dispose(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, s));
+                toDispose.add(s);
                 continue;
             }
             if (s.headphoneMode) {
@@ -637,12 +658,12 @@ public final class AudioClientEngine {
                     activeHeadphone = s;
                 } else {
                     it.remove();
-                    s.dispose(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, s));
+                    toDispose.add(s);
                 }
             } else {
                 // Anti-double-echo on client too if headphone stream is active for the same host
                 if (heldActiveHost != null && heldActiveHost.equals(s.hostUuid)) {
-                    s.dropStaleOpenAlIdsAndStop(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, s));
+                    toStopAlOnly.add(s);
                     continue;
                 }
                 if (s.portableSelf) {
@@ -667,17 +688,15 @@ public final class AudioClientEngine {
                 }
             });
             for (int i = MAX_SPEAKER_SOURCES; i < activeSpeakers.size(); i++) {
-                ClientStream evicted = activeSpeakers.get(i);
-                evicted.dropStaleOpenAlIdsAndStop(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, evicted));
+                toStopAlOnly.add(activeSpeakers.get(i));
             }
             activeSpeakers = activeSpeakers.subList(0, MAX_SPEAKER_SOURCES);
         }
 
-        // Singleplayer zero-copy AudioLocalBridge drain-once fan-out per hostUuid so multiple
-        // speakers on the same Sound Card never starve each other from the shared SPSC downlink ring!
+        // Singleplayer zero-copy AudioLocalBridge drain-once fan-out per hostUuid completely OUTSIDE THREAD_SYNC!
         fanOutLocalDirectDownlinks(activeHeadphone, activeSpeakers, nowNanos);
 
-        if (!alOk) {
+        if (toDispose.isEmpty() && toStopAlOnly.isEmpty() && activeHeadphone == null && activeSpeakers.isEmpty()) {
             return;
         }
 
@@ -686,12 +705,74 @@ public final class AudioClientEngine {
         float blockVol = safeSoundLevel(mc, SoundCategory.BLOCKS);
         float mediaVol = safeSoundLevel(mc, SoundCategory.RECORDS);
 
+        // Phase 2 (MINIMAL Paulscode THREAD_SYNC critical section): strictly OpenAL context probe,
+        // handle deletion, and per-stream OpenAL queue/upload/play calls (preserves F3+S safety).
+        List<ClientStream> finishedDrain;
+        Object threadSync = getPaulscodeThreadSync();
+        if (threadSync != null) {
+            synchronized (threadSync) {
+                finishedDrain = pumpOpenAlCriticalSectionLocked(
+                    toDispose,
+                    toStopAlOnly,
+                    activeHeadphone,
+                    activeSpeakers,
+                    masterVol,
+                    blockVol,
+                    mediaVol);
+            }
+        } else {
+            finishedDrain = pumpOpenAlCriticalSectionLocked(
+                toDispose,
+                toStopAlOnly,
+                activeHeadphone,
+                activeSpeakers,
+                masterVol,
+                blockVol,
+                mediaVol);
+        }
+
+        // Phase 3 (OUTSIDE THREAD_SYNC): release ring buffers & native Opus decoders without holding THREAD_SYNC
+        for (int i = 0; i < toDispose.size(); i++) {
+            toDispose.get(i)
+                .disposeNonOpenAl();
+        }
+        if (finishedDrain != null) {
+            for (int i = 0; i < finishedDrain.size(); i++) {
+                finishedDrain.get(i)
+                    .disposeNonOpenAl();
+            }
+        }
+    }
+
+    private static List<ClientStream> pumpOpenAlCriticalSectionLocked(List<ClientStream> toDispose,
+        List<ClientStream> toStopAlOnly, ClientStream activeHeadphone, List<ClientStream> activeSpeakers,
+        float masterVol, float blockVol, float mediaVol) {
+        long curCtxHandle = probeCurrentOpenAlContextHandleLocked();
+        boolean alOk = (curCtxHandle != 0L);
+        int reloadEpoch = CONTEXT_RELOAD_EPOCH.get();
+
+        // Reclaim OpenAL sources/buffers for streams removed by HARD_STOP / expiration
+        for (int i = 0; i < toDispose.size(); i++) {
+            ClientStream s = toDispose.get(i);
+            s.disposeOpenAlOnly(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, s));
+        }
+        for (int i = 0; i < toStopAlOnly.size(); i++) {
+            ClientStream s = toStopAlOnly.get(i);
+            s.dropStaleOpenAlIdsAndStop(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, s));
+        }
+        if (!alOk) {
+            return null;
+        }
+
+        List<ClientStream> finishedDrain = null;
         if (activeHeadphone != null) {
             float gain = (masterVol <= 0.0f) ? 0.0f : clamp01(mediaVol * activeHeadphone.volume);
             boolean drainDone = activeHeadphone.pumpOpenAl(curCtxHandle, reloadEpoch, gain, 0.0f, 0.0f, 0.0f);
             if (drainDone && activeHeadphone.tryCompleteDrain()) {
                 STREAMS.remove(activeHeadphone.key, activeHeadphone);
-                activeHeadphone.dispose(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, activeHeadphone));
+                activeHeadphone.disposeOpenAlOnly(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, activeHeadphone));
+                finishedDrain = new ArrayList<ClientStream>(2);
+                finishedDrain.add(activeHeadphone);
             }
         }
         for (int i = 0; i < activeSpeakers.size(); i++) {
@@ -702,9 +783,14 @@ public final class AudioClientEngine {
                 spk.spkZ + 0.5f);
             if (drainDone && spk.tryCompleteDrain()) {
                 STREAMS.remove(spk.key, spk);
-                spk.dispose(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, spk));
+                spk.disposeOpenAlOnly(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, spk));
+                if (finishedDrain == null) {
+                    finishedDrain = new ArrayList<ClientStream>(2);
+                }
+                finishedDrain.add(spk);
             }
         }
+        return finishedDrain;
     }
 
     private static void fanOutLocalDirectDownlinks(ClientStream activeHeadphone, List<ClientStream> activeSpeakers,
@@ -750,7 +836,7 @@ public final class AudioClientEngine {
                     allDraining = false;
                 }
             }
-            int maxChunks = anyDraining ? 8 : 4;
+            int maxChunks = anyDraining ? 12 : 8;
             int drained = 0;
             while (drained < maxChunks && direct.availableFrames() >= FRAME_SAMPLES) {
                 int got = direct.readFrames(stereoScratch, 0, FRAME_SAMPLES);
@@ -825,17 +911,23 @@ public final class AudioClientEngine {
         private int opusDecChannels;
         private int lastEpoch = -1;
         private int lastSeq = -1;
+        private long plcFramesInjected;
+        // Strictly Netty-thread decode scratch buffers (guarded by decodeLock)
         private final short[] decScratch = new short[FRAME_SAMPLES * 2];
-        private final short[] monoScratch = new short[FRAME_SAMPLES];
+        private final short[] decodeMonoScratch = new short[FRAME_SAMPLES];
+        private final short[] decodeStereoScratch = new short[FRAME_SAMPLES * 2];
+        // Strictly pump-thread scratch buffers (never touched by Netty thread)
+        private final short[] pumpMonoScratch = new short[FRAME_SAMPLES];
         private final short[] localReadScratch = new short[FRAME_SAMPLES * 2];
 
-        // OpenAL resources (owned strictly by pump thread)
+        // OpenAL resources & playback controller (owned strictly by pump thread)
+        private final AudioPlaybackBufferController playbackController;
         private long boundContextHandle;
         private int boundReloadEpoch = -1;
         private int alSource;
         private int[] alBuffers;
         private final List<Integer> freeBuffers = new ArrayList<Integer>(BUFFERS_PER_STREAM);
-        private boolean startedPlaying;
+        private float lastAppliedPitch = 1.0f;
         private final ByteBuffer uploadBuf;
         private final IntBuffer singleIntBuf = allocateDirectIntBuffer(1);
 
@@ -849,12 +941,13 @@ public final class AudioClientEngine {
             this.spkY = spkY;
             this.spkZ = spkZ;
             this.outChannels = headphoneMode ? 2 : 1;
+            this.playbackController = new AudioPlaybackBufferController(this.outChannels);
             this.pcmQueue = new AudioDirectRingBuffer(
-                8192,
+                AudioDirectRingBuffer.DEFAULT_CAPACITY_FRAMES,
                 this.outChannels,
                 AudioDirectRingBuffer.OverrunPolicy.DROP_OLDEST);
             this.uploadBuf = ByteBuffer.allocateDirect(FRAME_SAMPLES * this.outChannels * 2)
-                .order(ByteOrder.LITTLE_ENDIAN);
+                .order(ByteOrder.nativeOrder());
         }
 
         void markForClose() {
@@ -862,11 +955,27 @@ public final class AudioClientEngine {
             this.draining = false;
         }
 
-        void markDraining(long nowNanos) {
+        long getPlcFramesInjected() {
             synchronized (decodeLock) {
-                if (!this.closed && !this.draining) {
-                    this.drainStartNanos = nowNanos;
-                    this.draining = true;
+                return plcFramesInjected;
+            }
+        }
+
+        void markDraining(long nowNanos, int epoch, int seq) {
+            synchronized (decodeLock) {
+                if (!this.closed) {
+                    // Sync lastSeq with the SILENCE_END packet's sequence number so resuming audio
+                    // within the 600 ms drain window never misinterprets the gap as packet loss.
+                    if (epoch == this.lastEpoch && seq > this.lastSeq) {
+                        this.lastSeq = seq;
+                    } else if (this.lastEpoch < 0) {
+                        this.lastEpoch = epoch;
+                        this.lastSeq = seq;
+                    }
+                    if (!this.draining) {
+                        this.drainStartNanos = nowNanos;
+                        this.draining = true;
+                    }
                 }
             }
         }
@@ -917,10 +1026,12 @@ public final class AudioClientEngine {
                             int got = NativeAudioBridge.decodePlc(opusDecHandle, decScratch, 0, FRAME_SAMPLES);
                             if (got > 0) {
                                 pushDecodedPcmLocked(decScratch, got, opusDecChannels);
+                                plcFramesInjected++;
                             }
                         } else {
                             ImaAdpcmCodec.decodeSilence(decScratch, 0, FRAME_SAMPLES, pktChannels);
                             pushDecodedPcmLocked(decScratch, FRAME_SAMPLES, pktChannels);
+                            plcFramesInjected++;
                         }
                     }
                 }
@@ -973,17 +1084,16 @@ public final class AudioClientEngine {
                 pcmQueue.writeFrames(pcm, 0, frames);
             } else if (srcChannels == 2 && outChannels == 1) {
                 for (int i = 0; i < frames; i++) {
-                    monoScratch[i] = (short) ((pcm[i * 2] + pcm[i * 2 + 1]) >> 1);
+                    decodeMonoScratch[i] = (short) ((pcm[i * 2] + pcm[i * 2 + 1]) >> 1);
                 }
-                pcmQueue.writeFrames(monoScratch, 0, frames);
+                pcmQueue.writeFrames(decodeMonoScratch, 0, frames);
             } else {
-                // 1 -> 2 upmix
-                short[] stereo = new short[frames * 2];
+                // 1 -> 2 upmix using dedicated Netty decode scratch
                 for (int i = 0; i < frames; i++) {
-                    stereo[i * 2] = pcm[i];
-                    stereo[i * 2 + 1] = pcm[i];
+                    decodeStereoScratch[i * 2] = pcm[i];
+                    decodeStereoScratch[i * 2 + 1] = pcm[i];
                 }
-                pcmQueue.writeFrames(stereo, 0, frames);
+                pcmQueue.writeFrames(decodeStereoScratch, 0, frames);
             }
         }
 
@@ -993,7 +1103,8 @@ public final class AudioClientEngine {
             alSource = 0;
             alBuffers = null;
             freeBuffers.clear();
-            startedPlaying = false;
+            playbackController.reset();
+            lastAppliedPitch = 1.0f;
         }
 
         void dropStaleOpenAlIdsAndStop(boolean safeDelete) {
@@ -1013,10 +1124,15 @@ public final class AudioClientEngine {
             dropStaleOpenAlIdsWithoutDelete();
         }
 
-        void dispose(boolean safeDeleteOpenAl) {
+        void disposeOpenAlOnly(boolean safeDeleteOpenAl) {
             closed = true;
             draining = false;
             dropStaleOpenAlIdsAndStop(safeDeleteOpenAl);
+        }
+
+        void disposeNonOpenAl() {
+            closed = true;
+            draining = false;
             pcmQueue.deactivate();
             synchronized (decodeLock) {
                 if (opusDecHandle != 0L) {
@@ -1034,9 +1150,9 @@ public final class AudioClientEngine {
                 pcmQueue.writeFrames(stereoPcm, 0, frames);
             } else {
                 for (int i = 0; i < frames; i++) {
-                    monoScratch[i] = (short) ((stereoPcm[i * 2] + stereoPcm[i * 2 + 1]) >> 1);
+                    pumpMonoScratch[i] = (short) ((stereoPcm[i * 2] + stereoPcm[i * 2 + 1]) >> 1);
                 }
-                pcmQueue.writeFrames(monoScratch, 0, frames);
+                pcmQueue.writeFrames(pumpMonoScratch, 0, frames);
             }
             lastActivityNanos = nowNanos;
         }
@@ -1067,7 +1183,7 @@ public final class AudioClientEngine {
                 return true;
             }
 
-            // 2. Lazily create OpenAL source + 16 buffers on current context
+            // 2. Lazily create OpenAL source + 24 buffers on current context
             if (alSource == 0) {
                 clearStaleAlErrors();
                 int src = AL10.alGenSources();
@@ -1101,7 +1217,8 @@ public final class AudioClientEngine {
                 }
                 boundContextHandle = curCtxHandle;
                 boundReloadEpoch = reloadEpoch;
-                startedPlaying = false;
+                playbackController.reset();
+                lastAppliedPitch = 1.0f;
 
                 boolean relativeToListener = headphoneMode || portableSelf;
                 AL10.alSourcef(alSource, AL10.AL_PITCH, 1.0f);
@@ -1118,10 +1235,11 @@ public final class AudioClientEngine {
                 AL10.alSource3f(alSource, AL10.AL_POSITION, x, y, z);
             }
 
-            // 5. Reclaim processed OpenAL buffers
+            // 5. Reclaim processed OpenAL buffers (defensively zeroing singleIntBuf before each unqueue)
             int processed = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED);
             while (processed > 0) {
                 singleIntBuf.clear();
+                singleIntBuf.put(0, 0);
                 AL10.alSourceUnqueueBuffers(alSource, singleIntBuf);
                 int id = singleIntBuf.get(0);
                 if (id != 0) {
@@ -1130,47 +1248,45 @@ public final class AudioClientEngine {
                 processed--;
             }
 
-            // 6. Adaptive overrun drop if > 200 ms queued (skip while draining so tail is preserved)
+            // 5b. Detect underrun BEFORE uploading fresh buffers so active AL_STOPPED transitions
+            //     reset startedPlaying=false, arm a 3 ms cosine fade-in, and re-prebuffer cleanly!
             int queued = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED);
-            if (!draining && queued >= MAX_QUEUED_BUFFERS && pcmQueue.availableFrames() > FRAME_SAMPLES * 4) {
-                pcmQueue.clear();
-            }
+            int state = AL10.alGetSourcei(alSource, AL10.AL_SOURCE_STATE);
+            playbackController.onSourceStateObserved(state == AL10.AL_PLAYING, draining, queued);
 
-            // 7. Queue fresh 20 ms buffers from pcmQueue
+            // 6. Extreme overrun protection (> 400 ms backlog) via smooth 5 ms overlap-add crossfade
+            //    instead of violent mid-waveform pcmQueue.clear()
+            playbackController.trimExtremeOverrunIfNeeded(pcmQueue, queued, localDirect, draining);
+
+            // 7. Queue fresh 20 ms buffers (and draining partial tail with 3 ms cosine fade-out)
             int alFormat = headphoneMode ? AL10.AL_FORMAT_STEREO16 : AL10.AL_FORMAT_MONO16;
-            short[] frameOut = headphoneMode ? localReadScratch : monoScratch;
-            while (!freeBuffers.isEmpty() && queued < MAX_QUEUED_BUFFERS
-                && pcmQueue.availableFrames() >= FRAME_SAMPLES) {
-                int got = pcmQueue.readFrames(frameOut, 0, FRAME_SAMPLES);
-                if (got <= 0) {
+            short[] frameOut = headphoneMode ? localReadScratch : pumpMonoScratch;
+            while (!freeBuffers.isEmpty() && queued < MAX_QUEUED_BUFFERS) {
+                int ready = playbackController.prepareNextBuffer(pcmQueue, frameOut, queued, draining);
+                if (ready <= 0) {
                     break;
                 }
-                uploadBufferToOpenAl(frameOut, got, alFormat);
+                uploadBufferToOpenAl(frameOut, ready, alFormat);
                 queued++;
             }
 
-            // 7b. When draining, upload any final < 960-frame partial tail zero-padded to FRAME_SAMPLES
-            if (draining && !freeBuffers.isEmpty() && queued < MAX_QUEUED_BUFFERS) {
-                int rem = pcmQueue.availableFrames();
-                if (rem > 0 && rem < FRAME_SAMPLES) {
-                    int got = pcmQueue.readFrames(frameOut, 0, rem);
-                    if (got > 0) {
-                        Arrays.fill(frameOut, got * outChannels, FRAME_SAMPLES * outChannels, (short) 0);
-                        uploadBufferToOpenAl(frameOut, FRAME_SAMPLES, alFormat);
-                        queued++;
-                    }
-                }
+            // 8. Start/re-prebuffer resume once target cushion reached (or immediately when draining)
+            if (playbackController.shouldStartOrResumePlayback(state == AL10.AL_PLAYING, draining, queued,
+                localDirect)) {
+                AL10.alSourcePlay(alSource);
+                state = AL10.AL_PLAYING;
             }
 
-            // 8. Start/resume playback once pre-buffer threshold reached (or immediately when draining with queued > 0)
-            int prebuf = localDirect ? PREBUFFER_FRAMES_LOCAL : PREBUFFER_FRAMES_REMOTE;
-            int state = AL10.alGetSourcei(alSource, AL10.AL_SOURCE_STATE);
-            if (state != AL10.AL_PLAYING) {
-                if (((startedPlaying || draining) && queued > 0) || queued >= prebuf) {
-                    AL10.alSourcePlay(alSource);
-                    startedPlaying = true;
-                    state = AL10.AL_PLAYING;
-                }
+            // 8b. Gentle micro-pitch rate matching [0.992f, 1.008f] to absorb ±200+ ppm clock drift
+            float pitch = playbackController.updateMicroPitch(
+                queued,
+                pcmQueue.availableFrames(),
+                localDirect,
+                draining,
+                state == AL10.AL_PLAYING);
+            if (Math.abs(pitch - lastAppliedPitch) >= 1.0e-4f) {
+                AL10.alSourcef(alSource, AL10.AL_PITCH, pitch);
+                lastAppliedPitch = pitch;
             }
 
             // 9. Graceful drain completes only once every frame is queued, played, and unqueued

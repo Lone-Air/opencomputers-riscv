@@ -46,7 +46,8 @@ public final class AudioServerManager {
 
     public static final int FRAME_SAMPLES = AudioHostChannel.PACKET_FRAME_SAMPLES; // 960
     public static final float SOFT_KNEE_THRESHOLD = 0.85f;
-    private static final int MAX_DRAIN_FRAMES_PER_TICK = 4; // up to 80 ms per 50 ms MC server tick
+    private static final int MAX_DRAIN_FRAMES_PER_TICK = 8; // up to 160 ms per 50 ms MC server tick
+    private static final int PARTIAL_TAIL_FADE_OUT_FRAMES = 96; // 2 ms @ 48 kHz anti-click ramp before zero-pad
     private static final int BATCH_FRAMES_PER_PACKET = 2; // 40 ms batched = 25 pkt/s
     private static final long RATE_WINDOW_NANOS = 1_000_000_000L;
 
@@ -1466,50 +1467,31 @@ public final class AudioServerManager {
             host.drainedFrameCounts[drained] = got;
             drained++;
         }
-        // Flush any final < 960-frame partial tail (zero-padded to FRAME_SAMPLES) once stream stops or times out
+        // Flush any final < 960-frame partial tail (smooth 2 ms cosine fade-out before zero-pad) once stream stops or times out
         if (drained < MAX_DRAIN_FRAMES_PER_TICK && ch.availablePlaybackFrames() > 0
             && ch.availablePlaybackFrames() < FRAME_SAMPLES
             && (!ch.isPlaybackActive() || ch.isPlaybackWriteTimedOut())) {
             int got = ch.readPlaybackFrames(host.drainedStereo[drained], 0, FRAME_SAMPLES);
             if (got > 0) {
+                applyPartialTailFadeOutStereo(host.drainedStereo[drained], got);
                 Arrays.fill(host.drainedStereo[drained], got * 2, FRAME_SAMPLES * 2, (short) 0);
                 host.drainedFrameCounts[drained] = got;
                 drained++;
             }
         }
 
-        // Attach zero-copy local downlink ring buffer whenever ANY local direct listener exists
-        // (even before playingNow flips true!), backfilling any pre-attach drained frames so 0 ms
-        // of startup audio is ever dropped.
+        // Attach zero-copy local downlink ring buffer atomically under playbackWriteLock whenever ANY
+        // local direct listener exists (even before playingNow flips true!), backfilling any
+        // pre-attach drained frames so 0 ms of startup audio is ever dropped in the gap.
         boolean hasLocalListeners = (localTargets != null && !localTargets.isEmpty());
         if (hasLocalListeners && !host.localDownlinkAttached) {
-            AudioDirectRingBuffer localRing = AudioLocalBridge
-                .getOrCreateDownlink(host.audioNodeUuid, AudioHostChannel.CANONICAL_CHANNELS);
-            if (localRing != null) {
-                localRing.clear();
-            }
-            if (playingNow && localRing != null && localRing.isActive()) {
-                for (int d = 0; d < drained; d++) {
-                    int nFrames = host.drainedFrameCounts[d];
-                    if (nFrames > 0) {
-                        localRing.writeFrames(host.drainedStereo[d], 0, nFrames);
-                    }
-                }
-                // If singleplayer-only (!anyRemote), also backfill any remaining pre-attach frames
-                // (including < 960-frame startup chunks) so literally 0 ms of startup audio is lost!
-                if (!anyRemote && ch.availablePlaybackFrames() > 0) {
-                    short[] remBuf = host.drainedStereo[0];
-                    int guard = 0;
-                    while (guard++ < 16 && ch.availablePlaybackFrames() > 0) {
-                        int got = ch.readPlaybackFrames(remBuf, 0, FRAME_SAMPLES);
-                        if (got <= 0) {
-                            break;
-                        }
-                        localRing.writeFrames(remBuf, 0, got);
-                    }
-                }
-            }
-            ch.attachLocalDownlink(host.audioNodeUuid);
+            ch.attachLocalDownlinkWithBackfill(
+                host.audioNodeUuid,
+                host.drainedStereo,
+                host.drainedFrameCounts,
+                drained,
+                playingNow,
+                !anyRemote);
             host.localDownlinkAttached = true;
         } else if (!hasLocalListeners && host.localDownlinkAttached) {
             ch.detachLocalDownlink(host.audioNodeUuid);
@@ -1762,6 +1744,24 @@ public final class AudioServerManager {
                             mnAdpcmBatch));
                 }
             }
+        }
+    }
+
+    /**
+     * Applies a smooth 2 ms (96-sample) half-cosine fade-out ramp to the end of a partial
+     * {@code < 960}-frame stereo tail right before zero-padding so stop/timeout flushes never click.
+     */
+    private static void applyPartialTailFadeOutStereo(short[] stereo, int validFrames) {
+        if (stereo == null || validFrames <= 0) {
+            return;
+        }
+        int fadeFrames = Math.min(PARTIAL_TAIL_FADE_OUT_FRAMES, validFrames);
+        int startFrame = validFrames - fadeFrames;
+        for (int i = 0; i < fadeFrames; i++) {
+            double gain = 0.5 * (1.0 + Math.cos(Math.PI * (double) (i + 1) / (double) fadeFrames));
+            int base = (startFrame + i) * 2;
+            stereo[base] = (short) Math.round(stereo[base] * gain);
+            stereo[base + 1] = (short) Math.round(stereo[base + 1] * gain);
         }
     }
 

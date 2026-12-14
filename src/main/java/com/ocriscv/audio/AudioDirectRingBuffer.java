@@ -6,7 +6,7 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Pure-Java, dedicated-server-safe lock-free Single-Producer Single-Consumer (SPSC) PCM ring buffer
  * backed by interleaved {@code short[]} samples with a power-of-two frame capacity (default
- * {@code 8192} stereo frames = ~170.7 ms at 48 kHz).
+ * {@code 16384} stereo frames = ~341.3 ms at 48 kHz).
  *
  * <p>
  * Uses monotonic {@link AtomicLong} {@code writePos} and {@code readPos} frame indices with
@@ -22,7 +22,7 @@ public final class AudioDirectRingBuffer {
         DROP_NEWEST
     }
 
-    public static final int DEFAULT_CAPACITY_FRAMES = 8192;
+    public static final int DEFAULT_CAPACITY_FRAMES = 16384;
     public static final int MIN_CAPACITY_FRAMES = 64;
     public static final int MAX_CAPACITY_FRAMES = 1 << 20;
 
@@ -178,7 +178,7 @@ public final class AudioDirectRingBuffer {
                 underrunCount.incrementAndGet();
                 return 0;
             }
-            int toRead = (int) Math.min((long) maxFrames, avail);
+            int toRead = (int) Math.min(Math.min((long) maxFrames, avail), (long) capacityFrames);
             int startIdx = (int) (r & (long) mask);
             int firstPart = Math.min(toRead, capacityFrames - startIdx);
             int secondPart = toRead - firstPart;

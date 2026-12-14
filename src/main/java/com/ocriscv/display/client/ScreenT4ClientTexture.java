@@ -46,6 +46,7 @@ public final class ScreenT4ClientTexture {
     private int texHeight;
     private int lastResGen = -1;
     private int lastDirectResGen = -1;
+    private long lastDirectFrameSeq = -1L;
     private ScreenT4DirectSwapchain lastDirectSwapchain;
     private boolean lastSyncedViaDirect;
     private boolean lastSyncedViaH264;
@@ -196,7 +197,9 @@ public final class ScreenT4ClientTexture {
     private boolean syncOnDefaultUnitFromDirect(ScreenT4DirectSwapchain swapchain, ScreenT4Buffer screenBuffer) {
         boolean sameSwapchain = (this.lastDirectSwapchain == swapchain);
         boolean needFull = (glTexId == 0 || !lastSyncedViaDirect || !sameSwapchain);
-        if (!swapchain.claimFrame(claimedFrameScratch, needFull)) {
+        long prevSeq = sameSwapchain ? this.lastDirectFrameSeq : -1L;
+        int prevResGen = sameSwapchain ? this.lastDirectResGen : -1;
+        if (!swapchain.claimFrame(claimedFrameScratch, prevSeq, prevResGen, needFull)) {
             if (glTexId != 0 && lastSyncedViaDirect && sameSwapchain && swapchain.isActive()) {
                 GL11.glBindTexture(GL11.GL_TEXTURE_2D, glTexId);
                 applyFilterParamsIfDirty();
@@ -207,6 +210,7 @@ public final class ScreenT4ClientTexture {
         int w = claimedFrameScratch.width;
         int h = claimedFrameScratch.height;
         int resGen = claimedFrameScratch.resGen;
+        long frameSeq = claimedFrameScratch.frameSeq;
         int[] srcPixels = claimedFrameScratch.pixels;
         if (srcPixels == null || w <= 0 || h <= 0 || srcPixels.length < w * h) {
             return glTexId != 0 && lastSyncedViaDirect && sameSwapchain && swapchain.isActive();
@@ -249,6 +253,7 @@ public final class ScreenT4ClientTexture {
                 texWidth = w;
                 texHeight = h;
                 lastDirectResGen = resGen;
+                lastDirectFrameSeq = frameSeq;
                 lastDirectSwapchain = swapchain;
                 lastSyncedViaDirect = true;
                 lastSyncedViaH264 = false;
@@ -286,6 +291,8 @@ public final class ScreenT4ClientTexture {
                 GL11.GL_RGBA,
                 GL11.GL_UNSIGNED_BYTE,
                 bandBuf);
+            lastDirectResGen = resGen;
+            lastDirectFrameSeq = frameSeq;
         } finally {
             unpackGuard.end();
         }
@@ -389,6 +396,7 @@ public final class ScreenT4ClientTexture {
                 texHeight = h;
                 lastSyncedViaDirect = false;
                 lastDirectResGen = -1;
+                lastDirectFrameSeq = -1L;
                 lastDirectSwapchain = null;
                 lastSyncedViaH264 = true;
             } catch (RuntimeException e) {
@@ -451,6 +459,7 @@ public final class ScreenT4ClientTexture {
             this.lastSyncedViaDirect = false;
             this.lastSyncedViaH264 = false;
             this.lastDirectResGen = -1;
+            this.lastDirectFrameSeq = -1L;
             this.lastDirectSwapchain = null;
         }
 
@@ -642,6 +651,7 @@ public final class ScreenT4ClientTexture {
         texHeight = 0;
         lastResGen = -1;
         lastDirectResGen = -1;
+        lastDirectFrameSeq = -1L;
         lastDirectSwapchain = null;
         lastSyncedViaDirect = false;
         lastSyncedViaH264 = false;

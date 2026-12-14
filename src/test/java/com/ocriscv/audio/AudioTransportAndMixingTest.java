@@ -131,12 +131,19 @@ public class AudioTransportAndMixingTest {
         assertEquals(FRAME, localDown.readFrames(rxStereo, 0, FRAME));
         assertArrayEquals("Singleplayer local bridge downlink must be bit-exact", txStereo, rxStereo);
 
-        // 100 ms (5 x 20 ms = 4800 frames) of digital silence triggers DTX idle
+        // 100 ms silence must NOT prematurely trip DTX (DTX_SILENCE_MS = 400 ms prevents quiet-passage cutouts)
         short[] silence = new short[FRAME * 2];
         for (int f = 0; f < 5; f++) {
             ch.writePlaybackFrames48kStereo(silence, 0, FRAME);
         }
-        assertTrue("100 ms digital silence MUST transition channel to DTX idle", ch.isPlaybackDtxIdle());
+        assertFalse("100 ms digital silence must not prematurely trip 400 ms DTX idle", ch.isPlaybackDtxIdle());
+
+        // Full DTX_SILENCE_MS (400 ms = 20 x 20 ms = 19200 frames) of digital silence triggers DTX idle
+        int remainingSilenceFrames = (AudioHostChannel.DTX_SILENCE_FRAMES / FRAME) - 5;
+        for (int f = 0; f < remainingSilenceFrames; f++) {
+            ch.writePlaybackFrames48kStereo(silence, 0, FRAME);
+        }
+        assertTrue("400 ms digital silence MUST transition channel to DTX idle", ch.isPlaybackDtxIdle());
 
         // Uplink direct bridge roundtrip
         AudioDirectRingBuffer localUp = AudioLocalBridge.getOrCreateUplink(playerId, 1);
@@ -610,14 +617,14 @@ public class AudioTransportAndMixingTest {
             assertEquals(FRAME, ch.readPlaybackFrames(drainBuf, 0, FRAME));
             assertEquals(0, ch.availablePlaybackFrames());
 
-            // 200 ms elapsed: still active (under 250 ms wall-clock timeout)
-            now[0] += 200_000_000L;
-            assertFalse("Must not time out before 250 ms", ch.isPlaybackDtxIdle());
+            // 900 ms elapsed: still active (under 1.0 s wall-clock timeout -> survives 500 ms autosave yield!)
+            now[0] += 900_000_000L;
+            assertFalse("Must not time out before 1.0 s", ch.isPlaybackDtxIdle());
             assertTrue("RMS must remain intact before timeout", ch.getLastPlaybackRms() > 5000.0f);
 
-            // 255 ms total elapsed without SET_INTERFACE(1,0): MUST transition to DTX idle & zero RMS!
-            now[0] += 55_000_000L;
-            assertTrue("LiberNT stuck-active playback MUST idle after 250 ms wall-clock timeout",
+            // 1005 ms total elapsed without SET_INTERFACE(1,0): MUST transition to DTX idle & zero RMS!
+            now[0] += 105_000_000L;
+            assertTrue("LiberNT stuck-active playback MUST idle after 1.0 s wall-clock timeout",
                 ch.isPlaybackDtxIdle());
             assertEquals("Wall-clock timeout must clear stuck playback RMS to 0", 0.0f, ch.getLastPlaybackRms(), 1e-6f);
             assertTrue("isPlaybackActive still reflects guest interface alt", ch.isPlaybackActive());

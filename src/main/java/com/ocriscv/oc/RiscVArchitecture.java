@@ -17,6 +17,7 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -33,6 +34,7 @@ import java.util.concurrent.locks.ReentrantLock;
 import net.minecraft.item.ItemStack;
 import net.minecraft.nbt.NBTTagCompound;
 import net.minecraft.nbt.NBTTagList;
+import net.minecraft.tileentity.TileEntity;
 import net.minecraft.util.MathHelper;
 import net.minecraft.world.World;
 import net.minecraft.world.WorldServer;
@@ -113,8 +115,10 @@ import com.ocriscv.storage.OcRaidHelper;
 import com.ocriscv.storage.TileEntityDataDownloader;
 import com.ocriscv.storage.UefiNvramStore;
 import com.ocriscv.storage.disk.GptImageRepair;
+import com.ocriscv.terminal.SmartTerminalServer;
 
 import li.cil.oc.api.Driver;
+import li.cil.oc.api.component.RackMountable;
 import li.cil.oc.api.driver.Item;
 import li.cil.oc.api.driver.item.Memory;
 import li.cil.oc.api.driver.item.Processor;
@@ -1121,6 +1125,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private static final long WFI_MAX_PARK_NANOS = 2_000_000L;
     private static final long HART_JOIN_TIMEOUT_MILLIS = 5000L;
     private static final long DECOUPLED_HART0_CHUNK_DEADLINE_NANOS = 16_000_000L;
+    private static final long DECOUPLED_HART0_AUDIO_CHUNK_DEADLINE_NANOS = 3_000_000L;
     private static final long DECOUPLED_SECONDARY_CHUNK_DEADLINE_NANOS = 20_000_000L;
 
     private final int vmInstanceId = NEXT_VM_INSTANCE_ID.getAndIncrement();
@@ -1243,13 +1248,20 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private static final int DIRECT_BACKEND_TEXT = 4;
     private static final long FB_DIRECT_PUBLISH_MIN_INTERVAL_NANOS = 16_000_000L;
     private static final long TEXT_DIRECT_PUBLISH_MIN_INTERVAL_NANOS = 16_000_000L;
+    private static final ScreenT4DirectSwapchain[] EMPTY_DIRECT_SWAPCHAINS = new ScreenT4DirectSwapchain[0];
 
+    private final ScreenT4InputListener screenT4InputListener = new ScreenT4InputListener();
     private volatile IScreenT4Host attachedScreenT4;
-    private volatile ScreenT4DirectSwapchain activeDirectSwapchain;
+    private volatile List<IScreenT4Host> mirroredScreenT4Hosts = Collections.emptyList();
+    private volatile List<IScreenT4Host> activeScreenT4Hosts = Collections.emptyList();
+    private volatile ScreenT4DirectSwapchain[] activeDirectSwapchains = EMPTY_DIRECT_SWAPCHAINS;
     private volatile int activeDirectBackend;
     private volatile long lastFbDirectPublishNanos;
     private volatile long lastTextDirectPublishNanos;
     private volatile boolean lastT4HadRemoteViewers;
+    private final IdentityHashMap<IScreenT4Host, Boolean> lastT4RemoteViewersByHost = new IdentityHashMap<IScreenT4Host, Boolean>();
+    private final Set<IScreenT4Host> pendingFullCatchupT4Hosts = Collections
+        .newSetFromMap(new IdentityHashMap<IScreenT4Host, Boolean>());
     private volatile boolean cachedHasClassicDisplay;
     private volatile boolean screenT4WasPixelMode;
     private volatile boolean screenT4WasVirtioGpu;
@@ -1838,6 +1850,14 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     public IScreenT4Host getAttachedScreenT4Host() {
         IScreenT4Host cur = attachedScreenT4;
         return (cur != null) ? cur.resolveHost() : null;
+    }
+
+    public List<IScreenT4Host> getMirroredScreenT4Hosts() {
+        return mirroredScreenT4Hosts;
+    }
+
+    public List<IScreenT4Host> getActiveScreenT4Hosts() {
+        return activeScreenT4Hosts;
     }
 
     protected OcInternetAccessPolicy createInternetAccessPolicy() {
@@ -3180,7 +3200,17 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return true;
         }
         IScreenT4Host host = resolveAttachedScreenT4();
-        return host != null && host.hasKeyboard();
+        if (host != null && host.hasKeyboard()) {
+            return true;
+        }
+        List<IScreenT4Host> mirrors = this.mirroredScreenT4Hosts;
+        for (int i = 0; i < mirrors.size(); i++) {
+            IScreenT4Host mirror = mirrors.get(i);
+            if (mirror != null && !mirror.isHostInvalidOrUnloaded() && mirror.hasKeyboard()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean hasT4DisplayDevices() {
@@ -3190,18 +3220,166 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             || (this.gfxAccel != null && this.gfxAccel.isHardwareEnabled());
     }
 
-    private IScreenT4Host findRawScreenT4() {
+    private static boolean isPhysicalScreenT4(IScreenT4Host host) {
+        return host instanceof TileEntityScreenT4;
+    }
+
+    private boolean isOwnedByOtherVm(IScreenT4Host host) {
+        if (host == null) {
+            return false;
+        }
+        TileEntityScreenT4.InputListener existing = host.getInputListener();
+        return existing != null && existing != this.screenT4InputListener;
+    }
+
+    private static boolean containsHostByIdentity(List<IScreenT4Host> list, IScreenT4Host target) {
+        if (list == null || target == null) {
+            return false;
+        }
+        for (int i = 0; i < list.size(); i++) {
+            if (list.get(i) == target) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean sameHostListByIdentity(List<IScreenT4Host> a, List<IScreenT4Host> b) {
+        int sizeA = (a != null) ? a.size() : 0;
+        int sizeB = (b != null) ? b.size() : 0;
+        if (sizeA != sizeB) {
+            return false;
+        }
+        for (int i = 0; i < sizeA; i++) {
+            if (a.get(i) != b.get(i)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean containsSwapchainByIdentity(ScreenT4DirectSwapchain[] arr, ScreenT4DirectSwapchain target) {
+        if (arr == null || target == null) {
+            return false;
+        }
+        for (int i = 0; i < arr.length; i++) {
+            if (arr[i] == target) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<IScreenT4Host> buildActiveScreenT4HostsList(IScreenT4Host primary,
+        List<IScreenT4Host> mirrors) {
+        if (primary == null) {
+            return Collections.emptyList();
+        }
+        if (mirrors == null || mirrors.isEmpty()) {
+            return Collections.singletonList(primary);
+        }
+        List<IScreenT4Host> combined = new ArrayList<IScreenT4Host>(1 + mirrors.size());
+        combined.add(primary);
+        for (int i = 0; i < mirrors.size(); i++) {
+            IScreenT4Host m = mirrors.get(i);
+            if (m != null && m != primary && !containsHostByIdentity(combined, m)) {
+                combined.add(m);
+            }
+        }
+        return Collections.unmodifiableList(combined);
+    }
+
+    /**
+     * Discovers all live {@code "screen_t4"} hosts reachable by this machine sorted with physical
+     * {@link TileEntityScreenT4} blocks strictly ahead of {@link SmartTerminalServer}s (and each
+     * group sorted deterministically by OpenComputers component address).
+     */
+    private List<IScreenT4Host> findAllRawScreenT4Hosts() {
         List<String> addrs = findComponentsOfType(TileEntityScreenT4.COMPONENT_NAME);
+        if (addrs.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<IScreenT4Host> physical = null;
+        List<IScreenT4Host> other = null;
+        List<IScreenT4Host> terminalServers = null;
         for (int i = 0; i < addrs.size(); i++) {
             Component comp = findVisibleComponent(addrs.get(i));
             if (comp != null && comp.host() instanceof IScreenT4Host) {
                 IScreenT4Host host = ((IScreenT4Host) comp.host()).resolveHost();
-                if (host != null && !host.isHostInvalidOrUnloaded()) {
-                    return host;
+                if (host == null || host.isHostInvalidOrUnloaded()) {
+                    continue;
+                }
+                if (containsHostByIdentity(physical, host) || containsHostByIdentity(other, host)
+                    || containsHostByIdentity(terminalServers, host)) {
+                    continue;
+                }
+                if (isPhysicalScreenT4(host)) {
+                    if (physical == null) {
+                        physical = new ArrayList<IScreenT4Host>(2);
+                    }
+                    physical.add(host);
+                } else if (host instanceof SmartTerminalServer) {
+                    if (terminalServers == null) {
+                        terminalServers = new ArrayList<IScreenT4Host>(2);
+                    }
+                    terminalServers.add(host);
+                } else {
+                    if (other == null) {
+                        other = new ArrayList<IScreenT4Host>(1);
+                    }
+                    other.add(host);
                 }
             }
         }
+        int total = (physical != null ? physical.size() : 0) + (other != null ? other.size() : 0)
+            + (terminalServers != null ? terminalServers.size() : 0);
+        if (total == 0) {
+            return Collections.emptyList();
+        }
+        List<IScreenT4Host> result = new ArrayList<IScreenT4Host>(total);
+        if (physical != null) {
+            result.addAll(physical);
+        }
+        if (other != null) {
+            result.addAll(other);
+        }
+        if (terminalServers != null) {
+            result.addAll(terminalServers);
+        }
+        return result;
+    }
+
+    private IScreenT4Host findRawScreenT4() {
+        List<IScreenT4Host> all = findAllRawScreenT4Hosts();
+        for (int i = 0; i < all.size(); i++) {
+            IScreenT4Host candidate = all.get(i);
+            if (!isOwnedByOtherVm(candidate)) {
+                return candidate;
+            }
+        }
         return null;
+    }
+
+    private List<IScreenT4Host> findEligibleMirroredScreenT4Hosts(IScreenT4Host primary) {
+        if (primary == null) {
+            return Collections.emptyList();
+        }
+        List<IScreenT4Host> all = findAllRawScreenT4Hosts();
+        if (all.size() <= 1) {
+            return Collections.emptyList();
+        }
+        List<IScreenT4Host> mirrors = null;
+        for (int i = 0; i < all.size(); i++) {
+            IScreenT4Host candidate = all.get(i);
+            if (candidate != primary && candidate instanceof SmartTerminalServer && !isOwnedByOtherVm(candidate)) {
+                if (mirrors == null) {
+                    mirrors = new ArrayList<IScreenT4Host>(2);
+                }
+                mirrors.add(candidate);
+            }
+        }
+        return (mirrors == null || mirrors.isEmpty()) ? Collections.<IScreenT4Host>emptyList()
+            : Collections.unmodifiableList(mirrors);
     }
 
     private IScreenT4Host findAttachedScreenT4() {
@@ -3211,44 +3389,167 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         return findRawScreenT4();
     }
 
-    private void deactivateActiveDirectSwapchain() {
-        this.activeDirectBackend = DIRECT_BACKEND_NONE;
-        ScreenT4DirectSwapchain prev = this.activeDirectSwapchain;
-        this.activeDirectSwapchain = null;
-        if (prev != null) {
-            prev.deactivate();
+    private void detachSingleScreenT4Host(IScreenT4Host host, boolean clearBuffer) {
+        if (host == null) {
+            return;
+        }
+        IScreenT4Host orig = host.isHostInvalidOrUnloaded() ? host : host.resolveHost();
+        if (orig == null) {
+            orig = host;
+        }
+        TileEntityScreenT4.InputListener existing = orig.getInputListener();
+        if (existing != null && existing != this.screenT4InputListener) {
+            // Owned by a different VM — never deactivate or clear another machine's display.
+            return;
+        }
+        orig.deactivateDirectSwapchain();
+        if (existing == this.screenT4InputListener) {
+            orig.setInputListener(null);
+        }
+        orig.setTurboStreamingEnabled(false);
+        if (clearBuffer) {
+            orig.getBuffer()
+                .clear(0x000000);
+        }
+        if (host != orig && host.isHostInvalidOrUnloaded()) {
+            TileEntityScreenT4.InputListener rawListener = host.getInputListener();
+            if (rawListener == this.screenT4InputListener) {
+                host.setInputListener(null);
+            }
+            host.setTurboStreamingEnabled(false);
         }
     }
 
-    private void refreshDirectSwapchainBinding(IScreenT4Host screenT4, int backend) {
-        if (screenT4 == null || backend == DIRECT_BACKEND_NONE) {
-            deactivateActiveDirectSwapchain();
+    private void alignMirrorBufferToPrimary(IScreenT4Host primary, IScreenT4Host mirror) {
+        if (primary == null || mirror == null || primary == mirror) {
             return;
         }
-        ScreenT4DirectSwapchain target = screenT4.getDirectSwapchain();
-        ScreenT4DirectSwapchain prev = this.activeDirectSwapchain;
-        int prevBackend = this.activeDirectBackend;
-        if (prev == target && prevBackend == backend) {
-            if (target == null) {
-                this.activeDirectBackend = DIRECT_BACKEND_NONE;
-            }
+        ScreenT4Buffer primBuf = primary.getBuffer();
+        ScreenT4Buffer mirBuf = mirror.getBuffer();
+        if (primBuf == null || mirBuf == null) {
             return;
         }
-        if (prev == target && target != null) {
-            // Keep the singleplayer direct swapchain active across seamless pixel <-> text transitions!
-            this.activeDirectBackend = backend;
-            return;
+        int primW = primBuf.getWidth();
+        int primH = primBuf.getHeight();
+        int primMode = primBuf.getDisplayMode();
+        if (mirBuf.getWidth() != primW || mirBuf.getHeight() != primH) {
+            mirBuf.setResolution(primW, primH);
+            this.pendingFullCatchupT4Hosts.add(mirror);
         }
-        // Stop VM-thread present listeners before swapping target so no cross-screen frame can race.
+        if (mirBuf.getDisplayMode() != primMode) {
+            mirBuf.setDisplayMode(primMode);
+        }
+    }
+
+    private void deactivateActiveDirectSwapchain() {
         this.activeDirectBackend = DIRECT_BACKEND_NONE;
-        if (prev != null) {
-            prev.deactivate();
+        ScreenT4DirectSwapchain[] prev = this.activeDirectSwapchains;
+        this.activeDirectSwapchains = EMPTY_DIRECT_SWAPCHAINS;
+        for (int i = 0; i < prev.length; i++) {
+            if (prev[i] != null) {
+                prev[i].deactivate();
+            }
         }
-        if (target != null && target != prev) {
-            target.deactivate();
+    }
+
+    /**
+     * Updates {@link #activeDirectSwapchains} across primary and all active mirrored hosts without
+     * deactivating surviving swapchains. Returns {@code true} if any active swapchain needs an
+     * immediate initial frame publish (newly attached, not yet active, or backend switched).
+     */
+    private boolean refreshDirectSwapchainBindings(List<IScreenT4Host> hosts, int backend) {
+        if (hosts == null || hosts.isEmpty() || backend == DIRECT_BACKEND_NONE) {
+            deactivateActiveDirectSwapchain();
+            return false;
         }
-        this.activeDirectSwapchain = target;
-        this.activeDirectBackend = (target != null) ? backend : DIRECT_BACKEND_NONE;
+        int hostCount = hosts.size();
+        List<ScreenT4DirectSwapchain> nextList = null;
+        for (int i = 0; i < hostCount; i++) {
+            IScreenT4Host h = hosts.get(i);
+            if (h == null || h.isHostInvalidOrUnloaded()) {
+                continue;
+            }
+            ScreenT4DirectSwapchain sc = h.getDirectSwapchain();
+            if (sc != null) {
+                if (nextList == null) {
+                    nextList = new ArrayList<ScreenT4DirectSwapchain>(hostCount);
+                }
+                boolean dup = false;
+                for (int j = 0; j < nextList.size(); j++) {
+                    if (nextList.get(j) == sc) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    nextList.add(sc);
+                }
+            }
+        }
+        if (nextList == null || nextList.isEmpty()) {
+            deactivateActiveDirectSwapchain();
+            return false;
+        }
+        ScreenT4DirectSwapchain[] prev = this.activeDirectSwapchains;
+        int prevBackend = this.activeDirectBackend;
+
+        boolean exactSame = (prev.length == nextList.size());
+        if (exactSame) {
+            for (int i = 0; i < prev.length; i++) {
+                if (prev[i] != nextList.get(i)) {
+                    exactSame = false;
+                    break;
+                }
+            }
+        }
+        if (exactSame) {
+            if (prevBackend != backend) {
+                // Keep all direct swapchains active across seamless pixel <-> text transitions!
+                this.activeDirectBackend = backend;
+                return true;
+            }
+            for (int i = 0; i < prev.length; i++) {
+                if (!prev[i].isActive()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        ScreenT4DirectSwapchain[] nextArr = nextList.toArray(new ScreenT4DirectSwapchain[nextList.size()]);
+        boolean anyNeedsInit = (prevBackend != backend);
+        for (int i = 0; i < nextArr.length; i++) {
+            ScreenT4DirectSwapchain sc = nextArr[i];
+            if (!containsSwapchainByIdentity(prev, sc)) {
+                sc.deactivate();
+                anyNeedsInit = true;
+            } else if (!sc.isActive()) {
+                anyNeedsInit = true;
+            }
+        }
+        this.activeDirectSwapchains = nextArr;
+        this.activeDirectBackend = backend;
+        for (int i = 0; i < prev.length; i++) {
+            ScreenT4DirectSwapchain old = prev[i];
+            if (old != null && !containsSwapchainByIdentity(nextArr, old)) {
+                old.deactivate();
+            }
+        }
+        return anyNeedsInit;
+    }
+
+    private void publishToActiveDirectSwapchains(int expectedBackend, int[] xrgbPixels, int width, int height,
+        int dirtyMinY, int dirtyMaxY) {
+        if (this.activeDirectBackend != expectedBackend) {
+            return;
+        }
+        ScreenT4DirectSwapchain[] chains = this.activeDirectSwapchains;
+        for (int i = 0; i < chains.length; i++) {
+            ScreenT4DirectSwapchain sc = chains[i];
+            if (sc != null) {
+                sc.publishFrame(xrgbPixels, width, height, dirtyMinY, dirtyMaxY);
+            }
+        }
     }
 
     private void wireDirectPresentListeners() {
@@ -3258,10 +3559,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
                 @Override
                 public void onFramePresented(int[] xrgbPixels, int width, int height, int dirtyMinY, int dirtyMaxY) {
-                    ScreenT4DirectSwapchain sc = activeDirectSwapchain;
-                    if (sc != null && activeDirectBackend == DIRECT_BACKEND_VIRTIO_GPU) {
-                        sc.publishFrame(xrgbPixels, width, height, dirtyMinY, dirtyMaxY);
-                    }
+                    publishToActiveDirectSwapchains(
+                        DIRECT_BACKEND_VIRTIO_GPU,
+                        xrgbPixels,
+                        width,
+                        height,
+                        dirtyMinY,
+                        dirtyMaxY);
                 }
             });
         }
@@ -3271,10 +3575,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
                 @Override
                 public void onFramePresented(int[] xrgbPixels, int width, int height, int dirtyMinY, int dirtyMaxY) {
-                    ScreenT4DirectSwapchain sc = activeDirectSwapchain;
-                    if (sc != null && activeDirectBackend == DIRECT_BACKEND_GFX_ACCEL) {
-                        sc.publishFrame(xrgbPixels, width, height, dirtyMinY, dirtyMaxY);
-                    }
+                    publishToActiveDirectSwapchains(
+                        DIRECT_BACKEND_GFX_ACCEL,
+                        xrgbPixels,
+                        width,
+                        height,
+                        dirtyMinY,
+                        dirtyMaxY);
                 }
             });
         }
@@ -3284,10 +3591,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
                 @Override
                 public void onFramePresented(int[] xrgbPixels, int width, int height, int dirtyMinY, int dirtyMaxY) {
-                    ScreenT4DirectSwapchain sc = activeDirectSwapchain;
-                    if (sc != null && activeDirectBackend == DIRECT_BACKEND_FRAMEBUFFER) {
-                        sc.publishFrame(xrgbPixels, width, height, dirtyMinY, dirtyMaxY);
-                    }
+                    publishToActiveDirectSwapchains(
+                        DIRECT_BACKEND_FRAMEBUFFER,
+                        xrgbPixels,
+                        width,
+                        height,
+                        dirtyMinY,
+                        dirtyMaxY);
                 }
             });
         }
@@ -3297,25 +3607,27 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         clearPendingPasteQueues(false);
         deactivateActiveDirectSwapchain();
         IScreenT4Host prev = this.attachedScreenT4;
-        if (prev != null) {
-            IScreenT4Host orig = prev.isHostInvalidOrUnloaded() ? prev : prev.resolveHost();
-            orig.deactivateDirectSwapchain();
-            orig.setInputListener(null);
-            orig.setTurboStreamingEnabled(false);
-            orig.getBuffer()
-                .clear(0x000000);
-            if (prev != orig) {
-                prev.setInputListener(null);
-                prev.setTurboStreamingEnabled(false);
+        List<IScreenT4Host> prevMirrors = this.mirroredScreenT4Hosts;
+        this.attachedScreenT4 = null;
+        this.mirroredScreenT4Hosts = Collections.emptyList();
+        this.activeScreenT4Hosts = Collections.emptyList();
+        this.lastT4RemoteViewersByHost.clear();
+        this.pendingFullCatchupT4Hosts.clear();
+        if (prev != null || !prevMirrors.isEmpty()) {
+            detachSingleScreenT4Host(prev, true);
+            for (int i = 0; i < prevMirrors.size(); i++) {
+                detachSingleScreenT4Host(prevMirrors.get(i), true);
             }
-            this.attachedScreenT4 = null;
         } else if (hasT4DisplayDevices()) {
-            // Snapshot restored onto a case with no GPU: blank any unowned attached T4 screen.
-            IScreenT4Host raw = findRawScreenT4();
-            if (raw != null && raw.getInputListener() == null) {
-                raw.setTurboStreamingEnabled(false);
-                raw.getBuffer()
-                    .clear(0x000000);
+            // Snapshot restored onto a case with no GPU: blank any unowned attached T4 screens.
+            List<IScreenT4Host> rawHosts = findAllRawScreenT4Hosts();
+            for (int i = 0; i < rawHosts.size(); i++) {
+                IScreenT4Host raw = rawHosts.get(i);
+                if (raw != null && raw.getInputListener() == null) {
+                    raw.setTurboStreamingEnabled(false);
+                    raw.getBuffer()
+                        .clear(0x000000);
+                }
             }
         }
         this.screenT4WasPixelMode = false;
@@ -3345,6 +3657,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 return rebound;
             }
             this.attachedScreenT4 = null;
+            this.mirroredScreenT4Hosts = Collections.emptyList();
+            this.activeScreenT4Hosts = Collections.emptyList();
             this.pendingScreenT4Bind = true;
             return null;
         }
@@ -3893,16 +4207,32 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (hasCard) {
             GraphicsAcceleratorEnvironment env = findGraphicsAcceleratorEnvironment();
             this.attachedGfxAccelEnv = env;
+            List<IScreenT4Host> mirrors = this.mirroredScreenT4Hosts;
             if (env != null) {
-                env.bindRuntimeDevices(accel, channel, orig);
+                env.bindRuntimeDevices(accel, channel, orig, mirrors);
             } else {
                 accel.setTurboMode(true);
                 if (orig != null) {
                     orig.setTurboStreamingEnabled(true);
                 }
+                for (int i = 0; i < mirrors.size(); i++) {
+                    IScreenT4Host m = mirrors.get(i);
+                    if (m != null && !m.isHostInvalidOrUnloaded()) {
+                        m.setTurboStreamingEnabled(true);
+                    }
+                }
             }
-        } else if (orig != null) {
-            orig.setTurboStreamingEnabled(false);
+        } else {
+            if (orig != null) {
+                orig.setTurboStreamingEnabled(false);
+            }
+            List<IScreenT4Host> mirrors = this.mirroredScreenT4Hosts;
+            for (int i = 0; i < mirrors.size(); i++) {
+                IScreenT4Host m = mirrors.get(i);
+                if (m != null && !m.isHostInvalidOrUnloaded()) {
+                    m.setTurboStreamingEnabled(false);
+                }
+            }
         }
     }
 
@@ -3910,20 +4240,17 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         clearPendingPasteQueues(false);
         deactivateActiveDirectSwapchain();
         IScreenT4Host prev = this.attachedScreenT4;
+        List<IScreenT4Host> prevMirrors = this.mirroredScreenT4Hosts;
+        this.attachedScreenT4 = null;
+        this.mirroredScreenT4Hosts = Collections.emptyList();
+        this.activeScreenT4Hosts = Collections.emptyList();
+        this.lastT4RemoteViewersByHost.clear();
+        this.pendingFullCatchupT4Hosts.clear();
         if (prev != null) {
-            IScreenT4Host orig = prev.isHostInvalidOrUnloaded() ? prev : prev.resolveHost();
-            orig.deactivateDirectSwapchain();
-            orig.setInputListener(null);
-            orig.setTurboStreamingEnabled(false);
-            if (clearBuffer) {
-                orig.getBuffer()
-                    .clear(0x000000);
-            }
-            if (prev != orig) {
-                prev.setInputListener(null);
-                prev.setTurboStreamingEnabled(false);
-            }
-            this.attachedScreenT4 = null;
+            detachSingleScreenT4Host(prev, clearBuffer);
+        }
+        for (int i = 0; i < prevMirrors.size(); i++) {
+            detachSingleScreenT4Host(prevMirrors.get(i), clearBuffer);
         }
         releaseHeldInputs();
         if (this.framebuffer != null) {
@@ -4577,29 +4904,63 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private void bindScreenT4Listener(IScreenT4Host screen) {
-        IScreenT4Host orig = (screen != null) ? screen.resolveHost() : null;
+        IScreenT4Host orig = (screen != null && !screen.isHostInvalidOrUnloaded()) ? screen.resolveHost() : null;
         IScreenT4Host prev = this.attachedScreenT4;
-        if (prev != null && prev != orig && !prev.isHostInvalidOrUnloaded() && prev.resolveHost() != orig) {
-            prev.deactivateDirectSwapchain();
-            prev.setInputListener(null);
-            prev.setTurboStreamingEnabled(false);
+        List<IScreenT4Host> prevMirrors = this.mirroredScreenT4Hosts;
+        List<IScreenT4Host> nextMirrors = (orig != null) ? findEligibleMirroredScreenT4Hosts(orig)
+            : Collections.<IScreenT4Host>emptyList();
+        List<IScreenT4Host> nextAll = buildActiveScreenT4HostsList(orig, nextMirrors);
+
+        if (prev != null) {
+            IScreenT4Host prevOrig = prev.isHostInvalidOrUnloaded() ? prev : prev.resolveHost();
+            if (prevOrig != null && !containsHostByIdentity(nextAll, prevOrig)) {
+                detachSingleScreenT4Host(prev, false);
+                this.lastT4RemoteViewersByHost.remove(prevOrig);
+                this.pendingFullCatchupT4Hosts.remove(prevOrig);
+            }
         }
+        for (int i = 0; i < prevMirrors.size(); i++) {
+            IScreenT4Host pm = prevMirrors.get(i);
+            if (pm == null) {
+                continue;
+            }
+            IScreenT4Host pmOrig = pm.isHostInvalidOrUnloaded() ? pm : pm.resolveHost();
+            if (pmOrig != null && !containsHostByIdentity(nextAll, pmOrig)) {
+                detachSingleScreenT4Host(pm, false);
+                this.lastT4RemoteViewersByHost.remove(pmOrig);
+                this.pendingFullCatchupT4Hosts.remove(pmOrig);
+            }
+        }
+
         this.attachedScreenT4 = orig;
+        this.mirroredScreenT4Hosts = nextMirrors;
+        this.activeScreenT4Hosts = nextAll;
         this.pendingScreenT4Bind = (orig == null);
         if (orig == null) {
             deactivateActiveDirectSwapchain();
             return;
         }
+        for (int i = 0; i < nextAll.size(); i++) {
+            IScreenT4Host h = nextAll.get(i);
+            if (i > 0) {
+                alignMirrorBufferToPrimary(orig, h);
+            }
+            h.setInputListener(this.screenT4InputListener);
+            h.setClientDisplayState(true, this.screenT4WasPixelMode);
+            this.pendingFullCatchupT4Hosts.add(h);
+        }
         if (this.gfxAccel != null) {
             GraphicsAcceleratorEnvironment gfxEnv = this.attachedGfxAccelEnv;
             if (gfxEnv != null) {
-                gfxEnv.bindRuntimeDevices(this.gfxAccel, this.virtioGfxChannel, orig);
+                gfxEnv.bindRuntimeDevices(this.gfxAccel, this.virtioGfxChannel, orig, nextMirrors);
             } else if (hasGraphicsAcceleratorComponent()) {
-                orig.setTurboStreamingEnabled(this.gfxAccel.isTurboMode());
+                boolean wantTurbo = this.gfxAccel.isTurboMode();
+                for (int i = 0; i < nextAll.size(); i++) {
+                    nextAll.get(i)
+                        .setTurboStreamingEnabled(wantTurbo);
+                }
             }
         }
-        orig.setInputListener(new ScreenT4InputListener());
-        orig.setClientDisplayState(true, this.screenT4WasPixelMode);
     }
 
     private final class ScreenT4InputListener implements TileEntityScreenT4.GuiLifecycleInputListener,
@@ -4808,46 +5169,180 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
     }
 
+    /**
+     * Reconciles the VM's primary {@link #attachedScreenT4} and {@link #mirroredScreenT4Hosts} on
+     * the Minecraft server thread using physical-first sticky primary selection:
+     * <ul>
+     * <li>If any physical {@link TileEntityScreenT4} is connected, keeps the currently attached
+     * physical primary if still valid &amp; connected, else promotes the first physical T4 screen.
+     * A physical screen is never evicted or blanked by a {@link SmartTerminalServer} or by a
+     * lower-UUID physical T4 screen.</li>
+     * <li>If no physical T4 screen is connected, keeps the current {@link SmartTerminalServer}
+     * primary if still connected, else attaches the first available {@link SmartTerminalServer}.</li>
+     * <li>Mirrors output, input, display state, and Turbo mode onto all other live
+     * {@link SmartTerminalServer}s on the network that are not owned by another VM.</li>
+     * <li>Surviving hosts (e.g., primary {@code SmartTerminalServer} demoted to mirror when a
+     * physical T4 hot-plugs, or mirror promoted to primary when physical T4 unplugs) transition
+     * seamlessly without blanking; only removed hosts are detached and cleared.</li>
+     * </ul>
+     *
+     * @return {@code true} if the primary or mirror roster changed
+     */
+    private boolean reconcileScreenT4HostsOnServerThread() {
+        IScreenT4Host prevPrimaryRaw = this.attachedScreenT4;
+        IScreenT4Host prevPrimary = (prevPrimaryRaw != null)
+            ? (prevPrimaryRaw.isHostInvalidOrUnloaded() ? prevPrimaryRaw : prevPrimaryRaw.resolveHost())
+            : null;
+        List<IScreenT4Host> prevMirrors = this.mirroredScreenT4Hosts;
+        List<IScreenT4Host> prevAll = new ArrayList<IScreenT4Host>(1 + prevMirrors.size());
+        if (prevPrimary != null) {
+            prevAll.add(prevPrimary);
+        }
+        for (int i = 0; i < prevMirrors.size(); i++) {
+            IScreenT4Host m = prevMirrors.get(i);
+            if (m != null) {
+                IScreenT4Host mOrig = m.isHostInvalidOrUnloaded() ? m : m.resolveHost();
+                if (mOrig != null && !containsHostByIdentity(prevAll, mOrig)) {
+                    prevAll.add(mOrig);
+                }
+            }
+        }
+
+        List<IScreenT4Host> liveAll = findAllRawScreenT4Hosts();
+        List<IScreenT4Host> liveEligible = new ArrayList<IScreenT4Host>(liveAll.size());
+        IScreenT4Host firstPhysical = null;
+        for (int i = 0; i < liveAll.size(); i++) {
+            IScreenT4Host h = liveAll.get(i);
+            if (h != null && !h.isHostInvalidOrUnloaded() && !isOwnedByOtherVm(h)) {
+                liveEligible.add(h);
+                if (firstPhysical == null && isPhysicalScreenT4(h)) {
+                    firstPhysical = h;
+                }
+            }
+        }
+
+        boolean prevPrimaryConnected = (prevPrimary != null && !prevPrimary.isHostInvalidOrUnloaded()
+            && containsHostByIdentity(liveEligible, prevPrimary));
+        IScreenT4Host desiredPrimary;
+        if (firstPhysical != null) {
+            desiredPrimary = (prevPrimaryConnected && isPhysicalScreenT4(prevPrimary)) ? prevPrimary : firstPhysical;
+        } else if (prevPrimaryConnected) {
+            desiredPrimary = prevPrimary;
+        } else if (!liveEligible.isEmpty()) {
+            desiredPrimary = liveEligible.get(0);
+        } else {
+            desiredPrimary = null;
+        }
+
+        List<IScreenT4Host> desiredMirrors;
+        if (desiredPrimary == null) {
+            desiredMirrors = Collections.emptyList();
+        } else {
+            List<IScreenT4Host> mirrors = null;
+            for (int i = 0; i < liveEligible.size(); i++) {
+                IScreenT4Host h = liveEligible.get(i);
+                if (h != desiredPrimary && h instanceof SmartTerminalServer) {
+                    if (mirrors == null) {
+                        mirrors = new ArrayList<IScreenT4Host>(2);
+                    }
+                    mirrors.add(h);
+                }
+            }
+            desiredMirrors = (mirrors == null || mirrors.isEmpty()) ? Collections.<IScreenT4Host>emptyList()
+                : Collections.unmodifiableList(mirrors);
+        }
+
+        List<IScreenT4Host> nextAll = buildActiveScreenT4HostsList(desiredPrimary, desiredMirrors);
+
+        // Cleanly detach and clear ONLY hosts that left this VM's active set.
+        for (int i = 0; i < prevAll.size(); i++) {
+            IScreenT4Host removed = prevAll.get(i);
+            if (!containsHostByIdentity(nextAll, removed)) {
+                detachSingleScreenT4Host(removed, true);
+                this.lastT4RemoteViewersByHost.remove(removed);
+                this.pendingFullCatchupT4Hosts.remove(removed);
+            }
+        }
+
+        if (desiredPrimary == null) {
+            boolean hadAny = (prevPrimaryRaw != null || !prevMirrors.isEmpty());
+            if (hadAny) {
+                clearPendingPasteQueues(false);
+                deactivateActiveDirectSwapchain();
+                this.attachedScreenT4 = null;
+                this.mirroredScreenT4Hosts = Collections.emptyList();
+                this.activeScreenT4Hosts = Collections.emptyList();
+                this.lastT4RemoteViewersByHost.clear();
+                this.pendingFullCatchupT4Hosts.clear();
+                this.screenT4WasPixelMode = false;
+                this.screenT4WasVirtioGpu = false;
+                this.screenT4WasGfxAccel = false;
+                this.lastScreenT4ResGen = -1;
+                this.pendingScreenT4Bind = true;
+                releaseHeldInputs();
+                return true;
+            }
+            this.pendingScreenT4Bind = hasT4DisplayDevices();
+            return false;
+        }
+
+        boolean primaryChanged = (desiredPrimary != prevPrimary) || (desiredPrimary != prevPrimaryRaw);
+        boolean mirrorsChanged = !sameHostListByIdentity(prevMirrors, desiredMirrors);
+
+        this.attachedScreenT4 = desiredPrimary;
+        this.mirroredScreenT4Hosts = desiredMirrors;
+        this.activeScreenT4Hosts = nextAll;
+        this.pendingScreenT4Bind = false;
+
+        for (int i = 0; i < nextAll.size(); i++) {
+            IScreenT4Host h = nextAll.get(i);
+            boolean isNewHost = !containsHostByIdentity(prevAll, h);
+            if (i > 0) {
+                alignMirrorBufferToPrimary(desiredPrimary, h);
+            }
+            if (h.getInputListener() != this.screenT4InputListener) {
+                h.setInputListener(this.screenT4InputListener);
+            }
+            if (isNewHost) {
+                h.setClientDisplayState(true, this.screenT4WasPixelMode);
+                this.pendingFullCatchupT4Hosts.add(h);
+            }
+        }
+
+        if (desiredPrimary != prevPrimary) {
+            this.lastScreenT4ResGen = -1;
+        }
+        return primaryChanged || mirrorsChanged;
+    }
+
     private void bindScreenT4IfPresent() {
         if (!hasAnyGpuForT4()) {
             suspendScreenT4OutputForMissingGpu();
             return;
         }
-        if (this.attachedScreenT4 != null) {
-            this.pendingScreenT4Bind = false;
+        if (!hasT4DisplayDevices() && !this.pendingScreenT4Bind && this.attachedScreenT4 == null) {
             return;
         }
-        if (!hasT4DisplayDevices() && !this.pendingScreenT4Bind) {
+        reconcileScreenT4HostsOnServerThread();
+        IScreenT4Host primary = this.attachedScreenT4;
+        if (primary == null) {
             return;
         }
-        IScreenT4Host screen = findRawScreenT4();
-        if (screen == null) {
-            if (!hasT4DisplayDevices()) {
-                this.pendingScreenT4Bind = false;
-            }
-            return;
-        }
-        bindScreenT4Listener(screen);
-        this.lastScreenT4ResGen = -1;
-        if (this.framebuffer != null && this.framebuffer.hasPixelWrites()) {
-            this.framebuffer.markAllDirty();
-        }
-        if (this.virtioGpu != null && this.virtioGpu.hasActiveScanout()) {
-            this.virtioGpu.markAllDirty();
-        }
+        List<IScreenT4Host> allHosts = this.activeScreenT4Hosts;
         if (this.gfxAccel != null) {
-            if (this.gfxAccel.hasPresentedFrame()) {
-                this.gfxAccel.markFrontAllDirty();
-            }
             GraphicsAcceleratorEnvironment env = this.attachedGfxAccelEnv;
             if (env == null) {
                 env = findGraphicsAcceleratorEnvironment();
                 this.attachedGfxAccelEnv = env;
             }
             if (env != null && hasGraphicsAcceleratorComponent()) {
-                env.bindRuntimeDevices(this.gfxAccel, this.virtioGfxChannel, screen);
+                env.bindRuntimeDevices(this.gfxAccel, this.virtioGfxChannel, primary, this.mirroredScreenT4Hosts);
             } else {
-                screen.setTurboStreamingEnabled(hasGraphicsAcceleratorComponent() && this.gfxAccel.isTurboMode());
+                boolean wantTurbo = hasGraphicsAcceleratorComponent() && this.gfxAccel.isTurboMode();
+                for (int i = 0; i < allHosts.size(); i++) {
+                    allHosts.get(i)
+                        .setTurboStreamingEnabled(wantTurbo);
+                }
             }
         }
     }
@@ -5901,8 +6396,15 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
 
             long sliceStartNanos = System.nanoTime();
             long syncNanosStart = SparseDiskBlockBackend.getThreadDiskSyncNanos();
-            long chunkDeadline = sliceStartNanos
-                + (hartId == 0 ? DECOUPLED_HART0_CHUNK_DEADLINE_NANOS : DECOUPLED_SECONDARY_CHUNK_DEADLINE_NANOS);
+            long chunkBudgetNanos;
+            if (hartId == 0) {
+                chunkBudgetNanos = isAudioStreamingActively()
+                    ? DECOUPLED_HART0_AUDIO_CHUNK_DEADLINE_NANOS
+                    : DECOUPLED_HART0_CHUNK_DEADLINE_NANOS;
+            } else {
+                chunkBudgetNanos = DECOUPLED_SECONDARY_CHUNK_DEADLINE_NANOS;
+            }
+            long chunkDeadline = sliceStartNanos + chunkBudgetNanos;
             int maxChunk = session.isJitActive() ? NATIVE_JIT_CHUNK_INSNS : NATIVE_CHUNK_INSNS;
             if (!OcRiscVConfig.unlimitedExecutionSpeed) {
                 long cfgLimit = Math.max(10_000L, (long) OcRiscVConfig.linuxInstructionsPerTickSlice);
@@ -6097,8 +6599,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private void publishDirectDisplayIfDue(long nowNanos) {
-        ScreenT4DirectSwapchain sc = this.activeDirectSwapchain;
-        if (sc == null) {
+        ScreenT4DirectSwapchain[] chains = this.activeDirectSwapchains;
+        if (chains.length == 0) {
             return;
         }
         int backend = this.activeDirectBackend;
@@ -6111,11 +6613,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
         } else if (backend == DIRECT_BACKEND_TEXT) {
             OcConsoleBridge bridge = this.consoleBridge;
-            IScreenT4Host screenT4 = this.attachedScreenT4;
-            if (bridge != null && screenT4 != null && !screenT4.isHostInvalidOrUnloaded()
+            List<IScreenT4Host> hosts = this.activeScreenT4Hosts;
+            if (bridge != null && !hosts.isEmpty()
                 && bridge.hasDirtyRows()
                 && (nowNanos - this.lastTextDirectPublishNanos) >= TEXT_DIRECT_PUBLISH_MIN_INTERVAL_NANOS) {
-                if (bridge.flushToScreenT4(screenT4, false, !this.cachedHasClassicDisplay)) {
+                if (bridge.flushToScreenT4Hosts(hosts, false, null, !this.cachedHasClassicDisplay)) {
                     this.lastTextDirectPublishNanos = nowNanos;
                 }
             }
@@ -6123,22 +6625,47 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     private void flushT4BufferBeforeSnapshot() {
-        IScreenT4Host screenT4 = this.attachedScreenT4;
-        if (screenT4 == null || screenT4.isHostInvalidOrUnloaded()) {
+        List<IScreenT4Host> hosts = this.activeScreenT4Hosts;
+        if (hosts.isEmpty()) {
+            IScreenT4Host screenT4 = this.attachedScreenT4;
+            if (screenT4 == null || screenT4.isHostInvalidOrUnloaded()) {
+                return;
+            }
+            hosts = Collections.singletonList(screenT4);
+        }
+        int count = hosts.size();
+        ScreenT4Buffer[] targets = new ScreenT4Buffer[count];
+        boolean[] forceAll = new boolean[count];
+        int valid = 0;
+        for (int i = 0; i < count; i++) {
+            IScreenT4Host h = hosts.get(i);
+            if (h != null && !h.isHostInvalidOrUnloaded()) {
+                IScreenT4Host orig = h.resolveHost();
+                if (orig != null && !orig.isHostInvalidOrUnloaded()) {
+                    ScreenT4Buffer b = orig.getBuffer();
+                    if (b != null) {
+                        targets[valid] = b;
+                        forceAll[valid] = true;
+                        valid++;
+                    }
+                }
+            }
+        }
+        if (valid == 0) {
             return;
         }
-        ScreenT4Buffer t4Buf = screenT4.getBuffer();
-        if (t4Buf == null) {
-            return;
+        if (valid < count) {
+            targets = Arrays.copyOf(targets, valid);
+            forceAll = Arrays.copyOf(forceAll, valid);
         }
         if (this.screenT4WasGfxAccel && this.gfxAccel != null) {
-            this.gfxAccel.syncDirtyTo(t4Buf, true);
+            this.gfxAccel.syncDirtyTo(targets, forceAll);
         } else if (this.screenT4WasVirtioGpu && this.virtioGpu != null) {
-            this.virtioGpu.syncDirtyTo(t4Buf, true);
+            this.virtioGpu.syncDirtyTo(targets, forceAll);
         } else if (this.screenT4WasPixelMode && this.framebuffer != null) {
-            this.framebuffer.syncDirtyTilesTo(t4Buf, true);
+            this.framebuffer.syncDirtyTilesTo(targets, forceAll);
         } else if (this.consoleBridge != null) {
-            this.consoleBridge.flushToScreenT4(t4Buf, true, false);
+            this.consoleBridge.flushToScreenT4Hosts(hosts, true, null, false);
         }
     }
 
@@ -6371,7 +6898,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return false;
         }
         String gpuAddr = findFirstComponentOfType("gpu");
-        String screenAddr = (gpuAddr != null) ? findFirstComponentOfType("screen") : null;
+        String screenAddr = (gpuAddr != null) ? findPreferredClassicScreenAddress() : null;
         boolean hasClassicDisplay = (gpuAddr != null && screenAddr != null);
         return syncT4DisplayInternal(bridge, hasClassicDisplay);
     }
@@ -6387,49 +6914,27 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             suspendScreenT4OutputForMissingGpu();
             return false;
         }
-        if (this.attachedScreenT4 != null) {
-            IScreenT4Host liveRaw = findRawScreenT4();
-            IScreenT4Host curOrig = this.attachedScreenT4.isHostInvalidOrUnloaded() ? this.attachedScreenT4
-                : this.attachedScreenT4.resolveHost();
-            if (liveRaw == null || liveRaw.resolveHost() != curOrig) {
-                // Full server-thread T4 screen disconnect/swap cleanup (never executed on vCPU worker thread).
-                clearPendingPasteQueues(false);
-                deactivateActiveDirectSwapchain();
-                IScreenT4Host prev = this.attachedScreenT4;
-                IScreenT4Host orig = prev.isHostInvalidOrUnloaded() ? prev : prev.resolveHost();
-                orig.deactivateDirectSwapchain();
-                orig.setInputListener(null);
-                orig.setTurboStreamingEnabled(false);
-                orig.getBuffer()
-                    .clear(0x000000);
-                if (prev != orig) {
-                    prev.setInputListener(null);
-                    prev.setTurboStreamingEnabled(false);
-                }
-                this.attachedScreenT4 = null;
-                this.screenT4WasPixelMode = false;
-                this.screenT4WasVirtioGpu = false;
-                this.screenT4WasGfxAccel = false;
-                this.lastScreenT4ResGen = -1;
-                this.pendingScreenT4Bind = true;
-                releaseHeldInputs();
-            }
-        }
-        if (this.pendingScreenT4Bind && this.attachedScreenT4 == null) {
-            bindScreenT4IfPresent();
-        }
-        IScreenT4Host screenT4 = resolveAttachedScreenT4();
+        boolean hostsChanged = reconcileScreenT4HostsOnServerThread();
+        IScreenT4Host screenT4 = this.attachedScreenT4;
         if (this.pendingConsoleResolutionSync) {
             syncLiveConsoleResolutionOnServerThread(screenT4);
+            hasClassicDisplay = this.cachedHasClassicDisplay;
         }
         if (screenT4 != null) {
+            List<IScreenT4Host> allHosts = this.activeScreenT4Hosts;
+            if (allHosts.isEmpty()) {
+                allHosts = Collections.singletonList(screenT4);
+            }
             ScreenT4Buffer t4Buf = screenT4.getBuffer();
+            for (int i = 1; i < allHosts.size(); i++) {
+                alignMirrorBufferToPrimary(screenT4, allHosts.get(i));
+            }
             FramebufferDevice fb = this.framebuffer;
             VirtioGpuDevice gpu = this.virtioGpu;
             GfxAccelDevice gfx = hasGraphicsAccelerator() ? this.gfxAccel : null;
 
-            // Keep Turbo T4 streaming flag live-synced with installed riscv_gpu card for ALL pixel
-            // backends (VirtioGpuDevice, GfxAccelDevice, and FramebufferDevice).
+            // Keep Turbo T4 streaming flag live-synced with installed riscv_gpu card across primary
+            // and all mirrored SmartTerminalServer hosts for ALL pixel backends.
             if (hasGraphicsAcceleratorComponent()) {
                 GraphicsAcceleratorEnvironment env = this.attachedGfxAccelEnv;
                 if (env == null) {
@@ -6437,16 +6942,26 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     if (env != null) {
                         this.attachedGfxAccelEnv = env;
                         if (gfx != null) {
-                            env.bindRuntimeDevices(gfx, this.virtioGfxChannel, screenT4);
+                            env.bindRuntimeDevices(gfx, this.virtioGfxChannel, screenT4, this.mirroredScreenT4Hosts);
                         }
                     }
+                } else if (hostsChanged) {
+                    env.updateBoundScreenT4Hosts(screenT4, this.mirroredScreenT4Hosts);
                 }
                 boolean wantTurbo = (env != null) ? env.isTurboMode() : (gfx == null || gfx.isTurboMode());
-                if (screenT4.isTurboStreamingEnabled() != wantTurbo) {
-                    screenT4.setTurboStreamingEnabled(wantTurbo);
+                for (int i = 0; i < allHosts.size(); i++) {
+                    IScreenT4Host h = allHosts.get(i);
+                    if (h.isTurboStreamingEnabled() != wantTurbo) {
+                        h.setTurboStreamingEnabled(wantTurbo);
+                    }
                 }
-            } else if (screenT4.isTurboStreamingEnabled()) {
-                screenT4.setTurboStreamingEnabled(false);
+            } else {
+                for (int i = 0; i < allHosts.size(); i++) {
+                    IScreenT4Host h = allHosts.get(i);
+                    if (h.isTurboStreamingEnabled()) {
+                        h.setTurboStreamingEnabled(false);
+                    }
+                }
             }
 
             // Detect live T4 screen resolution changes (multiblock expand/shrink, GUI Res button, OC setResolution,
@@ -6528,43 +7043,84 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 usePixels = false;
             }
             boolean gpuActive = (mode == ScreenT4Buffer.MODE_PIXEL) ? gpuActivePixel : gpuActiveAuto;
-            boolean hasRemoteViewers = screenT4.hasRemoteNetworkViewers();
-            boolean remoteViewerJoined = hasRemoteViewers && !this.lastT4HadRemoteViewers;
-            this.lastT4HadRemoteViewers = hasRemoteViewers;
+
+            int hostCount = allHosts.size();
+            boolean[] hostHasRemote = new boolean[hostCount];
+            boolean[] hostRemoteJoined = new boolean[hostCount];
+            boolean[] hostNeedsCatchup = new boolean[hostCount];
+            boolean anyRemoteViewer = false;
+            for (int i = 0; i < hostCount; i++) {
+                IScreenT4Host h = allHosts.get(i);
+                boolean hr = h.hasRemoteNetworkViewers();
+                Boolean prevHr = this.lastT4RemoteViewersByHost.put(h, Boolean.valueOf(hr));
+                hostHasRemote[i] = hr;
+                hostRemoteJoined[i] = hr && !Boolean.TRUE.equals(prevHr);
+                hostNeedsCatchup[i] = this.pendingFullCatchupT4Hosts.remove(h);
+                if (hr) {
+                    anyRemoteViewer = true;
+                }
+            }
+            this.lastT4HadRemoteViewers = anyRemoteViewer;
+
             if (usePixels && gfxActive) {
                 boolean switched = !this.screenT4WasPixelMode || !this.screenT4WasGfxAccel || resChanged;
-                boolean wasDirect = (this.activeDirectBackend == DIRECT_BACKEND_GFX_ACCEL
-                    && this.activeDirectSwapchain != null
-                    && this.activeDirectSwapchain.isActive());
                 this.screenT4WasPixelMode = true;
                 this.screenT4WasVirtioGpu = false;
                 this.screenT4WasGfxAccel = true;
-                refreshDirectSwapchainBinding(screenT4, DIRECT_BACKEND_GFX_ACCEL);
-                if (switched || !wasDirect) {
+                boolean directNeedsInit = refreshDirectSwapchainBindings(allHosts, DIRECT_BACKEND_GFX_ACCEL);
+                if (switched || directNeedsInit) {
                     gfx.publishCurrentFrameToListener();
                 }
-                boolean directActive = screenT4.isDirectSwapchainActive();
-                if ((hasRemoteViewers || !directActive)
-                    && (switched || remoteViewerJoined || gfx.hasFrontDirtyTiles())) {
-                    if (gfx.syncDirtyTo(t4Buf, switched || remoteViewerJoined) > 0) {
+                boolean producerDirty = gfx.hasFrontDirtyTiles();
+                ScreenT4Buffer[] bufTargets = new ScreenT4Buffer[hostCount];
+                boolean[] forcePerTarget = new boolean[hostCount];
+                boolean anyBufTarget = false;
+                boolean anyNeedSync = false;
+                for (int i = 0; i < hostCount; i++) {
+                    IScreenT4Host h = allHosts.get(i);
+                    if (hostHasRemote[i] || !h.isDirectSwapchainActive()) {
+                        bufTargets[i] = h.getBuffer();
+                        boolean force = switched || hostRemoteJoined[i] || hostNeedsCatchup[i];
+                        forcePerTarget[i] = force;
+                        anyBufTarget = true;
+                        if (force || producerDirty) {
+                            anyNeedSync = true;
+                        }
+                    }
+                }
+                if (anyBufTarget && anyNeedSync) {
+                    if (gfx.syncDirtyTo(bufTargets, forcePerTarget) > 0) {
                         flushedAny = true;
                     }
                 }
             } else if (usePixels && gpuActive) {
                 boolean switched = !this.screenT4WasPixelMode || !this.screenT4WasVirtioGpu || resChanged;
-                boolean wasDirect = (this.activeDirectBackend == DIRECT_BACKEND_VIRTIO_GPU
-                    && this.activeDirectSwapchain != null
-                    && this.activeDirectSwapchain.isActive());
                 this.screenT4WasPixelMode = true;
                 this.screenT4WasVirtioGpu = true;
                 this.screenT4WasGfxAccel = false;
-                refreshDirectSwapchainBinding(screenT4, DIRECT_BACKEND_VIRTIO_GPU);
-                if (switched || !wasDirect) {
+                boolean directNeedsInit = refreshDirectSwapchainBindings(allHosts, DIRECT_BACKEND_VIRTIO_GPU);
+                if (switched || directNeedsInit) {
                     gpu.publishCurrentFrameToListener();
                 }
-                boolean directActive = screenT4.isDirectSwapchainActive();
-                if ((hasRemoteViewers || !directActive) && (switched || remoteViewerJoined || gpu.hasDirtyTiles())) {
-                    if (gpu.syncDirtyTo(t4Buf, switched || remoteViewerJoined) > 0) {
+                boolean producerDirty = gpu.hasDirtyTiles();
+                ScreenT4Buffer[] bufTargets = new ScreenT4Buffer[hostCount];
+                boolean[] forcePerTarget = new boolean[hostCount];
+                boolean anyBufTarget = false;
+                boolean anyNeedSync = false;
+                for (int i = 0; i < hostCount; i++) {
+                    IScreenT4Host h = allHosts.get(i);
+                    if (hostHasRemote[i] || !h.isDirectSwapchainActive()) {
+                        bufTargets[i] = h.getBuffer();
+                        boolean force = switched || hostRemoteJoined[i] || hostNeedsCatchup[i];
+                        forcePerTarget[i] = force;
+                        anyBufTarget = true;
+                        if (force || producerDirty) {
+                            anyNeedSync = true;
+                        }
+                    }
+                }
+                if (anyBufTarget && anyNeedSync) {
+                    if (gpu.syncDirtyTo(bufTargets, forcePerTarget) > 0) {
                         flushedAny = true;
                     }
                 }
@@ -6572,57 +7128,71 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 boolean switched = !this.screenT4WasPixelMode || this.screenT4WasVirtioGpu
                     || this.screenT4WasGfxAccel
                     || resChanged;
-                boolean wasDirect = (this.activeDirectBackend == DIRECT_BACKEND_FRAMEBUFFER
-                    && this.activeDirectSwapchain != null
-                    && this.activeDirectSwapchain.isActive());
                 this.screenT4WasPixelMode = true;
                 this.screenT4WasVirtioGpu = false;
                 this.screenT4WasGfxAccel = false;
-                refreshDirectSwapchainBinding(screenT4, DIRECT_BACKEND_FRAMEBUFFER);
-                if (switched || !wasDirect) {
+                boolean directNeedsInit = refreshDirectSwapchainBindings(allHosts, DIRECT_BACKEND_FRAMEBUFFER);
+                if (switched || directNeedsInit) {
                     if (fb.publishToPresentListenerIfDirty(true)) {
                         this.lastFbDirectPublishNanos = System.nanoTime();
                         flushedAny = true;
                     }
                 }
-                boolean directActive = screenT4.isDirectSwapchainActive();
-                if (!hasRemoteViewers && directActive) {
+                ScreenT4Buffer[] bufTargets = new ScreenT4Buffer[hostCount];
+                boolean[] forcePerTarget = new boolean[hostCount];
+                boolean anyBufTarget = false;
+                boolean anyForceBuf = false;
+                for (int i = 0; i < hostCount; i++) {
+                    IScreenT4Host h = allHosts.get(i);
+                    if (hostHasRemote[i] || !h.isDirectSwapchainActive()) {
+                        bufTargets[i] = h.getBuffer();
+                        boolean force = switched || hostRemoteJoined[i] || hostNeedsCatchup[i];
+                        forcePerTarget[i] = force;
+                        anyBufTarget = true;
+                        if (force) {
+                            anyForceBuf = true;
+                        }
+                    }
+                }
+                if (!anyBufTarget) {
                     if (fb.publishToPresentListenerIfDirty(false)) {
                         this.lastFbDirectPublishNanos = System.nanoTime();
                         flushedAny = true;
                     }
-                } else {
-                    boolean fullSync = switched || remoteViewerJoined;
-                    if (fullSync || fb.hasDirtyTiles()) {
-                        if (fb.syncDirtyTilesTo(t4Buf, fullSync) > 0) {
-                            flushedAny = true;
-                        }
+                } else if (anyForceBuf || fb.hasDirtyTiles()) {
+                    if (fb.syncDirtyTilesTo(bufTargets, forcePerTarget) > 0) {
+                        flushedAny = true;
                     }
                 }
             } else {
                 boolean leavingPixelMode = this.screenT4WasPixelMode;
                 boolean switchedBack = leavingPixelMode || resChanged;
-                boolean wasDirectText = (this.activeDirectBackend == DIRECT_BACKEND_TEXT
-                    && this.activeDirectSwapchain != null
-                    && this.activeDirectSwapchain.isActive());
                 this.screenT4WasPixelMode = false;
                 this.screenT4WasVirtioGpu = false;
                 this.screenT4WasGfxAccel = false;
-                // Keep direct swapchain active in Text Mode so singleplayer Alpine/UEFI TTY
+                // Keep direct swapchains active in Text Mode so singleplayer Alpine/UEFI TTY
                 // publishes straight into ScreenT4DirectSwapchain at 60-144 FPS (zero Stream V3 loopback!).
-                refreshDirectSwapchainBinding(screenT4, DIRECT_BACKEND_TEXT);
+                boolean directNeedsInit = refreshDirectSwapchainBindings(allHosts, DIRECT_BACKEND_TEXT);
                 if (leavingPixelMode) {
                     clearPendingPixelPaste();
                     releaseHeldInputs();
                 }
-                boolean needDirectTextInit = (this.activeDirectSwapchain != null) && !wasDirectText;
-                if (bridge.flushToScreenT4(screenT4, switchedBack || needDirectTextInit || remoteViewerJoined,
-                    !hasClassicDisplay)) {
+                boolean[] forcePerHost = new boolean[hostCount];
+                for (int i = 0; i < hostCount; i++) {
+                    IScreenT4Host h = allHosts.get(i);
+                    boolean hostDirectInactive = (h.getDirectSwapchain() != null && !h.isDirectSwapchainActive());
+                    forcePerHost[i] = switchedBack || hostRemoteJoined[i] || hostNeedsCatchup[i]
+                        || (directNeedsInit && hostDirectInactive);
+                }
+                if (bridge.flushToScreenT4Hosts(allHosts, false, forcePerHost, !hasClassicDisplay)) {
                     this.lastTextDirectPublishNanos = System.nanoTime();
                     flushedAny = true;
                 }
             }
-            screenT4.setClientDisplayState(true, this.screenT4WasPixelMode);
+            for (int i = 0; i < allHosts.size(); i++) {
+                allHosts.get(i)
+                    .setClientDisplayState(true, this.screenT4WasPixelMode);
+            }
         }
         return flushedAny;
     }
@@ -6644,8 +7214,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             return false;
         }
         String gpuAddr = findFirstComponentOfType("gpu");
-        String screenAddr = (gpuAddr != null) ? findFirstComponentOfType("screen") : null;
+        String screenAddr = (gpuAddr != null) ? findPreferredClassicScreenAddress() : null;
         boolean hasClassicDisplay = (gpuAddr != null && screenAddr != null);
+        this.cachedHasClassicDisplay = hasClassicDisplay;
         // When ServerTickEvent Phase.START already ran syncAllT4DisplaysOnServerThread(), skip the
         // redundant second T4 sync on Phase.END. Standalone unit tests (serverTickConsoleFlushActive=false)
         // continue syncing here directly.
@@ -6743,6 +7314,13 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         clearPendingPasteQueues(false);
         deactivateActiveDirectSwapchain();
+        List<IScreenT4Host> prevHosts = this.activeScreenT4Hosts;
+        for (int i = 0; i < prevHosts.size(); i++) {
+            IScreenT4Host h = prevHosts.get(i);
+            if (h != null && !h.isHostInvalidOrUnloaded()) {
+                h.deactivateDirectSwapchain();
+            }
+        }
         IScreenT4Host prevT4 = this.attachedScreenT4;
         if (prevT4 != null && !prevT4.isHostInvalidOrUnloaded()) {
             prevT4.deactivateDirectSwapchain();
@@ -6754,7 +7332,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (bridge != null && bridge.hasDirtyRows()) {
             String gpuAddr = findFirstComponentOfType("gpu");
             if (gpuAddr != null) {
-                String screenAddr = findFirstComponentOfType("screen");
+                String screenAddr = findPreferredClassicScreenAddress();
                 this.pendingSync = PendingSync.flushConsoleForShutdown(gpuAddr, screenAddr, reboot);
                 return new ExecutionResult.SynchronizedCall();
             }
@@ -6929,14 +7507,32 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (sourceAddr == null || sourceAddr.isEmpty()) {
             return false;
         }
-        IScreenT4Host t4 = this.attachedScreenT4;
-        if (t4 != null) {
+        List<IScreenT4Host> hosts = this.activeScreenT4Hosts;
+        for (int i = 0; i < hosts.size(); i++) {
+            IScreenT4Host t4 = hosts.get(i);
+            if (t4 == null) {
+                continue;
+            }
             Node n = t4.node();
             if (n != null && sourceAddr.equals(n.address())) {
                 return true;
             }
             IScreenT4Host orig = t4.resolveHost();
             if (orig != null && orig != t4) {
+                Node origNode = orig.node();
+                if (origNode != null && sourceAddr.equals(origNode.address())) {
+                    return true;
+                }
+            }
+        }
+        IScreenT4Host primary = this.attachedScreenT4;
+        if (primary != null) {
+            Node n = primary.node();
+            if (n != null && sourceAddr.equals(n.address())) {
+                return true;
+            }
+            IScreenT4Host orig = primary.resolveHost();
+            if (orig != null && orig != primary) {
                 Node origNode = orig.node();
                 if (origNode != null && sourceAddr.equals(origNode.address())) {
                     return true;
@@ -7010,7 +7606,8 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         }
         IScreenT4Host activeT4 = hasAnyGpuForT4() ? probedScreenT4 : null;
         String gpuAddr = findFirstComponentOfType("gpu");
-        String screenAddr = (gpuAddr != null) ? findFirstComponentOfType("screen") : null;
+        String screenAddr = (gpuAddr != null) ? findPreferredClassicScreenAddress() : null;
+        this.cachedHasClassicDisplay = (gpuAddr != null && screenAddr != null);
         boolean syncedFromClassicGpu = false;
         if (gpuAddr != null && screenAddr != null) {
             syncedFromClassicGpu = bridge.syncResolutionFromGpu(machine, gpuAddr, screenAddr);
@@ -7230,6 +7827,90 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             c.getPc(),
             trap.getTval()) : ("RISC-V unhandled trap on hart " + hartId);
         return new ExecutionResult.Error(detail);
+    }
+
+    private static Object resolveClassicScreenHost(Object env) {
+        if (env == null) {
+            return null;
+        }
+        if (env instanceof TileEntity || env instanceof RackMountable) {
+            return env;
+        }
+        try {
+            Method hostMethod = env.getClass()
+                .getMethod("host");
+            if (hostMethod.getParameterTypes().length == 0) {
+                return hostMethod.invoke(env);
+            }
+        } catch (Throwable ignored) {
+            // Not a TextBuffer wrapper exposing host().
+        }
+        return env;
+    }
+
+    private boolean isPhysicalClassicScreen(String screenAddr) {
+        if (screenAddr == null || screenAddr.isEmpty()) {
+            return false;
+        }
+        Component comp = findVisibleComponent(screenAddr);
+        if (comp == null) {
+            return false;
+        }
+        Object host = resolveClassicScreenHost(comp.host());
+        return (host instanceof TileEntity) && !(host instanceof RackMountable);
+    }
+
+    private boolean isTerminalServerClassicScreen(String screenAddr) {
+        if (screenAddr == null || screenAddr.isEmpty()) {
+            return false;
+        }
+        Component comp = findVisibleComponent(screenAddr);
+        if (comp == null) {
+            return false;
+        }
+        Object host = resolveClassicScreenHost(comp.host());
+        return host instanceof RackMountable;
+    }
+
+    /**
+     * Selects the preferred classic OpenComputers {@code "screen"} component address with strict
+     * physical-first preference so a Rack-mounted vanilla OC {@code TerminalServer} can never
+     * hijack a physical OC Tier 1–3 {@link TileEntity} screen:
+     * <ol>
+     * <li>Already-bound physical {@code TileEntity} screen if still connected (sticky).</li>
+     * <li>First physical {@code TileEntity} screen (sorted deterministically by address).</li>
+     * <li>Already-bound or first non-{@code TerminalServer} screen (e.g. headless test mocks).</li>
+     * <li>Fallback to already-bound or first {@code TerminalServer} when no physical screen exists.</li>
+     * </ol>
+     */
+    private String findPreferredClassicScreenAddress() {
+        List<String> screenAddrs = findComponentsOfType("screen");
+        if (screenAddrs.isEmpty()) {
+            return null;
+        }
+        OcConsoleBridge bridge = this.consoleBridge;
+        String currentBound = (bridge != null) ? bridge.getBoundScreenAddress() : null;
+        boolean boundPresent = (currentBound != null && !currentBound.isEmpty() && screenAddrs.contains(currentBound));
+
+        if (boundPresent && isPhysicalClassicScreen(currentBound)) {
+            return currentBound;
+        }
+        for (int i = 0; i < screenAddrs.size(); i++) {
+            String addr = screenAddrs.get(i);
+            if (isPhysicalClassicScreen(addr)) {
+                return addr;
+            }
+        }
+        if (boundPresent && !isTerminalServerClassicScreen(currentBound)) {
+            return currentBound;
+        }
+        for (int i = 0; i < screenAddrs.size(); i++) {
+            String addr = screenAddrs.get(i);
+            if (!isTerminalServerClassicScreen(addr)) {
+                return addr;
+            }
+        }
+        return boundPresent ? currentBound : screenAddrs.get(0);
     }
 
     private String findFirstComponentOfType(String wantedType) {
@@ -10583,6 +11264,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         if (gfx != null && gfxCh != null) {
             if (gfx.isHardwareEnabled() != wantGfx || gfxCh.isPortAvailable() != wantGfx) {
                 IScreenT4Host orig = resolveAttachedScreenT4();
+                List<IScreenT4Host> mirrors = this.mirroredScreenT4Hosts;
                 if (wantGfx) {
                     int w = (orig != null) ? orig.getBuffer()
                         .getWidth() : ((framebuffer != null) ? framebuffer.getWidth() : ScreenT4Buffer.DEFAULT_WIDTH);
@@ -10595,9 +11277,18 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     GraphicsAcceleratorEnvironment env = findGraphicsAcceleratorEnvironment();
                     this.attachedGfxAccelEnv = env;
                     if (env != null) {
-                        env.bindRuntimeDevices(gfx, gfxCh, orig);
-                    } else if (orig != null) {
-                        orig.setTurboStreamingEnabled(gfx.isTurboMode());
+                        env.bindRuntimeDevices(gfx, gfxCh, orig, mirrors);
+                    } else {
+                        boolean wantTurbo = gfx.isTurboMode();
+                        if (orig != null) {
+                            orig.setTurboStreamingEnabled(wantTurbo);
+                        }
+                        for (int i = 0; i < mirrors.size(); i++) {
+                            IScreenT4Host m = mirrors.get(i);
+                            if (m != null && !m.isHostInvalidOrUnloaded()) {
+                                m.setTurboStreamingEnabled(wantTurbo);
+                            }
+                        }
                     }
                 } else {
                     gfxCh.setPortAvailable(false, false);
@@ -10611,13 +11302,19 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     if (orig != null) {
                         orig.setTurboStreamingEnabled(false);
                     }
+                    for (int i = 0; i < mirrors.size(); i++) {
+                        IScreenT4Host m = mirrors.get(i);
+                        if (m != null && !m.isHostInvalidOrUnloaded()) {
+                            m.setTurboStreamingEnabled(false);
+                        }
+                    }
                 }
                 flushGfxChannelRxAndIrq(gfxCh);
             } else if (wantGfx && this.attachedGfxAccelEnv == null) {
                 GraphicsAcceleratorEnvironment env = findGraphicsAcceleratorEnvironment();
                 if (env != null) {
                     this.attachedGfxAccelEnv = env;
-                    env.bindRuntimeDevices(gfx, gfxCh, resolveAttachedScreenT4());
+                    env.bindRuntimeDevices(gfx, gfxCh, resolveAttachedScreenT4(), this.mirroredScreenT4Hosts);
                 }
             }
         }

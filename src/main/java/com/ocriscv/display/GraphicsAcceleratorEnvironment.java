@@ -1,7 +1,9 @@
 package com.ocriscv.display;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 import net.minecraft.nbt.NBTTagCompound;
@@ -40,6 +42,7 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
     private volatile GfxAccelDevice boundAccelerator;
     private volatile VirtioGfxChannelDevice boundChannel;
     private volatile IScreenT4Host boundScreenT4;
+    private volatile List<IScreenT4Host> boundMirroredScreenT4s = Collections.emptyList();
 
     public GraphicsAcceleratorEnvironment(EnvironmentHost host) {
         this.host = host;
@@ -100,6 +103,38 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
         return resolveLiveScreenT4();
     }
 
+    private static List<IScreenT4Host> snapshotLiveMirrors(IScreenT4Host primary, List<IScreenT4Host> mirrors) {
+        if (mirrors == null || mirrors.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<IScreenT4Host> resolved = new ArrayList<IScreenT4Host>(mirrors.size());
+        for (int i = 0; i < mirrors.size(); i++) {
+            IScreenT4Host h = mirrors.get(i);
+            if (h == null || h.isHostInvalidOrUnloaded()) {
+                continue;
+            }
+            IScreenT4Host orig = h.resolveHost();
+            if (orig == null || orig.isHostInvalidOrUnloaded() || orig == primary) {
+                continue;
+            }
+            boolean dup = false;
+            for (int j = 0; j < resolved.size(); j++) {
+                if (resolved.get(j) == orig) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                resolved.add(orig);
+            }
+        }
+        return resolved.isEmpty() ? Collections.<IScreenT4Host>emptyList() : Collections.unmodifiableList(resolved);
+    }
+
+    public List<IScreenT4Host> getBoundMirroredScreenT4Hosts() {
+        return this.boundMirroredScreenT4s;
+    }
+
     public void setTurboModeInternal(boolean enabled) {
         this.turboMode = enabled;
         GfxAccelDevice accel = this.boundAccelerator;
@@ -110,33 +145,84 @@ public class GraphicsAcceleratorEnvironment extends ManagedEnvironment implement
         if (screen != null && !screen.isHostInvalidOrUnloaded()) {
             screen.setTurboStreamingEnabled(enabled);
         }
+        List<IScreenT4Host> mirrors = this.boundMirroredScreenT4s;
+        for (int i = 0; i < mirrors.size(); i++) {
+            IScreenT4Host mirror = mirrors.get(i);
+            if (mirror != null && !mirror.isHostInvalidOrUnloaded()) {
+                IScreenT4Host orig = mirror.resolveHost();
+                if (orig != null && !orig.isHostInvalidOrUnloaded()) {
+                    orig.setTurboStreamingEnabled(enabled);
+                }
+            }
+        }
     }
 
     public void bindRuntimeDevices(GfxAccelDevice accel, VirtioGfxChannelDevice channel, TileEntityScreenT4 screenT4) {
-        bindRuntimeDevices(accel, channel, (IScreenT4Host) screenT4);
+        bindRuntimeDevices(accel, channel, (IScreenT4Host) screenT4, Collections.<IScreenT4Host>emptyList());
     }
 
     public void bindRuntimeDevices(GfxAccelDevice accel, VirtioGfxChannelDevice channel, IScreenT4Host screenT4) {
+        bindRuntimeDevices(accel, channel, screenT4, Collections.<IScreenT4Host>emptyList());
+    }
+
+    public void bindRuntimeDevices(GfxAccelDevice accel, VirtioGfxChannelDevice channel, IScreenT4Host screenT4,
+        List<IScreenT4Host> mirroredScreens) {
         IScreenT4Host resolvedScreen = (screenT4 != null && !screenT4.isHostInvalidOrUnloaded()) ? screenT4.resolveHost()
             : null;
+        List<IScreenT4Host> resolvedMirrors = snapshotLiveMirrors(resolvedScreen, mirroredScreens);
         this.boundAccelerator = accel;
         this.boundChannel = channel;
         this.boundScreenT4 = resolvedScreen;
+        this.boundMirroredScreenT4s = resolvedMirrors;
         if (accel != null) {
             accel.setTurboMode(this.turboMode);
         }
         if (resolvedScreen != null && !resolvedScreen.isHostInvalidOrUnloaded()) {
             resolvedScreen.setTurboStreamingEnabled(this.turboMode);
         }
+        for (int i = 0; i < resolvedMirrors.size(); i++) {
+            IScreenT4Host mirror = resolvedMirrors.get(i);
+            if (mirror != null && !mirror.isHostInvalidOrUnloaded()) {
+                mirror.setTurboStreamingEnabled(this.turboMode);
+            }
+        }
+    }
+
+    public void updateBoundScreenT4Hosts(IScreenT4Host screenT4, List<IScreenT4Host> mirroredScreens) {
+        IScreenT4Host resolvedScreen = (screenT4 != null && !screenT4.isHostInvalidOrUnloaded()) ? screenT4.resolveHost()
+            : null;
+        List<IScreenT4Host> resolvedMirrors = snapshotLiveMirrors(resolvedScreen, mirroredScreens);
+        this.boundScreenT4 = resolvedScreen;
+        this.boundMirroredScreenT4s = resolvedMirrors;
+        if (resolvedScreen != null && !resolvedScreen.isHostInvalidOrUnloaded()) {
+            resolvedScreen.setTurboStreamingEnabled(this.turboMode);
+        }
+        for (int i = 0; i < resolvedMirrors.size(); i++) {
+            IScreenT4Host mirror = resolvedMirrors.get(i);
+            if (mirror != null && !mirror.isHostInvalidOrUnloaded()) {
+                mirror.setTurboStreamingEnabled(this.turboMode);
+            }
+        }
     }
 
     public void unbindRuntimeDevices() {
         IScreenT4Host prevScreen = resolveLiveScreenT4();
+        List<IScreenT4Host> prevMirrors = this.boundMirroredScreenT4s;
         this.boundAccelerator = null;
         this.boundChannel = null;
         this.boundScreenT4 = null;
+        this.boundMirroredScreenT4s = Collections.emptyList();
         if (prevScreen != null && !prevScreen.isHostInvalidOrUnloaded()) {
             prevScreen.setTurboStreamingEnabled(false);
+        }
+        for (int i = 0; i < prevMirrors.size(); i++) {
+            IScreenT4Host mirror = prevMirrors.get(i);
+            if (mirror != null && !mirror.isHostInvalidOrUnloaded()) {
+                IScreenT4Host orig = mirror.resolveHost();
+                if (orig != null && !orig.isHostInvalidOrUnloaded()) {
+                    orig.setTurboStreamingEnabled(false);
+                }
+            }
         }
     }
 

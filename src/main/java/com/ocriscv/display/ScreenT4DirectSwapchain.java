@@ -61,6 +61,9 @@ public final class ScreenT4DirectSwapchain {
     private int lastPublishedH;
     private int pendingDirtyMinY = Integer.MAX_VALUE;
     private int pendingDirtyMaxY = -1;
+    private long consumerPrevFrameSeq = -1L;
+    private int consumerDirtyMinY = Integer.MAX_VALUE;
+    private int consumerDirtyMaxY = -1;
     private boolean forceFullOnNextPublish = true;
 
     /**
@@ -143,6 +146,39 @@ public final class ScreenT4DirectSwapchain {
     }
 
     /**
+     * Promotes {@link #readySlot} to {@link #consumerSlot} under {@link #mailboxLock} if a newer
+     * frame is waiting, capturing {@link #consumerPrevFrameSeq} and the coalesced dirty scanline
+     * band {@code [consumerDirtyMinY .. consumerDirtyMaxY]} so multiple client render consumers
+     * (e.g., world TESR + {@code GuiSmartTerminal} + {@code GuiScreenT4}) can all consume the exact
+     * same delta band without stealing frames from one another.
+     */
+    private boolean promoteReadySlotLocked() {
+        if (this.readySlot == null) {
+            return false;
+        }
+        long oldConsumerSeq = (this.consumerSlot.pixels != null && this.consumerSlot.resGen == this.readySlot.resGen)
+            ? this.consumerSlot.frameSeq
+            : -1L;
+        FrameSlot claimed = this.readySlot;
+        this.readySlot = null;
+        this.spareSlot = this.consumerSlot;
+        this.consumerSlot = claimed;
+
+        int dMinY = this.pendingDirtyMinY;
+        int dMaxY = this.pendingDirtyMaxY;
+        this.pendingDirtyMinY = Integer.MAX_VALUE;
+        this.pendingDirtyMaxY = -1;
+        if (dMinY < 0 || dMaxY < dMinY || dMaxY >= claimed.height) {
+            dMinY = 0;
+            dMaxY = claimed.height - 1;
+        }
+        this.consumerPrevFrameSeq = oldConsumerSeq;
+        this.consumerDirtyMinY = dMinY;
+        this.consumerDirtyMaxY = dMaxY;
+        return true;
+    }
+
+    /**
      * Claims the latest published frame on the Client Render thread, returning {@code false} if no
      * new frame is waiting or the swapchain is inactive.
      */
@@ -164,28 +200,15 @@ public final class ScreenT4DirectSwapchain {
             if (!this.active) {
                 return false;
             }
-            if (this.readySlot != null) {
-                FrameSlot claimed = this.readySlot;
-                this.readySlot = null;
-                this.spareSlot = this.consumerSlot;
-                this.consumerSlot = claimed;
-
-                int dMinY = this.pendingDirtyMinY;
-                int dMaxY = this.pendingDirtyMaxY;
-                this.pendingDirtyMinY = Integer.MAX_VALUE;
-                this.pendingDirtyMaxY = -1;
-                if (dMinY < 0 || dMaxY < dMinY || dMaxY >= claimed.height) {
-                    dMinY = 0;
-                    dMaxY = claimed.height - 1;
-                }
-
+            if (promoteReadySlotLocked()) {
+                FrameSlot claimed = this.consumerSlot;
                 out.pixels = claimed.pixels;
                 out.width = claimed.width;
                 out.height = claimed.height;
                 out.resGen = claimed.resGen;
                 out.frameSeq = claimed.frameSeq;
-                out.dirtyMinY = dMinY;
-                out.dirtyMaxY = dMaxY;
+                out.dirtyMinY = this.consumerDirtyMinY;
+                out.dirtyMaxY = this.consumerDirtyMaxY;
                 return true;
             }
             if (reacquireIfIdle && this.consumerSlot.pixels != null
@@ -206,6 +229,63 @@ public final class ScreenT4DirectSwapchain {
     }
 
     /**
+     * Multi-consumer-safe frame claim on the Client Render thread using per-texture sequence
+     * tracking ({@code lastConsumedSeq}, {@code lastConsumedResGen}):
+     * <ul>
+     * <li>Promotes {@link #readySlot} to {@link #consumerSlot} if a newer frame is waiting.</li>
+     * <li>Returns {@code false} when the caller already holds the latest {@code (resGen, frameSeq)}
+     * and {@code !forceFull}.</li>
+     * <li>Returns {@code true} with the exact partial dirty band
+     * {@code [consumerDirtyMinY .. consumerDirtyMaxY]} when the caller's previous sequence matches
+     * {@link #consumerPrevFrameSeq} at the same {@code resGen} (allowing both world TESR and
+     * {@code GuiSmartTerminal} to get exact partial uploads on the same frame).</li>
+     * <li>Returns {@code true} with a full catch-up band {@code [0 .. height - 1]} when the caller
+     * fell behind (e.g., culled world TESR resuming after GUI closed), {@code forceFull} is true,
+     * or {@code resGen} changed.</li>
+     * </ul>
+     */
+    public boolean claimFrame(ClaimedFrame out, long lastConsumedSeq, int lastConsumedResGen, boolean forceFull) {
+        if (out == null) {
+            return false;
+        }
+        synchronized (mailboxLock) {
+            if (!this.active) {
+                return false;
+            }
+            promoteReadySlotLocked();
+            FrameSlot cur = this.consumerSlot;
+            if (cur.pixels == null || cur.width <= 0 || cur.height <= 0 || cur.resGen != this.resGen) {
+                return false;
+            }
+            if (!forceFull && lastConsumedResGen == cur.resGen && lastConsumedSeq == cur.frameSeq) {
+                return false;
+            }
+            int dMinY;
+            int dMaxY;
+            if (!forceFull && lastConsumedResGen == cur.resGen
+                && lastConsumedSeq >= 0L
+                && lastConsumedSeq == this.consumerPrevFrameSeq
+                && this.consumerDirtyMinY >= 0
+                && this.consumerDirtyMaxY >= this.consumerDirtyMinY
+                && this.consumerDirtyMaxY < cur.height) {
+                dMinY = this.consumerDirtyMinY;
+                dMaxY = this.consumerDirtyMaxY;
+            } else {
+                dMinY = 0;
+                dMaxY = cur.height - 1;
+            }
+            out.pixels = cur.pixels;
+            out.width = cur.width;
+            out.height = cur.height;
+            out.resGen = cur.resGen;
+            out.frameSeq = cur.frameSeq;
+            out.dirtyMinY = dMinY;
+            out.dirtyMaxY = dMaxY;
+            return true;
+        }
+    }
+
+    /**
      * Deactivates this direct swapchain (invoked when leaving pixel mode, powering off, clearing,
      * unbinding, or tearing down a screen) so the client immediately falls back to
      * {@link ScreenT4Buffer} and never leaves a stale last video frame frozen on screen.
@@ -220,6 +300,9 @@ public final class ScreenT4DirectSwapchain {
             }
             this.pendingDirtyMinY = Integer.MAX_VALUE;
             this.pendingDirtyMaxY = -1;
+            this.consumerPrevFrameSeq = -1L;
+            this.consumerDirtyMinY = Integer.MAX_VALUE;
+            this.consumerDirtyMaxY = -1;
         }
     }
 
