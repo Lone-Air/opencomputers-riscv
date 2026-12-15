@@ -869,6 +869,7 @@ public final class AudioClientEngine {
         volatile float volume = 1.0f;
         volatile boolean localDirect;
         volatile long lastActivityNanos = System.nanoTime();
+        volatile long lastAudioDataNanos = System.nanoTime();
         volatile boolean closed;
         volatile boolean draining;
         volatile long drainStartNanos;
@@ -897,6 +898,7 @@ public final class AudioClientEngine {
         private int alSource;
         private int[] alBuffers;
         private final List<Integer> freeBuffers = new ArrayList<Integer>(BUFFERS_PER_STREAM);
+        private int consecutivePlayFailures;
         private float lastAppliedPitch = 1.0f;
         private final ByteBuffer uploadBuf;
         private final IntBuffer singleIntBuf = allocateDirectIntBuffer(1);
@@ -958,7 +960,9 @@ public final class AudioClientEngine {
                 }
                 this.draining = false;
                 this.drainStartNanos = 0L;
-                this.lastActivityNanos = System.nanoTime();
+                long nowNanos = System.nanoTime();
+                this.lastActivityNanos = nowNanos;
+                this.lastAudioDataNanos = nowNanos;
                 this.spkX = pkt.spkX;
                 this.spkY = pkt.spkY;
                 this.spkZ = pkt.spkZ;
@@ -1060,6 +1064,7 @@ public final class AudioClientEngine {
             alSource = 0;
             alBuffers = null;
             freeBuffers.clear();
+            consecutivePlayFailures = 0;
             playbackController.reset();
             lastAppliedPitch = 1.0f;
         }
@@ -1112,6 +1117,7 @@ public final class AudioClientEngine {
                 pcmQueue.writeFrames(pumpMonoScratch, 0, frames);
             }
             lastActivityNanos = nowNanos;
+            lastAudioDataNanos = nowNanos;
         }
 
         private boolean hasLocalBridgeFramesRemaining() {
@@ -1133,12 +1139,22 @@ public final class AudioClientEngine {
                 dropStaleOpenAlIdsWithoutDelete();
             }
 
+            // 1b. Self-healing OpenAL source validity check: even if CONTEXT_RELOAD_EPOCH didn't change
+            //     (e.g. allocator pointer reuse or Paulscode/SoundPhysics invalidating a source), detect
+            //     dead source IDs immediately and recreate cleanly instead of staying silent until Refresh Audio!
+            if (alSource != 0) {
+                clearStaleAlErrors();
+                if (!AL10.alIsSource(alSource) || AL10.alGetError() != AL10.AL_NO_ERROR) {
+                    dropStaleOpenAlIdsWithoutDelete();
+                }
+            }
+
             // If draining with nothing ever created and zero frames left to play, wait idle without genSources
             if (alSource == 0 && draining && pcmQueue.availableFrames() == 0 && !hasLocalBridgeFramesRemaining()) {
                 return;
             }
 
-            // 2. Lazily create (or retry after transient failure / F3+S) OpenAL source + 24 buffers on current context
+            // 2. Lazily create (or retry after transient failure / F3+S / auto-heal) OpenAL source + 24 buffers
             if (alSource == 0) {
                 clearStaleAlErrors();
                 int src = AL10.alGenSources();
@@ -1172,6 +1188,7 @@ public final class AudioClientEngine {
                 }
                 boundContextHandle = curCtxHandle;
                 boundReloadEpoch = reloadEpoch;
+                consecutivePlayFailures = 0;
                 playbackController.reset();
                 lastAppliedPitch = 1.0f;
 
@@ -1190,12 +1207,18 @@ public final class AudioClientEngine {
                 AL10.alSource3f(alSource, AL10.AL_POSITION, x, y, z);
             }
 
-            // 5. Reclaim processed OpenAL buffers (defensively zeroing singleIntBuf before each unqueue)
+            // 5. Reclaim processed OpenAL buffers (defensively zeroing singleIntBuf & verifying AL error)
+            clearStaleAlErrors();
             int processed = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_PROCESSED);
-            while (processed > 0) {
+            boolean alFailed = (AL10.alGetError() != AL10.AL_NO_ERROR);
+            while (!alFailed && processed > 0) {
                 singleIntBuf.clear();
                 singleIntBuf.put(0, 0);
                 AL10.alSourceUnqueueBuffers(alSource, singleIntBuf);
+                if (AL10.alGetError() != AL10.AL_NO_ERROR) {
+                    alFailed = true;
+                    break;
+                }
                 int id = singleIntBuf.get(0);
                 if (id != 0) {
                     freeBuffers.add(Integer.valueOf(id));
@@ -1203,33 +1226,77 @@ public final class AudioClientEngine {
                 processed--;
             }
 
-            // 5b. Detect underrun BEFORE uploading fresh buffers so active AL_STOPPED transitions
-            //     reset startedPlaying=false, arm a 3 ms cosine fade-in, and re-prebuffer cleanly!
-            int queued = AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED);
-            int state = AL10.alGetSourcei(alSource, AL10.AL_SOURCE_STATE);
-            playbackController.onSourceStateObserved(state == AL10.AL_PLAYING, draining, queued);
+            // 5b. Query queue & state and verify buffer-accounting invariant (self-heal on drift/AL error)
+            int queued = alFailed ? -1 : AL10.alGetSourcei(alSource, AL10.AL_BUFFERS_QUEUED);
+            int state = alFailed ? 0 : AL10.alGetSourcei(alSource, AL10.AL_SOURCE_STATE);
+            if (alFailed || AL10.alGetError() != AL10.AL_NO_ERROR
+                || AudioPlaybackBufferController.shouldAutoHealOpenAlSource(
+                    AL10.alIsSource(alSource),
+                    queued,
+                    freeBuffers.size(),
+                    BUFFERS_PER_STREAM,
+                    consecutivePlayFailures)) {
+                dropStaleOpenAlIdsAndStop(AL10.alIsSource(alSource));
+                return;
+            }
+
+            // Auto-drain short trailing bursts (< prebuffer) if no new audio packet arrived for >= 250 ms
+            long elapsedSinceAudio = System.nanoTime() - lastAudioDataNanos;
+            boolean effectiveDraining = draining || AudioPlaybackBufferController.shouldAutoDrainStaleTail(
+                state == AL10.AL_PLAYING,
+                draining,
+                queued,
+                pcmQueue.availableFrames(),
+                elapsedSinceAudio);
+
+            // Detect underrun BEFORE uploading fresh buffers so active AL_STOPPED transitions
+            // reset startedPlaying=false, arm a 3 ms cosine fade-in, and re-prebuffer cleanly!
+            playbackController.onSourceStateObserved(state == AL10.AL_PLAYING, effectiveDraining, queued);
 
             // 6. Extreme overrun protection (> 400 ms backlog) via smooth 5 ms overlap-add crossfade
             //    instead of violent mid-waveform pcmQueue.clear()
-            playbackController.trimExtremeOverrunIfNeeded(pcmQueue, queued, localDirect, draining);
+            playbackController.trimExtremeOverrunIfNeeded(pcmQueue, queued, localDirect, effectiveDraining);
 
             // 7. Queue fresh 20 ms buffers (and draining partial tail with 3 ms cosine fade-out)
             int alFormat = headphoneMode ? AL10.AL_FORMAT_STEREO16 : AL10.AL_FORMAT_MONO16;
             short[] frameOut = headphoneMode ? localReadScratch : pumpMonoScratch;
             while (!freeBuffers.isEmpty() && queued < MAX_QUEUED_BUFFERS) {
-                int ready = playbackController.prepareNextBuffer(pcmQueue, frameOut, queued, draining);
+                int ready = playbackController.prepareNextBuffer(pcmQueue, frameOut, queued, effectiveDraining);
                 if (ready <= 0) {
                     break;
                 }
-                uploadBufferToOpenAl(frameOut, ready, alFormat);
+                if (!uploadBufferToOpenAl(frameOut, ready, alFormat)) {
+                    // Immediate OpenAL self-heal if buffer upload/queue fails (no leaked buffer IDs!)
+                    dropStaleOpenAlIdsAndStop(AL10.alIsSource(alSource));
+                    return;
+                }
                 queued++;
             }
 
             // 8. Start/re-prebuffer resume once target cushion reached (or immediately when draining)
-            if (playbackController.shouldStartOrResumePlayback(state == AL10.AL_PLAYING, draining, queued,
+            if (playbackController.shouldStartOrResumePlayback(
+                state == AL10.AL_PLAYING,
+                effectiveDraining,
+                queued,
                 localDirect)) {
+                clearStaleAlErrors();
                 AL10.alSourcePlay(alSource);
-                state = AL10.AL_PLAYING;
+                int playErr = AL10.alGetError();
+                int postState = (playErr == AL10.AL_NO_ERROR) ? AL10.alGetSourcei(alSource, AL10.AL_SOURCE_STATE) : 0;
+                if (playErr != AL10.AL_NO_ERROR || postState != AL10.AL_PLAYING) {
+                    consecutivePlayFailures++;
+                    if (consecutivePlayFailures >= AudioPlaybackBufferController.MAX_CONSECUTIVE_PLAY_FAILURES) {
+                        logAlGenWarningOnce("alSourcePlay", playErr, alSource);
+                        dropStaleOpenAlIdsAndStop(AL10.alIsSource(alSource));
+                        return;
+                    }
+                    state = postState;
+                } else {
+                    consecutivePlayFailures = 0;
+                    state = AL10.AL_PLAYING;
+                }
+            } else if (state == AL10.AL_PLAYING) {
+                consecutivePlayFailures = 0;
             }
 
             // 8b. Gentle micro-pitch rate matching [0.992f, 1.008f] to absorb ±200+ ppm clock drift
@@ -1237,7 +1304,7 @@ public final class AudioClientEngine {
                 queued,
                 pcmQueue.availableFrames(),
                 localDirect,
-                draining,
+                effectiveDraining,
                 state == AL10.AL_PLAYING);
             if (Math.abs(pitch - lastAppliedPitch) >= 1.0e-4f) {
                 AL10.alSourcef(alSource, AL10.AL_PITCH, pitch);
@@ -1252,7 +1319,7 @@ public final class AudioClientEngine {
             }
         }
 
-        private void uploadBufferToOpenAl(short[] frameOut, int frames, int alFormat) {
+        private boolean uploadBufferToOpenAl(short[] frameOut, int frames, int alFormat) {
             int bufId = freeBuffers.remove(freeBuffers.size() - 1)
                 .intValue();
             uploadBuf.clear();
@@ -1261,8 +1328,22 @@ public final class AudioClientEngine {
                 uploadBuf.putShort(frameOut[i]);
             }
             uploadBuf.flip();
+            clearStaleAlErrors();
             AL10.alBufferData(bufId, alFormat, uploadBuf, AudioHostChannel.CANONICAL_SAMPLE_RATE);
+            int bufErr = AL10.alGetError();
+            if (bufErr != AL10.AL_NO_ERROR) {
+                freeBuffers.add(Integer.valueOf(bufId));
+                logAlGenWarningOnce("alBufferData", bufErr, alSource);
+                return false;
+            }
             AL10.alSourceQueueBuffers(alSource, bufId);
+            int qErr = AL10.alGetError();
+            if (qErr != AL10.AL_NO_ERROR) {
+                freeBuffers.add(Integer.valueOf(bufId));
+                logAlGenWarningOnce("alSourceQueueBuffers", qErr, alSource);
+                return false;
+            }
+            return true;
         }
     }
 

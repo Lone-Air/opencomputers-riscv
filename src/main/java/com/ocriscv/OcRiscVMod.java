@@ -86,6 +86,7 @@ import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Mod;
 import cpw.mods.fml.common.SidedProxy;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
+import cpw.mods.fml.common.event.FMLInterModComms;
 import cpw.mods.fml.common.event.FMLPreInitializationEvent;
 import cpw.mods.fml.common.event.FMLServerAboutToStartEvent;
 import cpw.mods.fml.common.event.FMLServerStartingEvent;
@@ -117,6 +118,7 @@ import li.cil.oc.api.Machine;
 public class OcRiscVMod {
 
     public static final String MODID = "ocriscv";
+    public static final String MODNAME = "OpenComputers RISC-V";
     public static final Logger LOG = LogManager.getLogger(MODID);
 
     @Mod.Instance(OcRiscVMod.MODID)
@@ -375,6 +377,34 @@ public class OcRiscVMod {
         registerRiscOsFloppy();
         registerLibocSdkFloppy();
         OcRiscVRecipeRegistry.registerAllRecipes();
+        sendNeiUnofficialImc();
+    }
+
+    /**
+     * Registers GTNH NotEnoughItems Unofficial handler metadata and catalyst info via FML IMC so
+     * the Optical Disc Maker tab displays its icon, dimensions, and catalyst button automatically
+     * when NEI is present (silently ignored when NEI is absent or on dedicated servers).
+     */
+    private static void sendNeiUnofficialImc() {
+        final String handlerFqcn = "com.ocriscv.optical.client.nei.OpticalDiscMakerNeiHandler";
+        final String discMakerItemId = MODID + ":disc_maker";
+
+        net.minecraft.nbt.NBTTagCompound handlerInfo = new net.minecraft.nbt.NBTTagCompound();
+        handlerInfo.setString("handler", handlerFqcn);
+        handlerInfo.setString("modName", MODNAME);
+        handlerInfo.setString("modId", MODID);
+        handlerInfo.setBoolean("modRequired", true);
+        handlerInfo.setString("itemName", discMakerItemId);
+        handlerInfo.setInteger("handlerHeight", 65);
+        handlerInfo.setInteger("handlerWidth", 166);
+        handlerInfo.setInteger("maxRecipesPerPage", 2);
+        FMLInterModComms.sendMessage("NotEnoughItems", "registerHandlerInfo", handlerInfo);
+
+        net.minecraft.nbt.NBTTagCompound catalystInfo = new net.minecraft.nbt.NBTTagCompound();
+        catalystInfo.setString("handlerID", handlerFqcn);
+        catalystInfo.setString("itemName", discMakerItemId);
+        catalystInfo.setInteger("priority", 0);
+        FMLInterModComms.sendMessage("NotEnoughItems", "registerCatalystInfo", catalystInfo);
     }
 
     @Mod.EventHandler

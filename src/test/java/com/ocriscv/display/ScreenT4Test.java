@@ -6419,6 +6419,103 @@ public class ScreenT4Test {
         assertEquals(11, rebuiltRange[3]);
     }
 
+    @Test
+    public void testOffThreadDisplayStateDefersMarkBlockForUpdateToServerTick() throws Exception {
+        final AtomicInteger offThreadWorldCalls = new AtomicInteger(0);
+        final AtomicInteger serverWorldCalls = new AtomicInteger(0);
+        final Thread serverThread = Thread.currentThread();
+        DummyServerUpdateWorld mockServerWorld = allocateUninitializedForTest(DummyServerUpdateWorld.class);
+        mockServerWorld.expectedServerThread = serverThread;
+        mockServerWorld.offThreadCounter = offThreadWorldCalls;
+        mockServerWorld.serverCounter = serverWorldCalls;
+        mockServerWorld.isRemote = false;
+        mockServerWorld.playerEntities = new ArrayList<EntityPlayer>();
+
+        final TileEntityScreenT4 screen = new TileEntityScreenT4();
+        screen.setWorldObj(mockServerWorld);
+        screen.xCoord = 21;
+        screen.yCoord = 16;
+        screen.zCoord = 22;
+        Field addedField = TileEntityScreenT4.class.getDeclaredField("addedToNetwork");
+        addedField.setAccessible(true);
+        addedField.setBoolean(screen, true);
+        Field mbField = TileEntityScreenT4.class.getDeclaredField("shouldCheckMultiBlock");
+        mbField.setAccessible(true);
+        mbField.setBoolean(screen, false);
+
+        // First server tick registers server thread identity
+        screen.updateEntity();
+        serverWorldCalls.set(0);
+
+        // Simulate OpenComputers-Computer-1 worker thread calling setClientDisplayState
+        // (exact bug16.png call stack that triggered Hodgepodge ServerThreadLongHashMap warning!)
+        Thread ocWorker = new Thread(new Runnable() {
+
+            @Override
+            public void run() {
+                screen.setClientDisplayState(true, false);
+            }
+        }, "OpenComputers-Computer-1");
+        ocWorker.start();
+        ocWorker.join(2000L);
+        assertFalse(ocWorker.isAlive());
+
+        assertEquals(
+            "Off-thread OpenComputers worker MUST NOT call worldObj.markBlockForUpdate()",
+            0,
+            offThreadWorldCalls.get());
+        assertEquals("Update must remain deferred until server tick", 0, serverWorldCalls.get());
+        assertTrue(screen.isClientVmActive());
+
+        // Next server main-thread tick drains pendingMultiBlockUpdate safely on the server thread
+        screen.updateEntity();
+        assertEquals("Server tick must flush deferred markBlockForUpdate()", 1, serverWorldCalls.get());
+        assertEquals(0, offThreadWorldCalls.get());
+    }
+
+    private static final class DummyServerUpdateWorld extends World {
+
+        Thread expectedServerThread;
+        AtomicInteger offThreadCounter;
+        AtomicInteger serverCounter;
+
+        private DummyServerUpdateWorld() {
+            super(null, null, (net.minecraft.world.WorldProvider) null, null, null);
+        }
+
+        @Override
+        protected net.minecraft.world.chunk.IChunkProvider createChunkProvider() {
+            return null;
+        }
+
+        @Override
+        protected int func_152379_p() {
+            return 0;
+        }
+
+        @Override
+        public net.minecraft.entity.Entity getEntityByID(int id) {
+            return null;
+        }
+
+        @Override
+        public boolean blockExists(int x, int y, int z) {
+            return false;
+        }
+
+        @Override
+        public void markTileEntityChunkModified(int x, int y, int z, TileEntity te) {}
+
+        @Override
+        public void markBlockForUpdate(int x, int y, int z) {
+            if (Thread.currentThread() == expectedServerThread) {
+                serverCounter.incrementAndGet();
+            } else {
+                offThreadCounter.incrementAndGet();
+            }
+        }
+    }
+
     private static final class DummyClientRenderWorld extends World {
 
         List<int[]> recordedRanges;

@@ -19,8 +19,10 @@ public final class AudioPlaybackBufferController {
     public static final int FRAME_SAMPLES = AudioHostChannel.PACKET_FRAME_SAMPLES; // 960 (20 ms @ 48 kHz)
     public static final int BUFFERS_PER_STREAM = 24; // 480 ms OpenAL buffer pool
     public static final int PREBUFFER_FRAMES_LOCAL = 5; // 100 ms singleplayer cushion
-    public static final int PREBUFFER_FRAMES_REMOTE = 9; // 180 ms multiplayer jitter cushion
+    public static final int PREBUFFER_FRAMES_REMOTE = 7; // 140 ms multiplayer jitter cushion
     public static final int MAX_QUEUED_BUFFERS = 16; // 320 ms OpenAL queue cap
+    public static final int MAX_CONSECUTIVE_PLAY_FAILURES = 3;
+    public static final long STALE_TAIL_AUTO_DRAIN_NANOS = 250_000_000L; // 250 ms without new packet -> flush short tail
 
     /** Extreme total buffered backlog (> 400 ms) triggering smooth 5 ms overlap-add trim. */
     public static final int EXTREME_OVERRUN_TOTAL_FRAMES = 20 * FRAME_SAMPLES;
@@ -337,6 +339,43 @@ public final class AudioPlaybackBufferController {
             return -32768;
         }
         return (short) v;
+    }
+
+    /**
+     * Pure-Java OpenAL health check deciding whether an active stream's OpenAL source &amp; buffer
+     * pool must be automatically recreated (self-healing equivalent to GTNH "Refresh Audio"):
+     * <ul>
+     * <li>{@code !isValidSource}: source invalidated by OpenAL context/Paulscode/SoundPhysics reload.</li>
+     * <li>{@code queued < 0 || queued + freeCount != totalBuffers}: buffer-ID accounting drift/leak.</li>
+     * <li>{@code consecutivePlayFailures >= MAX_CONSECUTIVE_PLAY_FAILURES}: OpenAL failed to start playback.</li>
+     * </ul>
+     */
+    public static boolean shouldAutoHealOpenAlSource(boolean isValidSource, int queuedBuffers, int freeBufferCount,
+        int totalBuffers, int consecutivePlayFailures) {
+        if (!isValidSource) {
+            return true;
+        }
+        if (queuedBuffers < 0 || freeBufferCount < 0 || (queuedBuffers + freeBufferCount) != totalBuffers) {
+            return true;
+        }
+        return consecutivePlayFailures >= MAX_CONSECUTIVE_PLAY_FAILURES;
+    }
+
+    /**
+     * Returns {@code true} when a stopped, non-draining stream still holds buffered audio
+     * ({@code queued > 0} or {@code pcmFrames > 0}) and no new audio packet has arrived for at least
+     * {@link #STALE_TAIL_AUTO_DRAIN_NANOS}, ensuring short clips or delayed {@code SILENCE_END}
+     * tails are flushed and played instead of sitting silent below the prebuffer threshold.
+     */
+    public static boolean shouldAutoDrainStaleTail(boolean isPlaying, boolean draining, int queuedBuffers,
+        int pcmQueueAvailFrames, long elapsedSinceLastAudioNanos) {
+        if (isPlaying || draining) {
+            return false;
+        }
+        if (queuedBuffers <= 0 && pcmQueueAvailFrames <= 0) {
+            return false;
+        }
+        return elapsedSinceLastAudioNanos >= STALE_TAIL_AUTO_DRAIN_NANOS;
     }
 
     public boolean isStartedPlaying() {

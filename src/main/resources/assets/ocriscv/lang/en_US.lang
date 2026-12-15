@@ -141,6 +141,10 @@ gui.ocriscv.disc_maker.energy=OC Energy
 gui.ocriscv.disc_maker.paused=PAUSED
 gui.ocriscv.disc_maker.builtin=[Built-in]
 gui.ocriscv.disc_maker.blank_hint=Blank disc mode (click image -> ROM)
+nei.ocriscv.disc_maker.title=Optical Disc Maker
+nei.ocriscv.disc_maker.builtin_hint=Built-in Live CD ROM Preset
+nei.ocriscv.disc_maker.rom_hint=Stamps selected server .iso / Live CD
+nei.ocriscv.disc_maker.blank_hint=Blank optical media (no ISO required)
 
 gui.ocriscv.data_downloader.title=Data Downloader
 gui.ocriscv.data_downloader.download=Download

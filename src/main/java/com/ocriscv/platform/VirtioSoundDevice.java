@@ -794,7 +794,9 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
                     return le32Bytes(VIRTIO_SND_S_BAD_MSG);
                 }
                 streams[sid].state = STATE_PREPARED;
+                streams[sid].nextDueNanos = 0L;
                 syncChannelStreamStateLocked();
+                flushPendingForStreamLocked(sid);
                 return le32Bytes(VIRTIO_SND_S_OK);
             }
             case VIRTIO_SND_R_PCM_START: {

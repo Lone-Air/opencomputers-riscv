@@ -6700,7 +6700,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     || isQuiescingForShutdownOrUnload()) {
                     return true;
                 }
-                if (hartId == 0 && (pendingVirtioInputFlush || isAutosaveYieldActive())) {
+                if (hartId == 0 && pendingVirtioInputFlush) {
                     return true;
                 }
                 SysconDevice sc = syscon;
@@ -6734,7 +6734,9 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                     continue;
                 }
                 // Strictly lock-free pause check (ZERO synchronized(machine) / synchronized(machine.state) on hart threads).
-                if (isQuiescingForShutdownOrUnload() || isAutosaveYieldActive()
+                // Note: Decoupled harts never hold synchronized(machine) and 45s autosaves never pause harts,
+                // so do NOT stall decoupled harts on isAutosaveYieldActive() (prevents 50-500 ms guest ALSA XRUNs!).
+                if (isQuiescingForShutdownOrUnload()
                     || this.pendingBackgroundResult != null
                     || this.cachedMachinePaused
                     || CommonProxy.isSingleplayerGamePausedSafe()) {

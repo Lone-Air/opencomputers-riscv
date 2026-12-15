@@ -790,6 +790,83 @@ public class AudioSignalIntegrityTest {
         }
     }
 
+    @Test
+    public void testOpenAlAutoHealStaleTailAndStrictSilenceEndTailOrdering() throws Exception {
+        // 1. OpenAL auto-heal detector catches invalid source, buffer-accounting leak, and >= 3 play failures
+        assertFalse(AudioPlaybackBufferController.shouldAutoHealOpenAlSource(true, 6, 18, 24, 0));
+        assertTrue("Invalidated OpenAL source must auto-heal immediately",
+            AudioPlaybackBufferController.shouldAutoHealOpenAlSource(false, 6, 18, 24, 0));
+        assertTrue("Leaked OpenAL buffer count drift must auto-heal",
+            AudioPlaybackBufferController.shouldAutoHealOpenAlSource(true, 6, 17, 24, 0));
+        assertTrue("3 consecutive alSourcePlay failures must auto-heal",
+            AudioPlaybackBufferController.shouldAutoHealOpenAlSource(true, 6, 18, 24, 3));
+
+        // 2. Client stale-tail auto-drain triggers after >= 250 ms without new packets when stopped with buffered audio
+        assertFalse(AudioPlaybackBufferController.shouldAutoDrainStaleTail(true, false, 4, 0, 500_000_000L));
+        assertFalse(AudioPlaybackBufferController.shouldAutoDrainStaleTail(false, false, 4, 0, 100_000_000L));
+        assertTrue("Stopped stream holding short tail for >= 250 ms must auto-drain",
+            AudioPlaybackBufferController.shouldAutoDrainStaleTail(false, false, 4, 0, 260_000_000L));
+        assertTrue("Stopped stream holding pcmQueue tail for >= 250 ms must auto-drain",
+            AudioPlaybackBufferController.shouldAutoDrainStaleTail(false, false, 0, 480, 260_000_000L));
+
+        // 3. Server tail preservation + strict SILENCE_END ordering behind async AudioStreamExecutor
+        final UUID hostId = UUID.randomUUID();
+        final UUID playerId = UUID.randomUUID();
+        final java.util.List<PacketAudioStream> captured = java.util.Collections
+            .synchronizedList(new java.util.ArrayList<PacketAudioStream>());
+        AudioHostChannel ch = new AudioHostChannel();
+        AudioServerManager.setTestPacketSink(new AudioServerManager.TestPacketSink() {
+
+            @Override
+            public void onPacket(UUID pUuid, PacketAudioStream pkt) {
+                captured.add(pkt);
+            }
+        });
+        AudioServerManager.registerHost(hostId, ch, null, 0, 0, 64, 0);
+        AudioServerManager.RegisteredAudioHost host = AudioServerManager.getHost(hostId);
+        try {
+            ch.setStreamActive(true, false);
+            short[] tone = new short[FRAME * 2];
+            for (int i = 0; i < FRAME; i++) {
+                short s = (short) Math.round(14000.0 * Math.sin(2.0 * Math.PI * 440.0 * i / 48000.0));
+                tone[i * 2] = s;
+                tone[i * 2 + 1] = s;
+            }
+            // Write 2 full frames + 1 partial 480-frame tail, then stop playback immediately before draining tail!
+            ch.writePlaybackFrames48kStereo(tone, 0, FRAME);
+            ch.writePlaybackFrames48kStereo(tone, 0, FRAME);
+            AudioServerManager.tickHostPlaybackRemoteSpeakerForTest(host, playerId, 1, 64, 1, 24.0f, 1.0f, false);
+
+            ch.writePlaybackFrames48kStereo(tone, 0, 480);
+            ch.setStreamActive(false, false);
+            // This single tick drains the 480-frame partial tail while !playingNow -> MUST STILL encode & send it,
+            // followed strictly by SILENCE_END with higher seq!
+            AudioServerManager.tickHostPlaybackRemoteSpeakerForTest(host, playerId, 1, 64, 1, 24.0f, 1.0f, false);
+
+            long deadline = System.nanoTime() + 2_000_000_000L;
+            while (captured.size() < 3 && System.nanoTime() < deadline) {
+                Thread.sleep(5L);
+            }
+            assertEquals("Expected initial batch + final partial tail batch + trailing SILENCE_END", 3,
+                captured.size());
+            PacketAudioStream p0 = captured.get(0);
+            PacketAudioStream p1 = captured.get(1);
+            PacketAudioStream p2 = captured.get(2);
+            assertEquals(0, p0.flags & AudioPackets.STREAM_FLAG_SILENCE_END);
+            assertEquals("Partial tail packet must be encoded & transmitted even when !playingNow", 0,
+                p1.flags & AudioPackets.STREAM_FLAG_SILENCE_END);
+            assertNotNull(p1.frames);
+            assertEquals(1, p1.frames.length);
+            assertTrue("SILENCE_END must arrive strictly LAST after async tail packet",
+                (p2.flags & AudioPackets.STREAM_FLAG_SILENCE_END) != 0);
+            assertTrue("Monotonic seq: p0 < p1 < p2", p0.seq < p1.seq && p1.seq < p2.seq);
+        } finally {
+            AudioServerManager.setTestPacketSink(null);
+            AudioServerManager.unregisterHost(hostId);
+            ch.close();
+        }
+    }
+
     private static short clampShort(long v) {
         if (v > 32767L) {
             return 32767;

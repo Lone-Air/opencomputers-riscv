@@ -47,7 +47,7 @@ public final class AudioServerManager {
 
     public static final int FRAME_SAMPLES = AudioHostChannel.PACKET_FRAME_SAMPLES; // 960
     public static final float SOFT_KNEE_THRESHOLD = 0.85f;
-    private static final int MAX_DRAIN_FRAMES_PER_TICK = 8; // up to 160 ms per 50 ms MC server tick
+    private static final int MAX_DRAIN_FRAMES_PER_TICK = 12; // up to 240 ms per 50 ms MC server tick
     private static final int PARTIAL_TAIL_FADE_OUT_FRAMES = 96; // 2 ms @ 48 kHz anti-click ramp before zero-pad
     private static final int BATCH_FRAMES_PER_PACKET = 2; // 40 ms batched = 25 pkt/s
     private static final long RATE_WINDOW_NANOS = 1_000_000_000L;
@@ -249,7 +249,9 @@ public final class AudioServerManager {
                     try {
                         Runnable next;
                         while (!closed && (next = encodeQueue.poll()) != null) {
-                            next.run();
+                            try {
+                                next.run();
+                            } catch (Throwable ignored) {}
                         }
                     } finally {
                         encodeScheduled.set(false);
@@ -310,8 +312,10 @@ public final class AudioServerManager {
             return;
         }
         if (player != null) {
-            AudioPackets.getChannel()
-                .sendTo(pkt, player);
+            try {
+                AudioPackets.getChannel()
+                    .sendTo(pkt, player);
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -1474,6 +1478,46 @@ public final class AudioServerManager {
             new HashMap<UUID, EntityPlayerMP>());
     }
 
+    /**
+     * Package-private deterministic remote-listener playback tick helper for unit tests verifying
+     * end-of-audio tail preservation and strict {@code SILENCE_END} ordering behind async encoding.
+     */
+    static void tickHostPlaybackRemoteSpeakerForTest(RegisteredAudioHost host, UUID remotePlayerUuid, int x, int y,
+        int z, float maxRange, float volume, boolean useOpus) {
+        AudioHostChannel ch = host.channel;
+        boolean playingNow = (ch.isPlaybackActive() && !ch.isPlaybackDtxIdle())
+            || (ch.availablePlaybackFrames() >= FRAME_SAMPLES && !ch.isPlaybackDtxIdle());
+        List<SpeakerListenerTarget> spkList = new ArrayList<SpeakerListenerTarget>(1);
+        spkList.add(
+            new SpeakerListenerTarget(
+                remotePlayerUuid,
+                null,
+                AudioPackets.MODE_SPEAKER,
+                x,
+                y,
+                z,
+                maxRange,
+                volume,
+                (byte) 0));
+        Set<SpeakerListenKey> spkKeys = new HashSet<SpeakerListenKey>();
+        spkKeys.add(new SpeakerListenKey(remotePlayerUuid, x, y, z));
+        dispatchHostPlayback(
+            host,
+            playingNow,
+            null,
+            null,
+            null,
+            useOpus ? spkList : null,
+            useOpus ? null : spkList,
+            new HashSet<UUID>(),
+            spkKeys,
+            new HashSet<PortableListenKey>(),
+            new HashSet<UUID>(),
+            new HashSet<SpeakerListenKey>(),
+            new HashSet<PortableListenKey>(),
+            new HashMap<UUID, EntityPlayerMP>());
+    }
+
     private static void dispatchHostPlayback(RegisteredAudioHost host, boolean playingNow,
         List<LocalDirectTarget> localTargets, List<EntityPlayerMP> remoteHpOpus, List<EntityPlayerMP> remoteHpAdpcm,
         List<SpeakerListenerTarget> remoteSpkOpus, List<SpeakerListenerTarget> remoteSpkAdpcm,
@@ -1568,261 +1612,301 @@ public final class AudioServerManager {
             host.wasStreamingAudio = true;
         }
 
-        if (!playingNow || drained == 0) {
-            if (host.wasStreamingAudio && !playingNow) {
-                host.wasStreamingAudio = false;
-                // Emit ONE graceful DTX STREAM_FLAG_SILENCE_END (NO HARD_STOP), then 0 B/s idle
-                int epoch = host.streamEpoch.get();
-                int seq = host.playbackSeq.incrementAndGet();
-                if (needRemoteHpOpus) {
-                    sendSilencePacket(remoteHpOpus, host.audioNodeUuid, AudioPackets.MODE_HEADPHONES, 0, 0, 0, 64f, 1f,
-                        epoch, seq);
+        if (drained > 0) {
+            host.wasStreamingAudio = true;
+            if (anyRemote) {
+                // Offload Encode-Once Fan-Out across batched 40 ms (2 x 20 ms) packets onto AudioStreamExecutor
+                // with strict per-host serial ordering so the Minecraft server main thread never stalls on Opus/ADPCM.
+                final int epoch = host.streamEpoch.get();
+                final int numBatches = (drained + BATCH_FRAMES_PER_PACKET - 1) / BATCH_FRAMES_PER_PACKET;
+                final int[] batchSeqs = new int[numBatches];
+                for (int b = 0; b < numBatches; b++) {
+                    batchSeqs[b] = host.playbackSeq.incrementAndGet();
                 }
-                if (needRemoteHpAdpcm) {
-                    sendSilencePacket(remoteHpAdpcm, host.audioNodeUuid, AudioPackets.MODE_HEADPHONES, 0, 0, 0, 64f, 1f,
-                        epoch, seq);
+                final short[][] pcmSnapshot = new short[drained][];
+                for (int i = 0; i < drained; i++) {
+                    pcmSnapshot[i] = Arrays.copyOf(host.drainedStereo[i], FRAME_SAMPLES * 2);
                 }
-                if (needRemoteSpkOpus) {
-                    sendSilencePacketSpeakers(remoteSpkOpus, host.audioNodeUuid, epoch, seq);
-                }
-                if (needRemoteSpkAdpcm) {
-                    sendSilencePacketSpeakers(remoteSpkAdpcm, host.audioNodeUuid, epoch, seq);
-                }
-                if (localTargets != null) {
-                    for (int i = 0; i < localTargets.size(); i++) {
-                        LocalDirectTarget lt = localTargets.get(i);
-                        sendPacketToPlayer(
-                            lt.playerUuid,
-                            lt.player,
-                            new PacketAudioStream(
-                                host.audioNodeUuid,
-                                lt.mode,
-                                lt.x,
-                                lt.y,
-                                lt.z,
-                                lt.maxRange,
-                                lt.volume,
-                                epoch,
-                                seq,
-                                AudioPackets.CODEC_PCM,
-                                (byte) (lt.mode == AudioPackets.MODE_HEADPHONES ? 2 : 1),
-                                AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                                (byte) (AudioPackets.STREAM_FLAG_LOCAL_DIRECT | AudioPackets.STREAM_FLAG_SILENCE_END
-                                    | lt.extraFlags),
-                                null));
-                    }
-                }
-            }
-            return;
-        }
+                final int drainedCount = drained;
+                final boolean reqHpOpus = needRemoteHpOpus;
+                final boolean reqHpAdpcm = needRemoteHpAdpcm;
+                final boolean reqSpkOpus = needRemoteSpkOpus;
+                final boolean reqSpkAdpcm = needRemoteSpkAdpcm;
+                final List<EntityPlayerMP> snapHpOpus = reqHpOpus ? new ArrayList<EntityPlayerMP>(remoteHpOpus) : null;
+                final List<EntityPlayerMP> snapHpAdpcm = reqHpAdpcm ? new ArrayList<EntityPlayerMP>(remoteHpAdpcm)
+                    : null;
+                final List<SpeakerListenerTarget> snapSpkOpus = reqSpkOpus
+                    ? new ArrayList<SpeakerListenerTarget>(remoteSpkOpus)
+                    : null;
+                final List<SpeakerListenerTarget> snapSpkAdpcm = reqSpkAdpcm
+                    ? new ArrayList<SpeakerListenerTarget>(remoteSpkAdpcm)
+                    : null;
 
-        host.wasStreamingAudio = true;
-        if (!anyRemote) {
-            return;
-        }
+                host.enqueueEncodeTask(new Runnable() {
 
-        // Offload Encode-Once Fan-Out across batched 40 ms (2 x 20 ms) packets onto AudioStreamExecutor
-        // with strict per-host serial ordering so the Minecraft server main thread never stalls on Opus/ADPCM.
-        final int epoch = host.streamEpoch.get();
-        final int numBatches = (drained + BATCH_FRAMES_PER_PACKET - 1) / BATCH_FRAMES_PER_PACKET;
-        final int[] batchSeqs = new int[numBatches];
-        for (int b = 0; b < numBatches; b++) {
-            batchSeqs[b] = host.playbackSeq.incrementAndGet();
-        }
-        final short[][] pcmSnapshot = new short[drained][];
-        for (int i = 0; i < drained; i++) {
-            pcmSnapshot[i] = Arrays.copyOf(host.drainedStereo[i], FRAME_SAMPLES * 2);
-        }
-        final int drainedCount = drained;
-        final boolean reqHpOpus = needRemoteHpOpus;
-        final boolean reqHpAdpcm = needRemoteHpAdpcm;
-        final boolean reqSpkOpus = needRemoteSpkOpus;
-        final boolean reqSpkAdpcm = needRemoteSpkAdpcm;
-        final List<EntityPlayerMP> snapHpOpus = reqHpOpus ? new ArrayList<EntityPlayerMP>(remoteHpOpus) : null;
-        final List<EntityPlayerMP> snapHpAdpcm = reqHpAdpcm ? new ArrayList<EntityPlayerMP>(remoteHpAdpcm) : null;
-        final List<SpeakerListenerTarget> snapSpkOpus = reqSpkOpus
-            ? new ArrayList<SpeakerListenerTarget>(remoteSpkOpus)
-            : null;
-        final List<SpeakerListenerTarget> snapSpkAdpcm = reqSpkAdpcm
-            ? new ArrayList<SpeakerListenerTarget>(remoteSpkAdpcm)
-            : null;
-
-        host.enqueueEncodeTask(new Runnable() {
-
-            @Override
-            public void run() {
-                if (host.closed) {
-                    return;
-                }
-                int batchIdx = 0;
-                for (int start = 0; start < drainedCount; start += BATCH_FRAMES_PER_PACKET) {
-                    if (host.closed) {
-                        return;
-                    }
-                    int batchCount = Math.min(BATCH_FRAMES_PER_PACKET, drainedCount - start);
-                    AudioStreamExecutor.EncodedHostFrame[] encFrames = new AudioStreamExecutor.EncodedHostFrame[batchCount];
-                    boolean stOpusAllOk = reqHpOpus;
-                    boolean mnOpusAllOk = reqSpkOpus;
-
-                    for (int b = 0; b < batchCount; b++) {
-                        AudioStreamExecutor.EncodedHostFrame enc = host.encoderCtx.encodeOnce(
-                            pcmSnapshot[start + b],
-                            reqHpOpus,
-                            reqSpkOpus,
-                            reqHpAdpcm,
-                            reqSpkAdpcm);
-                        encFrames[b] = enc;
-                        if (stOpusAllOk && enc.stereoOpus == null) {
-                            stOpusAllOk = false;
+                    @Override
+                    public void run() {
+                        if (host.closed) {
+                            return;
                         }
-                        if (mnOpusAllOk && enc.monoOpus == null) {
-                            mnOpusAllOk = false;
-                        }
-                    }
-
-                    byte[][] stOpusBatch = null;
-                    byte stOpusCodec = AudioPackets.CODEC_OPUS;
-                    if (reqHpOpus) {
-                        stOpusBatch = new byte[batchCount][];
-                        stOpusCodec = stOpusAllOk ? AudioPackets.CODEC_OPUS : AudioPackets.CODEC_ADPCM;
-                        for (int b = 0; b < batchCount; b++) {
-                            byte[] bytes = stOpusAllOk ? encFrames[b].stereoOpus : encFrames[b].stereoAdpcm;
-                            if (bytes == null && !stOpusAllOk) {
-                                byte[] fb = new byte[ImaAdpcmCodec.STEREO_FRAME_BYTES];
-                                int n = ImaAdpcmCodec
-                                    .encodeFrame(pcmSnapshot[start + b], 0, FRAME_SAMPLES, 2, fb, 0);
-                                bytes = (n > 0) ? Arrays.copyOf(fb, n) : null;
+                        int batchIdx = 0;
+                        for (int start = 0; start < drainedCount; start += BATCH_FRAMES_PER_PACKET) {
+                            if (host.closed) {
+                                return;
                             }
-                            stOpusBatch[b] = bytes;
-                        }
-                    }
+                            int batchCount = Math.min(BATCH_FRAMES_PER_PACKET, drainedCount - start);
+                            AudioStreamExecutor.EncodedHostFrame[] encFrames = new AudioStreamExecutor.EncodedHostFrame[batchCount];
+                            boolean stOpusAllOk = reqHpOpus;
+                            boolean mnOpusAllOk = reqSpkOpus;
 
-                    byte[][] stAdpcmBatch = reqHpAdpcm ? new byte[batchCount][] : null;
-                    if (stAdpcmBatch != null) {
-                        for (int b = 0; b < batchCount; b++) {
-                            stAdpcmBatch[b] = encFrames[b].stereoAdpcm;
-                        }
-                    }
-
-                    byte[][] mnOpusBatch = null;
-                    byte mnOpusCodec = AudioPackets.CODEC_OPUS;
-                    if (reqSpkOpus) {
-                        mnOpusBatch = new byte[batchCount][];
-                        mnOpusCodec = mnOpusAllOk ? AudioPackets.CODEC_OPUS : AudioPackets.CODEC_ADPCM;
-                        for (int b = 0; b < batchCount; b++) {
-                            byte[] bytes = mnOpusAllOk ? encFrames[b].monoOpus : encFrames[b].monoAdpcm;
-                            if (bytes == null && !mnOpusAllOk) {
-                                short[] monoTmp = new short[FRAME_SAMPLES];
-                                AudioStreamExecutor
-                                    .downmixStereoToMono(pcmSnapshot[start + b], 0, monoTmp, 0, FRAME_SAMPLES);
-                                byte[] fb = new byte[ImaAdpcmCodec.MONO_FRAME_BYTES];
-                                int n = ImaAdpcmCodec.encodeFrame(monoTmp, 0, FRAME_SAMPLES, 1, fb, 0);
-                                bytes = (n > 0) ? Arrays.copyOf(fb, n) : null;
+                            for (int b = 0; b < batchCount; b++) {
+                                AudioStreamExecutor.EncodedHostFrame enc = host.encoderCtx.encodeOnce(
+                                    pcmSnapshot[start + b],
+                                    reqHpOpus,
+                                    reqSpkOpus,
+                                    reqHpAdpcm,
+                                    reqSpkAdpcm);
+                                encFrames[b] = enc;
+                                if (stOpusAllOk && enc.stereoOpus == null) {
+                                    stOpusAllOk = false;
+                                }
+                                if (mnOpusAllOk && enc.monoOpus == null) {
+                                    mnOpusAllOk = false;
+                                }
                             }
-                            mnOpusBatch[b] = bytes;
-                        }
-                    }
 
-                    byte[][] mnAdpcmBatch = reqSpkAdpcm ? new byte[batchCount][] : null;
-                    if (mnAdpcmBatch != null) {
-                        for (int b = 0; b < batchCount; b++) {
-                            mnAdpcmBatch[b] = encFrames[b].monoAdpcm;
-                        }
-                    }
+                            byte[][] stOpusBatch = null;
+                            byte stOpusCodec = AudioPackets.CODEC_OPUS;
+                            if (reqHpOpus) {
+                                stOpusBatch = new byte[batchCount][];
+                                stOpusCodec = stOpusAllOk ? AudioPackets.CODEC_OPUS : AudioPackets.CODEC_ADPCM;
+                                for (int b = 0; b < batchCount; b++) {
+                                    byte[] bytes = stOpusAllOk ? encFrames[b].stereoOpus : encFrames[b].stereoAdpcm;
+                                    if (bytes == null && !stOpusAllOk) {
+                                        byte[] fb = new byte[ImaAdpcmCodec.STEREO_FRAME_BYTES];
+                                        int n = ImaAdpcmCodec
+                                            .encodeFrame(pcmSnapshot[start + b], 0, FRAME_SAMPLES, 2, fb, 0);
+                                        bytes = (n > 0) ? Arrays.copyOf(fb, n) : null;
+                                    }
+                                    stOpusBatch[b] = bytes;
+                                }
+                            }
 
-                    int seq = batchSeqs[batchIdx++];
+                            byte[][] stAdpcmBatch = reqHpAdpcm ? new byte[batchCount][] : null;
+                            if (stAdpcmBatch != null) {
+                                for (int b = 0; b < batchCount; b++) {
+                                    stAdpcmBatch[b] = encFrames[b].stereoAdpcm;
+                                }
+                            }
 
-                    if (reqHpOpus) {
-                        PacketAudioStream pkt = new PacketAudioStream(
-                            host.audioNodeUuid,
-                            AudioPackets.MODE_HEADPHONES,
-                            0,
-                            0,
-                            0,
-                            64.0f,
-                            1.0f,
-                            epoch,
-                            seq,
-                            stOpusCodec,
-                            (byte) 2,
-                            AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                            (byte) 0,
-                            stOpusBatch);
-                        for (int i = 0; i < snapHpOpus.size(); i++) {
-                            AudioPackets.getChannel()
-                                .sendTo(pkt, snapHpOpus.get(i));
-                        }
-                    }
-                    if (reqHpAdpcm) {
-                        PacketAudioStream pkt = new PacketAudioStream(
-                            host.audioNodeUuid,
-                            AudioPackets.MODE_HEADPHONES,
-                            0,
-                            0,
-                            0,
-                            64.0f,
-                            1.0f,
-                            epoch,
-                            seq,
-                            AudioPackets.CODEC_ADPCM,
-                            (byte) 2,
-                            AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                            (byte) 0,
-                            stAdpcmBatch);
-                        for (int i = 0; i < snapHpAdpcm.size(); i++) {
-                            AudioPackets.getChannel()
-                                .sendTo(pkt, snapHpAdpcm.get(i));
-                        }
-                    }
-                    if (reqSpkOpus) {
-                        for (int i = 0; i < snapSpkOpus.size(); i++) {
-                            SpeakerListenerTarget t = snapSpkOpus.get(i);
-                            sendPacketToPlayer(
-                                t.playerUuid,
-                                t.player,
-                                new PacketAudioStream(
+                            byte[][] mnOpusBatch = null;
+                            byte mnOpusCodec = AudioPackets.CODEC_OPUS;
+                            if (reqSpkOpus) {
+                                mnOpusBatch = new byte[batchCount][];
+                                mnOpusCodec = mnOpusAllOk ? AudioPackets.CODEC_OPUS : AudioPackets.CODEC_ADPCM;
+                                for (int b = 0; b < batchCount; b++) {
+                                    byte[] bytes = mnOpusAllOk ? encFrames[b].monoOpus : encFrames[b].monoAdpcm;
+                                    if (bytes == null && !mnOpusAllOk) {
+                                        short[] monoTmp = new short[FRAME_SAMPLES];
+                                        AudioStreamExecutor
+                                            .downmixStereoToMono(pcmSnapshot[start + b], 0, monoTmp, 0, FRAME_SAMPLES);
+                                        byte[] fb = new byte[ImaAdpcmCodec.MONO_FRAME_BYTES];
+                                        int n = ImaAdpcmCodec.encodeFrame(monoTmp, 0, FRAME_SAMPLES, 1, fb, 0);
+                                        bytes = (n > 0) ? Arrays.copyOf(fb, n) : null;
+                                    }
+                                    mnOpusBatch[b] = bytes;
+                                }
+                            }
+
+                            byte[][] mnAdpcmBatch = reqSpkAdpcm ? new byte[batchCount][] : null;
+                            if (mnAdpcmBatch != null) {
+                                for (int b = 0; b < batchCount; b++) {
+                                    mnAdpcmBatch[b] = encFrames[b].monoAdpcm;
+                                }
+                            }
+
+                            int seq = batchSeqs[batchIdx++];
+
+                            if (reqHpOpus) {
+                                PacketAudioStream pkt = new PacketAudioStream(
                                     host.audioNodeUuid,
-                                    t.mode,
-                                    t.x,
-                                    t.y,
-                                    t.z,
-                                    t.maxRange,
-                                    t.volume,
+                                    AudioPackets.MODE_HEADPHONES,
+                                    0,
+                                    0,
+                                    0,
+                                    64.0f,
+                                    1.0f,
                                     epoch,
                                     seq,
-                                    mnOpusCodec,
-                                    (byte) 1,
+                                    stOpusCodec,
+                                    (byte) 2,
                                     AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                                    t.extraFlags,
-                                    mnOpusBatch));
-                        }
-                    }
-                    if (reqSpkAdpcm) {
-                        for (int i = 0; i < snapSpkAdpcm.size(); i++) {
-                            SpeakerListenerTarget t = snapSpkAdpcm.get(i);
-                            sendPacketToPlayer(
-                                t.playerUuid,
-                                t.player,
-                                new PacketAudioStream(
+                                    (byte) 0,
+                                    stOpusBatch);
+                                for (int i = 0; i < snapHpOpus.size(); i++) {
+                                    EntityPlayerMP mp = snapHpOpus.get(i);
+                                    sendPacketToPlayer(mp != null ? mp.getUniqueID() : null, mp, pkt);
+                                }
+                            }
+                            if (reqHpAdpcm) {
+                                PacketAudioStream pkt = new PacketAudioStream(
                                     host.audioNodeUuid,
-                                    t.mode,
-                                    t.x,
-                                    t.y,
-                                    t.z,
-                                    t.maxRange,
-                                    t.volume,
+                                    AudioPackets.MODE_HEADPHONES,
+                                    0,
+                                    0,
+                                    0,
+                                    64.0f,
+                                    1.0f,
                                     epoch,
                                     seq,
                                     AudioPackets.CODEC_ADPCM,
-                                    (byte) 1,
+                                    (byte) 2,
                                     AudioHostChannel.CANONICAL_SAMPLE_RATE,
-                                    t.extraFlags,
-                                    mnAdpcmBatch));
+                                    (byte) 0,
+                                    stAdpcmBatch);
+                                for (int i = 0; i < snapHpAdpcm.size(); i++) {
+                                    EntityPlayerMP mp = snapHpAdpcm.get(i);
+                                    sendPacketToPlayer(mp != null ? mp.getUniqueID() : null, mp, pkt);
+                                }
+                            }
+                            if (reqSpkOpus) {
+                                for (int i = 0; i < snapSpkOpus.size(); i++) {
+                                    SpeakerListenerTarget t = snapSpkOpus.get(i);
+                                    sendPacketToPlayer(
+                                        t.playerUuid,
+                                        t.player,
+                                        new PacketAudioStream(
+                                            host.audioNodeUuid,
+                                            t.mode,
+                                            t.x,
+                                            t.y,
+                                            t.z,
+                                            t.maxRange,
+                                            t.volume,
+                                            epoch,
+                                            seq,
+                                            mnOpusCodec,
+                                            (byte) 1,
+                                            AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                                            t.extraFlags,
+                                            mnOpusBatch));
+                                }
+                            }
+                            if (reqSpkAdpcm) {
+                                for (int i = 0; i < snapSpkAdpcm.size(); i++) {
+                                    SpeakerListenerTarget t = snapSpkAdpcm.get(i);
+                                    sendPacketToPlayer(
+                                        t.playerUuid,
+                                        t.player,
+                                        new PacketAudioStream(
+                                            host.audioNodeUuid,
+                                            t.mode,
+                                            t.x,
+                                            t.y,
+                                            t.z,
+                                            t.maxRange,
+                                            t.volume,
+                                            epoch,
+                                            seq,
+                                            AudioPackets.CODEC_ADPCM,
+                                            (byte) 1,
+                                            AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                                            t.extraFlags,
+                                            mnAdpcmBatch));
+                                }
+                            }
                         }
                     }
+                });
+            }
+        }
+
+        if (!playingNow && host.wasStreamingAudio) {
+            host.wasStreamingAudio = false;
+            // Emit ONE graceful DTX STREAM_FLAG_SILENCE_END (NO HARD_STOP), then 0 B/s idle.
+            // Remote SILENCE_END MUST run through the same per-host serial encodeQueue so it NEVER
+            // overtakes in-flight async Opus/ADPCM tail packets and truncates the end of audio!
+            final int silenceEpoch = host.streamEpoch.get();
+            final int silenceSeq = host.playbackSeq.incrementAndGet();
+            if (anyRemote) {
+                final List<EntityPlayerMP> snapHpOpus = needRemoteHpOpus ? new ArrayList<EntityPlayerMP>(remoteHpOpus)
+                    : null;
+                final List<EntityPlayerMP> snapHpAdpcm = needRemoteHpAdpcm
+                    ? new ArrayList<EntityPlayerMP>(remoteHpAdpcm)
+                    : null;
+                final List<SpeakerListenerTarget> snapSpkOpus = needRemoteSpkOpus
+                    ? new ArrayList<SpeakerListenerTarget>(remoteSpkOpus)
+                    : null;
+                final List<SpeakerListenerTarget> snapSpkAdpcm = needRemoteSpkAdpcm
+                    ? new ArrayList<SpeakerListenerTarget>(remoteSpkAdpcm)
+                    : null;
+                host.enqueueEncodeTask(new Runnable() {
+
+                    @Override
+                    public void run() {
+                        if (host.closed) {
+                            return;
+                        }
+                        if (snapHpOpus != null) {
+                            sendSilencePacket(
+                                snapHpOpus,
+                                host.audioNodeUuid,
+                                AudioPackets.MODE_HEADPHONES,
+                                0,
+                                0,
+                                0,
+                                64f,
+                                1f,
+                                silenceEpoch,
+                                silenceSeq);
+                        }
+                        if (snapHpAdpcm != null) {
+                            sendSilencePacket(
+                                snapHpAdpcm,
+                                host.audioNodeUuid,
+                                AudioPackets.MODE_HEADPHONES,
+                                0,
+                                0,
+                                0,
+                                64f,
+                                1f,
+                                silenceEpoch,
+                                silenceSeq);
+                        }
+                        if (snapSpkOpus != null) {
+                            sendSilencePacketSpeakers(snapSpkOpus, host.audioNodeUuid, silenceEpoch, silenceSeq);
+                        }
+                        if (snapSpkAdpcm != null) {
+                            sendSilencePacketSpeakers(snapSpkAdpcm, host.audioNodeUuid, silenceEpoch, silenceSeq);
+                        }
+                    }
+                });
+            }
+            if (localTargets != null) {
+                for (int i = 0; i < localTargets.size(); i++) {
+                    LocalDirectTarget lt = localTargets.get(i);
+                    sendPacketToPlayer(
+                        lt.playerUuid,
+                        lt.player,
+                        new PacketAudioStream(
+                            host.audioNodeUuid,
+                            lt.mode,
+                            lt.x,
+                            lt.y,
+                            lt.z,
+                            lt.maxRange,
+                            lt.volume,
+                            silenceEpoch,
+                            silenceSeq,
+                            AudioPackets.CODEC_PCM,
+                            (byte) (lt.mode == AudioPackets.MODE_HEADPHONES ? 2 : 1),
+                            AudioHostChannel.CANONICAL_SAMPLE_RATE,
+                            (byte) (AudioPackets.STREAM_FLAG_LOCAL_DIRECT | AudioPackets.STREAM_FLAG_SILENCE_END
+                                | lt.extraFlags),
+                            null));
                 }
             }
-        });
+        }
     }
 
     /**
@@ -2013,8 +2097,8 @@ public final class AudioServerManager {
             AudioPackets.STREAM_FLAG_SILENCE_END,
             null);
         for (int i = 0; i < targets.size(); i++) {
-            AudioPackets.getChannel()
-                .sendTo(pkt, targets.get(i));
+            EntityPlayerMP mp = targets.get(i);
+            sendPacketToPlayer(mp != null ? mp.getUniqueID() : null, mp, pkt);
         }
     }
 

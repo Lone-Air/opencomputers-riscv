@@ -141,6 +141,10 @@ gui.ocriscv.disc_maker.energy=OC 能量
 gui.ocriscv.disc_maker.paused=等待供电
 gui.ocriscv.disc_maker.builtin=[内置]
 gui.ocriscv.disc_maker.blank_hint=空白盘模式（点击镜像自动切换 ROM）
+nei.ocriscv.disc_maker.title=光盘制造机
+nei.ocriscv.disc_maker.builtin_hint=内置可启动 Live CD ROM 预设
+nei.ocriscv.disc_maker.rom_hint=将所选服务器 ISO / Live CD 压制为只读 ROM
+nei.ocriscv.disc_maker.blank_hint=空白光盘介质（无需选择 ISO）
 
 gui.ocriscv.data_downloader.title=数据下载器
 gui.ocriscv.data_downloader.download=开始下载

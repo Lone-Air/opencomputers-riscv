@@ -221,6 +221,8 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
     private volatile int orientationMeta = BlockScreenT4.DEFAULT_FACING;
     private volatile boolean orientationLoadedFromNbt;
     private volatile boolean shouldCheckMultiBlock = true;
+    private volatile boolean pendingMultiBlockUpdate;
+    private volatile Thread lastServerTickThread;
     private boolean autoResolution = true;
     private transient boolean breaking;
     private volatile boolean chunkUnloaded;
@@ -1455,12 +1457,32 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         }
     }
 
+    private boolean isSafeForDirectServerWorldCall() {
+        Thread cur = Thread.currentThread();
+        Thread srv = this.lastServerTickThread;
+        if (srv != null && cur != srv) {
+            return false;
+        }
+        String name = cur.getName();
+        if (name != null) {
+            if (name.startsWith("OpenComputers-") || name.startsWith("oc-riscv-") || name.startsWith("ocriscv-")
+                || name.startsWith("Netty")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     private void notifyMultiBlockUpdate() {
         if (worldObj == null) {
             return;
         }
         if (worldObj.isRemote) {
             markClientRenderBoundsDirty(getMultiBlockBounds());
+            return;
+        }
+        if (!isSafeForDirectServerWorldCall()) {
+            this.pendingMultiBlockUpdate = true;
             return;
         }
         List<TileEntityScreenT4> members = snapshotScreens();
@@ -1885,6 +1907,11 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
         }
         if (worldObj.isRemote) {
             return;
+        }
+        this.lastServerTickThread = Thread.currentThread();
+        if (this.pendingMultiBlockUpdate) {
+            this.pendingMultiBlockUpdate = false;
+            notifyMultiBlockUpdate();
         }
         if (!addedToNetwork) {
             addedToNetwork = true;
