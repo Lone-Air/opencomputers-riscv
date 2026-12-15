@@ -1,0 +1,342 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - master
+      - main
+    tags:
+      - '*'
+  pull_request:
+    branches:
+      - master
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-natives-linux:
+    name: Build Linux Native (.so)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Build Linux x86_64 native library
+        run: |
+          set -euo pipefail
+          SO="src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so"
+          rm -f "$SO"
+          make -C native -B linux JAVA_HOME_LINUX="$JAVA_HOME"
+
+      - name: Verify exported Linux JNI symbols
+        run: |
+          set -euo pipefail
+          SO="src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so"
+          file "$SO"
+          COUNT=$(nm -D --defined-only "$SO" | grep -c ' T Java_')
+          echo "Exported Linux JNI symbols: $COUNT"
+          nm -D --defined-only "$SO" | awk '$2 == "T" && $3 ~ /^Java_/ {print $3}' | LC_ALL=C sort
+          if [ "$COUNT" -lt 93 ]; then
+            echo "ERROR: Expected at least 93 exported Java_* symbols in $SO, found $COUNT" >&2
+            exit 1
+          fi
+
+      - name: Upload Linux native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-linux-x86_64
+          path: src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so
+          if-no-files-found: error
+
+  build-natives-windows:
+    name: Build Windows Native (.dll)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Build Windows x86_64 native library
+        shell: bash
+        run: |
+          set -euo pipefail
+          DLL="src/main/resources/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll"
+          rm -f "$DLL"
+
+          WIN_GCC=""
+          for candidate in \
+            "$(command -v x86_64-w64-mingw32-gcc 2>/dev/null || true)" \
+            "/c/msys64/mingw64/bin/gcc.exe" \
+            "/c/ProgramData/mingw64/mingw64/bin/gcc.exe" \
+            "$(command -v gcc 2>/dev/null || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              target="$("$candidate" -dumpmachine 2>/dev/null || true)"
+              case "$target" in
+                x86_64*mingw*|x86_64*w64*)
+                  WIN_GCC="$candidate"
+                  break
+                  ;;
+              esac
+            fi
+          done
+
+          if [ -z "$WIN_GCC" ]; then
+            echo "ERROR: No 64-bit MinGW-w64 GCC found on PATH or standard locations" >&2
+            exit 1
+          fi
+
+          echo "Using WIN_GCC=$WIN_GCC ($("$WIN_GCC" -dumpmachine))"
+          "$WIN_GCC" --version
+
+          JAVA_HOME_WIN="$(cygpath -m "$JAVA_HOME")"
+          echo "Using JAVA_HOME_WIN=$JAVA_HOME_WIN"
+
+          mkdir -p "$(dirname "$DLL")"
+          "$WIN_GCC" -O3 -fomit-frame-pointer -fno-math-errno -march=x86-64 -std=c11 -Wall -Wextra \
+            -shared -static -static-libgcc -Wl,--kill-at \
+            -I"$JAVA_HOME_WIN/include" \
+            -I"$JAVA_HOME_WIN/include/win32" \
+            native/src/ocriscv_native.c \
+            native/src/ocriscv_jit.c \
+            native/src/ocriscv_h264.c \
+            native/src/ocriscv_opus.c \
+            -lm -o "$DLL"
+
+          echo "WIN_GCC=$WIN_GCC" >> "$GITHUB_ENV"
+
+      - name: Verify exported Windows JNI symbols
+        shell: bash
+        run: |
+          set -euo pipefail
+          DLL="src/main/resources/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll"
+          GCC_DIR="$(dirname "$WIN_GCC")"
+          WIN_OBJDUMP=""
+          for candidate in \
+            "$GCC_DIR/objdump.exe" \
+            "$GCC_DIR/objdump" \
+            "$(command -v objdump 2>/dev/null || true)"; do
+            if [ -n "$candidate" ] && [ -x "$candidate" ]; then
+              WIN_OBJDUMP="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$WIN_OBJDUMP" ]; then
+            echo "ERROR: objdump not found" >&2
+            exit 1
+          fi
+
+          SYMS=$("$WIN_OBJDUMP" -p "$DLL" | awk '/Java_/ {for (i=1; i<=NF; i++) if ($i ~ /^Java_/) print $i}' | tr -d '\r' | LC_ALL=C sort)
+          COUNT=$(printf '%s\n' "$SYMS" | grep -c '^Java_')
+          echo "Exported Windows JNI symbols: $COUNT"
+          printf '%s\n' "$SYMS"
+          if [ "$COUNT" -lt 93 ]; then
+            echo "ERROR: Expected at least 93 exported Java_* symbols in $DLL, found $COUNT" >&2
+            exit 1
+          fi
+
+      - name: Upload Windows native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-windows-x86_64
+          path: src/main/resources/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll
+          if-no-files-found: error
+
+  build-and-test:
+    name: Build, Test & Verify Mod JAR
+    runs-on: ubuntu-latest
+    needs:
+      - build-natives-linux
+      - build-natives-windows
+    steps:
+      - name: Checkout repository (full history for git tag versioning)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Determine clean build version before injecting CI-built natives
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            BUILD_VERSION="${GITHUB_REF_NAME#v}"
+          else
+            BUILD_VERSION="$(git describe --tags --always)"
+          fi
+          echo "Resolved clean VERSION=$BUILD_VERSION"
+          echo "VERSION=$BUILD_VERSION" >> "$GITHUB_ENV"
+
+      - name: Download Linux native library
+        uses: actions/download-artifact@v4
+        with:
+          name: native-linux-x86_64
+          path: src/main/resources/assets/ocriscv/natives/linux-x86_64
+
+      - name: Download Windows native library
+        uses: actions/download-artifact@v4
+        with:
+          name: native-windows-x86_64
+          path: src/main/resources/assets/ocriscv/natives/windows-x86_64
+
+      - name: Verify 100% JNI symbol export parity
+        run: |
+          set -euo pipefail
+          SO="src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so"
+          DLL="src/main/resources/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll"
+          chmod 0755 "$SO"
+          file "$SO" "$DLL"
+
+          SO_SYMS=$(mktemp)
+          DLL_SYMS=$(mktemp)
+          trap 'rm -f "$SO_SYMS" "$DLL_SYMS"' EXIT
+
+          nm -D --defined-only "$SO" | awk '$2 == "T" && $3 ~ /^Java_/ {print $3}' | LC_ALL=C sort > "$SO_SYMS"
+          objdump -p "$DLL" | awk '/Java_/ {for (i=1; i<=NF; i++) if ($i ~ /^Java_/) print $i}' | tr -d '\r' | LC_ALL=C sort > "$DLL_SYMS"
+
+          SO_COUNT=$(wc -l < "$SO_SYMS")
+          DLL_COUNT=$(wc -l < "$DLL_SYMS")
+          echo "JNI exports: Linux .so=$SO_COUNT, Windows .dll=$DLL_COUNT"
+
+          if [ "$SO_COUNT" -lt 93 ] || [ "$DLL_COUNT" -lt 93 ]; then
+            echo "ERROR: Expected at least 93 exported Java_* symbols in both natives" >&2
+            exit 1
+          fi
+
+          DIFF_OUT=$(comm -3 "$SO_SYMS" "$DLL_SYMS")
+          if [ -n "$DIFF_OUT" ]; then
+            echo "ERROR: JNI symbol mismatch between Linux .so and Windows .dll:" >&2
+            echo "$DIFF_OUT" >&2
+            exit 1
+          fi
+          echo "Exact 100% JNI symbol export parity verified ($SO_COUNT symbols)"
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+          cache: gradle
+
+      - name: Run Gradle check and build
+        run: |
+          chmod +x gradlew
+          ./gradlew check build -PdisableSpotless=true --no-daemon --stacktrace
+
+      - name: Verify packaged reobf JAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          REOBF_JARS=()
+          for f in build/libs/ocriscv-*.jar; do
+            case "$f" in
+              *-dev.jar|*-sources.jar|*-api.jar) continue ;;
+              *) REOBF_JARS+=("$f") ;;
+            esac
+          done
+
+          if [ "${#REOBF_JARS[@]}" -ne 1 ]; then
+            echo "ERROR: Expected exactly 1 reobf JAR in build/libs/, found ${#REOBF_JARS[@]}" >&2
+            ls -la build/libs/
+            exit 1
+          fi
+
+          JAR="${REOBF_JARS[0]}"
+          echo "Verifying reobf JAR: $JAR"
+
+          if [[ "$JAR" == *dirty* ]]; then
+            echo "ERROR: Reobf JAR has unexpected dirty version suffix: $JAR" >&2
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            EXPECTED_JAR="build/libs/ocriscv-${GITHUB_REF_NAME#v}.jar"
+            if [ "$JAR" != "$EXPECTED_JAR" ]; then
+              echo "ERROR: Expected tag release JAR $EXPECTED_JAR, found $JAR" >&2
+              exit 1
+            fi
+          fi
+
+          ENTRIES=$(jar tf "$JAR")
+
+          BAUBLES_COUNT=$(printf '%s\n' "$ENTRIES" | grep -c '^baubles/' || true)
+          CODECHICKEN_COUNT=$(printf '%s\n' "$ENTRIES" | grep -c '^codechicken/' || true)
+          HAS_SO=$(printf '%s\n' "$ENTRIES" | grep -cx 'assets/ocriscv/natives/linux-x86_64/libocriscv_native.so' || true)
+          HAS_DLL=$(printf '%s\n' "$ENTRIES" | grep -cx 'assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll' || true)
+
+          echo "baubles/ entries: $BAUBLES_COUNT"
+          echo "codechicken/ entries: $CODECHICKEN_COUNT"
+          echo "linux-x86_64/libocriscv_native.so present: $HAS_SO"
+          echo "windows-x86_64/ocriscv_native.dll present: $HAS_DLL"
+
+          if [ "$BAUBLES_COUNT" -ne 0 ]; then
+            echo "ERROR: Found $BAUBLES_COUNT baubles/ entries in $JAR" >&2
+            exit 1
+          fi
+          if [ "$CODECHICKEN_COUNT" -ne 0 ]; then
+            echo "ERROR: Found $CODECHICKEN_COUNT codechicken/ entries in $JAR" >&2
+            exit 1
+          fi
+          if [ "$HAS_SO" -ne 1 ]; then
+            echo "ERROR: Missing assets/ocriscv/natives/linux-x86_64/libocriscv_native.so in $JAR" >&2
+            exit 1
+          fi
+          if [ "$HAS_DLL" -ne 1 ]; then
+            echo "ERROR: Missing assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll in $JAR" >&2
+            exit 1
+          fi
+          echo "Reobf JAR verification passed: $JAR"
+
+      - name: Upload built JARs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ocriscv-jars
+          path: build/libs/ocriscv-*.jar
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build-and-test
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+    steps:
+      - name: Download built JARs
+        uses: actions/download-artifact@v4
+        with:
+          name: ocriscv-jars
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum ocriscv-*.jar > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/ocriscv-*.jar
+            release-assets/SHA256SUMS.txt
