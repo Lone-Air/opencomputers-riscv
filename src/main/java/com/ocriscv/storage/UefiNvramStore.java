@@ -18,6 +18,12 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadFactory;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedInputStream;
 import java.util.zip.CheckedOutputStream;
@@ -304,21 +310,100 @@ public final class UefiNvramStore {
         }
     }
 
+    private static final ExecutorService ASYNC_IO_EXECUTOR = Executors.newSingleThreadExecutor(new ThreadFactory() {
+
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "OC-RISCV-UefiNvram-IO");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+
+    private static final ConcurrentHashMap<String, Future<?>> IN_FLIGHT_SAVES = new ConcurrentHashMap<String, Future<?>>();
+
+    /**
+     * Blocks until any in-flight asynchronous save submitted via {@link #saveAsync(File, PFlashCfi01Device)}
+     * for {@code varsFile} has completed. Safe to call when no async save is pending.
+     */
+    public static void awaitAsyncSave(File varsFile) {
+        if (varsFile == null) {
+            return;
+        }
+        Future<?> pending = IN_FLIGHT_SAVES.get(varsFile.getAbsolutePath());
+        if (pending == null) {
+            return;
+        }
+        try {
+            pending.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread()
+                .interrupt();
+        } catch (ExecutionException ignored) {
+            // Async task already logged any IOException.
+        }
+    }
+
+    /**
+     * Captures a consistent sparse snapshot of {@code flash} under {@code synchronized (flash)} on
+     * the caller thread, then offloads Deflate compression, temp-file write, {@code FD.sync()},
+     * and atomic rename to the single-threaded async I/O daemon so the Minecraft server main thread
+     * never blocks on NVRAM disk I/O during periodic ticks or 45-second autosaves.
+     */
+    public static void saveAsync(final File varsFile, final PFlashCfi01Device flash) throws IOException {
+        if (varsFile == null || flash == null) {
+            throw new IllegalArgumentException("varsFile and flash must not be null");
+        }
+        final File parent = varsFile.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
+            throw new IOException("Failed to create UEFI NVRAM directory: " + parent);
+        }
+        final SparseSnapshot snapshot = captureSparseSnapshot(flash);
+        final String key = varsFile.getAbsolutePath();
+        final Future<?>[] holder = new Future<?>[1];
+        Future<?> future = ASYNC_IO_EXECUTOR.submit(new Runnable() {
+
+            @Override
+            public void run() {
+                try {
+                    writeEncodedAtomic(varsFile, flash, snapshot);
+                } catch (IOException e) {
+                    OcRiscVMod.LOG.warn("Async UEFI NVRAM save failed for '{}': {}", varsFile, e.getMessage());
+                } finally {
+                    Future<?> self = holder[0];
+                    if (self != null) {
+                        IN_FLIGHT_SAVES.remove(key, self);
+                    }
+                }
+            }
+        });
+        holder[0] = future;
+        IN_FLIGHT_SAVES.put(key, future);
+    }
+
     /**
      * Atomically writes {@code flash} to {@code varsFile} using a unique {@code .tmp} file +
      * {@code FD.sync()} + {@code ATOMIC_MOVE} (falling back to {@code REPLACE_EXISTING}), clearing
      * {@code flash}'s dirty flag ONLY if no mutation occurred since the atomic snapshot capture.
+     * Awaits any in-flight async save for the same file before writing.
      */
     public static void saveAtomic(File varsFile, PFlashCfi01Device flash) throws IOException {
         if (varsFile == null || flash == null) {
             throw new IllegalArgumentException("varsFile and flash must not be null");
         }
+        awaitAsyncSave(varsFile);
         File parent = varsFile.getParentFile();
         if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory()) {
             throw new IOException("Failed to create UEFI NVRAM directory: " + parent);
         }
 
         SparseSnapshot snapshot = captureSparseSnapshot(flash);
+        writeEncodedAtomic(varsFile, flash, snapshot);
+    }
+
+    private static void writeEncodedAtomic(File varsFile, PFlashCfi01Device flash, SparseSnapshot snapshot)
+        throws IOException {
+        File parent = varsFile.getParentFile();
         byte[] encoded = encodeSparseSnapshot(snapshot);
         File tmpFile = new File(
             parent,

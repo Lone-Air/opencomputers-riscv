@@ -565,6 +565,17 @@ public class TileEntityDataEraser extends TileEntity implements Environment, ISi
                 "Failed to delete all RAID world-save files: " + delRes.errorReason);
         }
 
+        // Recreate empty <world>/opencomputers/<raidUuid>/ directory when the live OC Raid still
+        // holds an active filesystem, so FileInputStreamFileSystem.list("/") returns new String[0]
+        // instead of throwing FileNotFoundException on Raid.onItemRemoved() while keeping
+        // worldSaveUsageBytes == 0.
+        if (extractRaidOcFileSystem(matchedRaid.raidHost) != null) {
+            File ocFsDir = new File(new File(worldSaveDir, "opencomputers"), matchedRaid.raidFsUuid);
+            if (!ocFsDir.exists()) {
+                ocFsDir.mkdirs();
+            }
+        }
+
         // 3. Reset RAID label to factory default and sync TileEntity state.
         OcRaidHelper.setRaidLabel(matchedRaid.raidHost, DEFAULT_RAID_LABEL);
         triggerEraseVisualAndSound();

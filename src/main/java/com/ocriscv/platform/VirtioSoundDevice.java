@@ -1076,8 +1076,9 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
             s.nextDueNanos = nowNanos;
         }
         boolean completedAny = false;
-        int burst = 0;
-        while (!pendingTx.isEmpty() && nowNanos >= s.nextDueNanos && burst++ < 4) {
+        // Cap TX completion to at most 1 period per poll so vCPU pauses (e.g. 45s autosave) never
+        // burst multiple queued periods in one instant and push ALSA hw_ptr past appl_ptr (XRUN).
+        if (!pendingTx.isEmpty() && nowNanos >= s.nextDueNanos) {
             PendingXfer xfer = pendingTx.pollFirst();
             AudioHostChannel ch = this.channel;
             if (ch != null && !ch.isClosed() && xfer.txPcmData != null && xfer.pcmByteLen > 0) {
@@ -1091,7 +1092,12 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
             } catch (TrapException ignored) {}
             txTransfersCompleted++;
             completedAny = true;
-            s.nextDueNanos += computeDurationNanos(xfer.pcmByteLen, s.sampleRate, s.channels);
+            long periodNanos = computeDurationNanos(xfer.pcmByteLen, s.sampleRate, s.channels);
+            if ((nowNanos - s.nextDueNanos) > periodNanos) {
+                s.nextDueNanos = nowNanos + periodNanos;
+            } else {
+                s.nextDueNanos += periodNanos;
+            }
         }
         if (!pendingTx.isEmpty() && (nowNanos - s.nextDueNanos) > MAX_PACE_LAG_NANOS) {
             s.nextDueNanos = nowNanos;
@@ -1116,8 +1122,8 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
             s.nextDueNanos = nowNanos;
         }
         boolean completedAny = false;
-        int burst = 0;
-        while (!pendingRx.isEmpty() && nowNanos >= s.nextDueNanos && burst++ < 4) {
+        // Cap RX completion to at most 1 period per poll so vCPU pauses never trigger capture XRUNs.
+        if (!pendingRx.isEmpty() && nowNanos >= s.nextDueNanos) {
             PendingXfer xfer = pendingRx.pollFirst();
             int bytesPerFrame = Math.max(2, s.channels * 2);
             int frameCount = xfer.pcmByteLen / bytesPerFrame;
@@ -1136,7 +1142,12 @@ public final class VirtioSoundDevice implements MmioDevice, Closeable {
             } catch (TrapException ignored) {}
             rxTransfersCompleted++;
             completedAny = true;
-            s.nextDueNanos += computeDurationNanos(xfer.pcmByteLen, s.sampleRate, s.channels);
+            long periodNanos = computeDurationNanos(xfer.pcmByteLen, s.sampleRate, s.channels);
+            if ((nowNanos - s.nextDueNanos) > periodNanos) {
+                s.nextDueNanos = nowNanos + periodNanos;
+            } else {
+                s.nextDueNanos += periodNanos;
+            }
         }
         if (!pendingRx.isEmpty() && (nowNanos - s.nextDueNanos) > MAX_PACE_LAG_NANOS) {
             s.nextDueNanos = nowNanos;

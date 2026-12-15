@@ -6,6 +6,9 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import net.minecraft.client.Minecraft;
@@ -18,6 +21,7 @@ import com.ocriscv.OcRiscVConfig;
 import com.ocriscv.display.NativeVideoBridge;
 import com.ocriscv.display.PacketScreenT4StreamAck;
 import com.ocriscv.display.PacketScreenT4SyncRequest;
+import com.ocriscv.display.ScreenT4Buffer;
 import com.ocriscv.display.ScreenT4DirectSwapchain;
 import com.ocriscv.display.ScreenT4LocalBridge;
 import com.ocriscv.display.ScreenT4Packets;
@@ -97,6 +101,17 @@ public final class ScreenT4ClientHandler {
         }
     }
 
+    private static final class PendingStreamOutcome {
+
+        final TileEntityScreenT4 orig;
+        final ScreenT4StreamCodec.ReassemblyOutcome outcome;
+
+        PendingStreamOutcome(TileEntityScreenT4 orig, ScreenT4StreamCodec.ReassemblyOutcome outcome) {
+            this.orig = orig;
+            this.outcome = outcome;
+        }
+    }
+
     private static final Map<TileEntityScreenT4, ScreenT4ClientTexture> TEXTURES = new IdentityHashMap<TileEntityScreenT4, ScreenT4ClientTexture>();
     private static final Map<TileEntityScreenT4, ScreenT4StreamCodec.FrameReassembler> STREAM_REASSEMBLERS = new IdentityHashMap<TileEntityScreenT4, ScreenT4StreamCodec.FrameReassembler>();
     private static final Object DISPOSE_LOCK = new Object();
@@ -105,6 +120,16 @@ public final class ScreenT4ClientHandler {
     private static final AtomicInteger PENDING_TILE_PACKET_COUNT = new AtomicInteger();
     private static final ConcurrentLinkedQueue<PendingStreamChunk> PENDING_STREAM_CHUNKS = new ConcurrentLinkedQueue<PendingStreamChunk>();
     private static final AtomicInteger PENDING_STREAM_CHUNK_COUNT = new AtomicInteger();
+    private static final ConcurrentLinkedQueue<PendingStreamOutcome> PENDING_STREAM_OUTCOMES = new ConcurrentLinkedQueue<PendingStreamOutcome>();
+    private static final ExecutorService DECODER_EXECUTOR = Executors.newSingleThreadExecutor(new ThreadFactory() {
+
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "OC-RISCV-ScreenT4-Decoder");
+            t.setDaemon(true);
+            return t;
+        }
+    });
     private static TileEntityScreenT4 activeGuiOrigin;
     private static boolean hooksRegistered;
 
@@ -222,10 +247,18 @@ public final class ScreenT4ClientHandler {
         return tex.keepBoundIfH264Synced(leaveBound);
     }
 
-    private static void closeReassembler(ScreenT4StreamCodec.FrameReassembler reasm) {
-        if (reasm != null) {
-            reasm.close();
+    private static void closeReassembler(final ScreenT4StreamCodec.FrameReassembler reasm) {
+        if (reasm == null) {
+            return;
         }
+        reasm.markClosing();
+        DECODER_EXECUTOR.execute(new Runnable() {
+
+            @Override
+            public void run() {
+                reasm.close();
+            }
+        });
     }
 
     /**
@@ -279,13 +312,16 @@ public final class ScreenT4ClientHandler {
     }
 
     /**
-     * Drains queued incoming Stream V3 chunks strictly on the client main/render thread,
-     * reassembling frames tear-free and sending immediate ACKs or keyframe recovery requests.
+     * Drains queued incoming Stream V3/H.264 chunks on the client main/render thread by resolving
+     * target {@link TileEntityScreenT4} origins and offloading heavy native H.264 / Zlib decoding
+     * to {@link #DECODER_EXECUTOR}, then sends ACKs/NACKs for completed off-thread decodes.
      */
     public static void drainPendingStreamChunks() {
+        drainPendingStreamOutcomes();
+
         Minecraft mc = Minecraft.getMinecraft();
         World world = (mc != null) ? mc.theWorld : null;
-        long nowNanos = System.nanoTime();
+        final long nowNanos = System.nanoTime();
         PendingStreamChunk pkt;
         while ((pkt = PENDING_STREAM_CHUNKS.poll()) != null) {
             PENDING_STREAM_CHUNK_COUNT.decrementAndGet();
@@ -296,7 +332,7 @@ public final class ScreenT4ClientHandler {
             if (!(te instanceof TileEntityScreenT4) || ((TileEntityScreenT4) te).isUnloadedOrInvalid()) {
                 continue;
             }
-            TileEntityScreenT4 orig = ((TileEntityScreenT4) te).getOrigin();
+            final TileEntityScreenT4 orig = ((TileEntityScreenT4) te).getOrigin();
             if (orig == null || orig.isUnloadedOrInvalid()) {
                 continue;
             }
@@ -306,17 +342,44 @@ public final class ScreenT4ClientHandler {
                 reassembler.setPreferDirectRgbaForH264(true);
                 STREAM_REASSEMBLERS.put(orig, reassembler);
             }
-            ScreenT4StreamCodec.ReassemblyOutcome outcome = reassembler.onChunk(
-                orig.getBuffer(),
-                pkt.streamEpoch,
-                pkt.frameSeq,
-                pkt.width,
-                pkt.height,
-                pkt.chunkIdx,
-                pkt.chunkCount,
-                pkt.flags,
-                pkt.payload,
-                nowNanos);
+            final ScreenT4StreamCodec.FrameReassembler reasm = reassembler;
+            final ScreenT4Buffer targetBuffer = orig.getBuffer();
+            final PendingStreamChunk chunk = pkt;
+            DECODER_EXECUTOR.execute(new Runnable() {
+
+                @Override
+                public void run() {
+                    if (reasm.isClosed()) {
+                        return;
+                    }
+                    ScreenT4StreamCodec.ReassemblyOutcome outcome = reasm.onChunk(
+                        targetBuffer,
+                        chunk.streamEpoch,
+                        chunk.frameSeq,
+                        chunk.width,
+                        chunk.height,
+                        chunk.chunkIdx,
+                        chunk.chunkCount,
+                        chunk.flags,
+                        chunk.payload,
+                        nowNanos);
+                    if (!reasm.isClosed() && (outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_ACK_FRAME
+                        || outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_WANT_KEYFRAME)) {
+                        PENDING_STREAM_OUTCOMES.add(new PendingStreamOutcome(orig, outcome));
+                    }
+                }
+            });
+        }
+    }
+
+    private static void drainPendingStreamOutcomes() {
+        PendingStreamOutcome item;
+        while ((item = PENDING_STREAM_OUTCOMES.poll()) != null) {
+            TileEntityScreenT4 orig = item.orig;
+            if (orig == null || orig.isUnloadedOrInvalid()) {
+                continue;
+            }
+            ScreenT4StreamCodec.ReassemblyOutcome outcome = item.outcome;
             if (outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_ACK_FRAME) {
                 orig.markClientStreamFrameApplied(outcome.frameSeq);
                 byte ackFlags = buildClientCodecFlags();
@@ -383,24 +446,23 @@ public final class ScreenT4ClientHandler {
             if (getActiveLocalSwapchain(orig) != null) {
                 continue;
             }
-            ScreenT4StreamCodec.ReassemblyOutcome outcome = entry.getValue()
-                .checkIncompleteTimeout(nowNanos);
-            if (outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_WANT_KEYFRAME) {
-                byte nackFlags = (byte) (buildClientCodecFlags() | PacketScreenT4StreamAck.FLAG_WANT_KEYFRAME);
-                if (isGuiOpenFor(orig)) {
-                    nackFlags |= PacketScreenT4StreamAck.FLAG_GUI_OPEN;
+            final TileEntityScreenT4 targetOrig = orig;
+            final ScreenT4StreamCodec.FrameReassembler reasm = entry.getValue();
+            final long checkNanos = nowNanos;
+            DECODER_EXECUTOR.execute(new Runnable() {
+
+                @Override
+                public void run() {
+                    if (reasm.isClosed()) {
+                        return;
+                    }
+                    ScreenT4StreamCodec.ReassemblyOutcome outcome = reasm.checkIncompleteTimeout(checkNanos);
+                    if (!reasm.isClosed()
+                        && outcome.action == ScreenT4StreamCodec.ReassemblyOutcome.ACTION_WANT_KEYFRAME) {
+                        PENDING_STREAM_OUTCOMES.add(new PendingStreamOutcome(targetOrig, outcome));
+                    }
                 }
-                ScreenT4Packets.getChannel()
-                    .sendToServer(
-                        new PacketScreenT4StreamAck(
-                            orig.xCoord,
-                            orig.yCoord,
-                            orig.zCoord,
-                            outcome.streamEpoch,
-                            outcome.frameSeq,
-                            nackFlags,
-                            0));
-            }
+            });
         }
     }
 
@@ -523,6 +585,7 @@ public final class ScreenT4ClientHandler {
             PENDING_STREAM_CHUNK_COUNT.decrementAndGet();
         }
         PENDING_STREAM_CHUNK_COUNT.set(0);
+        PENDING_STREAM_OUTCOMES.clear();
         for (ScreenT4StreamCodec.FrameReassembler reasm : STREAM_REASSEMBLERS.values()) {
             closeReassembler(reasm);
         }

@@ -1270,6 +1270,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     private static final int PIXEL_PASTE_EVENT_LOW_WATER = 128;
     /** Dedicated leaf lock guarding paced Tier 4 screen console/pixel clipboard paste queues. */
     private final Object pasteQueueLock = new Object();
+    private final Object pasteDrainLock = new Object();
     private byte[] pendingConsolePasteBuf;
     private int pendingConsolePasteHead;
     private int pendingConsolePasteCount;
@@ -4805,99 +4806,101 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     void drainPendingConsolePaste(boolean deferNativeRam, boolean markPendingFlush, long nowNanos) {
-        synchronized (pasteQueueLock) {
-            if (consoleBracketedPasteOpen
-                && (nowNanos - consoleBracketedPasteLastChunkNanos) >= CONSOLE_BRACKETED_PASTE_TIMEOUT_NANOS) {
-                closeConsoleBracketedPasteIfOpenLocked();
-            }
-            if (pendingConsolePasteCount <= 0) {
-                return;
-            }
-        }
-
-        VirtioConsoleDevice hvc = this.virtioConsole;
-        Uart16550Device u = this.uart;
-        boolean routeToHvc = !isEdk2PreOsActive() && hvc != null
-            && hvc.isDriverReady()
-            && hvc.hasTxActivity()
-            && (virtioConsoleLastTx || u == null || !u.isRxIrqEnabled());
-        int rxCapacity;
-        int avail;
-        if (routeToHvc) {
-            rxCapacity = VirtioConsoleDevice.RX_BUFFER_SIZE;
-            avail = hvc.getAvailableRxSpace();
-        } else if (u != null) {
-            rxCapacity = Uart16550Device.RX_BUFFER_SIZE;
-            avail = u.getAvailableRxSpace();
-        } else {
-            return;
-        }
-        int buffered = rxCapacity - avail;
-        if (buffered >= CONSOLE_PASTE_LOW_WATER_BYTES || avail <= 0) {
-            return;
-        }
-        int maxTake = Math.min(CONSOLE_PASTE_MAX_BURST_BYTES, avail);
-        byte[] chunk;
-        synchronized (pasteQueueLock) {
-            if (pendingConsolePasteCount <= 0 || pendingConsolePasteBuf == null) {
-                return;
-            }
-            int take = Math.min(maxTake, pendingConsolePasteCount);
-            // Keep UTF-8 multi-byte code points whole across paced burst boundaries.
-            if (take < pendingConsolePasteCount && take > 1) {
-                int nextByte = pendingConsolePasteBuf[(pendingConsolePasteHead + take)
-                    % MAX_PENDING_CONSOLE_PASTE_BYTES] & 0xFF;
-                if ((nextByte & 0xC0) == 0x80) {
-                    int adjusted = take - 1;
-                    while (adjusted > 0
-                        && (pendingConsolePasteBuf[(pendingConsolePasteHead + adjusted)
-                            % MAX_PENDING_CONSOLE_PASTE_BYTES] & 0xC0) == 0x80) {
-                        adjusted--;
-                    }
-                    if (adjusted > 0) {
-                        take = adjusted;
-                    }
+        synchronized (pasteDrainLock) {
+            synchronized (pasteQueueLock) {
+                if (consoleBracketedPasteOpen
+                    && (nowNanos - consoleBracketedPasteLastChunkNanos) >= CONSOLE_BRACKETED_PASTE_TIMEOUT_NANOS) {
+                    closeConsoleBracketedPasteIfOpenLocked();
+                }
+                if (pendingConsolePasteCount <= 0) {
+                    return;
                 }
             }
-            chunk = new byte[take];
-            int first = Math.min(take, MAX_PENDING_CONSOLE_PASTE_BYTES - pendingConsolePasteHead);
-            System.arraycopy(pendingConsolePasteBuf, pendingConsolePasteHead, chunk, 0, first);
-            int rem = take - first;
-            if (rem > 0) {
-                System.arraycopy(pendingConsolePasteBuf, 0, chunk, first, rem);
-            }
-            pendingConsolePasteHead = (pendingConsolePasteHead + take) % MAX_PENDING_CONSOLE_PASTE_BYTES;
-            pendingConsolePasteCount -= take;
-        }
 
-        if (routeToHvc) {
-            if (deferNativeRam || !markPendingFlush) {
-                // When called from pollVirtioNet() (markPendingFlush == false), virtioConsole.poll()
-                // runs immediately afterward on the VM thread without re-arming pendingVirtioInputFlush.
-                hvc.enqueueRxBytes(chunk);
-                if (markPendingFlush) {
-                    this.pendingVirtioInputFlush = true;
+            VirtioConsoleDevice hvc = this.virtioConsole;
+            Uart16550Device u = this.uart;
+            boolean routeToHvc = !isEdk2PreOsActive() && hvc != null
+                && hvc.isDriverReady()
+                && hvc.hasTxActivity()
+                && (virtioConsoleLastTx || u == null || !u.isRxIrqEnabled());
+            int rxCapacity;
+            int avail;
+            if (routeToHvc) {
+                rxCapacity = VirtioConsoleDevice.RX_BUFFER_SIZE;
+                avail = hvc.getAvailableRxSpace();
+            } else if (u != null) {
+                rxCapacity = Uart16550Device.RX_BUFFER_SIZE;
+                avail = u.getAvailableRxSpace();
+            } else {
+                return;
+            }
+            int buffered = rxCapacity - avail;
+            if (buffered >= CONSOLE_PASTE_LOW_WATER_BYTES || avail <= 0) {
+                return;
+            }
+            int maxTake = Math.min(CONSOLE_PASTE_MAX_BURST_BYTES, avail);
+            byte[] chunk;
+            synchronized (pasteQueueLock) {
+                if (pendingConsolePasteCount <= 0 || pendingConsolePasteBuf == null) {
+                    return;
                 }
-            } else if (Thread.currentThread() == this.activeWorkerThread) {
-                hvc.pushRxBytes(chunk);
-                flushConsoleIrq();
-            } else if (javaSliceExecLock.tryLock()) {
-                try {
+                int take = Math.min(maxTake, pendingConsolePasteCount);
+                // Keep UTF-8 multi-byte code points whole across paced burst boundaries.
+                if (take < pendingConsolePasteCount && take > 1) {
+                    int nextByte = pendingConsolePasteBuf[(pendingConsolePasteHead + take)
+                        % MAX_PENDING_CONSOLE_PASTE_BYTES] & 0xFF;
+                    if ((nextByte & 0xC0) == 0x80) {
+                        int adjusted = take - 1;
+                        while (adjusted > 0
+                            && (pendingConsolePasteBuf[(pendingConsolePasteHead + adjusted)
+                                % MAX_PENDING_CONSOLE_PASTE_BYTES] & 0xC0) == 0x80) {
+                            adjusted--;
+                        }
+                        if (adjusted > 0) {
+                            take = adjusted;
+                        }
+                    }
+                }
+                chunk = new byte[take];
+                int first = Math.min(take, MAX_PENDING_CONSOLE_PASTE_BYTES - pendingConsolePasteHead);
+                System.arraycopy(pendingConsolePasteBuf, pendingConsolePasteHead, chunk, 0, first);
+                int rem = take - first;
+                if (rem > 0) {
+                    System.arraycopy(pendingConsolePasteBuf, 0, chunk, first, rem);
+                }
+                pendingConsolePasteHead = (pendingConsolePasteHead + take) % MAX_PENDING_CONSOLE_PASTE_BYTES;
+                pendingConsolePasteCount -= take;
+            }
+
+            if (routeToHvc) {
+                if (deferNativeRam || !markPendingFlush) {
+                    // When called from pollVirtioNet() (markPendingFlush == false), virtioConsole.poll()
+                    // runs immediately afterward on the VM thread without re-arming pendingVirtioInputFlush.
+                    hvc.enqueueRxBytes(chunk);
+                    if (markPendingFlush) {
+                        this.pendingVirtioInputFlush = true;
+                    }
+                } else if (Thread.currentThread() == this.activeWorkerThread) {
                     hvc.pushRxBytes(chunk);
                     flushConsoleIrq();
-                } finally {
-                    javaSliceExecLock.unlock();
+                } else if (javaSliceExecLock.tryLock()) {
+                    try {
+                        hvc.pushRxBytes(chunk);
+                        flushConsoleIrq();
+                    } finally {
+                        javaSliceExecLock.unlock();
+                    }
+                } else {
+                    hvc.enqueueRxBytes(chunk);
+                    this.pendingVirtioInputFlush = true;
                 }
             } else {
-                hvc.enqueueRxBytes(chunk);
-                this.pendingVirtioInputFlush = true;
-            }
-        } else {
-            u.pushRxBytes(chunk);
-            if (markPendingFlush) {
-                flushConsoleIrq();
-                if (deferNativeRam) {
-                    this.pendingVirtioInputFlush = true;
+                u.pushRxBytes(chunk);
+                if (markPendingFlush) {
+                    flushConsoleIrq();
+                    if (deferNativeRam) {
+                        this.pendingVirtioInputFlush = true;
+                    }
                 }
             }
         }
@@ -4934,70 +4937,90 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
     }
 
     void drainPendingPixelPaste(boolean deferNativeRam, boolean markPendingFlush) {
-        boolean useVirtio = isScreenT4VirtioKeyboardInputActive();
-        boolean useXhci = !useVirtio && isScreenT4XhciKeyboardInputActive();
-        VirtioInputDevice dev = useVirtio ? this.virtioInput : null;
-        XhciUsbPciDevice xhci = useXhci ? this.xhciUsb : null;
-        if (dev == null && xhci == null) {
-            return;
-        }
-        boolean releaseMods;
-        boolean hasChars;
-        synchronized (pasteQueueLock) {
-            releaseMods = this.pixelPasteNeedReleaseModifiers;
-            hasChars = this.pendingPixelPasteCount > 0;
-            if (!releaseMods && !hasChars) {
+        synchronized (pasteDrainLock) {
+            boolean useVirtio = isScreenT4VirtioKeyboardInputActive();
+            boolean useXhci = !useVirtio && isScreenT4XhciKeyboardInputActive();
+            VirtioInputDevice dev = useVirtio ? this.virtioInput : null;
+            XhciUsbPciDevice xhci = useXhci ? this.xhciUsb : null;
+            if (dev == null && xhci == null) {
                 return;
             }
-            if (releaseMods) {
-                this.pixelPasteNeedReleaseModifiers = false;
-            }
-        }
-
-        boolean pushedAny = false;
-        if (releaseMods) {
-            if (dev != null && dev.releaseAllPressedKeys() > 0) {
-                pushedAny = true;
-            }
-            if (xhci != null && xhci.releaseAllPressedKeys() > 0) {
-                pushedAny = true;
-            }
-        }
-
-        int synthesized = 0;
-        int scanned = 0;
-        while (synthesized < PIXEL_PASTE_DRAIN_CHARS_PER_STEP && scanned < 256
-            && ((dev != null && isScreenT4VirtioKeyboardInputActive()
-                && dev.getPendingEventCount() < PIXEL_PASTE_EVENT_LOW_WATER)
-                || (xhci != null && isScreenT4XhciKeyboardInputActive()
-                    && xhci.getPendingKeyboardReportCount() < 32))) {
-            char ch;
+            boolean releaseMods;
+            boolean hasChars;
             synchronized (pasteQueueLock) {
-                if (pendingPixelPasteCount <= 0 || pendingPixelPasteBuf == null) {
+                releaseMods = this.pixelPasteNeedReleaseModifiers;
+                hasChars = this.pendingPixelPasteCount > 0;
+                if (!releaseMods && !hasChars) {
+                    return;
+                }
+                if (releaseMods) {
+                    this.pixelPasteNeedReleaseModifiers = false;
+                }
+            }
+
+            boolean pushedAny = false;
+            if (releaseMods) {
+                if (dev != null && dev.releaseAllPressedKeys() > 0) {
+                    pushedAny = true;
+                }
+                if (xhci != null && xhci.releaseAllPressedKeys() > 0) {
+                    pushedAny = true;
+                }
+            }
+
+            int synthesized = 0;
+            int scanned = 0;
+            while (synthesized < PIXEL_PASTE_DRAIN_CHARS_PER_STEP && scanned < 256
+                && ((dev != null && isScreenT4VirtioKeyboardInputActive()
+                    && dev.getPendingEventCount() < PIXEL_PASTE_EVENT_LOW_WATER)
+                    || (xhci != null && isScreenT4XhciKeyboardInputActive()
+                        && xhci.getPendingKeyboardReportCount() < 32))) {
+                char ch;
+                synchronized (pasteQueueLock) {
+                    if (pendingPixelPasteCount <= 0 || pendingPixelPasteBuf == null) {
+                        break;
+                    }
+                    ch = pendingPixelPasteBuf[pendingPixelPasteHead];
+                }
+                scanned++;
+                boolean ok = (dev != null) ? dev.pushAsciiChar(ch) : xhci.pushAsciiChar(ch);
+                if (ok) {
+                    synchronized (pasteQueueLock) {
+                        if (pendingPixelPasteCount > 0 && pendingPixelPasteBuf != null) {
+                            pendingPixelPasteHead++;
+                            if (pendingPixelPasteHead == MAX_PENDING_PIXEL_PASTE_CHARS) {
+                                pendingPixelPasteHead = 0;
+                            }
+                            pendingPixelPasteCount--;
+                        }
+                    }
+                    synthesized++;
+                    pushedAny = true;
+                } else if (VirtioInputDevice.asciiToLinuxKeyCode(ch) == 0) {
+                    // Unmappable non-ASCII character: discard so it never stalls the queue.
+                    synchronized (pasteQueueLock) {
+                        if (pendingPixelPasteCount > 0 && pendingPixelPasteBuf != null) {
+                            pendingPixelPasteHead++;
+                            if (pendingPixelPasteHead == MAX_PENDING_PIXEL_PASTE_CHARS) {
+                                pendingPixelPasteHead = 0;
+                            }
+                            pendingPixelPasteCount--;
+                        }
+                    }
+                } else {
+                    // Device event queue temporarily full: keep char at head for the next drain.
                     break;
                 }
-                ch = pendingPixelPasteBuf[pendingPixelPasteHead];
-                pendingPixelPasteHead++;
-                if (pendingPixelPasteHead == MAX_PENDING_PIXEL_PASTE_CHARS) {
-                    pendingPixelPasteHead = 0;
-                }
-                pendingPixelPasteCount--;
             }
-            scanned++;
-            boolean ok = (dev != null) ? dev.pushAsciiChar(ch) : xhci.pushAsciiChar(ch);
-            if (ok) {
-                synthesized++;
-                pushedAny = true;
-            }
-        }
 
-        if (pushedAny && markPendingFlush) {
-            if (deferNativeRam) {
-                this.pendingVirtioInputFlush = true;
-            } else if (dev != null) {
-                flushVirtioInputAndIrq(dev);
-            } else if (xhci != null) {
-                flushXhciInputAndIrq(xhci);
+            if (pushedAny && markPendingFlush) {
+                if (deferNativeRam) {
+                    this.pendingVirtioInputFlush = true;
+                } else if (dev != null) {
+                    flushVirtioInputAndIrq(dev);
+                } else if (xhci != null) {
+                    flushXhciInputAndIrq(xhci);
+                }
             }
         }
     }
@@ -5250,17 +5273,27 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
             }
 
             boolean deferNative = isNativeRamActive();
+            Thread hart0 = hartThreads[0];
+            boolean decoupledRunning = (hart0 != null && hart0.isAlive());
             if (isScreenT4PixelKeyboardInputActive()) {
                 // Pixel mode: route EXCLUSIVELY to paced VirtIO Keyboard synthesis, never ttyS0/hvc0!
                 enqueuePixelPaste(normalizedLf, start);
-                drainPendingPixelPaste(deferNative, true);
+                if (decoupledRunning) {
+                    pendingVirtioInputFlush = true;
+                } else {
+                    drainPendingPixelPaste(deferNative, true);
+                }
                 unparkHart(0);
                 return;
             }
             // Text mode (or UEFI / pre-driver): route EXCLUSIVELY to backpressure-paced console paste!
             long nowNanos = System.nanoTime();
             enqueueConsolePaste(text, start, end, nowNanos);
-            drainPendingConsolePaste(deferNative, true, nowNanos);
+            if (decoupledRunning) {
+                pendingVirtioInputFlush = true;
+            } else {
+                drainPendingConsolePaste(deferNative, true, nowNanos);
+            }
             unparkHart(0);
         }
 
@@ -5685,7 +5718,11 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
                 return false;
             }
             try {
-                UefiNvramStore.saveAtomic(target, nv);
+                if (forceSync) {
+                    UefiNvramStore.saveAtomic(target, nv);
+                } else {
+                    UefiNvramStore.saveAsync(target, nv);
+                }
                 return true;
             } catch (IOException e) {
                 OcRiscVMod.LOG.warn(
@@ -15948,7 +15985,7 @@ public class RiscVArchitecture implements Architecture, OcValueCodec.ValueHandle
         // 2. Routine 45-second world autosave (zero-lag fast path) or fallback when external
         // snapshot storage is unavailable / VM is pre-ExitBootServices.
         flushVirtioBlocks(shutdownOrUnload);
-        flushUefiNvram(true);
+        flushUefiNvram(shutdownOrUnload);
         this.pendingUnloadSnapshot = false;
 
         NBTTagCompound tag = new NBTTagCompound();

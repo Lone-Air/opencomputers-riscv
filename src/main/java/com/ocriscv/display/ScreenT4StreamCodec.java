@@ -5,6 +5,7 @@ import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
@@ -1253,16 +1254,19 @@ public final class ScreenT4StreamCodec {
         private long pendingLastChunkNanos;
         private long lastKeyframeReqNanos;
 
-        // Native H.264 decoder handle & zero-copy direct RGBA8 output buffer (freed in close())
+        // Native H.264 decoder handle & lock-free double-buffered direct RGBA8 output (freed in close())
         private long h264DecoderHandle;
         private boolean preferDirectRgbaForH264;
-        private ByteBuffer h264RgbaDirect;
+        private final ByteBuffer[] h264RgbaBuffers = new ByteBuffer[2];
+        private int h264WriteIdx;
+        private volatile ByteBuffer h264RgbaDirect;
         private int[] h264XrgbScratch;
         private final int[] h264DimsScratch = new int[2];
-        private boolean h264DirectActive;
-        private boolean h264DirectDirty;
-        private int h264DirectWidth;
-        private int h264DirectHeight;
+        private volatile boolean h264DirectActive;
+        private final AtomicBoolean h264DirectDirty = new AtomicBoolean(false);
+        private volatile int h264DirectWidth;
+        private volatile int h264DirectHeight;
+        private volatile boolean closed;
 
         public int getActiveEpoch() {
             return activeEpoch;
@@ -1293,9 +1297,15 @@ public final class ScreenT4StreamCodec {
         }
 
         public boolean consumeH264DirectFrameDirty() {
-            boolean was = h264DirectDirty;
-            h264DirectDirty = false;
-            return was;
+            return h264DirectDirty.getAndSet(false);
+        }
+
+        public void markClosing() {
+            this.closed = true;
+        }
+
+        public boolean isClosed() {
+            return this.closed;
         }
 
         public ByteBuffer getH264RgbaDirect() {
@@ -1319,7 +1329,7 @@ public final class ScreenT4StreamCodec {
             lastAppliedSeq = 0;
             hasAppliedFrame = false;
             h264DirectActive = false;
-            h264DirectDirty = false;
+            h264DirectDirty.set(false);
             h264DirectWidth = 0;
             h264DirectHeight = 0;
             clearPending();
@@ -1331,6 +1341,7 @@ public final class ScreenT4StreamCodec {
          * Safe to invoke multiple times.
          */
         public void close() {
+            closed = true;
             reset();
             long h = h264DecoderHandle;
             h264DecoderHandle = 0L;
@@ -1338,6 +1349,8 @@ public final class ScreenT4StreamCodec {
                 NativeVideoBridge.destroyH264Decoder(h);
             }
             h264RgbaDirect = null;
+            h264RgbaBuffers[0] = null;
+            h264RgbaBuffers[1] = null;
             h264XrgbScratch = null;
         }
 
@@ -1535,7 +1548,7 @@ public final class ScreenT4StreamCodec {
                 result = decodeAndApply(targetBuffer, commitW, commitH, assembled);
                 if (result.valid) {
                     h264DirectActive = false;
-                    h264DirectDirty = false;
+                    h264DirectDirty.set(false);
                     if (h264DecoderHandle != 0L
                         && com.ocriscv.OcRiscVConfig.SCREEN_T4_CODEC_STREAM_V3
                             .equalsIgnoreCase(com.ocriscv.OcRiscVConfig.screenT4VideoCodec)) {
@@ -1543,6 +1556,8 @@ public final class ScreenT4StreamCodec {
                         h264DecoderHandle = 0L;
                         NativeVideoBridge.destroyH264Decoder(h);
                         h264RgbaDirect = null;
+                        h264RgbaBuffers[0] = null;
+                        h264RgbaBuffers[1] = null;
                         h264XrgbScratch = null;
                     }
                 }
@@ -1573,9 +1588,11 @@ public final class ScreenT4StreamCodec {
             int expectedDecH = (frameH + 1) & ~1;
             if (preferDirectRgbaForH264) {
                 int neededBytes = expectedDecW * expectedDecH * 4;
-                if (h264RgbaDirect == null || h264RgbaDirect.capacity() < neededBytes) {
-                    h264RgbaDirect = ByteBuffer.allocateDirect(neededBytes)
+                ByteBuffer backBuf = h264RgbaBuffers[h264WriteIdx];
+                if (backBuf == null || backBuf.capacity() < neededBytes) {
+                    backBuf = ByteBuffer.allocateDirect(neededBytes)
                         .order(ByteOrder.LITTLE_ENDIAN);
+                    h264RgbaBuffers[h264WriteIdx] = backBuf;
                 }
                 h264DimsScratch[0] = 0;
                 h264DimsScratch[1] = 0;
@@ -1584,16 +1601,18 @@ public final class ScreenT4StreamCodec {
                     annexB,
                     0,
                     annexB.length,
-                    h264RgbaDirect,
+                    backBuf,
                     h264DimsScratch);
                 if (rc != 1 || h264DimsScratch[0] != expectedDecW || h264DimsScratch[1] != expectedDecH) {
                     return DecodeResult.INVALID;
                 }
                 targetBuffer.ensurePixelDimensions(frameW, frameH);
-                h264DirectActive = true;
-                h264DirectDirty = true;
                 h264DirectWidth = expectedDecW;
                 h264DirectHeight = expectedDecH;
+                h264RgbaDirect = backBuf;
+                h264DirectActive = true;
+                h264DirectDirty.set(true);
+                h264WriteIdx ^= 1;
                 return new DecodeResult(true, 1, 0, expectedDecH - 1, keyframe, true, true);
             }
 
@@ -1621,7 +1640,7 @@ public final class ScreenT4StreamCodec {
             targetBuffer.ensurePixelDimensions(frameW, frameH);
             targetBuffer.blitXrgb32(0, 0, frameW, frameH, h264XrgbScratch);
             h264DirectActive = false;
-            h264DirectDirty = false;
+            h264DirectDirty.set(false);
             return new DecodeResult(true, 1, 0, frameH - 1, keyframe, true, true);
         }
     }

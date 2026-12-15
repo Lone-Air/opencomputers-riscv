@@ -2149,11 +2149,16 @@ public class TileEntityScreenT4 extends TileEntity implements Environment, Sided
             buf.promoteLossyTilesForRefinement();
         }
 
-        // 1. Broadcast live dirty-tile deltas (<= 24 KiB each) to legacy viewers only.
+        // 1. Broadcast live dirty-tile deltas (<= 24 KiB each) to legacy viewers only,
+        // capped to a 2 ms wall-time budget per tick so legacy viewers never stall the server thread.
         int liveSent = 0;
         int emptyAttempts = 0;
         final int maxEmptyAttempts = 8;
+        final long legacyEncodeDeadlineNanos = System.nanoTime() + 2_000_000L;
         while (liveSent < maxLive && totalPacketsSent < maxPacketsThisTick && buf.hasDirtyTiles()) {
+            if (liveSent > 0 && System.nanoTime() >= legacyEncodeDeadlineNanos) {
+                break;
+            }
             boolean useFastRgb565 = turbo && buf.getDirtyTileCount() > TURBO_FAST_MOTION_DIRTY_THRESHOLD;
             ScreenT4Buffer.EncodedBatch batch = buf
                 .encodeDirtyBatch(batchHint, ScreenT4Buffer.MAX_PACKET_PAYLOAD_BYTES, allowCleanCopy, useFastRgb565);

@@ -671,6 +671,63 @@ public class AudioSignalIntegrityTest {
             AudioClientEngine.getStreamBufferedFramesForTest(hostId, mode, x, y, z));
     }
 
+    @Test
+    public void testSilenceEndResumeWithin50MsAndAfter650MsWithoutPermanentSilence() throws Exception {
+        UUID hostId = UUID.randomUUID();
+        byte mode = AudioPackets.MODE_SPEAKER;
+        int x = 4;
+        int y = 70;
+        int z = 9;
+
+        short[] monoTone = new short[FRAME];
+        for (int i = 0; i < FRAME; i++) {
+            monoTone[i] = (short) Math.round(14000.0 * Math.sin(2.0 * Math.PI * 440.0 * (i / (double) RATE_48K)));
+        }
+        byte[] adpcmFrame = new byte[ImaAdpcmCodec.MONO_FRAME_BYTES];
+        assertEquals(ImaAdpcmCodec.MONO_FRAME_BYTES, ImaAdpcmCodec.encodeFrame(monoTone, 0, FRAME, 1, adpcmFrame, 0));
+
+        // 1. Start stream with seq=1
+        AudioClientEngine.handleStreamPacket(new PacketAudioStream(
+            hostId, mode, x, y, z, 24.0f, 1.0f, 1, 1,
+            AudioPackets.CODEC_ADPCM, (byte) 1, RATE_48K, (byte) 0,
+            new byte[][] { adpcmFrame }));
+        assertEquals(1, AudioClientEngine.getActiveStreamCountForTest());
+        assertFalse(AudioClientEngine.isStreamDrainingForTest(hostId, mode, x, y, z));
+
+        // 2. SILENCE_END -> resume within 50 ms
+        AudioClientEngine.handleStreamPacket(new PacketAudioStream(
+            hostId, mode, x, y, z, 24.0f, 1.0f, 1, 2,
+            AudioPackets.CODEC_ADPCM, (byte) 1, RATE_48K, AudioPackets.STREAM_FLAG_SILENCE_END,
+            null));
+        assertTrue(AudioClientEngine.isStreamDrainingForTest(hostId, mode, x, y, z));
+        Thread.sleep(50L);
+        AudioClientEngine.handleStreamPacket(new PacketAudioStream(
+            hostId, mode, x, y, z, 24.0f, 1.0f, 1, 3,
+            AudioPackets.CODEC_ADPCM, (byte) 1, RATE_48K, (byte) 0,
+            new byte[][] { adpcmFrame }));
+        assertFalse("50 ms resume must clear draining flag",
+            AudioClientEngine.isStreamDrainingForTest(hostId, mode, x, y, z));
+        assertEquals(FRAME * 2, AudioClientEngine.getStreamBufferedFramesForTest(hostId, mode, x, y, z));
+
+        // 3. SILENCE_END -> wait 650 ms (> old 600 ms DRAIN_TIMEOUT_NANOS, < 1.5 s STREAM_IDLE_TIMEOUT_NANOS) -> resume!
+        AudioClientEngine.handleStreamPacket(new PacketAudioStream(
+            hostId, mode, x, y, z, 24.0f, 1.0f, 1, 4,
+            AudioPackets.CODEC_ADPCM, (byte) 1, RATE_48K, AudioPackets.STREAM_FLAG_SILENCE_END,
+            null));
+        assertTrue(AudioClientEngine.isStreamDrainingForTest(hostId, mode, x, y, z));
+        Thread.sleep(650L);
+        assertEquals("Stream must stay alive across 650 ms DTX pause (kept warm until 1.5 s)", 1,
+            AudioClientEngine.getActiveStreamCountForTest());
+        AudioClientEngine.handleStreamPacket(new PacketAudioStream(
+            hostId, mode, x, y, z, 24.0f, 1.0f, 1, 5,
+            AudioPackets.CODEC_ADPCM, (byte) 1, RATE_48K, (byte) 0,
+            new byte[][] { adpcmFrame }));
+        assertFalse("650 ms resume must clear draining flag cleanly",
+            AudioClientEngine.isStreamDrainingForTest(hostId, mode, x, y, z));
+        assertEquals(0L, AudioClientEngine.getStreamPlcFramesForTest(hostId, mode, x, y, z));
+        assertEquals(FRAME * 3, AudioClientEngine.getStreamBufferedFramesForTest(hostId, mode, x, y, z));
+    }
+
     // -------------------------------------------------------------------------
     // 4. Atomic Backfill + Attach on AudioHostChannel (Zero Startup Gap!)
     // -------------------------------------------------------------------------

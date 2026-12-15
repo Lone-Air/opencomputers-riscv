@@ -2630,8 +2630,36 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
     // Geometry & Per-Sub-Part Raytracing
     // -------------------------------------------------------------------------
 
-    /** Returns all collision boxes for every Jack and CableChannel inside this block. */
+    private List<NetworkConduitGeometry.Box> cachedCollisionBoxes;
+    private NetworkConduitGeometry.Box cachedUnionBox;
+    private long cachedGeometryHash;
+    private boolean geometryCacheValid;
+
+    /** Invalidates cached collision/selection geometry after jack or channel mutations. */
+    public void invalidateGeometryCache() {
+        geometryCacheValid = false;
+        cachedCollisionBoxes = null;
+        cachedUnionBox = null;
+    }
+
+    private long computeGeometryHash() {
+        long h = 0x9E3779B97F4A7C15L ^ (getJackPortMask() & 0xFFFFFFFFL);
+        h = Long.rotateLeft(h, 13) ^ channels.size();
+        for (int i = 0; i < channels.size(); i++) {
+            CableChannel ch = channels.get(i);
+            long chBits = ((long) (ch.facePortMask & 0xFFFFFF) << 24) | ((long) (ch.octantMask & 0xFF) << 16)
+                | (ch.internalEdgeMask & 0xFFFFL);
+            h = Long.rotateLeft(h, 7) ^ chBits;
+        }
+        return h;
+    }
+
+    /** Returns all collision boxes for every Jack and CableChannel inside this block (cached). */
     public List<NetworkConduitGeometry.Box> collectAllCollisionBoxes() {
+        long hash = computeGeometryHash();
+        if (geometryCacheValid && cachedGeometryHash == hash && cachedCollisionBoxes != null) {
+            return cachedCollisionBoxes;
+        }
         List<NetworkConduitGeometry.Box> all = new ArrayList<NetworkConduitGeometry.Box>(16);
         int jackMask = getJackPortMask();
         for (int p = 0; p < jacks.length; p++) {
@@ -2645,7 +2673,38 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
                 NetworkConduitGeometry
                     .buildCableChannelBoxes(ch.facePortMask, ch.octantMask, ch.internalEdgeMask, jackMask));
         }
-        return all;
+        NetworkConduitGeometry.Box union = null;
+        if (!all.isEmpty()) {
+            NetworkConduitGeometry.Box first = all.get(0);
+            double minX = first.minX;
+            double minY = first.minY;
+            double minZ = first.minZ;
+            double maxX = first.maxX;
+            double maxY = first.maxY;
+            double maxZ = first.maxZ;
+            for (int i = 1; i < all.size(); i++) {
+                NetworkConduitGeometry.Box b = all.get(i);
+                if (b.minX < minX) minX = b.minX;
+                if (b.minY < minY) minY = b.minY;
+                if (b.minZ < minZ) minZ = b.minZ;
+                if (b.maxX > maxX) maxX = b.maxX;
+                if (b.maxY > maxY) maxY = b.maxY;
+                if (b.maxZ > maxZ) maxZ = b.maxZ;
+            }
+            union = new NetworkConduitGeometry.Box(minX, minY, minZ, maxX, maxY, maxZ);
+        }
+        List<NetworkConduitGeometry.Box> unmodifiable = Collections.unmodifiableList(all);
+        cachedCollisionBoxes = unmodifiable;
+        cachedUnionBox = union;
+        cachedGeometryHash = hash;
+        geometryCacheValid = true;
+        return unmodifiable;
+    }
+
+    /** Returns the cached union bounding box of all jacks and cable channels, or {@code null} if empty. */
+    public NetworkConduitGeometry.Box getUnionCollisionBox() {
+        collectAllCollisionBoxes();
+        return cachedUnionBox;
     }
 
     /** Returns the bounding boxes belonging exclusively to the sub-part encoded in {@code subHit}. */
@@ -2956,6 +3015,7 @@ public class TileEntityNetworkConduit extends TileEntity implements SidedEnviron
     }
 
     public void readConduitData(NBTTagCompound tag, boolean includeNodes) {
+        invalidateGeometryCache();
         if (includeNodes) {
             disposeAllNodes();
         }

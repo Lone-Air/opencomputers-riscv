@@ -749,4 +749,93 @@ public class AudioDevicePacingTest {
             ack();
         }
     }
+
+    @Test
+    public void testVirtioSoundClockJumpSinglePeriodCapAndStopPrepareStartResume() throws Exception {
+        RamMemory ram = new RamMemory(256 * 1024);
+        PlicDevice plic = new PlicDevice();
+        AudioHostChannel ch = new AudioHostChannel();
+        VirtioSoundDevice dev = new VirtioSoundDevice(ram, plic, ch);
+        final long[] now = new long[] { 100_000_000L };
+        dev.setNanoClockForTest(new XhciUsbPciDevice.NanoClock() {
+
+            @Override
+            public long nanoTime() {
+                return now[0];
+            }
+        });
+
+        try {
+            dev.write32(VirtioSoundDevice.REG_STATUS, 0);
+            dev.write32(VirtioSoundDevice.REG_STATUS, 0x0B);
+            setupVirtioQueue(dev, VirtioSoundDevice.QUEUE_CONTROL, 16, CTRL_DESC, CTRL_AVAIL, CTRL_USED);
+            setupVirtioQueue(dev, VirtioSoundDevice.QUEUE_TX, 32, TX_DESC, TX_AVAIL, TX_USED);
+            dev.write32(VirtioSoundDevice.REG_STATUS, 0x0F);
+
+            int framesPerPeriod = 960; // 20 ms @ 48 kHz
+            int pcmBytes = framesPerPeriod * 4;
+            int ctrlSeq = 0;
+            sendVirtioSetParams(
+                ram,
+                dev,
+                ctrlSeq++,
+                0,
+                pcmBytes * 4,
+                pcmBytes,
+                2,
+                VirtioSoundDevice.VIRTIO_SND_PCM_FMT_S16,
+                VirtioSoundDevice.VIRTIO_SND_PCM_RATE_48000);
+            sendVirtioSimpleCmd(ram, dev, ctrlSeq++, VirtioSoundDevice.VIRTIO_SND_R_PCM_PREPARE, 0);
+            sendVirtioSimpleCmd(ram, dev, ctrlSeq++, VirtioSoundDevice.VIRTIO_SND_R_PCM_START, 0);
+
+            ram.write32(TX_PCM_BUF, VirtioSoundDevice.STREAM_PLAYBACK);
+            for (int i = 0; i < framesPerPeriod; i++) {
+                short s = (short) Math.round(12000.0 * Math.sin(2.0 * Math.PI * 440.0 * (i / 48000.0)));
+                ram.write16(TX_PCM_BUF + 4L + (long) i * 4L, s & 0xFFFF);
+                ram.write16(TX_PCM_BUF + 4L + (long) i * 4L + 2L, s & 0xFFFF);
+            }
+            writeVirtioDesc(ram, TX_DESC, 0, TX_PCM_BUF, 4 + pcmBytes, VirtioSoundDevice.VRING_DESC_F_NEXT, 1);
+            writeVirtioDesc(ram, TX_DESC, 1, TX_ST_BUF, 8, VirtioSoundDevice.VRING_DESC_F_WRITE, 0);
+
+            // Queue 4 periods at once
+            int availIdx = 0;
+            for (int k = 0; k < 4; k++) {
+                ram.write16(TX_AVAIL + 4L + (long) (availIdx % 32) * 2L, 0);
+                availIdx++;
+            }
+            ram.write16(TX_AVAIL + 2L, availIdx & 0xFFFF);
+            dev.write32(VirtioSoundDevice.REG_QUEUE_NOTIFY, VirtioSoundDevice.QUEUE_TX);
+
+            // Simulate a 300 ms host GC/autosave clock jump -> MUST complete at most 1 period per poll (no burst XRUN!)
+            int usedBeforeJump = ram.read16(TX_USED + 2L) & 0xFFFF;
+            now[0] += 300_000_000L;
+            dev.poll();
+            int usedAfterJump = ram.read16(TX_USED + 2L) & 0xFFFF;
+            int completedOnJump = usedAfterJump - usedBeforeJump;
+            assertTrue(
+                "300 ms clock jump must complete at most 1 period per poll to avoid burst XRUN, got " + completedOnJump,
+                completedOnJump <= 1);
+
+            // Now perform PCM_STOP -> PCM_PREPARE -> PCM_START and verify playback resumes cleanly
+            sendVirtioSimpleCmd(ram, dev, ctrlSeq++, VirtioSoundDevice.VIRTIO_SND_R_PCM_STOP, 0);
+            sendVirtioSimpleCmd(ram, dev, ctrlSeq++, VirtioSoundDevice.VIRTIO_SND_R_PCM_PREPARE, 0);
+            sendVirtioSimpleCmd(ram, dev, ctrlSeq++, VirtioSoundDevice.VIRTIO_SND_R_PCM_START, 0);
+
+            int usedBeforeResume = ram.read16(TX_USED + 2L) & 0xFFFF;
+            ram.write16(TX_AVAIL + 4L + (long) (availIdx % 32) * 2L, 0);
+            availIdx++;
+            ram.write16(TX_AVAIL + 2L, availIdx & 0xFFFF);
+            dev.write32(VirtioSoundDevice.REG_QUEUE_NOTIFY, VirtioSoundDevice.QUEUE_TX);
+
+            now[0] += 25_000_000L;
+            dev.poll();
+            int usedAfterResume = ram.read16(TX_USED + 2L) & 0xFFFF;
+            assertTrue(
+                "PCM_STOP -> PCM_PREPARE -> PCM_START must resume completing TX periods cleanly",
+                usedAfterResume > usedBeforeResume);
+        } finally {
+            dev.close();
+            ch.close();
+        }
+    }
 }

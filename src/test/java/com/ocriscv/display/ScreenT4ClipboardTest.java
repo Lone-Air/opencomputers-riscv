@@ -722,6 +722,174 @@ public class ScreenT4ClipboardTest {
     }
 
     // -------------------------------------------------------------------------
+    // 6. Concurrency Stress: 2-Thread onClipboard + Drain Exact FIFO Order
+    // -------------------------------------------------------------------------
+
+    @Test
+    public void testConcurrentClipboardPasteAndDrainPreservesExactFifoOrder() throws Exception {
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            Map<String, TileEntity> grid = new HashMap<String, TileEntity>();
+            GridWorldScreenT4 screen = new GridWorldScreenT4(grid, 0, 64, 0, BlockScreenT4.META_WALL_SOUTH);
+            screen.checkMultiBlock();
+            grid.put(GridWorldScreenT4.key(0, 64, 1), new MockOcKeyboardTe("kb-conc", ForgeDirection.SOUTH));
+            GridDummyServerWorld world = allocateUninitialized(GridDummyServerWorld.class);
+            world.isRemote = false;
+            world.teGrid = grid;
+            screen.setWorldObj(world);
+            final DummyPlayerMP player = makePlayer("Alice", world, 0.5D, 64.5D, 2.0D);
+
+            T4VmFixture vm = new T4VmFixture(screen, true);
+            final RiscVArchitecture arch = vm.createArch(32 * 1024 * 1024);
+            assertTrue(arch.initialize());
+            try {
+                bootToLinuxMode(arch);
+                final VirtioInputDevice kbd = arch.getVirtioInput();
+                final Uart16550Device uart = arch.getUart();
+                assertNotNull(kbd);
+                assertNotNull(uart);
+                drainUartRxBytes(uart);
+
+                final String seq = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                StringBuilder expectedSb = new StringBuilder(seq.length() * 20);
+                for (int i = 0; i < 20; i++) {
+                    expectedSb.append(seq);
+                }
+                final String expected = expectedSb.toString();
+
+                // Part A: Pixel Mode 2-thread concurrent paste + drain
+                screen.getBuffer()
+                    .setDisplayMode(ScreenT4Buffer.MODE_PIXEL);
+                arch.flushPendingConsoleOnServerThread();
+                final VirtioInputRingReader reader = new VirtioInputRingReader(
+                    arch.getCpu()
+                        .getRam(),
+                    kbd,
+                    RamMemory.RAM_BASE + 0x18_0000L,
+                    64);
+                assertTrue("VirtIO Keyboard must be driver-ready", kbd.isDriverReady());
+
+                final List<int[]> collectedEvents = new ArrayList<int[]>();
+                final Throwable[] workerError = new Throwable[1];
+                final boolean[] producerDone = new boolean[1];
+
+                Thread vmWorker = new Thread(new Runnable() {
+
+                    @Override
+                    public void run() {
+                        try {
+                            int idle = 0;
+                            while (!producerDone[0] || arch.getPendingPixelPasteChars() > 0
+                                || kbd.getPendingEventCount() > 0) {
+                                invokePollVirtioNet(arch);
+                                List<int[]> batch = reader.drainAll();
+                                if (!batch.isEmpty()) {
+                                    collectedEvents.addAll(batch);
+                                    idle = 0;
+                                } else if (++idle > 5000) {
+                                    break;
+                                }
+                                Thread.yield();
+                            }
+                            collectedEvents.addAll(reader.drainAll());
+                        } catch (Throwable t) {
+                            workerError[0] = t;
+                        }
+                    }
+                }, "test-pixel-vm-worker");
+                vmWorker.start();
+
+                int chunkSize = 16;
+                for (int off = 0; off < expected.length(); off += chunkSize) {
+                    int endIdx = Math.min(off + chunkSize, expected.length());
+                    screen.handlePlayerClipboard(
+                        player,
+                        expected.substring(off, endIdx),
+                        off == 0,
+                        endIdx == expected.length(),
+                        10_000_000_000L + (long) off * 1_000_000L);
+                    Thread.yield();
+                }
+                producerDone[0] = true;
+                vmWorker.join(10_000L);
+                assertFalse("Pixel VM worker thread must finish", vmWorker.isAlive());
+                if (workerError[0] != null) {
+                    throw new AssertionError("Pixel VM worker failed", workerError[0]);
+                }
+                assertEquals("All pixel paste chars must be drained", 0, arch.getPendingPixelPasteChars());
+                assertEquals("Pixel mode 2-thread paste must preserve 100% exact FIFO order", expected,
+                    decodeUsQwertyEvents(collectedEvents));
+
+                // Part B: Console Mode (UART) 2-thread concurrent paste + drain
+                screen.getBuffer()
+                    .setDisplayMode(ScreenT4Buffer.MODE_TEXT);
+                arch.flushPendingConsoleOnServerThread();
+                drainUartRxBytes(uart);
+
+                final ByteArrayOutputStream uartOut = new ByteArrayOutputStream();
+                workerError[0] = null;
+                producerDone[0] = false;
+
+                Thread consoleWorker = new Thread(new Runnable() {
+
+                    @Override
+                    public void run() {
+                        try {
+                            int idle = 0;
+                            while (!producerDone[0] || arch.getPendingConsolePasteBytes() > 0
+                                || uart.getRxCount() > 0) {
+                                invokePollVirtioNet(arch);
+                                byte[] got = drainUartRxBytes(uart);
+                                if (got.length > 0) {
+                                    uartOut.write(got);
+                                    idle = 0;
+                                } else if (++idle > 5000) {
+                                    break;
+                                }
+                                Thread.yield();
+                            }
+                            byte[] tail = drainUartRxBytes(uart);
+                            if (tail.length > 0) {
+                                uartOut.write(tail);
+                            }
+                        } catch (Throwable t) {
+                            workerError[0] = t;
+                        }
+                    }
+                }, "test-console-vm-worker");
+                consoleWorker.start();
+
+                for (int off = 0; off < expected.length(); off += chunkSize) {
+                    int endIdx = Math.min(off + chunkSize, expected.length());
+                    screen.handlePlayerClipboard(
+                        player,
+                        expected.substring(off, endIdx),
+                        off == 0,
+                        endIdx == expected.length(),
+                        20_000_000_000L + (long) off * 1_000_000L);
+                    Thread.yield();
+                }
+                producerDone[0] = true;
+                consoleWorker.join(10_000L);
+                assertFalse("Console VM worker thread must finish", consoleWorker.isAlive());
+                if (workerError[0] != null) {
+                    throw new AssertionError("Console VM worker failed", workerError[0]);
+                }
+                assertEquals("All console paste bytes must be drained", 0, arch.getPendingConsolePasteBytes());
+                assertEquals(
+                    "Console mode 2-thread paste must preserve 100% exact FIFO order",
+                    expected,
+                    new String(uartOut.toByteArray(), StandardCharsets.UTF_8));
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers & Headless Test Stubs
     // -------------------------------------------------------------------------
 
@@ -1382,7 +1550,7 @@ public class ScreenT4ClipboardTest {
                 });
         }
 
-        RiscVArchitecture createArch(final long ramBytes) {
+                RiscVArchitecture createArch(final long ramBytes) {
             return new RiscVArchitecture(machine) {
 
                 @Override
@@ -1390,6 +1558,119 @@ public class ScreenT4ClipboardTest {
                     return ramBytes;
                 }
             };
+        }
+    }
+
+    @Test
+    public void testConcurrentOnClipboardAndDrainStrictFifoOrder() throws Exception {
+        boolean prevNative = OcRiscVConfig.enableNativeAccelerator;
+        OcRiscVConfig.enableNativeAccelerator = false;
+        try {
+            Map<String, TileEntity> grid = new HashMap<String, TileEntity>();
+            final GridWorldScreenT4 screen = new GridWorldScreenT4(grid, 0, 64, 0, BlockScreenT4.META_WALL_SOUTH);
+            screen.checkMultiBlock();
+            grid.put(GridWorldScreenT4.key(0, 64, 1), new MockOcKeyboardTe("kb-conc", ForgeDirection.SOUTH));
+            GridDummyServerWorld world = allocateUninitialized(GridDummyServerWorld.class);
+            world.isRemote = false;
+            world.teGrid = grid;
+            screen.setWorldObj(world);
+            final DummyPlayerMP player = makePlayer("ConcTester", world, 0.5D, 64.5D, 2.0D);
+
+            T4VmFixture vm = new T4VmFixture(screen, true);
+            final RiscVArchitecture arch = vm.createArch(32 * 1024 * 1024);
+            assertTrue(arch.initialize());
+            try {
+                bootToLinuxMode(arch);
+                final Uart16550Device uart = arch.getUart();
+                assertNotNull(uart);
+                drainUartRxBytes(uart);
+
+                // Console-mode 2-thread concurrency stress: producer calls handlePlayerClipboard -> onClipboard,
+                // consumer concurrently invokes drainPendingConsolePaste.
+                final int totalChunks = 200;
+                final StringBuilder expectedConsole = new StringBuilder();
+                final List<String> consoleChunks = new ArrayList<String>(totalChunks);
+                for (int i = 0; i < totalChunks; i++) {
+                    String chunk = String.format("[%03d:abcXYZ]", Integer.valueOf(i));
+                    consoleChunks.add(chunk);
+                    expectedConsole.append(chunk);
+                }
+
+                final Throwable[] threadErr = new Throwable[2];
+                final StringBuilder actualConsole = new StringBuilder();
+                final boolean[] producerDone = new boolean[1];
+
+                Thread producer = new Thread(new Runnable() {
+
+                    @Override
+                    public void run() {
+                        try {
+                            long t = 1_000_000_000L;
+                            for (int i = 0; i < totalChunks; i++) {
+                                t += 10_000_000L;
+                                screen.handlePlayerClipboard(
+                                    player,
+                                    consoleChunks.get(i),
+                                    i == 0,
+                                    i == totalChunks - 1,
+                                    t);
+                            }
+                        } catch (Throwable t) {
+                            threadErr[0] = t;
+                        } finally {
+                            producerDone[0] = true;
+                        }
+                    }
+                }, "clipboard-console-producer");
+
+                Thread consumer = new Thread(new Runnable() {
+
+                    @Override
+                    public void run() {
+                        try {
+                            long now = System.nanoTime();
+                            while (!producerDone[0] || arch.getPendingConsolePasteBytes() > 0) {
+                                invokeDrainConsolePaste(arch, now);
+                                String got = drainUartRxUtf8(uart);
+                                if (!got.isEmpty()) {
+                                    actualConsole.append(got);
+                                }
+                                Thread.yield();
+                            }
+                            for (int k = 0; k < 20; k++) {
+                                invokeDrainConsolePaste(arch, System.nanoTime());
+                                String got = drainUartRxUtf8(uart);
+                                if (!got.isEmpty()) {
+                                    actualConsole.append(got);
+                                }
+                            }
+                        } catch (Throwable t) {
+                            threadErr[1] = t;
+                        }
+                    }
+                }, "clipboard-console-consumer");
+
+                producer.start();
+                consumer.start();
+                producer.join(10_000L);
+                consumer.join(10_000L);
+                assertFalse("Producer thread must finish", producer.isAlive());
+                assertFalse("Consumer thread must finish", consumer.isAlive());
+                if (threadErr[0] != null) {
+                    throw new AssertionError("Producer failed", threadErr[0]);
+                }
+                if (threadErr[1] != null) {
+                    throw new AssertionError("Consumer failed", threadErr[1]);
+                }
+                assertEquals(
+                    "Concurrent console clipboard paste must preserve 100% exact FIFO character order",
+                    expectedConsole.toString(),
+                    actualConsole.toString());
+            } finally {
+                arch.close();
+            }
+        } finally {
+            OcRiscVConfig.enableNativeAccelerator = prevNative;
         }
     }
 }

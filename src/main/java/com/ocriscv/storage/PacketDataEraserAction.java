@@ -3,6 +3,7 @@ package com.ocriscv.storage;
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.tileentity.TileEntity;
 
+import com.ocriscv.display.ScreenT4Packets;
 import com.ocriscv.optical.net.OcRiscVNetwork;
 
 import cpw.mods.fml.common.network.ByteBufUtils;
@@ -137,35 +138,44 @@ public class PacketDataEraserAction implements IMessage {
     public static final class Handler implements IMessageHandler<PacketDataEraserAction, IMessage> {
 
         @Override
-        public IMessage onMessage(PacketDataEraserAction message, MessageContext ctx) {
-            EntityPlayerMP player = ctx.getServerHandler().playerEntity;
-            if (player == null || player.worldObj == null) {
+        public IMessage onMessage(final PacketDataEraserAction message, MessageContext ctx) {
+            final EntityPlayerMP player = ctx.getServerHandler().playerEntity;
+            if (player == null) {
                 return null;
             }
-            if (!(player.openContainer instanceof ContainerDataEraser)) {
-                return null;
-            }
-            if (!player.worldObj.blockExists(message.x, message.y, message.z)) {
-                return null;
-            }
-            if (player.getDistanceSq(message.x + 0.5D, message.y + 0.5D, message.z + 0.5D) > 64.0D) {
-                return null;
-            }
-            TileEntity te = player.worldObj.getTileEntity(message.x, message.y, message.z);
-            if (!(te instanceof TileEntityDataEraser)) {
-                return null;
-            }
-            TileEntityDataEraser eraser = (TileEntityDataEraser) te;
-            if (((ContainerDataEraser) player.openContainer).getEraser() != eraser) {
-                return null;
-            }
+            ScreenT4Packets.enqueueServerTask(new Runnable() {
 
-            if (message.action == ACTION_REFRESH) {
-                eraser.recordRefreshedStatus();
-            } else if (message.action == ACTION_ERASE) {
-                eraser.eraseTargetFromGui(message.targetId, message.confirmed);
-            }
-            OcRiscVNetwork.INSTANCE.sendTo(PacketDataEraserState.fromServer(eraser), player);
+                @Override
+                public void run() {
+                    if (player.isDead || player.worldObj == null) {
+                        return;
+                    }
+                    if (!(player.openContainer instanceof ContainerDataEraser)) {
+                        return;
+                    }
+                    if (!player.worldObj.blockExists(message.x, message.y, message.z)) {
+                        return;
+                    }
+                    if (player.getDistanceSq(message.x + 0.5D, message.y + 0.5D, message.z + 0.5D) > 64.0D) {
+                        return;
+                    }
+                    TileEntity te = player.worldObj.getTileEntity(message.x, message.y, message.z);
+                    if (!(te instanceof TileEntityDataEraser)) {
+                        return;
+                    }
+                    TileEntityDataEraser eraser = (TileEntityDataEraser) te;
+                    if (((ContainerDataEraser) player.openContainer).getEraser() != eraser) {
+                        return;
+                    }
+
+                    if (message.action == ACTION_REFRESH) {
+                        eraser.recordRefreshedStatus();
+                    } else if (message.action == ACTION_ERASE) {
+                        eraser.eraseTargetFromGui(message.targetId, message.confirmed);
+                    }
+                    OcRiscVNetwork.INSTANCE.sendTo(PacketDataEraserState.fromServer(eraser), player);
+                }
+            });
             return null;
         }
     }

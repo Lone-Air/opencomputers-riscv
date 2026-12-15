@@ -19,7 +19,7 @@ public final class AudioPlaybackBufferController {
     public static final int FRAME_SAMPLES = AudioHostChannel.PACKET_FRAME_SAMPLES; // 960 (20 ms @ 48 kHz)
     public static final int BUFFERS_PER_STREAM = 24; // 480 ms OpenAL buffer pool
     public static final int PREBUFFER_FRAMES_LOCAL = 5; // 100 ms singleplayer cushion
-    public static final int PREBUFFER_FRAMES_REMOTE = 6; // 120 ms multiplayer jitter cushion
+    public static final int PREBUFFER_FRAMES_REMOTE = 9; // 180 ms multiplayer jitter cushion
     public static final int MAX_QUEUED_BUFFERS = 16; // 320 ms OpenAL queue cap
 
     /** Extreme total buffered backlog (> 400 ms) triggering smooth 5 ms overlap-add trim. */

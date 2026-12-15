@@ -168,6 +168,13 @@ public final class AngelicaRenderCompat {
     @SideOnly(Side.CLIENT)
     public static final class SavedRenderState {
 
+        private static final int VANILLA_PUSH_ATTRIB_MASK = GL11.GL_ENABLE_BIT | GL11.GL_TEXTURE_BIT
+            | GL11.GL_CURRENT_BIT
+            | GL11.GL_LIGHTING_BIT
+            | GL11.GL_COLOR_BUFFER_BIT
+            | GL11.GL_DEPTH_BUFFER_BIT;
+
+        private boolean usedVanillaPushAttrib;
         private int prevActiveTexture = OpenGlHelper.defaultTexUnit;
         private int prevTextureBinding2D;
         private boolean wasLighting;
@@ -186,6 +193,19 @@ public final class AngelicaRenderCompat {
          * @param includeLightmap {@code true} when the caller will modify lightmap texture coords
          */
         public void capture(boolean includeLightmap) {
+            this.savedLightmap = includeLightmap;
+            if (includeLightmap) {
+                this.prevBrightnessX = OpenGlHelper.lastBrightnessX;
+                this.prevBrightnessY = OpenGlHelper.lastBrightnessY;
+            }
+            if (!ANGELICA_PRESENT) {
+                // Vanilla OpenGL: avoid 8x synchronous glGetInteger/glIsEnabled pipeline stalls per frame.
+                this.usedVanillaPushAttrib = true;
+                GL11.glPushAttrib(VANILLA_PUSH_ATTRIB_MASK);
+                OpenGlHelper.setActiveTexture(OpenGlHelper.defaultTexUnit);
+                return;
+            }
+            this.usedVanillaPushAttrib = false;
             this.prevActiveTexture = pushDefaultTextureUnit();
             this.prevTextureBinding2D = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
             this.wasLighting = GL11.glIsEnabled(GL11.GL_LIGHTING);
@@ -194,11 +214,6 @@ public final class AngelicaRenderCompat {
             this.wasCullFace = GL11.glIsEnabled(GL11.GL_CULL_FACE);
             this.wasAlphaTest = GL11.glIsEnabled(GL11.GL_ALPHA_TEST);
             this.wasDepthTest = GL11.glIsEnabled(GL11.GL_DEPTH_TEST);
-            this.savedLightmap = includeLightmap;
-            if (includeLightmap) {
-                this.prevBrightnessX = OpenGlHelper.lastBrightnessX;
-                this.prevBrightnessY = OpenGlHelper.lastBrightnessY;
-            }
         }
 
         /**
@@ -208,6 +223,11 @@ public final class AngelicaRenderCompat {
             if (this.savedLightmap) {
                 OpenGlHelper
                     .setLightmapTextureCoords(OpenGlHelper.lightmapTexUnit, this.prevBrightnessX, this.prevBrightnessY);
+            }
+            if (this.usedVanillaPushAttrib) {
+                this.usedVanillaPushAttrib = false;
+                GL11.glPopAttrib();
+                return;
             }
             OpenGlHelper.setActiveTexture(OpenGlHelper.defaultTexUnit);
             setEnabled(GL11.GL_LIGHTING, this.wasLighting);
@@ -230,15 +250,27 @@ public final class AngelicaRenderCompat {
     @SideOnly(Side.CLIENT)
     public static final class PixelUnpackGuard {
 
+        private boolean usedVanillaClientAttrib;
         private int prevRowLength;
         private int prevSkipPixels;
         private int prevSkipRows;
 
         /**
          * Ensures unpack row length and skip offsets are zero. When they are already zero (the
-         * standard case), zero {@code glPixelStorei} calls are emitted.
+         * standard case), zero {@code glPixelStorei} calls are emitted under Angelica GLSM; on
+         * Vanilla OpenGL, uses client-side {@code glPushClientAttrib} to avoid synchronous
+         * {@code glGetInteger} stalls.
          */
         public void begin() {
+            if (!ANGELICA_PRESENT) {
+                this.usedVanillaClientAttrib = true;
+                GL11.glPushClientAttrib(GL11.GL_CLIENT_PIXEL_STORE_BIT);
+                GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, 0);
+                GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_PIXELS, 0);
+                GL11.glPixelStorei(GL11.GL_UNPACK_SKIP_ROWS, 0);
+                return;
+            }
+            this.usedVanillaClientAttrib = false;
             this.prevRowLength = GL11.glGetInteger(GL11.GL_UNPACK_ROW_LENGTH);
             this.prevSkipPixels = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_PIXELS);
             this.prevSkipRows = GL11.glGetInteger(GL11.GL_UNPACK_SKIP_ROWS);
@@ -257,6 +289,11 @@ public final class AngelicaRenderCompat {
          * Restores any unpack row/skip parameters that were non-zero prior to {@link #begin()}.
          */
         public void end() {
+            if (this.usedVanillaClientAttrib) {
+                this.usedVanillaClientAttrib = false;
+                GL11.glPopClientAttrib();
+                return;
+            }
             if (this.prevRowLength != 0) {
                 GL11.glPixelStorei(GL11.GL_UNPACK_ROW_LENGTH, this.prevRowLength);
                 this.prevRowLength = 0;

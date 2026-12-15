@@ -87,8 +87,7 @@ public final class AudioClientEngine {
     public static final float SPEAKER_REF_DIST = 2.0f;
 
     private static final long PUMP_INTERVAL_NANOS = 8_000_000L; // 8 ms
-    private static final long STREAM_IDLE_TIMEOUT_NANOS = 1_250_000_000L; // 1.25 s (> 1.0 s host idle timeout)
-    private static final long DRAIN_TIMEOUT_NANOS = 600_000_000L; // 600 ms bounded tail drain
+    private static final long STREAM_IDLE_TIMEOUT_NANOS = 1_500_000_000L; // 1.5 s (keeps OpenAL source warm across brief DTX pauses)
     private static final int MAX_QUEUED_BUFFERS = AudioPlaybackBufferController.MAX_QUEUED_BUFFERS; // 16 (320 ms)
 
     /** Safe non-zero context handle fallback when AL.isCreated() is true but native pointer cannot be inspected. */
@@ -633,12 +632,7 @@ public final class AudioClientEngine {
             ClientStream s = it.next()
                 .getValue();
             boolean expired = s.closed;
-            if (!expired && s.draining) {
-                long drainStart = s.drainStartNanos;
-                if (drainStart != 0L && (nowNanos - drainStart) >= DRAIN_TIMEOUT_NANOS) {
-                    expired = true;
-                }
-            } else if (!expired && (nowNanos - s.lastActivityNanos) > STREAM_IDLE_TIMEOUT_NANOS) {
+            if (!expired && (nowNanos - s.lastActivityNanos) > STREAM_IDLE_TIMEOUT_NANOS) {
                 expired = true;
             }
             if (!expired && s.headphoneMode && (heldActiveHost == null || !heldActiveHost.equals(s.hostUuid))) {
@@ -707,11 +701,10 @@ public final class AudioClientEngine {
 
         // Phase 2 (MINIMAL Paulscode THREAD_SYNC critical section): strictly OpenAL context probe,
         // handle deletion, and per-stream OpenAL queue/upload/play calls (preserves F3+S safety).
-        List<ClientStream> finishedDrain;
         Object threadSync = getPaulscodeThreadSync();
         if (threadSync != null) {
             synchronized (threadSync) {
-                finishedDrain = pumpOpenAlCriticalSectionLocked(
+                pumpOpenAlCriticalSectionLocked(
                     toDispose,
                     toStopAlOnly,
                     activeHeadphone,
@@ -721,7 +714,7 @@ public final class AudioClientEngine {
                     mediaVol);
             }
         } else {
-            finishedDrain = pumpOpenAlCriticalSectionLocked(
+            pumpOpenAlCriticalSectionLocked(
                 toDispose,
                 toStopAlOnly,
                 activeHeadphone,
@@ -736,15 +729,9 @@ public final class AudioClientEngine {
             toDispose.get(i)
                 .disposeNonOpenAl();
         }
-        if (finishedDrain != null) {
-            for (int i = 0; i < finishedDrain.size(); i++) {
-                finishedDrain.get(i)
-                    .disposeNonOpenAl();
-            }
-        }
     }
 
-    private static List<ClientStream> pumpOpenAlCriticalSectionLocked(List<ClientStream> toDispose,
+    private static void pumpOpenAlCriticalSectionLocked(List<ClientStream> toDispose,
         List<ClientStream> toStopAlOnly, ClientStream activeHeadphone, List<ClientStream> activeSpeakers,
         float masterVol, float blockVol, float mediaVol) {
         long curCtxHandle = probeCurrentOpenAlContextHandleLocked();
@@ -761,36 +748,19 @@ public final class AudioClientEngine {
             s.dropStaleOpenAlIdsAndStop(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, s));
         }
         if (!alOk) {
-            return null;
+            return;
         }
 
-        List<ClientStream> finishedDrain = null;
         if (activeHeadphone != null) {
             float gain = (masterVol <= 0.0f) ? 0.0f : clamp01(mediaVol * activeHeadphone.volume);
-            boolean drainDone = activeHeadphone.pumpOpenAl(curCtxHandle, reloadEpoch, gain, 0.0f, 0.0f, 0.0f);
-            if (drainDone && activeHeadphone.tryCompleteDrain()) {
-                STREAMS.remove(activeHeadphone.key, activeHeadphone);
-                activeHeadphone.disposeOpenAlOnly(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, activeHeadphone));
-                finishedDrain = new ArrayList<ClientStream>(2);
-                finishedDrain.add(activeHeadphone);
-            }
+            activeHeadphone.pumpOpenAl(curCtxHandle, reloadEpoch, gain, 0.0f, 0.0f, 0.0f);
         }
         for (int i = 0; i < activeSpeakers.size(); i++) {
             ClientStream spk = activeSpeakers.get(i);
             float att = spk.portableSelf ? 1.0f : computeSpeakerAttenuation((float) Math.sqrt(spk.lastDistSq), spk.maxRange);
             float gain = (masterVol <= 0.0f) ? 0.0f : clamp01(blockVol * spk.volume * att);
-            boolean drainDone = spk.pumpOpenAl(curCtxHandle, reloadEpoch, gain, spk.spkX + 0.5f, spk.spkY + 0.5f,
-                spk.spkZ + 0.5f);
-            if (drainDone && spk.tryCompleteDrain()) {
-                STREAMS.remove(spk.key, spk);
-                spk.disposeOpenAlOnly(isSafeToDeleteAl(alOk, curCtxHandle, reloadEpoch, spk));
-                if (finishedDrain == null) {
-                    finishedDrain = new ArrayList<ClientStream>(2);
-                }
-                finishedDrain.add(spk);
-            }
+            spk.pumpOpenAl(curCtxHandle, reloadEpoch, gain, spk.spkX + 0.5f, spk.spkY + 0.5f, spk.spkZ + 0.5f);
         }
-        return finishedDrain;
     }
 
     private static void fanOutLocalDirectDownlinks(ClientStream activeHeadphone, List<ClientStream> activeSpeakers,
@@ -976,21 +946,8 @@ public final class AudioClientEngine {
                         this.drainStartNanos = nowNanos;
                         this.draining = true;
                     }
+                    this.lastActivityNanos = nowNanos;
                 }
-            }
-        }
-
-        boolean tryCompleteDrain() {
-            synchronized (decodeLock) {
-                if (this.closed) {
-                    return true;
-                }
-                if (!this.draining || pcmQueue.availableFrames() > 0 || hasLocalBridgeFramesRemaining()) {
-                    return false;
-                }
-                this.closed = true;
-                this.draining = false;
-                return true;
             }
         }
 
@@ -1166,24 +1123,22 @@ public final class AudioClientEngine {
         }
 
         /**
-         * Pumps OpenAL buffers for this stream.
-         *
-         * @return {@code true} iff graceful {@code draining} has finished playing every queued frame
-         *         and this stream can now be removed and disposed cleanly
+         * Pumps OpenAL buffers for this stream. Keeps the OpenAL source &amp; buffers warm across
+         * graceful {@code draining} pauses until {@link #STREAM_IDLE_TIMEOUT_NANOS} expires.
          */
-        boolean pumpOpenAl(long curCtxHandle, int reloadEpoch, float gain, float x, float y, float z) {
+        void pumpOpenAl(long curCtxHandle, int reloadEpoch, float gain, float x, float y, float z) {
             // 1. F3+S OpenAL context-reload & lwjgl3ify handle check: drop stale IDs WITHOUT deleting on new context!
             if (alSource != 0
                 && !isSameContextHandle(boundContextHandle, boundReloadEpoch, curCtxHandle, reloadEpoch)) {
                 dropStaleOpenAlIdsWithoutDelete();
             }
 
-            // If draining with nothing ever created and zero frames left to play, finish cleanly without genSources
+            // If draining with nothing ever created and zero frames left to play, wait idle without genSources
             if (alSource == 0 && draining && pcmQueue.availableFrames() == 0 && !hasLocalBridgeFramesRemaining()) {
-                return true;
+                return;
             }
 
-            // 2. Lazily create OpenAL source + 24 buffers on current context
+            // 2. Lazily create (or retry after transient failure / F3+S) OpenAL source + 24 buffers on current context
             if (alSource == 0) {
                 clearStaleAlErrors();
                 int src = AL10.alGenSources();
@@ -1195,7 +1150,7 @@ public final class AudioClientEngine {
                         } catch (Throwable ignored) {}
                     }
                     logAlGenWarningOnce("alGenSources", srcErr, src);
-                    return false;
+                    return;
                 }
                 clearStaleAlErrors();
                 IntBuffer genBufs = allocateDirectIntBuffer(BUFFERS_PER_STREAM);
@@ -1206,7 +1161,7 @@ public final class AudioClientEngine {
                         AL10.alDeleteSources(src);
                     } catch (Throwable ignored) {}
                     logAlGenWarningOnce("alGenBuffers", bufErr, src);
-                    return false;
+                    return;
                 }
                 alSource = src;
                 alBuffers = new int[BUFFERS_PER_STREAM];
@@ -1289,12 +1244,12 @@ public final class AudioClientEngine {
                 lastAppliedPitch = pitch;
             }
 
-            // 9. Graceful drain completes only once every frame is queued, played, and unqueued
+            // 9. Graceful drain: once every frame is played and unqueued, stop cleanly while keeping
+            //    the OpenAL source & buffers alive until STREAM_IDLE_TIMEOUT_NANOS (1.5 s) expires.
             if (draining && !hasLocalBridgeFramesRemaining() && pcmQueue.availableFrames() == 0 && queued == 0
-                && state != AL10.AL_PLAYING) {
-                return true;
+                && state == AL10.AL_PLAYING) {
+                AL10.alSourceStop(alSource);
             }
-            return false;
         }
 
         private void uploadBufferToOpenAl(short[] frameOut, int frames, int alFormat) {

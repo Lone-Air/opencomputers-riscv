@@ -3603,9 +3603,9 @@ public final class XhciUsbPciDevice extends PciDevice {
         boolean deliveredAny = false;
         int framesProcessed = 0;
         int noopGuard = 0;
-        int burstCap = (nowNanos > ep.isochNextDueNanos + (long) MAX_ISOCH_BURST_FRAMES * ISOCH_FRAME_NANOS)
-            ? MAX_ISOCH_CATCHUP_FRAMES
-            : MAX_ISOCH_BURST_FRAMES;
+        // Cap isochronous catch-up completion to at most 4 ms per poll so vCPU pauses
+        // (e.g. 45s autosave) never burst 50 ms in one shot and trigger guest ALSA XRUNs.
+        int burstCap = 4;
 
         while (ep.state == EP_RUNNING && framesProcessed < burstCap && noopGuard < MAX_RING_STEPS
             && nowNanos >= ep.isochNextDueNanos) {

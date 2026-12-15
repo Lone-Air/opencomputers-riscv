@@ -403,8 +403,9 @@ public class DataEraserTest {
         assertEquals("Live RAID FS must report 0 bytes used", 0L, liveFs.spaceUsed());
         assertEquals("Live RAID FS root must be empty", 0, liveFs.list("").length);
 
-        // Verify BOTH world-save locations deleted completely
-        assertFalse("RAID opencomputers/<raidUuid> must be deleted", raidOcDir.exists());
+        // Verify world-save files deleted completely while preserving empty opencomputers/<raidUuid>/ directory
+        assertTrue("RAID opencomputers/<raidUuid> directory must remain as empty dir", raidOcDir.isDirectory());
+        assertEquals("RAID opencomputers/<raidUuid> must be empty", 0, raidOcDir.list().length);
         assertFalse("RAID .svhd must be deleted", raidSvhd.exists());
         assertFalse("RAID .svhd.bak must be deleted", raidSvhdBak.exists());
         assertEquals(0L, TileEntityDataEraser.computeWorldSaveUsageBytes(worldSaveDir, raidUuid));
@@ -831,6 +832,47 @@ public class DataEraserTest {
                 src.contains("import net.minecraft.client."));
             assertFalse("Forbidden org.lwjgl import in " + serverSafeSources[i], src.contains("import org.lwjgl."));
         }
+    }
+
+    @Test
+    public void testEraseConnectedRaidPreservesEmptyOcDirectoryForOnItemRemoved() throws Exception {
+        String raidUuid = UUID.randomUUID()
+            .toString();
+        File ocDir = new File(ocSaveDir, raidUuid);
+        File ocFile = new File(ocDir, "file.txt");
+        writeBytes(ocFile, "raid-payload-bytes".getBytes(StandardCharsets.UTF_8));
+        File svhdFile = new File(disksDir, raidUuid + ".svhd");
+        createPopulatedSvhd(svhdFile, 8L * 1024L * 1024L, "RAID-SVHD-DATA");
+
+        FakeBufferedOcFileSystem liveFs = new FakeBufferedOcFileSystem();
+        liveFs.addFile("file.txt", "raid-payload-bytes".getBytes(StandardCharsets.UTF_8));
+
+        ItemStack h0 = ItemLargeHdd.createStack(largeHddItem, HddTier.MB_128);
+        ItemStack h1 = ItemLargeHdd.createStack(largeHddItem, HddTier.MB_128);
+        ItemStack h2 = ItemLargeHdd.createStack(largeHddItem, HddTier.MB_128);
+        FakeRaid raid = new FakeRaid(raidUuid, "cluster", 10, 64, 10, liveFs, h0, h1, h2);
+
+        FakeNetwork net = new FakeNetwork();
+        net.addRaid(raid);
+
+        TileEntityDataEraser te = new TileEntityDataEraser();
+        MockEnergy energy = new MockEnergy(1000.0D);
+        te.setConnectorForTest(createMockConnector(energy, net.networkProxy()));
+
+        EraseResult res = te.eraseTarget(raidUuid);
+        assertTrue("Connected RAID erase must succeed: " + res.message, res.success);
+        assertFalse("File inside opencomputers/<uuid>/ must be deleted", ocFile.exists());
+        assertFalse("RAID .svhd file must be deleted", svhdFile.exists());
+        assertEquals(
+            "World save usage bytes must be 0 after RAID erase",
+            0L,
+            TileEntityDataEraser.computeWorldSaveUsageBytes(worldSaveDir, raidUuid));
+        assertTrue(
+            "Empty opencomputers/<uuid>/ directory must still exist so OC Raid.onItemRemoved() list('/') does not throw FileNotFoundException",
+            ocDir.isDirectory());
+        String[] remaining = ocDir.list();
+        assertNotNull(remaining);
+        assertEquals("opencomputers/<uuid>/ directory must be empty", 0, remaining.length);
     }
 
     // -------------------------------------------------------------------------
