@@ -79,8 +79,31 @@ import li.cil.oc.api.network.ComponentConnector;
  */
 public class DataDownloaderTest {
 
-    private static final String QEMU_IMG = "/usr/sbin/qemu-img";
+    private static final String QEMU_IMG = findQemuImg();
     private static final int TEST_DISK_SIZE = 16 * 1024 * 1024; // 16 MiB virtual test disk
+
+    private static String findQemuImg() {
+        String[] candidates = new String[] { "/usr/bin/qemu-img", "/usr/sbin/qemu-img", "/usr/local/bin/qemu-img" };
+        for (String path : candidates) {
+            File f = new File(path);
+            if (f.isFile() && f.canExecute()) {
+                return path;
+            }
+        }
+        String envPath = System.getenv("PATH");
+        if (envPath != null) {
+            for (String dir : envPath.split(File.pathSeparator)) {
+                if (dir == null || dir.isEmpty()) {
+                    continue;
+                }
+                File f = new File(dir, "qemu-img");
+                if (f.isFile() && f.canExecute()) {
+                    return f.getAbsolutePath();
+                }
+            }
+        }
+        return "/usr/bin/qemu-img";
+    }
 
     private static ItemLargeHdd hddItem;
     private File tempRoot;
