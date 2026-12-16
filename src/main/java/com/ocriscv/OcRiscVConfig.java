@@ -432,7 +432,7 @@ public final class OcRiscVConfig {
             "enableNativeJit",
             Configuration.CATEGORY_GENERAL,
             true,
-            "Enable QEMU TCG-style x86_64 dynamic binary translation (JIT) inside the JNI native accelerator (requires enableNativeAccelerator=true).");
+            "Enable QEMU TCG-style x86-64 or AArch64 dynamic binary translation (JIT) inside the JNI native accelerator (requires enableNativeAccelerator=true).");
 
         smpHarts = cfg.getInt(
             "smpHarts",

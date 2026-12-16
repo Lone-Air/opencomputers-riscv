@@ -7,7 +7,7 @@
 [![Minecraft](https://img.shields.io/badge/Minecraft-1.7.10%20(Forge%20%2F%20GTNH)-brightgreen.svg)](https://github.com/Lone-Air/opencomputers-riscv)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
-**OpenComputers RISC-V** 将 Minecraft 1.7.10 中的 OpenComputers 电脑与服务器机架升级为真正的 64 位 RISC-V（`RV64GCV` + `Sv39` + `MTTCG SMP` + `x86_64 TCG-JIT`）虚拟机，支持通过正版 TianoCore EDK II UEFI 引导真实 Linux 发行版（Alpine、Debian 等）与 LiberNT，并提供多方块 24 位真彩色显示屏、全双工虚拟音频、多路 OC 互通网络、光学/大容量硬盘/RAID 存储生态以及 OpenComputers 世界交互桥接。
+**OpenComputers RISC-V** 将 Minecraft 1.7.10 中的 OpenComputers 电脑与服务器机架升级为真正的 64 位 RISC-V（`RV64GCV` + `Sv39` + `MTTCG SMP` + `x86-64 / AArch64 TCG-JIT`）虚拟机，支持通过正版 TianoCore EDK II UEFI 引导真实 Linux 发行版（Alpine、Debian 等）与 LiberNT，并提供多方块 24 位真彩色显示屏、全双工虚拟音频、多路 OC 互通网络、光学/大容量硬盘/RAID 存储生态以及 OpenComputers 世界交互桥接。
 
 ---
 
@@ -17,7 +17,7 @@
 - **完整 64 位 RISC-V 指令集**：完整覆盖 `RV64IMAFDCV`（`314/314` 条 RVV 1.0 向量指令）+ `Zba`/`Zbb`/`Zbs` 位操作扩展 + `Sv39` 三级页表 MMU + M/S/U 特权级 + Host SBI v1.0。
 - **QEMU `virt` 兼容硬件平台**：内置 SiFive CLINT、PLIC、NS16550A 串口、SiFive Syscon、Goldfish RTC、PCIe ECAM + VirtIO-PCI 1.0、USB xHCI（HID 与大容量存储）以及带启动熵种子的二进制设备树（`.dtb`）自动生成器。
 - **1–8 核 MTTCG SMP**：对称多核 RISC-V 虚拟机运行在独立后台 vCPU 守护线程上，具备亚毫秒级 `WFI` 唤醒能力，零服务器主线程锁争用。
-- **x86-64 TCG-JIT v5（0 回退步数）**：内置零外部依赖的 Linux x86-64（`.so`）与 Windows x86-64（`.dll`）原生加速库；在其他架构或手动关闭时自动无缝回退至 C11 JNI 解释器或纯 Java 解释器。
+- **x86-64 / AArch64 TCG-JIT v5（0 回退步数）**：内置零外部依赖的 Linux x86-64 / AArch64（`.so`）与 Windows x86-64（`.dll`）原生加速库；在其他架构或手动关闭时自动无缝回退至 C11 JNI 解释器或纯 Java 解释器。
 - **OpenComputers 分析器实时遥测**：使用 OC 分析器右键任意 RISC-V 电脑机箱、服务器机架或多路网络线槽，即可实时查看执行模式（TCG JIT / C / Java）、MIPS、占空比、JIT 统计、网络 IP/MAC、音频外设与线槽连接状态。
 - **零卡顿持久化与存档保护**：
   - 45 秒常规自动存档不向区块 NBT 倾倒客户机内存，仅写入 `< 20 KiB` 轻量元数据。
@@ -153,7 +153,7 @@
 | `maxRamMiB` | `1024` | `1..16384` MiB | 单台虚拟机最大内存上限（最高 `16 GiB`，按需分页） |
 | `smpHarts` | `0` | `0..8` | MTTCG SMP 虚拟核心数（`0` = T3/创造自动最多 4 核；`1` = 单核快路径） |
 | `enableDecoupledVcpuThread` | `true` | `true` / `false` | 在独立后台守护线程上运行 Linux/EDK II vCPU 核心 |
-| `enableNativeAccelerator` / `enableNativeJit` | `true` / `true` | `true` / `false` | 启用内置 C11 JNI 加速引擎与 x86-64 TCG-JIT |
+| `enableNativeAccelerator` / `enableNativeJit` | `true` / `true` | `true` / `false` | 启用内置 C11 JNI 加速引擎与 x86-64 / AArch64 TCG-JIT |
 | `defaultUefiEngine` | `builtin` | `builtin` / `edk2` | `EEPROM (RISC-V Linux)` 的默认 UEFI 引擎（`EEPROM (EDK II UEFI)` 始终使用 EDK II） |
 | `uefiBootTimeoutSeconds` | `3` | `0..30` 秒 | TianoCore EDK II 启动菜单等待倒计时（`fw_cfg` `etc/boot-menu-wait`） |
 | `t4ScreenMaxWidth` / `t4ScreenMaxHeight` | `8` / `6` | `1..16` 格 | T4 真彩色多方块显示屏最大宽/高限制 |
@@ -183,7 +183,7 @@
 
 ### 构建环境
 - **JDK 17 / 21 / 25**（`.java-version` 指定 JDK 25；通过 Jabel 编译为兼容 Minecraft 1.7.10 的 Java 8 字节码）。
-- *（可选，仅在修改 C/JIT/编解码器源码时需要）* **GCC**（Linux x86-64）及/或 **MinGW-w64**（`x86_64-w64-mingw32-gcc`，用于交叉编译 Windows x86-64）。仓库已在 `src/main/resources/assets/ocriscv/natives/` 中预置可直接使用的原生库。
+- *（可选，仅在修改 C/JIT/编解码器源码时需要）* **GCC**（Linux x86-64 / AArch64）及/或 **MinGW-w64**（`x86_64-w64-mingw32-gcc`，用于交叉编译 Windows x86-64）。仓库已在 `src/main/resources/assets/ocriscv/natives/` 中预置可直接使用的原生库。
 
 ### 构建命令
 ```bash
@@ -193,10 +193,16 @@
 # 运行单元测试
 ./gradlew test
 
-# 可选：重新编译原生 x86-64 JNI 加速库（TCG-JIT、C11 解释器、H.264、Opus）
+# 可选：重新编译原生 JNI 加速库（TCG-JIT、C11 解释器、H.264、Opus）
 make -C native linux
 make -C native windows
+# 可用 aarch64-linux-gnu-gcc 交叉编译 Linux AArch64 版本
+make -C native linux-aarch64 verify-aarch64
+# 在有 JDK 头文件的 Linux x86-64 或 AArch64 主机上运行
+make -C native test-jit
 ```
+
+在小端 Linux AArch64 主机上使用 ARM64 JVM，开启 `enableNativeAccelerator` 和 `enableNativeJit` 即可使用 JIT。只关闭后者即可使用 C 解释器。内置 ARM64 库面向 ARMv8-A 和 glibc 2.27 及以上版本。JIT 将同一个 memfd 分别映射为可写区和可执行区。系统禁止可执行映射时仍可使用 C 解释器。客户机指令集保持 RV64GCV。
 
 ---
 

@@ -213,7 +213,7 @@ public final class NativeLoader {
 
     /**
      * Returns a human-readable description of the active execution backend
-     * (for example, {@code "linux-x86_64 (JNI)"}, {@code "windows-x86_64 (JNI)"}, or {@code "pure-java fallback"}).
+     * (for example, {@code "linux-x86_64 (JNI)"}, {@code "linux-aarch64 (JNI)"}, {@code "windows-x86_64 (JNI)"}, or {@code "pure-java fallback"}).
      */
     public static String getLoadedLibraryInfo() {
         return STATE.getLoadedLibraryInfo();
