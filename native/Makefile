@@ -25,7 +25,7 @@ CC_AARCH64 ?= $(if $(filter aarch64 arm64,$(HOST_ARCH)),$(CC_LINUX),aarch64-linu
 .PHONY: linux-aarch64
 linux: $(if $(filter aarch64 arm64,$(HOST_ARCH)),$(ARM_OUT),$(LINUX_OUT))
 linux-aarch64: $(ARM_OUT)
-$(ARM_OUT): src/h264_neon.h $(SRC) $(HDR) Makefile
+$(ARM_OUT): src/h264_neon.h src/jit_a64_emit.h src/jit_a64_translate.h $(SRC) $(HDR) Makefile
 	@mkdir -p $(dir $@)
 	$(CC_AARCH64) $(CFLAGS_COMMON) -march=armv8-a -fPIC -shared -Wl,-z,defs \
 		-I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \

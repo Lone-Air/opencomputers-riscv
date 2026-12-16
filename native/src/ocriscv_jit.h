@@ -7,7 +7,13 @@
 extern "C" {
 #endif
 
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__aarch64__) && defined(__linux__) && !defined(__AARCH64EB__)
+#define RV_JIT_A64 1
+#else
+#define RV_JIT_A64 0
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64) || RV_JIT_A64
 #define RV_JIT_SUPPORTED 1
 #else
 #define RV_JIT_SUPPORTED 0
@@ -118,6 +124,9 @@ typedef int64_t (*rv64_jit_enter_fn)(rv64_cpu_t *ctx, int64_t budget, void *tb_e
 
 typedef struct rv64_jit_state {
     uint8_t *code_buf;
+#if RV_JIT_A64
+    uint8_t *writable;
+#endif
     uint32_t code_alloc_size;
     uint32_t code_cap;
     uint32_t code_used;
