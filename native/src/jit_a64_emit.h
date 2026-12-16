@@ -47,6 +47,8 @@ typedef struct {
     bool overflow;
     uint8_t slot[32];
     uint32_t dirty;
+    uint8_t fp_slot[32];
+    bool fp_marked;
     uint32_t flags, page, loop;
     uint64_t start;
     bool unlinked;

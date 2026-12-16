@@ -13,7 +13,14 @@ static void write_gpr(a64_t *b, unsigned g, int src) {
         b->dirty |= 1u << g;
     } else st(b, src, rv_reg_off(g));
 }
-static void sync_gprs(a64_t *b) {
+static void sync_doubles(a64_t *b, bool load) {
+    for (int g = 0; g < 32; ++g) {
+        if (b->fp_slot[g])
+            rr(b, (load ? 0xfd400000 : 0xfd000000) | (rv_freg_off(g) << 7), b->fp_slot[g], CTX);
+    }
+}
+static void sync_regs(a64_t *b) {
+    sync_doubles(b, false);
     for (unsigned mask = b->dirty; mask; mask &= mask-1) {
         unsigned g = __builtin_ctz(mask);
         st(b, b->slot[g], rv_reg_off(g));
@@ -133,7 +140,7 @@ static void exit_call(a64_t *b, uintptr_t fn) {
     leave(b);
 }
 static void slow(a64_t *b, const jit_insn_t *in, unsigned i, uintptr_t fn) {
-    sync_gprs(b);
+    sync_regs(b);
     save_pc(b, in->pc);
     imm(b, 1, in->insn);
     imm(b, 2, in->len);
@@ -141,7 +148,7 @@ static void slow(a64_t *b, const jit_insn_t *in, unsigned i, uintptr_t fn) {
     exit_call(b, fn);
 }
 static void system_exit(a64_t *b, const jit_insn_t *in, unsigned i) {
-    sync_gprs(b);
+    sync_regs(b);
     save_pc(b, in->pc);
     if (in->ikind == IKIND_ILLEGAL || in->insn == 0x100073) {
         bool bp = in->ikind != IKIND_ILLEGAL;
@@ -171,6 +178,9 @@ static void system_exit(a64_t *b, const jit_insn_t *in, unsigned i) {
 #include "jit_a64_atomic.h"
 
 static void fp_dirty(a64_t *b) {
+    /* Pass 1 separates FP from writes to status CSRs. */
+    if (b->fp_marked) return;
+    b->fp_marked = true;
     ld(b, 4, CPU_OFF(mstatus));
     imm(b, 5, RV_MSTATUS_FS_DIRTY | RV_MSTATUS_SD);
     rrr(b, 0xaa000000, 4, 4, 5);
@@ -244,7 +254,7 @@ static void guard(a64_t *b, unsigned count, bool loop) {
     rr(b, 0xf1000000 | (count << 10), ZR, BUD);
     uint32_t ok = label(b, HS);
     bind(b, stop);
-    if (loop) sync_gprs(b);
+    if (loop) sync_regs(b);
     leave(b);
     bind(b, ok);
 }
@@ -255,7 +265,7 @@ static void direct(a64_t *b, uint64_t dest, unsigned count) {
         jump(b, b->loop);
         return;
     }
-    sync_gprs(b);
+    sync_regs(b);
     save_pc(b, dest);
     if (!b->unlinked) {
         _Static_assert(CPU_OFF(jit_last_patch_flags) == CPU_OFF(jit_last_patch_off)+4, "paired patch metadata");
@@ -291,6 +301,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
         if (loop) b->dirty |= 1u << best;
     }
     if (loop) {
+        pin_doubles(b, insns, count);
         b->loop = b->pos;
         guard(b, count, true);
     }
@@ -300,6 +311,20 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
         if (in->ikind == IKIND_ILLEGAL) {
             system_exit(b, in, i);
             goto done;
+        }
+        /* Both instructions retire together. Single-step TBs contain only
+         * one instruction, so folding cannot obscure a budget exit. */
+        const jit_insn_t *next_in = i+1 < count ? in+1 : NULL;
+        if (next_in && in->rd && (in->opcode == 0x37 || in->opcode == 0x17) &&
+            next_in->opcode == 0x13 && !next_in->f3 &&
+            next_in->rs1 == in->rd && next_in->rd == in->rd) {
+            int64_t val = (int32_t)(in->insn & ~4095u) + (int64_t)jit_imm_i(next_in->insn);
+            if (in->opcode == 0x37) imm(b, 0, val);
+            else addi(b, 0, PC, (int64_t)(in->pc - b->start) + val);
+            write_gpr(b, in->rd, 0);
+            ++i;
+            if (i+1 == count) direct(b, next_in->pc + next_in->len, count);
+            continue;
         }
         switch (in->opcode) {
         case 0x37:
@@ -334,7 +359,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
             rr(b, 0x927ff800, 1, 1);
             addi(b, 0, PC, next - b->start);
             write_gpr(b, in->rd, 0);
-            sync_gprs(b);
+            sync_regs(b);
             st(b, 1, CPU_OFF(pc));
             addi(b, BUD, BUD, -(int)(i+1));
             if (unlinked) leave(b);

@@ -22,7 +22,12 @@ extern "C" {
 /* Executable code buffer sizes (lazy demand-paged on Linux & Windows; 0 extra RAM when secondary hart unused) */
 #define RV_JIT_CODE_CAP           (64U * 1024U * 1024U)
 #define RV_JIT_SECONDARY_CODE_CAP (32U * 1024U * 1024U)
+#if RV_JIT_A64
+/* Allow 96 full vector or atomic operations including their slow exits. */
+#define RV_JIT_MAX_TB_BYTES       65536U
+#else
 #define RV_JIT_MAX_TB_BYTES       24576U
+#endif
 
 /* Dedicated 1-insn TB sub-cache for BUDGET_LT_TB (inside code_buf tail; zero main-cache pollution!) */
 #define RV_JIT_SS_CODE_CAP     (256U * 1024U)

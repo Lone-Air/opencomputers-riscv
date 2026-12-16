@@ -67,6 +67,32 @@ static bool csr_fast(a64_t *b, const jit_insn_t *in) {
     return true;
 }
 
+/* Pin all D operands of arithmetic-only loops in volatile d16..d31.
+ * Only the exceptional FP path may call out, and it spills and reloads. */
+static void pin_doubles(a64_t *b, const jit_insn_t *insns, unsigned count) {
+    uint32_t used = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const jit_insn_t *in = insns+i;
+        switch (in->opcode) {
+        case 0x13: case 0x1b: case 0x33: case 0x3b: case 0x37:
+        case 0x17: case 0x63: case 0x6f: continue;
+        case 0x53:
+            if (in->f7 != 1 && in->f7 != 5 && in->f7 != 9 && in->f7 != 13) return;
+            break;
+        case 0x43: case 0x47: case 0x4b: case 0x4f:
+            if (!(in->f7 & 1)) return;
+            used |= 1u << in->rs3;
+            break;
+        default: return;
+        }
+        used |= (1u << in->rs1) | (1u << in->rs2) | (1u << in->rd);
+    }
+    if (__builtin_popcount(used) > 16) return;
+    for (unsigned reg = 16; used; used &= used-1)
+        b->fp_slot[__builtin_ctz(used)] = reg++;
+    sync_doubles(b, true);
+}
+
 /* Use host F/D instructions on the common path. Non-finite results,
  * invalid NaN boxes and cancellation with directed rounding go through
  * the shared FP helper for canonical NaNs, signed zero and NV/DZ. */
@@ -80,6 +106,10 @@ static void fp_op(a64_t *b, const jit_insn_t *in) {
         unsigned inputs[] = {in->rs1, in->rs2, in->rs3};
         unsigned num = fused ? 3 : kind == 0x2c ? 1 : 2;
         for (unsigned j = 0; j < num; j++) {
+            if (b->fp_slot[inputs[j]]) {
+                rr(b, 0x1e604000, j, b->fp_slot[inputs[j]]);
+                continue;
+            }
             ld(b, j, rv_freg_off(inputs[j]));
             if (!dbl) {
                 rr(b, 0xd360fc00, 4, j);
@@ -106,15 +136,17 @@ static void fp_op(a64_t *b, const jit_insn_t *in) {
             cold[n++] = label(b, EQ);
         }
         if (!dbl) rr(b, 0xb2607c00, 3, 3);
-        st(b, 3, rv_freg_off(in->rd));
+        if (b->fp_slot[in->rd]) rr(b, 0x1e604000, b->fp_slot[in->rd], 3);
+        else st(b, 3, rv_freg_off(in->rd));
         fp_dirty(b);
         done = label(b, 14);
     }
     for (unsigned j = 0; j < n; ++j) bind(b, cold[j]);
-    sync_gprs(b);
+    sync_regs(b);
     mov(b, 0, CTX);
     imm(b, 1, in->insn);
     call(b, (uintptr_t)rv64_jit_helper_fp_mid);
     if (b->slot[in->rd]) ld(b, b->slot[in->rd], rv_reg_off(in->rd));
+    sync_doubles(b, true);
     if (done) bind(b, done);
 }
