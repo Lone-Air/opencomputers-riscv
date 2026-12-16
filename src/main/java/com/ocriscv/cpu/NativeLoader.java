@@ -16,6 +16,7 @@ import com.ocriscv.OcRiscVMod;
 public final class NativeLoader {
 
     public static final String LINUX_X86_64_RESOURCE = "/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so";
+    public static final String LINUX_AARCH64_RESOURCE = "/assets/ocriscv/natives/linux-aarch64/libocriscv_native.so";
     public static final String WINDOWS_X86_64_RESOURCE = "/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll";
 
     private static final String FALLBACK_INFO = "pure-java fallback";
@@ -133,7 +134,12 @@ public final class NativeLoader {
         String resourcePath;
         String suffix;
 
-        if (isX8664 && osName.contains("linux")) {
+        boolean isArm64 = "aarch64".equals(osArch) || "arm64".equals(osArch);
+        if (isArm64 && osName.contains("linux")) {
+            platformLabel = "linux-aarch64";
+            resourcePath = LINUX_AARCH64_RESOURCE;
+            suffix = ".so";
+        } else if (isX8664 && osName.contains("linux")) {
             platformLabel = "linux-x86_64";
             resourcePath = LINUX_X86_64_RESOURCE;
             suffix = ".so";
