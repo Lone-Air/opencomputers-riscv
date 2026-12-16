@@ -66,3 +66,10 @@ verify: $(LINUX_OUT) $(WIN_OUT)
 
 clean:
 	rm -f $(LINUX_OUT) $(WIN_OUT) $(ARM_OUT)
+
+# Linux host-side differential test. No Forge/Gradle installation required.
+.PHONY: test-jit
+test-jit:
+	@set -e; runner=$$(mktemp); trap 'rm -f "$$runner"' EXIT; \
+	$(CC_LINUX) $(CFLAGS_COMMON) -I"$(JAVA_HOME_LINUX)/include" -I"$(JAVA_HOME_LINUX)/include/linux" \
+		tests/jit_parity.c src/ocriscv_jit.c -lm -o "$$runner"; "$$runner"
