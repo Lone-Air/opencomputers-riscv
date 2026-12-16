@@ -2,14 +2,17 @@
 
 **English** | [简体中文](README_zh.md)
 
-[![Build](https://github.com/Lone-Air/opencomputers-riscv/actions/workflows/build.yml/badge.svg)](https://github.com/Lone-Air/opencomputers-riscv/actions/workflows/build.yml)
-[![Release](https://img.shields.io/badge/release-v1.0.0-blue.svg)](https://github.com/Lone-Air/opencomputers-riscv/releases)
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.7.10%20(Forge%20%2F%20GTNH)-brightgreen.svg)](https://github.com/Lone-Air/opencomputers-riscv)
+[![Build](https://github.com/fQwQf/opencomputers-riscv/actions/workflows/build.yml/badge.svg)](https://github.com/fQwQf/opencomputers-riscv/actions/workflows/build.yml)
+[![Release](https://img.shields.io/badge/GitHub-Releases-blue.svg)](https://github.com/fQwQf/opencomputers-riscv/releases)
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.7.10%20(Forge%20%2F%20GTNH)-brightgreen.svg)](https://github.com/fQwQf/opencomputers-riscv)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
 **OpenComputers RISC-V** turns OpenComputers computers and server racks in Minecraft 1.7.10 into genuine 64-bit RISC-V (`RV64GCV` + `Sv39` + `MTTCG SMP` + `x86-64 / AArch64 TCG-JIT`) virtual machines capable of booting real Linux distributions (Alpine, Debian, etc.) and LiberNT via genuine TianoCore EDK II UEFI — complete with multi-block 24-bit TrueColor displays, full-duplex virtual audio, multi-cable OC-interop networking, optical/HDD/RAID storage, and an OpenComputers world-interaction bridge.
 
+
 ---
+This fork of [Lone-Air/opencomputers-riscv](https://github.com/Lone-Air/opencomputers-riscv) adds native Linux AArch64 support. Download `ocriscv-jars` from a successful [Actions run](https://github.com/fQwQf/opencomputers-riscv/actions/workflows/build.yml), unzip it and install `ocriscv-<version>.jar` in `mods/`. Skip the `-dev`, `-sources` and `-api` files. One mod JAR contains all three native libraries.
+
 
 ## Features & Highlights
 
@@ -17,7 +20,7 @@
 - **Complete 64-bit RISC-V ISA**: `RV64IMAFDCV` (full `314/314` RVV 1.0 vector operations) + `Zba`/`Zbb`/`Zbs` bit manipulation + `Sv39` 3-level MMU + M/S/U privilege modes + Host SBI v1.0.
 - **QEMU `virt`-Compatible Hardware Platform**: SiFive CLINT, PLIC, NS16550A UART, SiFive Syscon, Goldfish RTC, PCIe ECAM + VirtIO-PCI 1.0, USB xHCI (HID & Mass Storage), and automatic FDT (`.dtb`) generation with boot entropy.
 - **1–8 Hart MTTCG SMP**: Symmetric multi-core RISC-V execution on decoupled background vCPU daemon threads with sub-millisecond `WFI` wakeup and zero server main-thread lock contention.
-- **x86-64 / AArch64 TCG-JIT v5 (Zero Fallback Steps)**: Bundled zero-dependency native shared libraries for Linux x86-64 / AArch64 (`.so`) and Windows x86-64 (`.dll`), with automatic fallback to the native C11 interpreter or pure Java interpreter on other platforms.
+- **Native acceleration** on Linux x86-64, Linux AArch64 and Windows x86-64 supports both the C11 interpreter and JIT. If the native library cannot load, the emulator uses Java.
 - **Live Analyzer Telemetry**: Right-click any RISC-V Computer Case, Server Rack, or Network Conduit with an OpenComputers Analyzer to inspect execution mode (TCG JIT / C / Java), live MIPS, duty cycle, JIT stats, network IP/MAC, audio endpoints, and conduit wiring.
 - **Zero-Lag Persistence & World Protection**:
   - 45-second autosaves write `< 20 KiB` of chunk NBT without dumping guest RAM.
@@ -96,6 +99,18 @@
 | **Angelica** | Optional | Full OpenGL & Vulkan compatibility for Tier 4 TrueColor Screen rendering |
 
 > All optional integrations are zero hard dependency — `ocriscv` runs cleanly with only Forge and OpenComputers installed.
+
+### Enabling JIT on Linux ARM64
+
+Run a little-endian AArch64 JVM on the server or singleplayer instance hosting the world. The bundled ARMv8-A library requires glibc 2.27 or later. The guest ISA remains RV64GCV.
+
+| Mode in `config/ocriscv.cfg` | `enableNativeAccelerator` | `enableNativeJit` |
+|---|---|---|
+| JIT (default) | `true` | `true` |
+| C interpreter | `true` | `false` |
+| Java interpreter | `false` | Either |
+
+Check the active mode with the OC Analyzer. If it reports Java, check the JVM architecture and whether the JVM temporary directory permits loading shared libraries. If it reports C with JIT enabled, check whether the host permits executable memfd mappings.
 
 ---
 
@@ -202,7 +217,9 @@ make -C native linux-aarch64 verify-aarch64
 make -C native test-jit
 ```
 
-On 64-bit little-endian Linux AArch64, use an ARM64 JVM and set both `enableNativeAccelerator` and `enableNativeJit` to `true`. Set only the latter to `false` to use the C interpreter. The bundled arm64 library targets ARMv8-A and glibc 2.27+. The JIT uses separate writable and executable mappings of the same memfd. If executable mappings are unavailable, the native engine can still interpret instructions. The guest ISA stays RV64GCV.
+### Continuous integration
+
+[Build and Release](https://github.com/fQwQf/opencomputers-riscv/actions/workflows/build.yml) compiles each library on its target host. Both Linux jobs run `make -C native test-jit` to compare JIT execution against the C interpreter on identical instruction streams. The packaging job compares JNI exports across all three builds, runs Gradle checks and verifies each library in the final JAR byte for byte against its CI artifact. Tag pushes also publish JARs and SHA-256 checksums.
 
 ---
 

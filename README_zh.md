@@ -2,14 +2,17 @@
 
 [English](README.md) | **简体中文**
 
-[![Build](https://github.com/Lone-Air/opencomputers-riscv/actions/workflows/build.yml/badge.svg)](https://github.com/Lone-Air/opencomputers-riscv/actions/workflows/build.yml)
-[![Release](https://img.shields.io/badge/release-v1.0.0-blue.svg)](https://github.com/Lone-Air/opencomputers-riscv/releases)
-[![Minecraft](https://img.shields.io/badge/Minecraft-1.7.10%20(Forge%20%2F%20GTNH)-brightgreen.svg)](https://github.com/Lone-Air/opencomputers-riscv)
+[![Build](https://github.com/fQwQf/opencomputers-riscv/actions/workflows/build.yml/badge.svg)](https://github.com/fQwQf/opencomputers-riscv/actions/workflows/build.yml)
+[![Release](https://img.shields.io/badge/GitHub-Releases-blue.svg)](https://github.com/fQwQf/opencomputers-riscv/releases)
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.7.10%20(Forge%20%2F%20GTNH)-brightgreen.svg)](https://github.com/fQwQf/opencomputers-riscv)
 [![License: MIT](https://img.shields.io/badge/license-MIT-yellow.svg)](LICENSE)
 
 **OpenComputers RISC-V** 将 Minecraft 1.7.10 中的 OpenComputers 电脑与服务器机架升级为真正的 64 位 RISC-V（`RV64GCV` + `Sv39` + `MTTCG SMP` + `x86-64 / AArch64 TCG-JIT`）虚拟机，支持通过正版 TianoCore EDK II UEFI 引导真实 Linux 发行版（Alpine、Debian 等）与 LiberNT，并提供多方块 24 位真彩色显示屏、全双工虚拟音频、多路 OC 互通网络、光学/大容量硬盘/RAID 存储生态以及 OpenComputers 世界交互桥接。
 
+
 ---
+此分支基于 [Lone-Air/opencomputers-riscv](https://github.com/Lone-Air/opencomputers-riscv)，增加了 Linux AArch64 原生加速。打开 [Actions](https://github.com/fQwQf/opencomputers-riscv/actions/workflows/build.yml)，选择成功的构建，下载并解压 `ocriscv-jars`，将 `ocriscv-<版本>.jar` 放入 `mods/`。跳过 `-dev`、`-sources` 和 `-api` 包。同一份 Mod JAR 包含三个平台的库。
+
 
 ## 核心特性
 
@@ -17,7 +20,7 @@
 - **完整 64 位 RISC-V 指令集**：完整覆盖 `RV64IMAFDCV`（`314/314` 条 RVV 1.0 向量指令）+ `Zba`/`Zbb`/`Zbs` 位操作扩展 + `Sv39` 三级页表 MMU + M/S/U 特权级 + Host SBI v1.0。
 - **QEMU `virt` 兼容硬件平台**：内置 SiFive CLINT、PLIC、NS16550A 串口、SiFive Syscon、Goldfish RTC、PCIe ECAM + VirtIO-PCI 1.0、USB xHCI（HID 与大容量存储）以及带启动熵种子的二进制设备树（`.dtb`）自动生成器。
 - **1–8 核 MTTCG SMP**：对称多核 RISC-V 虚拟机运行在独立后台 vCPU 守护线程上，具备亚毫秒级 `WFI` 唤醒能力，零服务器主线程锁争用。
-- **x86-64 / AArch64 TCG-JIT v5（0 回退步数）**：内置零外部依赖的 Linux x86-64 / AArch64（`.so`）与 Windows x86-64（`.dll`）原生加速库；在其他架构或手动关闭时自动无缝回退至 C11 JNI 解释器或纯 Java 解释器。
+- **原生加速**：Linux x86-64、Linux AArch64 和 Windows x86-64 均支持 C11 解释器与 JIT。无法加载本机库时自动使用 Java 解释器。
 - **OpenComputers 分析器实时遥测**：使用 OC 分析器右键任意 RISC-V 电脑机箱、服务器机架或多路网络线槽，即可实时查看执行模式（TCG JIT / C / Java）、MIPS、占空比、JIT 统计、网络 IP/MAC、音频外设与线槽连接状态。
 - **零卡顿持久化与存档保护**：
   - 45 秒常规自动存档不向区块 NBT 倾倒客户机内存，仅写入 `< 20 KiB` 轻量元数据。
@@ -96,6 +99,18 @@
 | **Angelica** | 可选 | 完整兼容 Angelica OpenGL 与 Vulkan 的 T4 真彩色大屏渲染 |
 
 > 所有可选联动均为零硬依赖——仅安装 Forge 与 OpenComputers 即可正常运行全部核心功能。
+
+### 在 Linux ARM64 上启用 JIT
+
+在运行世界的服务器或单人游戏实例上使用小端 AArch64 JVM。内置 ARMv8-A 库需要 glibc 2.27 或更高版本。宿主机架构改变后，客户机仍运行 RV64GCV。
+
+| `config/ocriscv.cfg` 中的模式 | `enableNativeAccelerator` | `enableNativeJit` |
+|---|---|---|
+| JIT（默认） | `true` | `true` |
+| C 解释器 | `true` | `false` |
+| Java 解释器 | `false` | 任意 |
+
+用 OC 分析器检查实际执行模式。若显示 Java，请检查 JVM 架构及 JVM 临时目录是否允许加载共享库。若开启 JIT 后仍显示 C，请检查系统是否允许对 memfd 创建可执行映射。
 
 ---
 
@@ -202,7 +217,9 @@ make -C native linux-aarch64 verify-aarch64
 make -C native test-jit
 ```
 
-在小端 Linux AArch64 主机上使用 ARM64 JVM，开启 `enableNativeAccelerator` 和 `enableNativeJit` 即可使用 JIT。只关闭后者即可使用 C 解释器。内置 ARM64 库面向 ARMv8-A 和 glibc 2.27 及以上版本。JIT 将同一个 memfd 分别映射为可写区和可执行区。系统禁止可执行映射时仍可使用 C 解释器。客户机指令集保持 RV64GCV。
+### 持续集成
+
+[Build and Release](https://github.com/fQwQf/opencomputers-riscv/actions/workflows/build.yml) 分别在 Linux x86-64、Linux ARM64 和 Windows x86-64 上编译原生库。两个 Linux 任务都运行 `make -C native test-jit`，用相同的指令序列对比 JIT 与 C 解释器的执行结果。打包任务比对三套 JNI 导出符号，运行 Gradle 检查，并逐字节核对成品 JAR 中的三个库。推送标签时另行发布 JAR 和 SHA-256 校验值。
 
 ---
 

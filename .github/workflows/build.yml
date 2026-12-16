@@ -22,8 +22,18 @@ concurrency:
 
 jobs:
   build-natives-linux:
-    name: Build Linux Native (.so)
-    runs-on: ubuntu-latest
+    name: Linux ${{ matrix.arch }} native build and JIT test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      SO: src/main/resources/assets/ocriscv/natives/linux-${{ matrix.arch }}/libocriscv_native.so
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -34,18 +44,20 @@ jobs:
           distribution: temurin
           java-version: 25
 
-      - name: Build Linux x86_64 native library
+      - name: Rebuild native library and compare JIT with the C interpreter
         run: |
           set -euo pipefail
-          SO="src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so"
-          rm -f "$SO"
-          make -C native -B linux JAVA_HOME_LINUX="$JAVA_HOME"
+          test "$(uname -m)" = "${{ matrix.arch }}"
+          make -C native -B linux test-jit JAVA_HOME_LINUX="$JAVA_HOME"
 
-      - name: Verify exported Linux JNI symbols
+      - name: Verify Linux architecture and JNI exports
         run: |
           set -euo pipefail
-          SO="src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so"
           file "$SO"
+          case "$(uname -m)" in
+            aarch64) readelf -h "$SO" | grep -F 'AArch64' ;;
+            x86_64) readelf -h "$SO" | grep -F 'X86-64' ;;
+          esac
           COUNT=$(nm -D --defined-only "$SO" | grep -c ' T Java_')
           echo "Exported Linux JNI symbols: $COUNT"
           nm -D --defined-only "$SO" | awk '$2 == "T" && $3 ~ /^Java_/ {print $3}' | LC_ALL=C sort
@@ -57,8 +69,8 @@ jobs:
       - name: Upload Linux native library
         uses: actions/upload-artifact@v4
         with:
-          name: native-linux-x86_64
-          path: src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so
+          name: native-linux-${{ matrix.arch }}
+          path: ${{ env.SO }}
           if-no-files-found: error
 
   build-natives-windows:
@@ -184,11 +196,17 @@ jobs:
           echo "Resolved clean VERSION=$BUILD_VERSION"
           echo "VERSION=$BUILD_VERSION" >> "$GITHUB_ENV"
 
-      - name: Download Linux native library
+      - name: Download Linux x86-64 native library
         uses: actions/download-artifact@v4
         with:
           name: native-linux-x86_64
           path: src/main/resources/assets/ocriscv/natives/linux-x86_64
+
+      - name: Download Linux AArch64 native library
+        uses: actions/download-artifact@v4
+        with:
+          name: native-linux-aarch64
+          path: src/main/resources/assets/ocriscv/natives/linux-aarch64
 
       - name: Download Windows native library
         uses: actions/download-artifact@v4
@@ -196,37 +214,23 @@ jobs:
           name: native-windows-x86_64
           path: src/main/resources/assets/ocriscv/natives/windows-x86_64
 
-      - name: Verify 100% JNI symbol export parity
+      - name: Compare JNI exports across all three targets
         run: |
           set -euo pipefail
-          SO="src/main/resources/assets/ocriscv/natives/linux-x86_64/libocriscv_native.so"
-          DLL="src/main/resources/assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll"
-          chmod 0755 "$SO"
-          file "$SO" "$DLL"
-
-          SO_SYMS=$(mktemp)
-          DLL_SYMS=$(mktemp)
-          trap 'rm -f "$SO_SYMS" "$DLL_SYMS"' EXIT
-
-          nm -D --defined-only "$SO" | awk '$2 == "T" && $3 ~ /^Java_/ {print $3}' | LC_ALL=C sort > "$SO_SYMS"
-          objdump -p "$DLL" | awk '/Java_/ {for (i=1; i<=NF; i++) if ($i ~ /^Java_/) print $i}' | tr -d '\r' | LC_ALL=C sort > "$DLL_SYMS"
-
-          SO_COUNT=$(wc -l < "$SO_SYMS")
-          DLL_COUNT=$(wc -l < "$DLL_SYMS")
-          echo "JNI exports: Linux .so=$SO_COUNT, Windows .dll=$DLL_COUNT"
-
-          if [ "$SO_COUNT" -lt 93 ] || [ "$DLL_COUNT" -lt 93 ]; then
-            echo "ERROR: Expected at least 93 exported Java_* symbols in both natives" >&2
-            exit 1
-          fi
-
-          DIFF_OUT=$(comm -3 "$SO_SYMS" "$DLL_SYMS")
-          if [ -n "$DIFF_OUT" ]; then
-            echo "ERROR: JNI symbol mismatch between Linux .so and Windows .dll:" >&2
-            echo "$DIFF_OUT" >&2
-            exit 1
-          fi
-          echo "Exact 100% JNI symbol export parity verified ($SO_COUNT symbols)"
+          export LC_ALL=C
+          cd src/main/resources/assets/ocriscv/natives
+          for arch in x86_64 aarch64; do
+            so="linux-$arch/libocriscv_native.so"
+            nm -D --defined-only "$so" | awk '$2 == "T" && $3 ~ /^Java_/ {print $3}' | sort > "$RUNNER_TEMP/$arch.syms"
+          done
+          objdump -p windows-x86_64/ocriscv_native.dll |
+            awk '/Java_/ {for (i=1; i<=NF; i++) if ($i ~ /^Java_/) print $i}' |
+            tr -d '\r' | sort > "$RUNNER_TEMP/windows.syms"
+          cd "$RUNNER_TEMP"
+          wc -l x86_64.syms aarch64.syms windows.syms
+          test "$(wc -l < x86_64.syms)" -ge 93
+          diff -u x86_64.syms aarch64.syms
+          diff -u x86_64.syms windows.syms
 
       - name: Set up JDK 25
         uses: actions/setup-java@v5
@@ -284,13 +288,9 @@ jobs:
 
           BAUBLES_COUNT=$(printf '%s\n' "$ENTRIES" | grep -c '^baubles/' || true)
           CODECHICKEN_COUNT=$(printf '%s\n' "$ENTRIES" | grep -c '^codechicken/' || true)
-          HAS_SO=$(printf '%s\n' "$ENTRIES" | grep -cx 'assets/ocriscv/natives/linux-x86_64/libocriscv_native.so' || true)
-          HAS_DLL=$(printf '%s\n' "$ENTRIES" | grep -cx 'assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll' || true)
 
           echo "baubles/ entries: $BAUBLES_COUNT"
           echo "codechicken/ entries: $CODECHICKEN_COUNT"
-          echo "linux-x86_64/libocriscv_native.so present: $HAS_SO"
-          echo "windows-x86_64/ocriscv_native.dll present: $HAS_DLL"
 
           if [ "$BAUBLES_COUNT" -ne 0 ]; then
             echo "ERROR: Found $BAUBLES_COUNT baubles/ entries in $JAR" >&2
@@ -300,14 +300,15 @@ jobs:
             echo "ERROR: Found $CODECHICKEN_COUNT codechicken/ entries in $JAR" >&2
             exit 1
           fi
-          if [ "$HAS_SO" -ne 1 ]; then
-            echo "ERROR: Missing assets/ocriscv/natives/linux-x86_64/libocriscv_native.so in $JAR" >&2
-            exit 1
-          fi
-          if [ "$HAS_DLL" -ne 1 ]; then
-            echo "ERROR: Missing assets/ocriscv/natives/windows-x86_64/ocriscv_native.dll in $JAR" >&2
-            exit 1
-          fi
+          for lib in linux-x86_64/libocriscv_native.so linux-aarch64/libocriscv_native.so windows-x86_64/ocriscv_native.dll; do
+            entry="assets/ocriscv/natives/$lib"
+            if [ "$(grep -Fxc "$entry" <<< "$ENTRIES")" -ne 1 ]; then
+              echo "ERROR: Expected exactly one $entry in $JAR" >&2
+              exit 1
+            fi
+            unzip -p "$JAR" "$entry" | cmp "src/main/resources/$entry" -
+            echo "Verified CI binary: $entry"
+          done
           echo "Reobf JAR verification passed: $JAR"
 
       - name: Upload built JARs
