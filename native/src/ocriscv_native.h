@@ -486,7 +486,7 @@ typedef struct rv64_cpu {
     uint8_t softmmu_r_has_zero[RV_SOFTMMU_BANKS];
     uint8_t softmmu_initialized;
 
-    /* Private QEMU TCG-style x86_64 JIT v4 state (lazily initialized on first execution!) */
+    /* Private QEMU TCG-style JIT state (lazily initialized on first execution!) */
     int32_t jit_enabled;
     int32_t jit_failed;
     struct rv64_jit_state *jit;

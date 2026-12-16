@@ -168,6 +168,8 @@ static void system_exit(a64_t *b, const jit_insn_t *in, unsigned i) {
     }
 }
 
+#include "jit_a64_atomic.h"
+
 static void fp_dirty(a64_t *b) {
     ld(b, 4, CPU_OFF(mstatus));
     imm(b, 5, RV_MSTATUS_FS_DIRTY | RV_MSTATUS_SD);
@@ -175,13 +177,12 @@ static void fp_dirty(a64_t *b) {
     st(b, 4, CPU_OFF(mstatus));
 }
 
+#include "jit_a64_fast.h"
+
 /* x1 = VA, x2 = expected tag including the last byte. Refill preserves
  * cached guest registers. A null refill exits via the precise helper. */
-static void memory(a64_t *b, const jit_insn_t *in, unsigned i) {
-    bool store = (in->opcode & 32) != 0;
-    bool fp = (in->opcode & 4) != 0;
-    unsigned size = in->f3 & 3;
-    uintptr_t fn = store ? (uintptr_t)rv64_jit_helper_st_slow : (uintptr_t)rv64_jit_helper_ld_slow;
+static void translate_mem(a64_t *b, const jit_insn_t *in, unsigned i, bool store,
+                          int disp, unsigned width, uintptr_t fn) {
     uint32_t reserved = 0;
     if (store) {
         memop(b, true, 5, CTX, CPU_OFF(res_valid), 2);
@@ -189,8 +190,8 @@ static void memory(a64_t *b, const jit_insn_t *in, unsigned i) {
         reserved = label(b, NE);
     }
     int base = read_gpr(b, in->rs1, 1);
-    addi(b, 1, base, store ? jit_imm_s(in->insn) : jit_imm_i(in->insn));
-    addi(b, 2, 1, (1 << size)-1);
+    addi(b, 1, base, disp);
+    addi(b, 2, 1, width-1);
     rr(b, 0x9274cc00, 2, 2);
     rr(b, 0xd34c5c00, 4, 1);
     ld(b, 3, store ? CPU_OFF(softmmu_w_active) : CPU_OFF(softmmu_r_active));
@@ -208,6 +209,16 @@ static void memory(a64_t *b, const jit_insn_t *in, unsigned i) {
     memop(b, true, 0, 3, 8, 3);
     rrr(b, 0x8b000000, 0, 0, 1);
     bind(b, refill);
+}
+
+#include "jit_a64_vector.h"
+
+static void memory(a64_t *b, const jit_insn_t *in, unsigned i) {
+    bool store = (in->opcode & 32) != 0;
+    bool fp = (in->opcode & 4) != 0;
+    unsigned size = in->f3 & 3;
+    uintptr_t fn = store ? (uintptr_t)rv64_jit_helper_st_slow : (uintptr_t)rv64_jit_helper_ld_slow;
+    translate_mem(b, in, i, store, store ? jit_imm_s(in->insn) : jit_imm_i(in->insn), 1u << size, fn);
     if (store) {
         int v;
         if (fp) { ld(b, 2, rv_freg_off(in->rs2)); v = 2; }
@@ -262,7 +273,7 @@ static void direct(a64_t *b, uint64_t dest, unsigned count) {
 
 static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsigned count,
                             uint32_t flags, uint32_t page, uint16_t *score, bool loop,
-                            bool unlinked, uint32_t start, uint32_t cap) {
+                            bool unlinked, uint32_t start, uint32_t cap, uint64_t vtype) {
     a64_t code = {.jit=jit, .pos=start, .cap=cap, .start=insns->pc, .flags=flags,
                   .page=page, .unlinked=unlinked};
     a64_t *b = &code;
@@ -326,16 +337,26 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
             sync_gprs(b);
             st(b, 1, CPU_OFF(pc));
             addi(b, BUD, BUD, -(int)(i+1));
-            leave(b);
+            if (unlinked) leave(b);
+            else indirect(b);
+            goto done;
+        case 0x73:
+            if (csr_fast(b, in)) break;
+            system_exit(b, in, i);
             goto done;
         case 0x0f:
             word(b, 0xd5033bbf); /* dmb ish */
             break;
         case 0x2f:
-            slow(b, in, i, (uintptr_t)rv64_jit_helper_amo_slow);
-            goto done;
-        case 0x07: case 0x27:
-            if (in->f3 != 2 && in->f3 != 3) {
+            if ((flags & TB_FLAG_MPRV) && (flags & 3) == RV_PRIV_M) {
+                slow(b, in, i, (uintptr_t)rv64_jit_helper_amo_slow);
+                goto done;
+            }
+            atomic_mem(b, in, i);
+            break;
+        case 0x57: case 0x07: case 0x27:
+            if (in->opcode == 0x57 || (in->f3 != 2 && in->f3 != 3)) {
+                if (vec_fast(b, in, i, &vtype)) break;
                 system_exit(b, in, i);
                 goto done;
             }
@@ -349,11 +370,7 @@ static uint32_t a64_compile(rv64_jit_state_t *jit, const jit_insn_t *insns, unsi
             memory(b, in, i);
             break;
         case 0x53: case 0x43: case 0x47: case 0x4b: case 0x4f:
-            sync_gprs(b);
-            mov(b, 0, CTX);
-            imm(b, 1, in->insn);
-            call(b, (uintptr_t)rv64_jit_helper_fp_mid);
-            if (b->slot[in->rd]) ld(b, b->slot[in->rd], rv_reg_off(in->rd));
+            fp_op(b, in);
             break;
         default:
             system_exit(b, in, i);

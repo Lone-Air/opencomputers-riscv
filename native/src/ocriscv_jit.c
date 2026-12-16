@@ -5509,7 +5509,7 @@ static bool jit_compile_tb_core(rv64_cpu_t *ctx, uint64_t start_pc, uint64_t sta
     (void)has_slow_before_first_fp_write;
     uint32_t tb_end_off = a64_compile(jit, insns, count, flags, ram_page_4k, gpr_score,
                                       is_self_loop, is_single_step || is_cross_page_tb,
-                                      tb_start_off, tb_buf_cap);
+                                      tb_start_off, tb_buf_cap, ctx->vtype);
     if (!tb_end_off) return false;
 #else
     jit_ctx_t jc;
