@@ -11,7 +11,6 @@
 
 
 ---
-This fork of [Lone-Air/opencomputers-riscv](https://github.com/Lone-Air/opencomputers-riscv) adds native Linux AArch64 support. Download `ocriscv-jars` from a successful [Actions run](https://github.com/fQwQf/opencomputers-riscv/actions/workflows/build.yml), unzip it and install `ocriscv-<version>.jar` in `mods/`. Skip the `-dev`, `-sources` and `-api` files. One mod JAR contains all three native libraries.
 
 
 ## Features & Highlights

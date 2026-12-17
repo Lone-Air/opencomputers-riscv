@@ -11,7 +11,6 @@
 
 
 ---
-此分支基于 [Lone-Air/opencomputers-riscv](https://github.com/Lone-Air/opencomputers-riscv)，增加了 Linux AArch64 原生加速。打开 [Actions](https://github.com/fQwQf/opencomputers-riscv/actions/workflows/build.yml)，选择成功的构建，下载并解压 `ocriscv-jars`，将 `ocriscv-<版本>.jar` 放入 `mods/`。跳过 `-dev`、`-sources` 和 `-api` 包。同一份 Mod JAR 包含三个平台的库。
 
 
 ## 核心特性
