@@ -20,6 +20,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import net.minecraft.entity.player.EntityPlayerMP;
 import net.minecraft.item.ItemStack;
@@ -772,23 +773,19 @@ public class ScreenT4ClipboardTest {
 
                 final List<int[]> collectedEvents = new ArrayList<int[]>();
                 final Throwable[] workerError = new Throwable[1];
-                final boolean[] producerDone = new boolean[1];
+                final AtomicBoolean producerDone = new AtomicBoolean();
 
                 Thread vmWorker = new Thread(new Runnable() {
 
                     @Override
                     public void run() {
                         try {
-                            int idle = 0;
-                            while (!producerDone[0] || arch.getPendingPixelPasteChars() > 0
+                            while (!producerDone.get() || arch.getPendingPixelPasteChars() > 0
                                 || kbd.getPendingEventCount() > 0) {
                                 invokePollVirtioNet(arch);
                                 List<int[]> batch = reader.drainAll();
                                 if (!batch.isEmpty()) {
                                     collectedEvents.addAll(batch);
-                                    idle = 0;
-                                } else if (++idle > 5000) {
-                                    break;
                                 }
                                 Thread.yield();
                             }
@@ -811,7 +808,7 @@ public class ScreenT4ClipboardTest {
                         10_000_000_000L + (long) off * 1_000_000L);
                     Thread.yield();
                 }
-                producerDone[0] = true;
+                producerDone.set(true);
                 vmWorker.join(10_000L);
                 assertFalse("Pixel VM worker thread must finish", vmWorker.isAlive());
                 if (workerError[0] != null) {
@@ -829,23 +826,19 @@ public class ScreenT4ClipboardTest {
 
                 final ByteArrayOutputStream uartOut = new ByteArrayOutputStream();
                 workerError[0] = null;
-                producerDone[0] = false;
+                producerDone.set(false);
 
                 Thread consoleWorker = new Thread(new Runnable() {
 
                     @Override
                     public void run() {
                         try {
-                            int idle = 0;
-                            while (!producerDone[0] || arch.getPendingConsolePasteBytes() > 0
+                            while (!producerDone.get() || arch.getPendingConsolePasteBytes() > 0
                                 || uart.getRxCount() > 0) {
                                 invokePollVirtioNet(arch);
                                 byte[] got = drainUartRxBytes(uart);
                                 if (got.length > 0) {
                                     uartOut.write(got);
-                                    idle = 0;
-                                } else if (++idle > 5000) {
-                                    break;
                                 }
                                 Thread.yield();
                             }
@@ -870,7 +863,7 @@ public class ScreenT4ClipboardTest {
                         20_000_000_000L + (long) off * 1_000_000L);
                     Thread.yield();
                 }
-                producerDone[0] = true;
+                producerDone.set(true);
                 consoleWorker.join(10_000L);
                 assertFalse("Console VM worker thread must finish", consoleWorker.isAlive());
                 if (workerError[0] != null) {
